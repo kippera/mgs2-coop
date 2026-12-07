@@ -29,6 +29,9 @@ def main():
     p = sp.add_parser("poke"); p.add_argument("off"); p.add_argument("u32")
     p = sp.add_parser("view"); p.add_argument("mode", type=int)
     p = sp.add_parser("shared"); p.add_argument("ticks", nargs="?", type=int, default=8)
+    p = sp.add_parser("camwrap"); p.add_argument("level", type=int); p.add_argument("upd", nargs="?", default="0")
+    sp.add_parser("camlist")
+    p = sp.add_parser("w32"); p.add_argument("rva"); p.add_argument("u32")
     p = sp.add_parser("diagp1"); p.add_argument("n", nargs="?", type=int, default=1)
     a = ap.parse_args()
     with connect() as g:
@@ -49,6 +52,12 @@ def main():
             print(g.call("p2.view", {"mode": a.mode}))
         elif a.cmd == "shared":
             print(g.call("diag.shared", {"ticks": a.ticks}))
+        elif a.cmd == "camwrap":
+            print(g.call("cam.wrap", {"level": a.level, "upd": a.upd}))
+        elif a.cmd == "camlist":
+            for x in g.call("cam.list"): print(x)
+        elif a.cmd == "w32":
+            print(g.call("mem.w32", {"rva": a.rva, "u32": a.u32}))
         elif a.cmd == "diagp1":
             print(g.call("diag.p1update", {"count": a.n}))
 
