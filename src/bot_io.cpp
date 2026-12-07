@@ -1,0 +1,417 @@
+// Bot I/O for mgs2coop_re.asi: input through the game's own window messages, memory snapshots
+// and diffs, and screenshots taken from the D3D11 back buffer in a Present hook.
+//
+// Methods (all off the main thread; none calls game code):
+//   win.info                          the game's window handle, size, foreground state
+//   win.key     {vk, holdMs?}         posts WM_KEYDOWN, waits, posts WM_KEYUP to the game window
+//   re.snap     {name, section?}      copies a section (default .data) under a name
+//   re.diff     {a, b?, max?}         dwords that differ between snapshot a and b (or live memory)
+//   game.frames                       Present calls so far, and the thread that makes them
+//   game.screenshot {path}            next back buffer as a 32-bit BMP at an absolute path
+
+#include <winsock2.h>
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <coopbridge/server.h>
+#include <safetyhook.hpp>
+
+using coopbridge::json::Value;
+
+namespace botio {
+namespace {
+
+unsigned char* g_base = nullptr;
+struct Sec { uint32_t rva, size; };
+std::map<std::string, Sec> g_secs;
+std::map<std::string, std::vector<uint32_t>> g_snaps;
+std::map<std::string, uint32_t> g_snap_rva;
+std::mutex g_snap_mu;
+
+SafetyHookInline g_present_hook;
+std::atomic<uint64_t> g_presents{0};
+std::atomic<DWORD> g_present_tid{0};
+std::atomic<int> g_shot_state{0};  // 0 idle, 1 requested, 2 done, 3 failed
+std::mutex g_shot_mu;
+std::wstring g_shot_path;
+std::string g_shot_result;
+
+std::string hex32(uint32_t v) { char b[16]; std::snprintf(b, sizeof b, "%08X", v); return b; }
+
+HWND find_window() {
+    struct Ctx { HWND best = nullptr; long area = 0; } ctx;
+    EnumWindows([](HWND h, LPARAM p) -> BOOL {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid != GetCurrentProcessId() || !IsWindowVisible(h)) return TRUE;
+        RECT r; GetClientRect(h, &r);
+        long a = (r.right - r.left) * (r.bottom - r.top);
+        auto* c = reinterpret_cast<Ctx*>(p);
+        if (a > c->area) { c->area = a; c->best = h; }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.best;
+}
+
+bool write_bmp(const std::wstring& path, const unsigned char* px, UINT pitch, UINT w, UINT h, DXGI_FORMAT fmt, std::string& err) {
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) { err = "cannot open output file"; return false; }
+    BITMAPFILEHEADER fh{}; BITMAPINFOHEADER ih{};
+    ih.biSize = sizeof ih; ih.biWidth = static_cast<LONG>(w); ih.biHeight = -static_cast<LONG>(h);
+    ih.biPlanes = 1; ih.biBitCount = 32; ih.biCompression = BI_RGB;
+    fh.bfType = 0x4D42; fh.bfOffBits = sizeof fh + sizeof ih; fh.bfSize = fh.bfOffBits + w * h * 4;
+    std::fwrite(&fh, sizeof fh, 1, f); std::fwrite(&ih, sizeof ih, 1, f);
+    std::vector<unsigned char> row(w * 4);
+    for (UINT y = 0; y < h; ++y) {
+        const unsigned char* s = px + y * pitch;
+        for (UINT x = 0; x < w; ++x) {
+            unsigned char r, g, b;
+            if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM) {
+                uint32_t v; std::memcpy(&v, s + x * 4, 4);
+                r = (v & 0x3FF) >> 2; g = ((v >> 10) & 0x3FF) >> 2; b = ((v >> 20) & 0x3FF) >> 2;
+            } else if (fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                       fmt == DXGI_FORMAT_B8G8R8X8_UNORM) {
+                b = s[x * 4]; g = s[x * 4 + 1]; r = s[x * 4 + 2];
+            } else {  // R8G8B8A8 and anything else 32-bit
+                r = s[x * 4]; g = s[x * 4 + 1]; b = s[x * 4 + 2];
+            }
+            row[x * 4] = b; row[x * 4 + 1] = g; row[x * 4 + 2] = r; row[x * 4 + 3] = 255;
+        }
+        std::fwrite(row.data(), row.size(), 1, f);
+    }
+    std::fclose(f);
+    return true;
+}
+
+void capture(IDXGISwapChain* sc) {
+    std::wstring path;
+    { std::lock_guard<std::mutex> g(g_shot_mu); path = g_shot_path; }
+    std::string err;
+    ID3D11Texture2D* bb = nullptr; ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr; ID3D11Texture2D* st = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) && bb) {
+        bb->GetDevice(&dev); dev->GetImmediateContext(&ctx);
+        D3D11_TEXTURE2D_DESC d; bb->GetDesc(&d);
+        if (d.SampleDesc.Count > 1) { err = "multisampled back buffer"; }
+        else {
+            d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
+            if (SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &st))) {
+                ctx->CopyResource(st, bb);
+                D3D11_MAPPED_SUBRESOURCE m;
+                if (SUCCEEDED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
+                    ok = write_bmp(path, static_cast<unsigned char*>(m.pData), m.RowPitch, d.Width, d.Height, d.Format, err);
+                    ctx->Unmap(st, 0);
+                    if (ok) err = std::to_string(d.Width) + "x" + std::to_string(d.Height) + " format " + std::to_string(static_cast<int>(d.Format));
+                } else err = "map failed";
+            } else err = "staging texture failed";
+        }
+    } else err = "GetBuffer failed";
+    if (st) st->Release(); if (ctx) ctx->Release(); if (dev) dev->Release(); if (bb) bb->Release();
+    { std::lock_guard<std::mutex> g(g_shot_mu); g_shot_result = err; }
+    g_shot_state.store(ok ? 2 : 3);
+}
+
+HRESULT WINAPI hooked_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    g_presents.fetch_add(1, std::memory_order_relaxed);
+    g_present_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    if (g_shot_state.load() == 1) capture(sc);
+    return g_present_hook.call<HRESULT>(sc, sync, flags);
+}
+
+std::string install_present_hook() {
+    WNDCLASSEXW wc{sizeof wc}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"mgs2coop_dummy";
+    RegisterClassExW(&wc);
+    HWND w = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPED, 0, 0, 8, 8, nullptr, nullptr, wc.hInstance, nullptr);
+    DXGI_SWAP_CHAIN_DESC scd{};
+    scd.BufferCount = 1; scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.OutputWindow = w; scd.SampleDesc.Count = 1; scd.Windowed = TRUE; scd.BufferDesc.Width = 8; scd.BufferDesc.Height = 8;
+    IDXGISwapChain* sc = nullptr; ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &scd, &sc, &dev, nullptr, &ctx);
+    if (FAILED(hr) || !sc) { DestroyWindow(w); return "dummy swap chain failed"; }
+    void* present = (*reinterpret_cast<void***>(sc))[8];
+    sc->Release(); ctx->Release(); dev->Release(); DestroyWindow(w);
+    g_present_hook = safetyhook::create_inline(present, reinterpret_cast<void*>(&hooked_present));
+    return g_present_hook ? "ok" : "hook failed";
+}
+
+// ---- pad injection --------------------------------------------------------------------------
+// The engine's pad writer (0x0AC180) fills pad 0 (0x167D710) and the direct pad (0x167D7B0),
+// 40-byte entries: +4 buttons, +8 press edges, +0xC release edges. After it returns we OR the
+// bot's buttons into both and recompute the edges, so menus and gameplay see a held button.
+constexpr uint32_t kPadWriterRva = 0x0AC160;      // real entry; 0x0AC180 is a chained fragment of it
+constexpr uint32_t kPadWriterFragRva = 0x0AC180;
+constexpr uint32_t kPad0Rva = 0x167D710;
+constexpr uint32_t kPadDirectRva = 0x167D7B0;
+SafetyHookInline g_pad_hook;
+std::atomic<uint32_t> g_inject{0};
+std::atomic<int> g_inject_left{0};          // pad-writer calls left to hold g_inject
+std::atomic<uint64_t> g_pad_calls{0};
+uint32_t g_prev_final[2] = {0, 0};
+
+void apply_injection() {
+    uint32_t inj = 0;
+    if (g_inject_left.load() > 0) { inj = g_inject.load(); g_inject_left.fetch_sub(1); }
+    const uint32_t rvas[2] = {kPad0Rva, kPadDirectRva};
+    for (int i = 0; i < 2; ++i) {
+        auto* pad = reinterpret_cast<uint32_t*>(g_base + rvas[i]);
+        uint32_t final_ = pad[1] | inj;
+        uint32_t prev = g_prev_final[i];
+        pad[1] = final_;
+        pad[2] = final_ & ~prev;
+        pad[3] = prev & ~final_;
+        g_prev_final[i] = final_;
+    }
+}
+
+// Raw-pad injection: the writer's parser 0x0AC520(out, pad, raw, len) turns the PS2-style raw
+// report at 0x17DBB40 (len 9: [2..4] buttons active-low, [5..8] sticks rx ry lx ly, 0x80 centre)
+// into buttons, the direction angle (+0x10 of the pad, from the D-pad bits or the left stick,
+// camera-relative) and the stick bytes. Feeding it a modified copy of that report makes the
+// engine compute everything itself, as for a real pad.
+constexpr uint32_t kPadParseRva = 0x0AC520;
+constexpr uint32_t kRawPadRva = 0x17DBB40;
+SafetyHookInline g_parse_hook;
+std::atomic<uint32_t> g_raw_buttons{0};
+std::atomic<uint32_t> g_raw_sticks{0x80808080};   // bytes: rx, ry, lx, ly (low to high)
+std::atomic<int> g_raw_left{0};                    // parser calls left to inject
+std::atomic<uint64_t> g_raw_calls{0};
+unsigned char g_raw_copy[64];
+
+void hooked_pad_parse(void* out, void* pad, unsigned char* raw, int len) {
+    if (raw == g_base + kRawPadRva) {
+        g_raw_calls.fetch_add(1, std::memory_order_relaxed);
+        if (g_raw_left.load() > 0) {
+            g_raw_left.fetch_sub(1);
+            std::memcpy(g_raw_copy, raw, sizeof g_raw_copy);
+            if (len < 9) {
+                // No device report (the input layer sets length 0 while the window is unfocused):
+                // inject into a neutral 9-byte report instead.
+                static const unsigned char neutral[9] = {0, 0, 0xFF, 0xFF, 0xFF, 0x80, 0x80, 0x80, 0x80};
+                std::memcpy(g_raw_copy, neutral, sizeof neutral);
+                len = 9;
+            }
+            uint32_t m = g_raw_buttons.load();
+            g_raw_copy[3] &= static_cast<unsigned char>(~(m & 0xFF));
+            g_raw_copy[2] &= static_cast<unsigned char>(~((m >> 8) & 0xFF));
+            g_raw_copy[4] &= static_cast<unsigned char>(~((m >> 16) & 0xFF));
+            if (len >= 9) {
+                uint32_t st = g_raw_sticks.load();
+                std::memcpy(g_raw_copy + 5, &st, 4);
+            }
+            g_parse_hook.call<void>(out, pad, g_raw_copy, len);
+            return;
+        }
+    }
+    g_parse_hook.call<void>(out, pad, raw, len);
+}
+
+std::string install_parse_hook() {
+    static const unsigned char expect[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57};
+    if (std::memcmp(g_base + kPadParseRva, expect, sizeof expect) != 0) return "pad parser bytes differ; not hooked";
+    DWORD64 image = 0;
+    auto* rf = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(g_base) + kPadParseRva, &image, nullptr);
+    if (!rf || rf->BeginAddress != kPadParseRva) return "pad parser entry not in unwind table; not hooked";
+    g_parse_hook = safetyhook::create_inline(g_base + kPadParseRva, reinterpret_cast<void*>(&hooked_pad_parse));
+    return g_parse_hook ? "ok" : "hook failed";
+}
+
+void hooked_pad_writer() {
+    g_pad_hook.call<void>();
+    g_pad_calls.fetch_add(1, std::memory_order_relaxed);
+    apply_injection();
+}
+
+std::string install_pad_hook() {
+    // Refuse to hook unless this build looks as expected: the unwind table says the function starts
+    // at kPadWriterRva, and its chained fragment begins with mov [rsp+60h], rbx; call rel32.
+    static const unsigned char expect[] = {0x48, 0x89, 0x5C, 0x24, 0x60, 0xE8};
+    if (std::memcmp(g_base + kPadWriterFragRva, expect, sizeof expect) != 0) return "pad writer bytes differ; not hooked";
+    DWORD64 image = 0;
+    auto* rf = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(g_base) + kPadWriterRva, &image, nullptr);
+    if (!rf || rf->BeginAddress != kPadWriterRva) return "pad writer entry not in unwind table; not hooked";
+    g_pad_hook = safetyhook::create_inline(g_base + kPadWriterRva, reinterpret_cast<void*>(&hooked_pad_writer));
+    return g_pad_hook ? "ok" : "hook failed";
+}
+
+}  // namespace
+
+void raw_inject(uint32_t buttons, uint32_t sticks, int frames) {
+    g_raw_buttons.store(buttons); g_raw_sticks.store(sticks); g_raw_left.store(frames);
+}
+
+std::string init(coopbridge::Server& s, unsigned char* base, const std::vector<std::pair<std::string, std::pair<uint32_t, uint32_t>>>& secs) {
+    g_base = base;
+    for (auto& [n, rs] : secs) g_secs[n] = {rs.first, rs.second};
+
+    s.Register("win.info", [](const Value&) {
+        HWND h = find_window();
+        Value v = Value::object();
+        char b[32]; std::snprintf(b, sizeof b, "%p", static_cast<void*>(h)); v.set("hwnd", b);
+        if (h) {
+            RECT r; GetClientRect(h, &r);
+            v.set("w", static_cast<double>(r.right)); v.set("h", static_cast<double>(r.bottom));
+            v.set("foreground", GetForegroundWindow() == h);
+            wchar_t t[128] = {}; GetWindowTextW(h, t, 128);
+            std::string title; for (wchar_t c : t) { if (!c) break; title += c < 128 ? static_cast<char>(c) : '?'; }
+            v.set("title", title);
+        }
+        return v;
+    }, false);
+
+    s.Register("win.key", [](const Value& p) {
+        HWND h = find_window();
+        if (!h) throw coopbridge::Error(-32000, "no game window");
+        UINT vk = static_cast<UINT>(p.get("vk").asNumber(0));
+        int hold = static_cast<int>(p.get("holdMs").asNumber(80));
+        UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        LPARAM down = 1 | (static_cast<LPARAM>(sc) << 16);
+        LPARAM up = down | (1LL << 30) | (1LL << 31);
+        PostMessageW(h, WM_KEYDOWN, vk, down);
+        std::this_thread::sleep_for(std::chrono::milliseconds(hold));
+        PostMessageW(h, WM_KEYUP, vk, up);
+        Value v = Value::object(); v.set("ok", true); return v;
+    }, false);
+
+    s.Register("re.snap", [](const Value& p) {
+        std::string name = p.get("name").asString("a");
+        std::string secn = p.get("section").asString(".data");
+        auto it = g_secs.find(secn);
+        if (it == g_secs.end()) throw coopbridge::Error(-32602, "unknown section");
+        std::vector<uint32_t> buf(it->second.size / 4);
+        std::memcpy(buf.data(), g_base + it->second.rva, buf.size() * 4);
+        std::lock_guard<std::mutex> g(g_snap_mu);
+        g_snaps[name] = std::move(buf); g_snap_rva[name] = it->second.rva;
+        Value v = Value::object(); v.set("dwords", static_cast<double>(g_snaps[name].size())); return v;
+    }, false);
+
+    s.Register("re.diff", [](const Value& p) {
+        std::lock_guard<std::mutex> g(g_snap_mu);
+        auto a = g_snaps.find(p.get("a").asString("a"));
+        if (a == g_snaps.end()) throw coopbridge::Error(-32602, "unknown snapshot a");
+        uint32_t rva = g_snap_rva[a->first];
+        const uint32_t* bp = nullptr;
+        std::string bn = p.get("b").asString("");
+        if (!bn.empty()) {
+            auto b = g_snaps.find(bn);
+            if (b == g_snaps.end() || b->second.size() != a->second.size()) throw coopbridge::Error(-32602, "unknown snapshot b");
+            bp = b->second.data();
+        } else bp = reinterpret_cast<const uint32_t*>(g_base + rva);
+        size_t max = static_cast<size_t>(p.get("max").asNumber(2000));
+        Value out = Value::array();
+        size_t total = 0;
+        for (size_t i = 0; i < a->second.size(); ++i) {
+            if (a->second[i] == bp[i]) continue;
+            ++total;
+            if (out.items().size() < max) {
+                Value o = Value::object();
+                o.set("rva", hex32(rva + static_cast<uint32_t>(i * 4)));
+                o.set("a", hex32(a->second[i])); o.set("b", hex32(bp[i]));
+                out.push(o);
+            }
+        }
+        Value v = Value::object(); v.set("total", static_cast<double>(total)); v.set("changes", out); return v;
+    }, false);
+
+    s.Register("game.frames", [](const Value&) {
+        Value v = Value::object();
+        v.set("presents", static_cast<double>(g_presents.load()));
+        v.set("present_tid", static_cast<double>(g_present_tid.load()));
+        return v;
+    }, false);
+
+    s.Register("game.screenshot", [](const Value& p) {
+        std::string path = p.get("path").asString("");
+        if (path.empty()) throw coopbridge::Error(-32602, "need an absolute path");
+        {
+            std::lock_guard<std::mutex> g(g_shot_mu);
+            g_shot_path = std::wstring(path.begin(), path.end());
+        }
+        g_shot_state.store(1);
+        for (int i = 0; i < 300 && g_shot_state.load() == 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        int st = g_shot_state.exchange(0);
+        std::string res; { std::lock_guard<std::mutex> g(g_shot_mu); res = g_shot_result; }
+        if (st == 1) throw coopbridge::Error(-32001, "no frame presented within 3 s");
+        if (st == 3) throw coopbridge::Error(-32000, res);
+        Value v = Value::object(); v.set("info", res); return v;
+    }, false);
+
+    s.Register("pad.press", [](const Value& p) {
+        // Hold `buttons` (pad bit mask, hex string or number) for `frames` pad updates, then wait
+        // `after` more updates with nothing held, so consecutive presses register as separate edges.
+        const Value& b = p.get("buttons");
+        uint32_t buttons = b.isString() ? static_cast<uint32_t>(std::stoul(b.str(), nullptr, 16)) : static_cast<uint32_t>(b.asNumber(0));
+        int frames = static_cast<int>(p.get("frames").asNumber(6));
+        int after = static_cast<int>(p.get("after").asNumber(6));
+        if (!g_pad_hook) throw coopbridge::Error(-32000, "pad hook not installed");
+        uint64_t start = g_pad_calls.load();
+        g_inject.store(buttons);
+        g_inject_left.store(frames);
+        for (int i = 0; i < 400 + (frames + after) * 10 && g_pad_calls.load() < start + static_cast<uint64_t>(frames + after); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (g_pad_calls.load() < start + static_cast<uint64_t>(frames + after))
+            throw coopbridge::Error(-32001, "the pad writer did not run (game paused or loading?)");
+        Value v = Value::object(); v.set("ok", true); return v;
+    }, false);
+
+    s.Register("pad.raw", [](const Value& p) {
+        // Inject into the raw pad report for `frames` parser calls: `buttons` (hex) and sticks
+        // lx, ly, rx, ry (0..255, 0x80 centre). wait=false returns at once (long holds).
+        const Value& b = p.get("buttons");
+        uint32_t buttons = b.isString() ? static_cast<uint32_t>(std::stoul(b.str(), nullptr, 16)) : static_cast<uint32_t>(b.asNumber(0));
+        auto byte = [&](const char* k) { return static_cast<uint32_t>(p.get(k).asNumber(128)) & 0xFF; };
+        uint32_t sticks = byte("rx") | (byte("ry") << 8) | (byte("lx") << 16) | (byte("ly") << 24);
+        int frames = static_cast<int>(p.get("frames").asNumber(6));
+        int after = static_cast<int>(p.get("after").asNumber(6));
+        bool wait = p.get("wait").asBool(true);
+        if (!g_parse_hook) throw coopbridge::Error(-32000, "pad parser hook not installed");
+        g_raw_buttons.store(buttons); g_raw_sticks.store(sticks);
+        g_raw_left.store(frames);
+        if (wait) {
+            uint64_t start = g_raw_calls.load();
+            uint64_t need = static_cast<uint64_t>(frames + after);
+            int limit = 400 + (frames + after) * 10;     // 5 ms steps; about 50 ms per frame of slack
+            for (int i = 0; i < limit && g_raw_calls.load() < start + need; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (g_raw_calls.load() < start + need) throw coopbridge::Error(-32001, "the pad parser did not run (game paused or loading?)");
+        }
+        Value v = Value::object(); v.set("ok", true); return v;
+    }, false);
+
+    s.Register("pad.state", [](const Value&) {
+        auto* p0 = reinterpret_cast<uint32_t*>(g_base + kPad0Rva);
+        auto* pd = reinterpret_cast<uint32_t*>(g_base + kPadDirectRva);
+        Value v = Value::object();
+        v.set("pad0_buttons", hex32(p0[1])); v.set("pad0_flags", hex32(p0[9]));
+        v.set("direct_buttons", hex32(pd[1]));
+        v.set("pad_calls", static_cast<double>(g_pad_calls.load()));
+        v.set("raw_calls", static_cast<double>(g_raw_calls.load()));
+        auto* p0h = reinterpret_cast<uint16_t*>(g_base + kPad0Rva);
+        v.set("pad0_dir", static_cast<double>(p0h[8])); v.set("pad0_dirflags", static_cast<double>(p0h[9]));
+        v.set("pad0_sticks", hex32(p0[5]));
+        v.set("presents", static_cast<double>(g_presents.load()));
+        return v;
+    }, false);
+
+    std::string r = "present hook " + install_present_hook();
+    r += ", pad hook " + install_pad_hook();
+    r += ", pad parser hook " + install_parse_hook();
+    return r;
+}
+
+}  // namespace botio
+
+// For mgs2coop.asi (same process): inject into the raw pad report for `frames` parser calls.
+extern "C" __declspec(dllexport) void mgs2coop_raw_inject(uint32_t buttons, uint32_t sticks, int frames) {
+    botio::raw_inject(buttons, sticks, frames);
+}
