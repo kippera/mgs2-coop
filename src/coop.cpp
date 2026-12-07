@@ -727,6 +727,37 @@ void* hooked_charaid(uint32_t h) {
     return fn;
 }
 
+// ---- guards see the nearer player (guardnear 1, default on) --------------------------------------
+// Guards locate "the player" through the vec4s at 0x16E9AE0..0x16E9B10 (written by the player's
+// update; P2's copy is kept in the per-player swap buffer). Around each guard update (0x138AF0,
+// position at actor+0x60) the block holds the values of whichever player is nearer that guard.
+// Deterministic (positions only), so lockstep-safe.
+bool g_guard_near = true;
+SafetyHookInline g_guard_hook;
+uint64_t g_guard_calls = 0, g_guard_p2 = 0;
+size_t saved_offset(uint32_t rva) {
+    size_t o = 0;
+    for (auto& gl : kPlayerGlobals) { if (gl.rva == rva) return o; o += gl.size; }
+    return SIZE_MAX;
+}
+void hooked_guard(unsigned char* actor) {
+    static const size_t off = saved_offset(0x16E9AE0);
+    if (!g_guard_near || !g_p2 || off == SIZE_MAX) { g_guard_hook.call<void>(actor); return; }
+    ++g_guard_calls;
+    float g[3], a[3], b[3];
+    std::memcpy(g, actor + 0x60, 12);
+    std::memcpy(a, g_base + 0x16E9AE0, 12);
+    std::memcpy(b, g_p2_saved.globals + off, 12);
+    auto d2 = [&](const float* q) { float x = q[0] - g[0], y = q[1] - g[1], z = q[2] - g[2]; return x * x + y * y + z * z; };
+    if (!(d2(b) < d2(a))) { g_guard_hook.call<void>(actor); return; }
+    ++g_guard_p2;
+    unsigned char keep[0x30];
+    std::memcpy(keep, g_base + 0x16E9AE0, 0x30);
+    std::memcpy(g_base + 0x16E9AE0, g_p2_saved.globals + off, 0x30);
+    g_guard_hook.call<void>(actor);
+    std::memcpy(g_base + 0x16E9AE0, keep, 0x30);
+}
+
 // Turn the director's slot 1 on or off: enable word (player slot data 0x15522A0 + 0x530, +0x304),
 // director state flags (+0xC04 from [0x1540C40]; 0x10 = skip this slot, 0x01 = pick a camera again).
 void cam_slot1_set(bool on) {
@@ -819,6 +850,10 @@ void hooked_director(unsigned char* actor) {
     uint32_t old = at<uint32_t>(0x1552AD4);
     auto& fl = *reinterpret_cast<uint32_t*>(actor + 0x40 + 0xBD0 + 0xBC4);
     if (fl & 0x10) fl = (fl & ~0x10u) | 0x01u;
+    // Slot 1 is not told to pick again when its camera is released (e.g. P2's first-person camera
+    // after R1): ask for a new pick whenever the chosen camera is no longer requested.
+    auto* c1 = *reinterpret_cast<unsigned char**>(actor + 0x40 + 0xBD0 + 0xBB0);
+    if (!c1 || !cam_registered(c1) || *reinterpret_cast<int*>(c1 + 0x2C) == 0) fl |= 0x01u;
     at<uint32_t>(0x1552AD4) = 1;
     g_director_hook.call<void>(actor);
     at<uint32_t>(0x1552AD4) = old;
@@ -850,6 +885,8 @@ Value cam_slots_value() {
     v.set("redirects", static_cast<double>(g_twin_redirects));
     v.set("enabled", g_cam_twin);
     v.set("viewP2", g_cam_view_p2);
+    v.set("guardCalls", static_cast<double>(g_guard_calls));
+    v.set("guardP2", static_cast<double>(g_guard_p2));
     v.set("viewFrames", static_cast<double>(g_rv_frames));
     v.set("viewRanges", static_cast<double>(g_rv_ranges.size()));
     v.set("p2Blocked", static_cast<double>(g_p2_blocked));
@@ -1117,6 +1154,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "camview %d", &v) == 1) g_cam_view_p2 = v != 0;
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
         else if (std::sscanf(line, "fpsound %d", &v) == 1) g_fp_sound = v != 0;
+        else if (std::sscanf(line, "guardnear %d", &v) == 1) g_guard_near = v != 0;
         else if (std::sscanf(line, "soundsync %d", &v) == 1) g_snd_sync = v != 0;
         else if (std::sscanf(line, "camfollow %d", &v) == 1) { g_cam_follow_p2 = v != 0; g_cam_follow_mode = v; }
         else if (std::sscanf(line, "bginput %d", &v) == 1 && v) {
@@ -1409,6 +1447,7 @@ bool g_ls_active = false, g_ls_dead = false;
 unsigned char* g_ls_work = nullptr;
 uint64_t g_ls_stalls = 0, g_ls_stall_ms = 0, g_ls_fp_checked = 0, g_ls_rx = 0, g_ls_tx = 0;
 int64_t g_ls_desync = -1;
+uint64_t g_ls_mismatches = 0, g_ls_match_run = 0; int g_ls_relogs = 0;
 uint32_t g_ls_clock0 = 0; bool g_ls_have_clock0 = false;
 uint32_t g_ls_remote_max = 0;
 LsPacket g_ls_last{};
@@ -1442,10 +1481,19 @@ void ls_check_fp(uint32_t tick) {
     FpSlot& a = g_fp_local[tick % kRing]; FpSlot& b = g_fp_remote[tick % kRing];
     if (!a.have || !b.have || a.epoch != g_ls_epoch || b.epoch != g_ls_epoch || a.tick != tick || b.tick != tick) return;
     ++g_ls_fp_checked;
-    if (a.fp != b.fp && g_ls_desync < 0) {
-        g_ls_desync = tick;
-        logf("lockstep: DESYNC at epoch %u tick %u (local %08X, remote %08X)", g_ls_epoch, tick, a.fp, b.fp);
-        ls_log_parts(tick);
+    if (a.fp != b.fp) {
+        ++g_ls_mismatches;
+        if (g_ls_desync < 0 || (g_ls_match_run >= 60 && g_ls_relogs < 10)) {
+            if (g_ls_desync >= 0) ++g_ls_relogs;
+            logf("lockstep: DESYNC at epoch %u tick %u (local %08X, remote %08X)%s", g_ls_epoch, tick, a.fp, b.fp,
+                 g_ls_desync >= 0 ? " after a matching stretch" : "");
+            if (g_ls_desync < 0) g_ls_desync = tick;
+            ls_log_parts(tick);
+        }
+        g_ls_match_run = 0;
+    } else {
+        if (g_ls_desync >= 0 && g_ls_match_run == 0) logf("lockstep: in step again at tick %u (%llu mismatching ticks so far)", tick, static_cast<unsigned long long>(g_ls_mismatches));
+        ++g_ls_match_run;
     }
 }
 
@@ -1666,7 +1714,7 @@ void ls_pre_tick() {
     if (work != g_ls_work) {
         g_ls_work = work;
         if (work) {
-            ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_remote_max = 0;
+            ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0;
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
@@ -1791,7 +1839,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("epoch", static_cast<double>(g_ls_epoch)); v.set("tick", static_cast<double>(g_ls_T));
         v.set("remoteMaxTick", static_cast<double>(g_ls_remote_max));
         v.set("stalls", static_cast<double>(g_ls_stalls)); v.set("stallMs", static_cast<double>(g_ls_stall_ms));
-        v.set("fpChecked", static_cast<double>(g_ls_fp_checked)); v.set("desyncTick", static_cast<double>(g_ls_desync));
+        v.set("fpChecked", static_cast<double>(g_ls_fp_checked)); v.set("desyncTick", static_cast<double>(g_ls_desync)); v.set("mismatches", static_cast<double>(g_ls_mismatches));
         v.set("rx", static_cast<double>(g_ls_rx)); v.set("tx", static_cast<double>(g_ls_tx));
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva))); v.set("p2", pos_value(g_p2));
         v.set("dualPasses", static_cast<double>(g_dual_passes)); v.set("dualKilled", static_cast<double>(g_dual_killed));
@@ -2135,6 +2183,8 @@ DWORD WINAPI worker(LPVOID) {
     if (std::memcmp(g_base + 0x085400, render_bytes, sizeof render_bytes) == 0)
         g_render_hook = safetyhook::create_inline(g_base + 0x085400, reinterpret_cast<void*>(&hooked_render));
     logf("camera: render hook (0x085400) %s", g_render_hook ? "ok" : "failed");
+    static const unsigned char guard_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9};
+    logf("guards: update hook (0x138AF0) %s, nearer player %s", hook(g_guard_hook, 0x138AF0, guard_bytes, sizeof guard_bytes, &hooked_guard), g_guard_near ? "on" : "off");
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;

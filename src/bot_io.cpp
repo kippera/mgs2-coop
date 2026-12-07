@@ -188,6 +188,93 @@ std::atomic<int> g_raw_left{0};                    // parser calls left to injec
 std::atomic<uint64_t> g_raw_calls{0};
 unsigned char g_raw_copy[64];
 
+// ---- a real controller through XInput (plugins/mgs2coop_pad.txt: "xinput <index> merge|replace") --
+// Lets each copy on one PC read its own controller regardless of window focus: the controller is
+// turned into the PS2-style raw report the parser expects. "replace" ignores what the game's input
+// layer delivered (the guest copy, so it never takes controller 1); "merge" adds to it (the host,
+// whose menus still work through the game's own input when focused). Bot injection wins over both.
+struct XGamepad { WORD wButtons; BYTE bLeftTrigger, bRightTrigger; SHORT sThumbLX, sThumbLY, sThumbRX, sThumbRY; };
+struct XState { DWORD dwPacketNumber; XGamepad Gamepad; };
+using XGetState = DWORD(WINAPI*)(DWORD, XState*);
+XGetState g_xget = nullptr;
+int g_xpad = -1;
+bool g_xmerge = false;
+std::atomic<uint64_t> g_x_reads{0}, g_x_live{0};
+std::string g_x_info = "off";
+
+void xinput_load_config() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&xinput_load_config), &self);
+    wchar_t path[MAX_PATH]; GetModuleFileNameW(self, path, MAX_PATH);
+    std::wstring dir(path); dir = dir.substr(0, dir.find_last_of(L"\\/"));
+    FILE* f = _wfopen((dir + L"\\mgs2coop_pad.txt").c_str(), L"r");
+    if (!f) return;
+    char line[128], mode[32] = {};
+    int idx = -1;
+    while (std::fgets(line, sizeof line, f)) {
+        if (std::sscanf(line, "xinput %d %31s", &idx, mode) >= 1) { g_xpad = idx; g_xmerge = std::strcmp(mode, "merge") == 0; }
+    }
+    std::fclose(f);
+    if (g_xpad < 0) return;
+    for (const wchar_t* dll : {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"}) {
+        if (HMODULE m = LoadLibraryW(dll)) {
+            g_xget = reinterpret_cast<XGetState>(GetProcAddress(m, "XInputGetState"));
+            if (g_xget) { char b[96]; std::snprintf(b, sizeof b, "controller %d (%s) from %ls", g_xpad, g_xmerge ? "merge" : "replace", dll); g_x_info = b; return; }
+        }
+    }
+    g_x_info = "XInput not found";
+    g_xpad = -1;
+}
+
+// PS2 bits: raw[3] = L2 1, R2 2, L1 4, R1 8, Triangle 0x10, Circle 0x20, Cross 0x40, Square 0x80;
+// raw[2] = Select 1, L3 2, R3 4, Start 8, Up 0x10, Right 0x20, Down 0x40, Left 0x80 (all active-low).
+uint32_t xinput_bits(const XGamepad& g) {
+    uint32_t m = 0; WORD b = g.wButtons;
+    if (g.bLeftTrigger > 40) m |= 0x01;
+    if (g.bRightTrigger > 40) m |= 0x02;
+    if (b & 0x0100) m |= 0x04;    // LB -> L1
+    if (b & 0x0200) m |= 0x08;    // RB -> R1
+    if (b & 0x8000) m |= 0x10;    // Y -> Triangle
+    if (b & 0x2000) m |= 0x20;    // B -> Circle
+    if (b & 0x1000) m |= 0x40;    // A -> Cross
+    if (b & 0x4000) m |= 0x80;    // X -> Square
+    if (b & 0x0020) m |= 0x100;   // Back -> Select
+    if (b & 0x0040) m |= 0x200;   // LS -> L3
+    if (b & 0x0080) m |= 0x400;   // RS -> R3
+    if (b & 0x0010) m |= 0x800;   // Start
+    if (b & 0x0001) m |= 0x1000;  // D-pad
+    if (b & 0x0008) m |= 0x2000;
+    if (b & 0x0002) m |= 0x4000;
+    if (b & 0x0004) m |= 0x8000;
+    return m;
+}
+unsigned char stick_byte(SHORT v, bool invert) {
+    int x = (static_cast<int>(v) + 32768) >> 8;   // 0..255, 128 centre
+    if (x < 0) x = 0; if (x > 255) x = 255;
+    return static_cast<unsigned char>(invert ? 255 - x : x);
+}
+// Builds the report into g_raw_copy; returns the length to parse, or 0 to leave the report alone.
+int xinput_report(const unsigned char* raw, int len) {
+    if (g_xpad < 0 || !g_xget) return 0;
+    static const unsigned char neutral[9] = {0, 0, 0xFF, 0xFF, 0xFF, 0x80, 0x80, 0x80, 0x80};
+    XState st{};
+    bool live = g_xget(static_cast<DWORD>(g_xpad), &st) == 0;
+    g_x_reads.fetch_add(1, std::memory_order_relaxed);
+    if (live) g_x_live.fetch_add(1, std::memory_order_relaxed);
+    if (g_xmerge && len >= 9) std::memcpy(g_raw_copy, raw, len < 64 ? len : 64);
+    else { std::memcpy(g_raw_copy, neutral, sizeof neutral); len = 9; }
+    if (!live) return len;
+    uint32_t m = xinput_bits(st.Gamepad);
+    g_raw_copy[3] &= static_cast<unsigned char>(~(m & 0xFF));
+    g_raw_copy[2] &= static_cast<unsigned char>(~((m >> 8) & 0xFF));
+    auto dead = [](SHORT v) { return v > -8000 && v < 8000; };
+    const XGamepad& g = st.Gamepad;
+    if (!g_xmerge || !dead(g.sThumbRX) || !dead(g.sThumbRY)) { g_raw_copy[5] = stick_byte(g.sThumbRX, false); g_raw_copy[6] = stick_byte(g.sThumbRY, true); }
+    if (!g_xmerge || !dead(g.sThumbLX) || !dead(g.sThumbLY)) { g_raw_copy[7] = stick_byte(g.sThumbLX, false); g_raw_copy[8] = stick_byte(g.sThumbLY, true); }
+    return len;
+}
+
 void hooked_pad_parse(void* out, void* pad, unsigned char* raw, int len) {
     if (raw == g_base + kRawPadRva) {
         g_raw_calls.fetch_add(1, std::memory_order_relaxed);
@@ -212,6 +299,7 @@ void hooked_pad_parse(void* out, void* pad, unsigned char* raw, int len) {
             g_parse_hook.call<void>(out, pad, g_raw_copy, len);
             return;
         }
+        if (int xl = xinput_report(raw, len)) { g_parse_hook.call<void>(out, pad, g_raw_copy, xl); return; }
     }
     g_parse_hook.call<void>(out, pad, raw, len);
 }
@@ -403,7 +491,18 @@ std::string init(coopbridge::Server& s, unsigned char* base, const std::vector<s
         return v;
     }, false);
 
-    std::string r = "present hook " + install_present_hook();
+    s.Register("pad.xinput", [](const Value&) {
+        Value v = Value::object();
+        v.set("config", g_x_info);
+        v.set("reads", static_cast<double>(g_x_reads.load())); v.set("liveReads", static_cast<double>(g_x_live.load()));
+        Value c = Value::array();
+        if (g_xget) for (DWORD i = 0; i < 4; ++i) { XState st{}; c.push(Value(g_xget(i, &st) == 0)); }
+        v.set("connected", c);
+        return v;
+    }, false);
+
+    xinput_load_config();
+    std::string r = "controller: " + g_x_info + ", present hook " + install_present_hook();
     r += ", pad hook " + install_pad_hook();
     r += ", pad parser hook " + install_parse_hook();
     return r;
