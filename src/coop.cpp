@@ -1532,11 +1532,15 @@ void install_should_pause_hook() {
 // zone camera E1E294). P2's control name reads as P1's for the zone check only (lent for the whole
 // update, P2 would also take P1's script messages).
 SafetyHookInline g_zonecheck_hook;
+// (During P2's update [0x17DF780] already holds P2's work, so the lent name is the trap name P2
+// borrows for its update, work+0x190. With the names equal the trap code treats P2 as "the player"
+// (0x0B13E0: isPlayer = zs+0x10 == [[0x1552088]+0x50]) and checks P2's own facing, stance and
+// buttons; as a non-player those conditions were skipped and conditional stay traps always passed:
+// P2 got camera 609A71 on the w14a walkway where P1, facing the same way, did not.)
 uint64_t hooked_zonecheck(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    auto* p1w = at<unsigned char*>(kPlayerWorkRva);
-    if (!(g_p2_updating && g_cam_twin && g_p2 && p1w && p1w != g_p2)) return g_zonecheck_hook.call<uint64_t>(a, b, c, d);
+    if (!(g_p2_updating && g_cam_twin && g_p2)) return g_zonecheck_hook.call<uint64_t>(a, b, c, d);
     uint32_t own = *reinterpret_cast<uint32_t*>(g_p2 + 0xB0);
-    *reinterpret_cast<uint32_t*>(g_p2 + 0xB0) = *reinterpret_cast<uint32_t*>(p1w + 0xB0);
+    *reinterpret_cast<uint32_t*>(g_p2 + 0xB0) = *reinterpret_cast<uint32_t*>(g_p2 + 0x190);
     uint64_t r = g_zonecheck_hook.call<uint64_t>(a, b, c, d);
     *reinterpret_cast<uint32_t*>(g_p2 + 0xB0) = own;
     return r;
