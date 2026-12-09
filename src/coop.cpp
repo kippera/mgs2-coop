@@ -264,11 +264,24 @@ void inv_after_p2() {    // after swap_out: P2's in g_p2_saved, P1's live
 // life, equipment, inventory and stats are kept across that (not its position).
 bool g_p2_persist_on = true, g_p2_persist_ok = false;
 unsigned char g_p2_persist[kBlockSaveSize];
+void p2_ckpt_restore();
+bool g_p2_ckpt_pending = false;   // CONTINUE chosen while P2 still existed: restore after its teardown save
 void p2_persist_save() {
     if (!g_p2_persist_on || g_block_swap_full) return;
     std::memcpy(g_p2_persist, g_p2_saved.block, kBlockSaveSize);
     g_p2_persist_ok = true;
+    if (g_p2_ckpt_pending) { g_p2_ckpt_pending = false; p2_ckpt_restore(); logf("P2: back to its checkpoint state after the game over"); }
 }
+// P2's checkpoint: the game snapshots the live block into the checkpoint copy at an area start
+// (0xA61C0) and CONTINUE restores from it; P2's persisted state is copied alongside, so after a
+// game over P2 comes back with what it had at the checkpoint, not with what it died with.
+unsigned char g_p2_ckpt[kBlockSaveSize]; bool g_p2_ckpt_ok = false;
+void p2_ckpt_take() { if (g_p2_persist_ok) { std::memcpy(g_p2_ckpt, g_p2_persist, kBlockSaveSize); g_p2_ckpt_ok = true; } }
+void p2_ckpt_restore() {   // no snapshot since the load: the checkpoint is the loaded save, P2 is built fresh as at the load
+    if (g_p2_ckpt_ok) { std::memcpy(g_p2_persist, g_p2_ckpt, kBlockSaveSize); g_p2_persist_ok = true; }
+    else g_p2_persist_ok = false;
+}
+void p2_state_reset() { g_p2_ckpt_ok = false; g_p2_persist_ok = false; }
 void p2_persist_restore() {
     if (!g_p2_persist_on || g_block_swap_full || !g_p2_persist_ok) return;
     for (auto& r : kBlockPlayerRanges)
@@ -744,6 +757,7 @@ bool g_snd_sync = true;          // config "soundsync 0": no agreed sound state 
 bool g_fp_sound = false;         // config "fpsound 1": include real-time sound state in the desync hash (diagnostic)
 bool g_cam_twin = false;         // config "camtwin 1": slot-1 copies of the zone cameras, switched by P2's zone checks
 bool g_p2_updating = false;     // true while P2's update runs (globals swapped to P2)
+extern bool g_p2_ckpt_pending;
 void trap_relay_run(unsigned char* p1w);   // runs trap entries P2 set off, as P1 (see hooked_traprun)
 unsigned char* g_p1w_cache = nullptr;   // P1's work while P2's update runs ([0x17DF780] is swapped then)
 uint32_t g_p2_own_name = 0x4E6010;
@@ -1564,6 +1578,11 @@ Value p2_spawn(const Value& p) {
     load_globals(g_p1_saved);
     if (auto* q = p2_saved_global(0x16E9950)) std::memset(q, 0, 0xC);   // P2 starts with no pending life changes
     p2_persist_restore();
+    if (g_p2_persist_on && g_p2_persist_ok && !g_block_swap_full) {   // the player's life is work+0x8D2 (the ctor copied P1's)
+        int16_t life; std::memcpy(&life, g_p2_saved.block + 0xFA, 2);
+        if (life < 1) life = 1;
+        *reinterpret_cast<int16_t*>(actor + 0x8D2) = life;
+    }
     g_inv_prev_ok = false;
     {
         size_t o98 = 0, o = 0;
@@ -2254,6 +2273,8 @@ bool g_cam_view_p2 = false;
 bool g_scene_hold = true;
 extern bool g_r2_probe;
 extern bool g_save_dry;   // config "scenehold 0|1": P2 sits out scripted scenes (scene_tick)
+int g_p2_rooms = 1;   // config "p2rooms 0|1|2": the guest draws P2's rooms (2: all loaded rooms, diagnostic)
+uint32_t g_p2_rooms_last = 0;
 bool g_view_fold = true;   // guest: draw the main screen as view 1 (P2's per-view hides), see hooked_render
 SafetyHookInline g_slotview_hook;
 // Slot 1's view setup inside the director (both copies) ends by making slot 1's camera the game's
@@ -2444,7 +2465,36 @@ uint64_t render_inner(void* a) {
         for (auto* t : g_p2_twins)
             if (auto* dg = *reinterpret_cast<unsigned char**>(t + 0x68)) fold(dg + 0x58, 0x100, 0x200);
     }
+    // Rooms: the draw skips map geometry whose draw group (obj+0x5C) is not in view block 0's mask
+    // +0x308 (0x15525A8), which 0x06D4B0 builds from P1's room (P1 updates last). When P2 is outside
+    // P1's visible rooms, the guest's draw uses the rooms reachable from P2's room (work+0x120)
+    // through open connectors (0x071C70, read-only), and the mask is put back after the draw.
+    uint32_t& vmask = at<uint32_t>(0x15525A8);
+    const uint32_t vmask_old = vmask; uint32_t rmask = 0;
+    if (g_p2_rooms && g_p2) {
+        uint32_t rooms = *reinterpret_cast<uint32_t*>(g_p2 + 0x120), vis0 = at<uint32_t>(0x17B4930);
+        if (g_p2_rooms == 2) rmask = 0xFFFFFFFFu;
+        else if (rooms && !(rooms & vis0)) {
+            uint32_t vis = reinterpret_cast<uint32_t (*)(uint32_t)>(g_base + 0x071C70)(rooms);
+            int cnt = at<int32_t>(0x1540210); if (cnt > 31) cnt = 31;
+            for (int n = 0; n < cnt; ++n) if (vis & (0x40000000u >> n)) rmask |= at<uint32_t>(0x1540220 + n * 0x18 + 8);
+        }
+        if (rmask) vmask = rmask;
+        if (rmask != g_p2_rooms_last) { g_p2_rooms_last = rmask; logf("camview: P2's rooms %08X (P1's view %08X): draw mask %08X", rooms, vis0, rmask ? rmask : vmask_old); }
+    }
     uint64_t r = g_render_hook.call<uint64_t>(a);
+    if (rmask) {   // as the host's draw leaves it: +0x308 of the last enabled view block (0x089CD0's order)
+        vmask = vmask_old;
+        if (!at<uint64_t>(0x1553EF0)) {
+            uint32_t last = at<uint32_t>(0x17D4DA0); bool any = false;
+            for (int k = 0; k < 5; ++k) {
+                int b = (at<int32_t>(0x1552290) && k < 2) ? (k ^ 1) : k;
+                uint32_t blk = 0x15522A0 + b * 0x530;
+                if (at<int32_t>(blk + 0x304)) { last = at<uint32_t>(blk + 0x308); any = true; }
+            }
+            if (any) at<uint32_t>(0x17D4DA0) = last;
+        }
+    }
     for (auto& [f, add] : folded) *f &= ~add;
     view_idx = view_old;
     // put back what the view setup changed (the draw's own writes elsewhere stay)
@@ -2858,6 +2908,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "scenehold %d", &v) == 1) g_scene_hold = v != 0;
         else if (std::sscanf(line, "rng2probe %d", &v) == 1) g_r2_probe = v != 0;
         else if (std::sscanf(line, "savedry %d", &v) == 1) g_save_dry = v != 0;
+        else if (std::sscanf(line, "p2rooms %d", &v) == 1) g_p2_rooms = v;
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
         else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
         else if (std::sscanf(line, "fpsound %d", &v) == 1) g_fp_sound = v != 0;
@@ -3146,7 +3197,7 @@ struct LsPacket {
     unsigned char e[8][kIn];
     uint32_t snd_first;       // host: agreed sound state for ticks snd_first .. snd_first + snd_count - 1
     uint8_t snd_count, spad_[3];
-    struct { uint32_t block[16]; uint32_t ch[8]; } snd[8];
+    struct { uint32_t block[16]; uint32_t ch[8]; uint32_t stream; } snd[8];
 };
 #pragma pack(pop)
 struct InSlot { uint32_t epoch, tick; bool have; unsigned char e[kIn]; };
@@ -3161,7 +3212,7 @@ struct FpSlot { uint32_t epoch, tick; bool have; uint32_t fp; };
 // and sends it; the guest waits for the host's sample of the same tick. During the tick the game
 // reads a shadow block holding the sample; its own writes go through to the real block after the
 // tick (except the status word); the bits 0x05D740 sets when a sound starts are mirrored at once.
-struct SndSample { uint32_t block[16]; uint32_t ch[8]; };
+struct SndSample { uint32_t block[16]; uint32_t ch[8]; uint32_t stream; };
 struct SndSlot { uint32_t epoch, tick; bool have; SndSample s; };
 SndSlot g_snd_local[kRing], g_snd_remote[kRing];
 SndSample g_snd_cur{};
@@ -3447,6 +3498,16 @@ void p2_stick_rotate(unsigned char* e) {
     d = static_cast<uint16_t>((d - rot0 + rot1) & 0xFFF);
     std::memcpy(e + 0x10, &d, 2);
 }
+// Streamed audio (voice, music) is real time: 0x7DEF0 answers 0 / 1 / 2 from the stream pointers
+// [0x1551F80] / [0x1551F88]. The game-over screen only acts on its choice, and the stage exit only
+// proceeds, while it answers 0, so each copy could act on a different tick. Under lockstep the game
+// gets the host's answer sampled at the start of the tick (with the sound state).
+SafetyHookInline g_stream_hook;
+uint32_t stream_state_real() { return g_stream_hook ? g_stream_hook.call<uint32_t>() : 0; }
+uint32_t hooked_stream() {
+    if (g_snd_active && g_ls_active) return g_snd_cur.stream;
+    return g_stream_hook.call<uint32_t>();
+}
 void ls_pads() {
     uint32_t T = g_ls_T;
     unsigned char* pad0 = g_base + 0x167D710;
@@ -3464,6 +3525,7 @@ void ls_pads() {
         x.epoch = g_ls_epoch; x.tick = T; x.have = true;
         std::memcpy(x.s.block, g_base + 0x153F620, sizeof x.s.block);
         for (int ch = 0; ch < 8; ++ch) x.s.ch[ch] = at<uint32_t>(0x16EB054 + ch * 0x74);
+        x.s.stream = stream_state_real();
     }
     ls_build_packet(sched);
     ls_send();
@@ -3903,8 +3965,10 @@ int hooked_savedec(unsigned char* body, int mode) {   // 0xDA8B0
 // The host's live state-block fields that 0xDB1F0 may keep from before the load: +6, +8, +0x14,
 // +0x18, +0x1A (bytes 6..0x1B) and +0x158A; they travel in LP_LOADGO's text.
 struct LoadKeep { unsigned char head[0x16]; uint16_t w158a; };
+void p2_state_reset();
 int hooked_loadstart() {   // 0xDB1F0
     sync_reset("load start");
+    p2_state_reset();   // a new load: P2 starts from the loaded state, not from an earlier game
     auto* blk = state_block();
     logf("lobby: load start 0xDB1F0 from %p (block +6 %04X +8 %08X +0x158A %04X)", __builtin_return_address(0),
          blk ? *reinterpret_cast<uint16_t*>(blk + 6) : 0, blk ? *reinterpret_cast<uint32_t*>(blk + 8) : 0, blk ? *reinterpret_cast<uint16_t*>(blk + 0x158A) : 0);
@@ -4350,6 +4414,8 @@ int p2_remove() {
 
 bool scene_active();
 extern bool g_scene_held;
+bool gameover_running();
+bool p2_dying();
 void p2_model_switch_tick() {
     if (g_switch_wait > 0) {
         if (--g_switch_wait == 0) {
@@ -4365,6 +4431,7 @@ void p2_model_switch_tick() {
     uint32_t held = at<uint32_t>(kPad1Rva + 4), press = at<uint32_t>(kPad1Rva + 8);
     g_switch_select = (held & 0x100) ? g_switch_select + 1 : 0;
     if (p2_age() < 120 || g_switch_select < 1 || !(press & 0x0C)) return;   // Select held, P2 settled
+    if (gameover_running() || p2_dying()) return;   // removing a dying P2 hangs the game over
     int n = static_cast<int>(sizeof kModelCycle / sizeof kModelCycle[0]), cur = 0;
     for (int i = 0; i < n; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
     int next = (cur + ((press & 0x08) ? 1 : n - 1)) % n;
@@ -4394,7 +4461,7 @@ void scene_tick() {
     g_scene_quiet = g_pad0_injected ? 0 : std::min(g_scene_quiet + 1, 1 << 20);
     if (!g_scene_hold || !g_ls_active) return;
     if (scene_active()) {
-        if (g_p2 && !g_scene_held && g_switch_wait == 0 && p2_age() >= 30) {
+        if (g_p2 && !g_scene_held && g_switch_wait == 0 && p2_age() >= 30 && !gameover_running() && !p2_dying()) {
             int nh = p2_remove();
             g_scene_held = true; ++g_scene_count;
             logf("scene: scripted input on pad 0: P2 and %d helpers removed at tick %u", nh, g_ls_T);
@@ -4408,6 +4475,31 @@ void scene_tick() {
 }
 
 void r2_view(bool post);
+// Game over (read-only research): a player whose life reaches 0 calls GM_GameOver 0x6A750 from its
+// update; the game-over actor's CONTINUE / EXIT goes through 0x6A7F0(choice), which tears the stage
+// down and (CONTINUE) rebuilds it from the in-memory checkpoint copy (0xA6120). Logged on both copies.
+SafetyHookInline g_gameover_hook, g_goexit_hook;
+extern bool g_p2_updating;
+void hooked_gameover(unsigned char* work) {
+    logf("gameover: GM_GameOver (0x6A750) for %s at epoch %u tick %u", g_p2_updating || (work && work == g_p2) ? "P2" : "P1", g_ls_epoch, g_ls_T);
+    g_gameover_hook.call<void>(work);
+}
+SafetyHookInline g_snapshot_hook;
+void p2_ckpt_take(); void p2_ckpt_restore();
+void hooked_snapshot() {   // 0xA61C0: live -> checkpoint copy
+    g_snapshot_hook.call<void>();
+    p2_ckpt_take();
+}
+void hooked_goexit(int choice) {
+    logf("gameover: %s chosen (0x6A7F0(%d)) at epoch %u tick %u", choice == 0 ? "CONTINUE" : "EXIT", choice, g_ls_epoch, g_ls_T);
+    if (choice == 0) { if (g_p2) g_p2_ckpt_pending = true; else p2_ckpt_restore(); }
+    g_goexit_hook.call<void>(choice);
+}
+// game over running (0x6A5A0): bit 31 of [0x154004C]|[0x1540048], state [0x154008C], timer [0x1540088]
+bool gameover_running() { return ((at<uint32_t>(0x154004C) | at<uint32_t>(0x1540048)) & 0x80000000u) || at<uint32_t>(0x154008C) || at<uint32_t>(0x1540088); }
+bool p2_dying() { auto* st = p2_saved_global(0x1552098); return st && (*reinterpret_cast<uint32_t*>(st) & 0x8000); }
+// Test trigger (bridge ls.kill {who, tick}): lethal damage on the same lockstep tick on both copies.
+int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
 void ls_pre_tick() {
     auto* work = at<unsigned char*>(kPlayerWorkRva);
     if (work != g_ls_work) {
@@ -4458,6 +4550,12 @@ void ls_pre_tick() {
         }
     }
     r2_view(false);
+    if (g_ls_active && g_kill_who && g_ls_epoch == g_kill_epoch && g_ls_T == g_kill_tick) {
+        if (g_kill_who == 1) at<int32_t>(0x16E9950) = -1000;
+        else if (auto* q = p2_saved_global(0x16E9950)) { int32_t v = -1000; std::memcpy(q, &v, 4); }
+        logf("test: lethal damage to P%d at tick %u", g_kill_who, g_ls_T);
+        g_kill_who = 0;
+    }
     if (g_ls_active && g_ls_T == kRng2Tick) {
         if (g_ls_role == 1) { g_ls_rng2k = at<uint32_t>(0x98AE08); g_ls_rng2k_have = true; }
         else {
@@ -4622,6 +4720,10 @@ void register_ls_methods(coopbridge::Server& s) {
         std::snprintf(b, sizeof b, "%llX/%llX", static_cast<unsigned long long>(at<uint64_t>(0x15410C8)), static_cast<unsigned long long>(at<uint64_t>(0x15410D8))); v.set("fontBuf", std::string(b));
         v.set("keyF8", static_cast<double>(reinterpret_cast<int*>(g_base + 0x167D8D0)[0x77]));
         return v;
+    });
+    s.Register("ls.kill", [](const Value& p) {   // test: lethal damage to P1 (who 1) or P2 (who 2) at lockstep tick 'tick' of this epoch
+        g_kill_who = static_cast<int>(p.get("who").asNumber(1)); g_kill_tick = static_cast<uint32_t>(p.get("tick").asNumber(0)); g_kill_epoch = g_ls_epoch;
+        Value v = Value::object(); v.set("epoch", static_cast<double>(g_kill_epoch)); v.set("tick", static_cast<double>(g_kill_tick)); return v;
     });
     s.Register("sync.force", [](const Value&) {   // test: pause co-op as if the games differed (the next F8 restarts both)
         ls_refuse("TEST", 1);
@@ -4943,6 +5045,14 @@ const char* hook(SafetyHookInline& h, uint32_t rva, const unsigned char* bytes, 
     return h ? "ok" : "failed";
 }
 
+// Leaf functions have no unwind entry: check the bytes only (and that they end in ret where expected).
+template <class F>
+const char* hook_leaf(SafetyHookInline& h, uint32_t rva, const unsigned char* bytes, size_t n, uint32_t ret_off, F fn) {
+    if (std::memcmp(g_base + rva, bytes, n) != 0 || g_base[rva + ret_off] != 0xC3) return "bytes differ; not hooked";
+    h = safetyhook::create_inline(g_base + rva, reinterpret_cast<void*>(fn));
+    return h ? "ok" : "failed";
+}
+
 DWORD WINAPI worker(LPVOID) {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(g_self, path, MAX_PATH);
@@ -5019,6 +5129,13 @@ DWORD WINAPI worker(LPVOID) {
         logf("lobby: load start hook (0x0DB1F0) %s", hook(g_loadstart_hook, 0x0DB1F0, ls_bytes, sizeof ls_bytes, &hooked_loadstart));
         static const unsigned char sva[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x63, 0x81, 0x40, 0x01, 0x00};
         static const unsigned char svb[] = {0x48, 0x89, 0x6C, 0x24, 0x20, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x63, 0x81, 0x40, 0x01, 0x00};
+        static const unsigned char st_bytes[] = {0x33, 0xC9, 0x48, 0x39, 0x0D};
+        logf("gameover: stream answer hook (0x07DEF0) %s", hook_leaf(g_stream_hook, 0x07DEF0, st_bytes, sizeof st_bytes, 0x1A, &hooked_stream));
+        static const unsigned char go_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x83, 0x3D};
+        static const unsigned char snap_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15};
+        logf("gameover: checkpoint snapshot hook (0x0A61C0) %s", hook(g_snapshot_hook, 0x0A61C0, snap_bytes, sizeof snap_bytes, &hooked_snapshot));
+        logf("gameover: GM_GameOver hook (0x06A750) %s, choice hook (0x06A7F0) %s", hook(g_gameover_hook, 0x06A750, go_bytes, sizeof go_bytes, &hooked_gameover),
+             hook(g_goexit_hook, 0x06A7F0, go_bytes, 4, &hooked_goexit));
         logf("save: write handler hooks op8 %s op4 %s op6 %s op10 %s", hook(g_sv8_hook, 0x0FB450, sva, sizeof sva, &hooked_sv8), hook(g_sv4_hook, 0x0FBA80, sva, sizeof sva, &hooked_sv4),
              hook(g_sv6_hook, 0x0F88A0, svb, sizeof svb, &hooked_sv6), hook(g_sv10_hook, 0x0F8590, svb, sizeof svb, &hooked_sv10));
     }
