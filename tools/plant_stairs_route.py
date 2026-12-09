@@ -62,7 +62,10 @@ def main():
         print("start", s["area"], p, "work", work0, flush=True)
         for step in range(60):
             s, p = pos(g)
-            if s.get("work") != work0 or s["area"] != "w12b" or not p:
+            if not p:   # momentarily no player (area still settling)
+                time.sleep(0.5)
+                continue
+            if s.get("work") != work0 or s["area"] != "w12b":
                 print("cut / change at step", step, s["area"], p, flush=True)
                 break
             if FIXED:   # the owner's directions: stick down walks down the stairs from the door

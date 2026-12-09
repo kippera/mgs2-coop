@@ -64,7 +64,7 @@ constexpr Global kPlayerGlobals[] = {
     // Player status flags (GM_PlayerStatus-like, 500 code refs; bit 37 = "player is Snake") and the
     // word after it (141 refs). Unswapped, P2's update overwrote P1's flags every tick, which left
     // P1 looping a locked door's "try the handle" animation on Strut A roof.
-    {0x1552098, 8}, {0x15520A0, 8},
+    {0x1552098, 8}, {0x15520A0, 0x10},
     // Found with diag.shared at a door on Strut A roof: per-player results the player update leaves
     // in globals, written by both P1's and P2's update: position copies (0x15401A0, 0x1551970,
     // 0x1693FA0, 0x16E9A10), transform matrices (0x1552210), and collision / nearest-object query
@@ -76,7 +76,7 @@ constexpr Global kPlayerGlobals[] = {
     // 0x17DF788 / 0x17DF790 (pointers into the current player's work and a related struct),
     // 0x17DF7C0 (flag), 0x17DF7F0 (0x5151 / 0x5454: INFERENCE, an action or animation state code),
     // 0x17B4950 (flags).
-    {0x17DF788, 8}, {0x17DF790, 8}, {0x17DF7C0, 4}, {0x17DF7F0, 4}, {0x17B4950, 4},
+    {0x17DF788, 8}, {0x17DF790, 8}, {0x17DF7C0, 4}, {0x17DF7F0, 4}, {0x17B4950, 8},
     // Matrix stack (0x1675398..) and what looks like the current character's bone/world matrices
     // (0x1676390..0x16769A0, positions next to each player). Swapping them around P2's update makes
     // it invisible to everything after it, as if P2 had not run. With them shared, P1 vaulted a
@@ -105,8 +105,36 @@ constexpr Global kPlayerGlobals[] = {
     // 0x16E8958 / 0x17DF7CC, the one-shot forced weapon/item bytes 0x97FF48, and the per-pad slot
     // 0x17DF7E4 (see p2_index_mid). The last group is less traced (few references).
     {0x16E9940, 4}, {0x16E9948, 8}, {0x16E9A64, 4}, {0x16E9A90, 8}, {0x16E9A98, 8}, {0x16E9AB0, 4},
-    {0x17DF844, 0x3C}, {0x17DF670, 4}, {0x17DF688, 8}, {0x17DF690, 8}, {0x17DF698, 8},
+    {0x17DF844, 0x94}, {0x17DF670, 4}, {0x17DF688, 8}, {0x17DF690, 8}, {0x17DF698, 8},
     {0x97FF4C, 4}, {0x16E8454, 8}, {0x16E8958, 1}, {0x17DF7CC, 1}, {0x97FF48, 2}, {0x17DF7E4, 4},
+    // State audit (2026-12-09). Life deltas: 0x541010 applies and clears +0x0 (lethal) / +0x4 (non-
+    // lethal) early in the update (0x521083); the bleed drip (0x522E37), cigarette drain (0x522CFC) and
+    // low-life regen (0x522DB9) add to them later, so shared, each player's bleeding hit the other
+    // player. +0x8: pentazemin timer (decremented by every update at 0x521CCA).
+    {0x16E9950, 0xC},
+    // Item-change flag (the item counterpart of 0x16E9940; set by the player at 0x526C2C, cleared by
+    // the item menu each tick; P2's copy is cleared at the start of P2's update).
+    {0x16E9944, 4},
+    // Hit-type bits for the frame, written by the hit callback 0x53FB60.
+    {0x17DF668, 8},
+    // Action override slots: 0x17DF6E0 (swim), 0x17DF6E8 damage-filter hook (called by the hit callback
+    // at 0x53FCEE), 0x17DF700/708/710 one-shot states for 0x57BBE0, 0x17DF718 (read at 0x5270E5).
+    {0x17DF6E0, 0x40},
+    // Cold/sneeze plugin 0x515BF0 state: the plugin runs inside both updates; P2 without a cold reset
+    // P1's counter (0x515DBF).
+    {0x16E8BA8, 0xC},
+    // Head model pointer set at each spawn (init 0x52FE2F -> 0x57C2C0).
+    {0x16E9AC8, 8},
+    // Hands helper requests (player 0x52AD83 -> 0x57D660) and state of the hands actor 0x57C440.
+    {0x16E9BB0, 0x58}, {0x17DF650, 8},
+    // First person: mode flag, eye position / look target, look angles (written only by player code,
+    // read by the camera at 0x6C27F..0x6C34D).
+    {0x17B4948, 4}, {0x15401DC, 0x20}, {0x9471D8, 4},
+    // Model root offset (read at 0x521735 before 0x5377B0 rewrites it: the other player's carried over)
+    // and an extra model rotation (0x54F7A0, cold).
+    {0x16E9020, 0x10}, {0x16E9970, 0xC},
+    // HF blade weapon-action hook (tail-called at 0x534C94).
+    {0x17DF6D8, 8},
 };
 
 HMODULE g_self = nullptr;
@@ -161,15 +189,32 @@ int g_p2_diag_updates = 0;      // P2 updates left to diff
 int g_p1_diag_updates = 0;      // P1 updates left to diff
 uint64_t g_p2_updates = 0;
 
+// The state block's first 0x200 bytes mix player fields with world fields (alert phase +0x11A
+// written by enemies, area names, option bits, counters); swapped whole, P2 read a frozen copy of the
+// world fields and its writes to them were lost. Only the fields player code writes are per player
+// (state audit 2026-12-09): position/facing +0xE8, life/max life/O2 +0xFA..+0x103, equipped and
+// previous weapon/item ids +0x104..+0x119 (cold +0x108.., saved bleed bit +0x114), grip times and
+// experience +0x11E..+0x131, damage stat +0x146. "blockswap full" restores the whole-0x200 swap.
+struct BlockRange { uint32_t off, size; };
+constexpr BlockRange kBlockPlayerRanges[] = {{0xE8, 0x10}, {0xFA, 0x20}, {0x11E, 0x14}, {0x146, 2}};
+bool g_block_swap_full = false;
 void save_globals(Saved& s) {
     size_t o = 0;
     for (auto& gl : kPlayerGlobals) { std::memcpy(s.globals + o, g_base + gl.rva, gl.size); o += gl.size; }
-    std::memcpy(s.block, state_block(), kStateBlockSwap);
+    if (g_block_swap_full) std::memcpy(s.block, state_block(), kStateBlockSwap);
+    else for (auto& r : kBlockPlayerRanges) std::memcpy(s.block + r.off, state_block() + r.off, r.size);
 }
 void load_globals(const Saved& s) {
     size_t o = 0;
     for (auto& gl : kPlayerGlobals) { std::memcpy(g_base + gl.rva, s.globals + o, gl.size); o += gl.size; }
-    std::memcpy(state_block(), s.block, kStateBlockSwap);
+    if (g_block_swap_full) std::memcpy(state_block(), s.block, kStateBlockSwap);
+    else for (auto& r : kBlockPlayerRanges) std::memcpy(state_block() + r.off, s.block + r.off, r.size);
+}
+// P2's saved copy of a per-player global (nullptr if rva is not in kPlayerGlobals).
+unsigned char* p2_saved_global(uint32_t rva) {
+    size_t o = 0;
+    for (auto& gl : kPlayerGlobals) { if (rva >= gl.rva && rva < gl.rva + gl.size) return g_p2_saved.globals + o + (rva - gl.rva); o += gl.size; }
+    return nullptr;
 }
 // Extra per-player globals set at run time (diagnostic: p2.swapextra), swapped like kPlayerGlobals.
 std::vector<std::pair<uint32_t, uint32_t>> g_xglobals;
@@ -439,6 +484,7 @@ void hooked_player_update(unsigned char* actor) {
         std::vector<unsigned char*> pb;
         if (g_p2_prim_watch > 0 || g_p2) pb = prim_snapshot();
         swap_in();
+        at<uint32_t>(0x16E9944) = 0;   // P2's item-change flag (the item menu clears only P1's)
         g_p2_updating = true;
         g_update_hook.call<void>(actor);
         g_p2_updating = false;
@@ -447,6 +493,10 @@ void hooked_player_update(unsigned char* actor) {
         // the player writes its camera target into slot 0's entry of the per-slot table 0x15401A0
         // (16 bytes per slot, read by the camera objects of that slot); give it to slot 1
         if (g_cam_twin) std::memcpy(g_base + 0x15401B0, g_base + 0x15401A0, 16);
+        // The first-person camera (mode 4, flag 0x100) takes its rotation from a per-slot table,
+        // [0x17B4950 + slot*8] (0x6B76C, 0x6BD98); the player writes only slot 0's entry, so P2's
+        // first-person camera (slot 1) looked level and straight ahead: give it P2's rotation.
+        if (g_cam_twin) std::memcpy(g_base + 0x17B4958, g_base + 0x17B4950, 8);
         swap_out();
         *reinterpret_cast<uint32_t*>(actor + 0x190) = p2_name;
         trap_relay_run(at<unsigned char*>(kPlayerWorkRva));
@@ -529,10 +579,35 @@ void p2_adopt_equipment(unsigned char* p2) {
 // The knock-down / stun path (0x52789A, 0x52797E) indexes a slot array at 0x17DF7E4 by the pad
 // index; for P2 (pad 1) that is 0x17DF7E8, P2's player index, which it rewrote to 3. P2 uses its
 // own (swapped) slot 0 instead.
+// The player creates its first-person aim camera (id 0x1BF6B8) in its own director slot (init
+// 0x52F8DF: slot = player index [0x17DF7E8]), but the hands helper (0x57D4B9) and a scope weapon
+// (0x715E45) look it up with the slot hard-coded to 0 (xor edx,edx; call 0x075560). P2's hands drove
+// P1's aim camera and P2's own stayed at the origin (P2's screen went blue when aiming). They now
+// look in the current player's slot.
+SafetyHookMid g_aimcam_mid[2];
+void aimcam_slot_mid(SafetyHookContext& ctx) { ctx.rdx = at<uint32_t>(0x17DF7E8); }
 SafetyHookMid g_p2_index_mid[2];
 void p2_index_mid(SafetyHookContext& ctx) {
     if (g_p2 && ctx.rdi == reinterpret_cast<uintptr_t>(g_p2)) ctx.rcx = 0;
 }
+
+// Hit callbacks: the player registers 0x53FB60 (with its work as context, init 0x52FB8F) and
+// 0x540E20 (work+0xA30, 0x52FC43) with the hit manager, which calls them at level 10 (0x79570 /
+// 0x795B6), outside every P2 swap. P2's ran with P1's globals: its bleed bit landed in P1's status,
+// and P1's state (dead, invulnerable, damage scale) decided P2's damage. They now run as P2.
+SafetyHookInline g_hit_hooks[2];
+bool g_hit_wrap = true;
+uint64_t hit_call(int i, uint64_t a, uint64_t b, uint64_t ctx) {
+    auto* w = reinterpret_cast<unsigned char*>(ctx);
+    bool p2 = g_hit_wrap && g_p2 && (w == g_p2 || w == g_p2 + 0xA30) && !g_p2_updating && !g_p2h_active;
+    if (!p2) return g_hit_hooks[i].call<uint64_t>(a, b, ctx);
+    swap_in(); g_p2h_active = true;
+    uint64_t r = g_hit_hooks[i].call<uint64_t>(a, b, ctx);
+    g_p2h_active = false; swap_out();
+    return r;
+}
+uint64_t hit_cb0(uint64_t a, uint64_t b, uint64_t c) { return hit_call(0, a, b, c); }
+uint64_t hit_cb1(uint64_t a, uint64_t b, uint64_t c) { return hit_call(1, a, b, c); }
 
 // Weapon / item menus (menu manager 0x1E2FC0 builds them on pad 0 only: +0x38 = pad 0; they run
 // at level 10, outside the player swaps, and write the equipped ids into the state block +0x104 /
@@ -543,23 +618,81 @@ void p2_index_mid(SafetyHookContext& ctx) {
 SafetyHookInline g_menu_hooks[4];
 int g_menu_owner[2];   // [0] weapon, [1] item: 0 = P1, 1 = P2
 bool g_menu_lend = true;
+// Per-screen menus and HUD icons (render-only, each copy for its own player). The menus and the
+// idle weapon / item icons draw by appending commands to three command streams owned by the menu
+// manager ([0x16CBB80]: cursors +0x68 / +0xA0 / +0xD8, each left on an end byte 0x1E) and to the
+// font stream (cursor 0x15410D8, nesting 0x15410E4, scale 0x15410EC). The menu update always runs in
+// full on both copies; afterwards, on the copy whose player does not own the output, the cursors are
+// wound back (as if the menu drew nothing) and that copy draws its own player's icon with one extra
+// call to the icon routine (weapon 0x1E3F30 draws only; item 0x1E38E0 also writes 0x16CBDE8..F7,
+// saved and put back), with P2's globals for P2.
+extern int g_ls_role;
+bool g_menu_screens = true;
+struct DrawCursors { unsigned char* mgr = nullptr; unsigned char* c[3] = {}; unsigned char b[3] = {}; unsigned char* f = nullptr; unsigned char fb = 0; int fcnt = 0; float fscale = 0; };
+constexpr int kStreamOff[3] = {0x68, 0xA0, 0xD8};
+DrawCursors draw_save() {
+    DrawCursors d;
+    d.mgr = at<unsigned char*>(0x16CBB80);
+    if (!d.mgr) return d;
+    for (int i = 0; i < 3; ++i) { d.c[i] = *reinterpret_cast<unsigned char**>(d.mgr + kStreamOff[i]); d.b[i] = d.c[i] ? *d.c[i] : 0; }
+    d.f = at<unsigned char*>(0x15410D8); d.fb = d.f ? *d.f : 0;
+    d.fcnt = at<int>(0x15410E4); d.fscale = at<float>(0x15410EC);
+    return d;
+}
+void draw_rewind(const DrawCursors& d) {
+    if (!d.mgr || d.mgr != at<unsigned char*>(0x16CBB80)) return;
+    for (int i = 0; i < 3; ++i) if (d.c[i]) { *reinterpret_cast<unsigned char**>(d.mgr + kStreamOff[i]) = d.c[i]; *d.c[i] = d.b[i]; }
+    if (d.f) { at<unsigned char*>(0x15410D8) = d.f; *d.f = d.fb; }
+    at<int>(0x15410E4) = d.fcnt; at<float>(0x15410EC) = d.fscale;
+}
+void draw_local_icon(int k, int L, uint32_t f) {
+    if (L == 1) swap_in();
+    int16_t id = *reinterpret_cast<int16_t*>(state_block() + (k ? 0x106 : 0x104));
+    uint32_t mask = (k == 0 ? 0x001u : 0x002u) | (g_menu_owner[1 - k] == L ? (k == 0 ? 0x200u : 0x100u) : 0u);
+    bool ok = id != 0 && !(at<uint8_t>(0x17DBC7C) & 2) && !(at<uint64_t>(0x1552098) & 0x2080) && !(f & mask);
+    if (ok) {
+        using Icon = void (*)(int, int, int, int, int, int);
+        if (k == 0) reinterpret_cast<Icon>(g_base + 0x1E3F30)(0x195, 0x126, id, 0x80, 0x80, 0);
+        else {
+            unsigned char keep[16]; std::memcpy(keep, g_base + 0x16CBDE8, 16);
+            reinterpret_cast<Icon>(g_base + 0x1E38E0)(0x22, 0x126, id, 0x80, 0x80, 0);
+            std::memcpy(g_base + 0x16CBDE8, keep, 16);
+        }
+    }
+    if (L == 1) swap_out();
+}
 void menu_update(int hk, int k, unsigned char* m) {
     auto& h = g_menu_hooks[hk];
-    if (!g_menu_lend || !g_p2 || g_p2_updating || g_p2h_active) { g_menu_owner[k] = 0; h.call<void>(m); return; }
-    const uint32_t btn = k == 0 ? 0x2 : 0x1;
-    uint32_t b0 = at<uint32_t>(0x167D710 + 4), b1 = at<uint32_t>(kPad1Rva + 4);
-    if (*reinterpret_cast<int*>(m + 0x44) == 0) {
-        int was = g_menu_owner[k];
-        g_menu_owner[k] = (!(b0 & btn) && (b1 & btn)) ? 1 : 0;
-        if (g_menu_owner[k] != was) logf("menu: %s menu now %s (frame %llu)", k == 0 ? "weapon" : "item", g_menu_owner[k] ? "P2's" : "P1's", static_cast<unsigned long long>(g_frames));
+    if (!g_p2 || g_p2_updating || g_p2h_active) { g_menu_owner[k] = 0; h.call<void>(m); return; }
+    if (g_menu_lend) {
+        const uint32_t btn = k == 0 ? 0x2 : 0x1;
+        uint32_t b0 = at<uint32_t>(0x167D710 + 4), b1 = at<uint32_t>(kPad1Rva + 4);
+        if (*reinterpret_cast<int*>(m + 0x44) == 0) {
+            int was = g_menu_owner[k];
+            g_menu_owner[k] = (!(b0 & btn) && (b1 & btn)) ? 1 : 0;
+            if (g_menu_owner[k] != was) logf("menu: %s menu now %s (frame %llu)", k == 0 ? "weapon" : "item", g_menu_owner[k] ? "P2's" : "P1's", static_cast<unsigned long long>(g_frames));
+        }
+    } else g_menu_owner[k] = 0;
+    bool screens = g_menu_screens && g_ls_role && at<unsigned char*>(0x16CBB80);
+    DrawCursors d;
+    if (screens) d = draw_save();
+    if (g_menu_owner[k] == 0) h.call<void>(m);
+    else {
+        uint64_t pad; std::memcpy(&pad, m + 0x38, 8);
+        uint64_t p1 = reinterpret_cast<uint64_t>(g_base + kPad1Rva); std::memcpy(m + 0x38, &p1, 8);
+        swap_in(); g_p2h_active = true;
+        h.call<void>(m);
+        g_p2h_active = false; swap_out();
+        std::memcpy(m + 0x38, &pad, 8);
     }
-    if (g_menu_owner[k] == 0) { h.call<void>(m); return; }
-    uint64_t pad; std::memcpy(&pad, m + 0x38, 8);
-    uint64_t p1 = reinterpret_cast<uint64_t>(g_base + kPad1Rva); std::memcpy(m + 0x38, &p1, 8);
-    swap_in(); g_p2h_active = true;
-    h.call<void>(m);
-    g_p2h_active = false; swap_out();
-    std::memcpy(m + 0x38, &pad, 8);
+    if (!screens) return;
+    int L = g_ls_role == 2 ? 1 : 0;
+    bool open = *reinterpret_cast<int*>(m + 0x44) != 0;
+    uint32_t f = at<uint32_t>(0x1540050) | at<uint32_t>(0x1540054);
+    bool cross_other = (f & (k == 0 ? 0x200u : 0x100u)) && g_menu_owner[1 - k] != L;
+    if (g_menu_owner[k] == L && (open || !cross_other)) return;   // this screen shows this output as is
+    draw_rewind(d);
+    draw_local_icon(k, L, f);
 }
 void menu_w_raiden(unsigned char* m) { menu_update(0, 0, m); }
 void menu_w_snake(unsigned char* m) { menu_update(1, 0, m); }
@@ -899,6 +1032,7 @@ Value p2_spawn(const Value& p) {
     at<uint64_t>(kGclArgCursorRva) = old_cursor;
     save_globals(g_p2_saved);
     load_globals(g_p1_saved);
+    if (auto* q = p2_saved_global(0x16E9950)) std::memset(q, 0, 0xC);   // P2 starts with no pending life changes
     {
         size_t o98 = 0, o = 0;
         for (auto& gl : kPlayerGlobals) { if (gl.rva == 0x1552098) o98 = o; o += gl.size; }
@@ -917,6 +1051,14 @@ Value p2_spawn(const Value& p) {
     if (!actor) throw coopbridge::Error(-32000, "player constructor failed");
     g_p2 = actor;
     p2_adopt_helpers(actors_before, actor, at<unsigned char*>(kPlayerWorkRva));
+    // P2's first-person hands actor (ctor 0x57D3D0, die 0x57D3B0) keeps the view it is drawn in at
+    // +0x238 (from work+0x1428 at construction, 0x57D4B3), which is still 0 while P2 is built, so
+    // P2's hands and gun showed in view 0 (the host's screen) and were hidden on the guest's (view 1).
+    for (auto& [h, die] : g_p2h_die)
+        if (die == reinterpret_cast<uint64_t>(g_base + 0x57D3B0)) {
+            *reinterpret_cast<int*>(h + 0x238) = 1;
+            logf("P2 spawn: hands actor %p drawn in view 1", static_cast<void*>(h));
+        }
     p2_make_hair(actor, name);
     p2_prims_note(prims_before);
     g_p2_prim_watch = 120;
@@ -2016,6 +2158,9 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "traprelay %d", &v) == 1) g_trap_relay_on = v != 0;
         else if (std::sscanf(line, "viewfold %d", &v) == 1) g_view_fold = v != 0;
         else if (std::sscanf(line, "menulend %d", &v) == 1) g_menu_lend = v != 0;
+        else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
+        else if (std::sscanf(line, "blockswap %63s", a) == 1) g_block_swap_full = std::strcmp(a, "full") == 0;
+        else if (std::sscanf(line, "hitwrap %d", &v) == 1) g_hit_wrap = v != 0;
         else if (std::sscanf(line, "camview %d", &v) == 1) g_cam_view_p2 = v != 0;
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
         else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
@@ -3129,6 +3274,15 @@ DWORD WINAPI worker(LPVOID) {
         logf("menus: weapon (Snake 0x1ED240) %s", hook(g_menu_hooks[1], 0x1ED240, mw_s, sizeof mw_s, &menu_w_snake));
         logf("menus: item (Raiden 0x1EDF30) %s", hook(g_menu_hooks[2], 0x1EDF30, mi_r, sizeof mi_r, &menu_i_raiden));
         logf("menus: item (Snake 0x1EC2A0) %s", hook(g_menu_hooks[3], 0x1EC2A0, mi_s, sizeof mi_s, &menu_i_snake));
+        static const unsigned char hit0[] = {0x40, 0x53, 0x56, 0x57, 0x41, 0x54, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00};
+        static const unsigned char hit1[] = {0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x40};
+        logf("p2: hit callback 0x53FB60 %s", hook(g_hit_hooks[0], 0x53FB60, hit0, sizeof hit0, &hit_cb0));
+        logf("p2: hit callback 0x540E20 %s", hook(g_hit_hooks[1], 0x540E20, hit1, sizeof hit1, &hit_cb1));
+        for (int i = 0; i < 2; ++i) {
+            uint32_t rva = i == 0 ? 0x57D4B9 : 0x715E45;
+            if (g_base[rva] == 0xE8) g_aimcam_mid[i] = safetyhook::create_mid(g_base + rva, aimcam_slot_mid);
+            logf("p2: aim camera slot fix at %06X %s", rva, g_aimcam_mid[i] ? "ok" : "failed");
+        }
         static const unsigned char idx_bytes[] = {0x48, 0x8D, 0x05};
         for (int i = 0; i < 2; ++i) {
             uint32_t rva = i == 0 ? 0x5278A1 : 0x527985;
