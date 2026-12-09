@@ -195,6 +195,8 @@ Saved g_p1_saved, g_p2_saved;
 int g_p2_diag_updates = 0;      // P2 updates left to diff
 int g_p1_diag_updates = 0;      // P1 updates left to diff
 uint64_t g_p2_updates = 0;
+uint64_t g_p2_updates_at_spawn = 0;   // g_p2_updates when the current P2 was built
+uint64_t p2_age() { return g_p2_updates - g_p2_updates_at_spawn; }
 
 // The state block's first 0x200 bytes mix player fields with world fields (alert phase +0x11A
 // written by enemies, area names, option bits, counters); swapped whole, P2 read a frozen copy of the
@@ -915,9 +917,13 @@ void collide_mid(SafetyHookContext& ctx) {
     float dx = cp[0] - op[0], dz = cp[2] - op[2], d = std::sqrt(dx * dx + dz * dz);
     if (d >= g_collide_r) return;
     float ux, uz;
-    if (d < 1.0f) { ux = w == g_p2 ? 1.0f : -1.0f; uz = 0.0f; }   // coincident (spawn): split by identity
+    if (d < 1.0f) { if (w != g_p2) return; ux = 1.0f; uz = 0.0f; }   // coincident (spawn): only P2 steps aside
     else { ux = dx / d; uz = dz / d; }
     float push = (g_collide_r - d) * 0.5f;
+    if (p2_age() < 60) {   // P2 was just built on P1's spot: only P2 steps aside, at full push
+        if (w != g_p2) return;
+        push = g_collide_r - d;
+    }
     reinterpret_cast<float*>(c + 0x10)[0] += ux * push;
     reinterpret_cast<float*>(c + 0x18)[0] += uz * push;
 }
@@ -1520,6 +1526,8 @@ Value p2_spawn(const Value& p) {
     if (p.find("x")) {
         float pos[3] = {static_cast<float>(p.get("x").asNumber(0)), static_cast<float>(p.get("y").asNumber(0)), static_cast<float>(p.get("z").asNumber(0))};
         std::memcpy(actor + 0x60, pos, sizeof pos);
+        std::memcpy(actor + 0x620, pos, sizeof pos);   // the init's copies of the start point (0x52F1CF..0x52F217)
+        std::memcpy(actor + 0x630, pos, sizeof pos);
     }
     g_p2_diag_updates = static_cast<int>(p.get("diagUpdates").asNumber(2));
     Value v = Value::object();
@@ -1593,7 +1601,7 @@ void dir_thunk(unsigned char* actor) {
     m1.assign(actor + 0x38, actor + span);
     // run 2: P2, camera choice only
     uint64_t sim_status; std::memcpy(&sim_status, g_base + 0x1540048, 8);
-    uint32_t rng0 = at<uint32_t>(0x85278C), rng1 = at<uint32_t>(0x16CB9C4);
+    uint32_t rng0 = at<uint32_t>(0x85278C), rng1 = at<uint32_t>(0x16CB9C4), rng2 = at<uint32_t>(0x98AE08);
     size_t o = 0;
     for (auto& gl : kPlayerGlobals) { std::memcpy(g_cw_save + o, g_base + gl.rva, gl.size); o += gl.size; }
     unsigned char blk_save[0x18]; auto* blk = state_block();
@@ -1608,7 +1616,7 @@ void dir_thunk(unsigned char* actor) {
     for (auto& gl : kPlayerGlobals) { std::memcpy(g_base + gl.rva, g_cw_save + o, gl.size); o += gl.size; }
     if (blk) std::memcpy(blk + 0xE8, blk_save, 0x18);
     std::memcpy(g_base + 0x1540048, &sim_status, 8);
-    at<uint32_t>(0x85278C) = rng0; at<uint32_t>(0x16CB9C4) = rng1;
+    at<uint32_t>(0x85278C) = rng0; at<uint32_t>(0x16CB9C4) = rng1; at<uint32_t>(0x98AE08) = rng2;
 }
 
 // Diagnostic: log every change of the current camera (0x014090(cam), cam = camera object + 0x40)
@@ -2160,6 +2168,7 @@ void cam_slot1_set(bool on) {
 // camtwin: slot 1 only runs its camera choice (both copies, so it stays in lockstep) and draws
 // nothing; with camview 1 the main screen is set up from slot 1's choice (P2's zone camera).
 bool g_cam_view_p2 = false;
+bool g_scene_hold = true;   // config "scenehold 0|1": P2 sits out scripted scenes (scene_tick)
 bool g_view_fold = true;   // guest: draw the main screen as view 1 (P2's per-view hides), see hooked_render
 SafetyHookInline g_slotview_hook;
 // Slot 1's view setup inside the director (both copies) ends by making slot 1's camera the game's
@@ -2268,7 +2277,15 @@ void prims_sanitize() {
 }
 
 void lobby_draw();
+uint64_t g_render_rng2_changed = 0;   // frames whose draw changed the effect RNG (diagnostic)
+uint64_t render_inner(void* a);
 uint64_t hooked_render(void* a) {
+    uint32_t r2 = at<uint32_t>(0x98AE08);
+    uint64_t r = render_inner(a);
+    if (at<uint32_t>(0x98AE08) != r2) ++g_render_rng2_changed;
+    return r;
+}
+uint64_t render_inner(void* a) {
     lobby_draw();
     static bool p2_ever = false;
     if (g_p2) p2_ever = true;
@@ -2739,6 +2756,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "blockswap %63s", a) == 1) g_block_swap_full = std::strcmp(a, "full") == 0;
         else if (std::sscanf(line, "hitwrap %d", &v) == 1) g_hit_wrap = v != 0;
         else if (std::sscanf(line, "camview %d", &v) == 1) g_cam_view_p2 = v != 0;
+        else if (std::sscanf(line, "scenehold %d", &v) == 1) g_scene_hold = v != 0;
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
         else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
         else if (std::sscanf(line, "fpsound %d", &v) == 1) g_fp_sound = v != 0;
@@ -3017,6 +3035,7 @@ struct LsPacket {
     uint32_t fp_tick, fp;
     uint32_t clock0;          // host: state block clock (+0x138) at the start of this epoch
     uint32_t frame0;          // host: engine frame counter [0x17DBC78] at the start of this epoch
+    uint32_t rng2;            // host: effect RNG [0x98AE08] at the start of this epoch
     unsigned char e[8][kIn];
     uint32_t snd_first;       // host: agreed sound state for ticks snd_first .. snd_first + snd_count - 1
     uint8_t snd_count, spad_[3];
@@ -3056,19 +3075,23 @@ uint32_t g_ls_clock0 = 0; bool g_ls_have_clock0 = false;
 // counts from boot, so the copies differed by however long each took to load. A landed punch then
 // picked a different reaction on each copy (desync). The guest takes the host's value at each epoch.
 uint32_t g_ls_frame0 = 0;
+// The effect RNG [0x98AE08] (x * 0x5D588B65 + 1; rain drops, emitters, menus, ...) is not
+// touched by loading, so each copy carried its own value from its own menus and load: in w12b the
+// rain drops then landed on different ticks. The guest takes the host's value at each epoch start.
+uint32_t g_ls_rng2 = 0;
 uint32_t g_ls_remote_max = 0;
 LsPacket g_ls_last{};
 SafetyHookInline g_padpost_hook;
 const unsigned char kNeutral[kIn] = {3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0x80, 0x80, 0x80, 0x80};
 
 // Fingerprint parts per tick, logged by each copy at the first desync so the two logs can be compared.
-struct FpParts { uint32_t tick, actors, rng0, rng1, block, p1, p2, guard, snd; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; };
+struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, snd; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; };
 FpParts g_fp_parts[kRing];
 void ls_log_parts(uint32_t tick) {
     for (uint32_t t = tick >= 2 ? tick - 2 : 0; t <= tick; ++t) {
         const FpParts& f = g_fp_parts[t % kRing];
         if (f.tick != t) continue;
-        logf("lockstep: parts tick %u: actors %08X rng %08X %08X block %08X p1 %08X p2 %08X guard %08X", t, f.actors, f.rng0, f.rng1, f.block, f.p1, f.p2, f.guard);
+        logf("lockstep: parts tick %u: actors %08X rng %08X %08X %08X block %08X p1 %08X p2 %08X guard %08X", t, f.actors, f.rng0, f.rng1, f.rng2, f.block, f.p1, f.p2, f.guard);
         char lv[400] = {}; size_t n = 0;
         for (int i = 0; i < 12 && n < sizeof lv - 24; ++i) n += std::snprintf(lv + n, sizeof lv - n, " L%d:%u/%08X", i, f.cnt[i], f.lv[i]);
         logf("lockstep:   levels tick %u:%s", t, lv);
@@ -3114,7 +3137,7 @@ void ls_receive() {
         if (n != sizeof pk || pk.magic != kLsMagic || pk.count > 8) continue;
         ++g_ls_rx;
         if (pk.epoch != g_ls_epoch || !g_ls_active) continue;   // the peer resends while it waits
-        if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_have_clock0 = true; }
+        if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_have_clock0 = true; }
         for (int k = 0; k < pk.count; ++k) {
             uint32_t t = pk.first_tick + k;
             InSlot& s = g_ls_remote[t % kRing];
@@ -3142,7 +3165,7 @@ void ls_send() {
 void ls_build_packet(uint32_t newest_tick) {
     LsPacket& pk = g_ls_last;
     pk = LsPacket{};
-    pk.magic = kLsMagic; pk.epoch = g_ls_epoch; pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0;
+    pk.magic = kLsMagic; pk.epoch = g_ls_epoch; pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0; pk.rng2 = g_ls_rng2;
     uint32_t first = newest_tick >= 7 ? newest_tick - 7 : 0;
     while (first <= newest_tick) {   // only ticks we actually have
         const InSlot& s = g_ls_local[first % kRing];
@@ -3418,7 +3441,7 @@ const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
         {"delay", 'i', &g_ls_delay, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
         {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"traprelay", 'b', &g_trap_relay_on, false},
-        {"viewfold", 'b', &g_view_fold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
+        {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"friendlyfire", 'b', &g_friendly_fire, false}, {"ffpunch", 'i', &g_ff_punch, false}, {"collider", 'f', &g_collide_r, false},
         {"p2persist", 'b', &g_p2_persist_on, false}, {"blockswapfull", 'b', &g_block_swap_full, false}, {"hitwrap", 'b', &g_hit_wrap, false},
@@ -3830,7 +3853,15 @@ void lockstep_spawn_p2(const char* why) {
         std::string m = p2_model_arg();
         if (!m.empty()) args.set("model", m);
         else if (!g_p2_model.empty()) args.set("model", g_p2_model);   // must be the same on both copies
+        // At P1's live position: the constructor's own point is the checkpoint the script set (-p),
+        // which a cut can leave at floor height (y 0 at the codec after the w12b stairs) or far
+        // from where P1 now is. The coincident bodies are then pushed apart (P2 only, collide_mid).
+        if (auto* w = at<unsigned char*>(kPlayerWorkRva)) {
+            float q[3]; std::memcpy(q, w + 0x60, 12);
+            args.set("x", q[0]); args.set("y", q[1]); args.set("z", q[2]);
+        }
         p2_spawn(args);
+        g_p2_updates_at_spawn = g_p2_updates;
         logf("lockstep: P2 spawned at tick %u (%s, model %s)", g_ls_T, why, g_p2_model_label.empty() ? "P1's" : g_p2_model_label.c_str());
         // P2's camera twins must exist before P2's first update: P2 is built inside zones, and the
         // zone's camera request on P2's first check found no twin (lost until P2 left and re-entered).
@@ -3858,29 +3889,8 @@ void hooked_destroy_now(unsigned char* a) {
     g_destroy_hook.call<void>(a);
 }
 void inert_update(unsigned char*) {}
-void p2_model_switch_tick() {
-    if (g_switch_wait > 0) {
-        if (--g_switch_wait == 0) {
-            if (!g_p2) {
-                lockstep_spawn_p2("model switch");
-                if (g_p2) std::memcpy(g_p2 + 0x60, g_switch_pos, 12);
-            }
-        }
-        return;
-    }
-    if (!g_model_switch || !g_p2) { g_switch_select = 0; return; }
-    uint32_t held = at<uint32_t>(kPad1Rva + 4), press = at<uint32_t>(kPad1Rva + 8);
-    g_switch_select = (held & 0x100) ? g_switch_select + 1 : 0;
-    if (g_p2_updates < 120 || g_switch_select < 1 || !(press & 0x0C)) return;   // Select held, P2 settled
-    int n = static_cast<int>(sizeof kModelCycle / sizeof kModelCycle[0]), cur = 0;
-    for (int i = 0; i < n; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
-    int next = (cur + ((press & 0x08) ? 1 : n - 1)) % n;
-    std::string target = kModelCycle[next];
-    std::string r = target.empty() ? "READY" : model_load(target);
-    if (r != "READY") { logf("model switch to %s refused at tick %u: %s", target.empty() ? "P1's" : target.c_str(), g_ls_T, r.c_str()); return; }
-    std::memcpy(g_switch_pos, g_p2 + 0x60, 12);
-    g_p2_model_label = target;
-    logf("model switch: P2 -> %s at tick %u", target.empty() ? "P1's model" : target.c_str(), g_ls_T);
+// Remove P2 and its helpers (model switch, scripted scenes); returns the number of helpers.
+int p2_remove() {
     // Remove P2 and its helpers exactly the way an area change removes actors (0x0A8BC0): mark each
     // one (flag +0x10 |= 0x200 "being removed", 0x1C83A0, 0x0A8850, clear the skip bits 0xF0000,
     // update = 0x0A8800) and let the next actor pass unlink them, run their die and free them. Every
@@ -3928,8 +3938,66 @@ void p2_model_switch_tick() {
         *reinterpret_cast<uint64_t*>(a + 8) = reinterpret_cast<uint64_t>(g_base + 0x0A8800);
         if (a != g_p2) ++nh;
     }
+    return nh;   // g_p2 stays set: its die hook (next actor pass) saves its state and clears it
+}
+
+bool scene_active();
+extern bool g_scene_held;
+void p2_model_switch_tick() {
+    if (g_switch_wait > 0) {
+        if (--g_switch_wait == 0) {
+            if (!g_p2 && scene_active()) g_scene_held = true;   // built after the scene instead
+            else if (!g_p2) {
+                lockstep_spawn_p2("model switch");
+                if (g_p2) std::memcpy(g_p2 + 0x60, g_switch_pos, 12);
+            }
+        }
+        return;
+    }
+    if (!g_model_switch || !g_p2) { g_switch_select = 0; return; }
+    uint32_t held = at<uint32_t>(kPad1Rva + 4), press = at<uint32_t>(kPad1Rva + 8);
+    g_switch_select = (held & 0x100) ? g_switch_select + 1 : 0;
+    if (p2_age() < 120 || g_switch_select < 1 || !(press & 0x0C)) return;   // Select held, P2 settled
+    int n = static_cast<int>(sizeof kModelCycle / sizeof kModelCycle[0]), cur = 0;
+    for (int i = 0; i < n; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
+    int next = (cur + ((press & 0x08) ? 1 : n - 1)) % n;
+    std::string target = kModelCycle[next];
+    std::string r = target.empty() ? "READY" : model_load(target);
+    if (r != "READY") { logf("model switch to %s refused at tick %u: %s", target.empty() ? "P1's" : target.c_str(), g_ls_T, r.c_str()); return; }
+    std::memcpy(g_switch_pos, g_p2 + 0x60, 12);
+    g_p2_model_label = target;
+    logf("model switch: P2 -> %s at tick %u", target.empty() ? "P1's model" : target.c_str(), g_ls_T);
+    int nh = p2_remove();
     logf("model switch: P2 and %d helpers marked for removal", nh);
     g_switch_wait = 32;
+}
+
+// Scripted scenes (the game walks P1 for a moment, e.g. down the w12b stairs to the wall press):
+// pad 0 takes injected input every tick while they run (0x167D734 bit 0x1000, parsed at 0x0AC1C8;
+// g_pad0_injected). P2 has no part in them, so while one runs P2 is removed (as for a model switch)
+// or its epoch spawn is held back, and it is built again next to P1 kSceneQuiet ticks after the
+// last injected tick. With no P2 the guest's main screen shows slot 0 (P1's / the scene's camera).
+// The injection is simulation state (the same on both copies), so both copies act on the same tick.
+int g_scene_quiet = 1 << 20;   // ticks since pad 0 last took injected input
+bool g_scene_held = false;     // P2 is out for a scripted scene
+uint64_t g_scene_count = 0;
+const int kSceneQuiet = 40;    // > the 32-tick wait a removed P2 needs before it is built again
+bool scene_active() { return g_scene_hold && g_scene_quiet < kSceneQuiet; }
+void scene_tick() {
+    g_scene_quiet = g_pad0_injected ? 0 : std::min(g_scene_quiet + 1, 1 << 20);
+    if (!g_scene_hold || !g_ls_active) return;
+    if (scene_active()) {
+        if (g_p2 && !g_scene_held && g_switch_wait == 0 && p2_age() >= 30) {
+            int nh = p2_remove();
+            g_scene_held = true; ++g_scene_count;
+            logf("scene: scripted input on pad 0: P2 and %d helpers removed at tick %u", nh, g_ls_T);
+        }
+        return;
+    }
+    if (g_scene_held && !g_p2 && g_switch_wait == 0 && g_ls_T > static_cast<uint32_t>(g_ls_spawn_tick)) {
+        g_scene_held = false;
+        lockstep_spawn_p2("after a scripted scene");
+    }
 }
 
 void ls_pre_tick() {
@@ -3938,6 +4006,7 @@ void ls_pre_tick() {
         g_ls_work = work;
         if (work) {
             ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0;
+            g_scene_held = false;
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
@@ -3948,6 +4017,7 @@ void ls_pre_tick() {
             if (g_ls_role == 1) {
                 g_ls_clock0 = at<unsigned char*>(kStateBlockPtrRva) ? *reinterpret_cast<uint32_t*>(state_block() + 0x138) : 0;
                 g_ls_frame0 = at<uint32_t>(0x17DBC78);
+                g_ls_rng2 = at<uint32_t>(0x98AE08);
                 g_ls_have_clock0 = true;
                 ls_build_packet(0); ls_send();
             } else {
@@ -3957,6 +4027,8 @@ void ls_pre_tick() {
                     *reinterpret_cast<uint32_t*>(state_block() + 0x138) = g_ls_clock0;
                     logf("lockstep: guest frame counter %u -> host's %u", at<uint32_t>(0x17DBC78), g_ls_frame0);
                     at<uint32_t>(0x17DBC78) = g_ls_frame0;
+                    logf("lockstep: guest effect RNG %08X -> host's %08X", at<uint32_t>(0x98AE08), g_ls_rng2);
+                    at<uint32_t>(0x98AE08) = g_ls_rng2;
                 }
                 logf("lockstep: guest clock set to the host's %u after %llu ms", g_ls_clock0, GetTickCount64() - t0);
             }
@@ -3972,8 +4044,11 @@ void ls_pre_tick() {
         std::string r = model_load(g_p2_model_label);
         logf("model %s at tick %u: %s", g_p2_model_label.c_str(), g_ls_T, r.c_str());
     }
-    if (g_ls_active && g_ls_T == static_cast<uint32_t>(g_ls_spawn_tick) && !g_p2) lockstep_spawn_p2("epoch");
-    if (g_ls_active) p2_model_switch_tick();
+    if (g_ls_active && g_ls_T == static_cast<uint32_t>(g_ls_spawn_tick) && !g_p2) {
+        if (scene_active()) { g_scene_held = true; logf("scene: scripted input on pad 0: P2's spawn held back at tick %u", g_ls_T); }
+        else lockstep_spawn_p2("epoch");
+    }
+    if (g_ls_active) { p2_model_switch_tick(); scene_tick(); }
 }
 
 void l8_thunk(unsigned char* actor);
@@ -4054,12 +4129,12 @@ void ls_post_tick() {
         else { mixs(at<uint32_t>(0x153F624)); for (int ch = 0; ch < 16; ++ch) mixs(at<uint32_t>(0x16EB054 + ch * 0x74)); }
         parts.snd = sh;
     }
-    parts.rng0 = at<uint32_t>(0x85278C); parts.rng1 = at<uint32_t>(0x16CB9C4);
+    parts.rng0 = at<uint32_t>(0x85278C); parts.rng1 = at<uint32_t>(0x16CB9C4); parts.rng2 = at<uint32_t>(0x98AE08);
     parts.block = state_block() ? fnv(state_block(), 0x200) : 0;
     parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(at<unsigned char*>(kPlayerWorkRva) + 0x60, 12) : 0;
     parts.p2 = g_p2 ? fnv(g_p2 + 0x60, 12) : 0;
     parts.guard = 0;
-    mix(g_base + 0x85278C, 4); mix(g_base + 0x16CB9C4, 4);
+    mix(g_base + 0x85278C, 4); mix(g_base + 0x16CB9C4, 4); mix(g_base + 0x98AE08, 4);
     mix(g_base + 0x1540048, 8);   // game-status word (the camera director writes bit 0x40)
     if (auto* blk = state_block()) mix(blk, 0x200);
     if (auto* w = at<unsigned char*>(kPlayerWorkRva)) mix(w + 0x60, 12);
@@ -4113,6 +4188,8 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva))); v.set("p2", pos_value(g_p2));
         v.set("dualPasses", static_cast<double>(g_dual_passes)); v.set("dualKilled", static_cast<double>(g_dual_killed));
         v.set("dualDataQwords", static_cast<double>(g_dual_p2data.size()));
+        v.set("renderRng2", static_cast<double>(g_render_rng2_changed)); v.set("rng2", static_cast<double>(at<uint32_t>(0x98AE08)));
+        v.set("sceneQuiet", static_cast<double>(g_scene_quiet)); v.set("sceneHeld", g_scene_held); v.set("scenes", static_cast<double>(g_scene_count));
         v.set("cam6Shown", static_cast<double>(g_c6_shown)); v.set("cam6Changed", static_cast<double>(g_c6_changed.size()));
         return v;
     });
