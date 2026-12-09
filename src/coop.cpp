@@ -58,6 +58,8 @@ constexpr size_t kStateBlockSwap = 0x200;
 struct Global { uint32_t rva; uint32_t size; };
 constexpr Global kPlayerGlobals[] = {
     {0x17DF780, 8}, {0x17DF7E8, 4}, {0x16E9010, 4}, {0x17DF8D8, 8}, {0x17DF8E0, 8}, {0x17DF8E8, 8}, {0x1552090, 8},
+    // camera / scope viewfinder: one instance per player ([0x16ECB08], 0x6E7DD0 refuses a second)
+    {0x16ECB08, 8},
     // Player position vec4s found by searching .data for P1's position (0x16E9AE0: 418 readers;
     // 0x16E9B00: same x/z at foot height, 147 readers; 0x16E9AF0 between them).
     {0x16E9AE0, 0x30},
@@ -933,13 +935,22 @@ void p2h_die_thunk(unsigned char* actor) {
 // P2's weapon and item actors (work+0xB98 / +0xBC0, built by 0x53B510 / 0x53AC80 inside P2's
 // update when P2's equipped id changes) are adopted like the helpers, so the gun's update and die
 // (player index, hands pointer, magazine, status bits) run with P2's globals.
+void p2_adopt_one(unsigned char* a, uint32_t off);
 void p2_adopt_equipment(unsigned char* p2) {
     for (uint32_t off : {0xB98u, 0xBC0u}) {
         auto* a = *reinterpret_cast<unsigned char**>(p2 + off);
-        if (!a || g_p2h_orig.count(a)) continue;
+        p2_adopt_one(a, off);
+        // the camera item's children (zoom driver, viewfinder, ...: first child +0x38, next +0x40)
+        if (a && off == 0xBC0)
+            for (auto* c = *reinterpret_cast<unsigned char**>(a + 0x38); c; c = *reinterpret_cast<unsigned char**>(c + 0x40)) p2_adopt_one(c, 0x1000);
+    }
+}
+void p2_adopt_one(unsigned char* a, uint32_t off) {
+    {
+        if (!a || g_p2h_orig.count(a)) return;
         uint64_t upd; std::memcpy(&upd, a + 8, 8);
         uint64_t die; std::memcpy(&die, a + 0x20, 8);
-        if (!upd || upd == reinterpret_cast<uint64_t>(&p2h_thunk)) continue;
+        if (!upd || upd == reinterpret_cast<uint64_t>(&p2h_thunk)) return;
         g_p2h_orig[a] = upd;
         uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(a + 8, &t, 8);
         if (die) { g_p2h_die[a] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(a + 0x20, &dt, 8); }
@@ -956,6 +967,18 @@ void p2_adopt_equipment(unsigned char* p2) {
 // (0x715E45) look it up with the slot hard-coded to 0 (xor edx,edx; call 0x075560). P2's hands drove
 // P1's aim camera and P2's own stayed at the origin (P2's screen went blue when aiming). They now
 // look in the current player's slot.
+// The camera item's zoom camera (0x4EE18D), the scope zooms (0x713542, 0x717690) are created with
+// P1's first-person camera [0x17DF6A0] and pad 0 (0x167D710) hard-coded; P2's went into slot 0.
+// They now take the current player's (P2 while P2's update or an adopted P2 helper runs).
+SafetyHookMid g_zoomcam_mid[3];
+extern bool g_p2h_active;
+void zoomcam_mid(SafetyHookContext& ctx) {
+    // the zoom camera registers in the slot of the camera it is given ([cam+0xA4], 0x57ADF1);
+    // [0x17DF7E8] reads 0 in P2's update too, so the current player is taken from the swap state
+    uint32_t i = (g_p2_updating || g_p2h_active) ? 1 : 0;
+    ctx.rdx = at<uint64_t>(0x17DF6A0 + i * 8);
+    ctx.r8 = reinterpret_cast<uintptr_t>(g_base + 0x167D710 + i * 0x28);
+}
 SafetyHookMid g_aimcam_mid[2];
 void aimcam_slot_mid(SafetyHookContext& ctx) { ctx.rdx = at<uint32_t>(0x17DF7E8); }
 SafetyHookMid g_p2_index_mid[2];
@@ -5130,7 +5153,16 @@ DWORD WINAPI worker(LPVOID) {
         static const unsigned char sva[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x63, 0x81, 0x40, 0x01, 0x00};
         static const unsigned char svb[] = {0x48, 0x89, 0x6C, 0x24, 0x20, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x63, 0x81, 0x40, 0x01, 0x00};
         static const unsigned char st_bytes[] = {0x33, 0xC9, 0x48, 0x39, 0x0D};
-        logf("gameover: stream answer hook (0x07DEF0) %s", hook_leaf(g_stream_hook, 0x07DEF0, st_bytes, sizeof st_bytes, 0x1A, &hooked_stream));
+        {
+        struct { uint32_t rva; unsigned char b[8]; size_t n; } zs[3] = {{0x4EE18D, {0x48, 0x8D, 0x8B, 0xC8, 0x00, 0x00, 0x00}, 7},
+            {0x713542, {0xC7, 0x44, 0x24, 0x38, 0x34, 0xE6, 0xE4, 0x00}, 8}, {0x717690, {0xC7, 0x44, 0x24, 0x38, 0xC9, 0xBB, 0x51, 0x00}, 8}};
+        for (int i = 0; i < 3; ++i) {
+            bool ok = std::memcmp(g_base + zs[i].rva, zs[i].b, zs[i].n) == 0;
+            if (ok) g_zoomcam_mid[i] = safetyhook::create_mid(g_base + zs[i].rva, zoomcam_mid);
+            logf("camera: zoom camera slot hook (0x%06X) %s", zs[i].rva, ok && g_zoomcam_mid[i] ? "ok" : "bytes differ; not hooked");
+        }
+    }
+    logf("gameover: stream answer hook (0x07DEF0) %s", hook_leaf(g_stream_hook, 0x07DEF0, st_bytes, sizeof st_bytes, 0x1A, &hooked_stream));
         static const unsigned char go_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x83, 0x3D};
         static const unsigned char snap_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15};
         logf("gameover: checkpoint snapshot hook (0x0A61C0) %s", hook(g_snapshot_hook, 0x0A61C0, snap_bytes, sizeof snap_bytes, &hooked_snapshot));
