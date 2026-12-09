@@ -348,8 +348,11 @@ struct HdFile { std::string name_tail, src; std::vector<unsigned char> data; }; 
 struct PreparedModel {
     std::string label, error;
     bool ok = false;
-    uint32_t S = 0, bank = 0;
+    uint32_t S = 0, bank = 0, newbank = 0;   // bank: the source tri's id (to find its rows); newbank: the private id it is registered under
     std::vector<unsigned char> kms, cv2, tri;
+    // Ninja: the helmet's two face pieces (open / closed visor) under the mod's own keys FO / FC
+    uint32_t FO = 0, FC = 0;
+    std::vector<unsigned char> face_open, face_close;
     std::vector<HdFile> hd;   // ctxr..., then the cmdl
 };
 std::map<std::string, PreparedModel> g_models;
@@ -415,6 +418,14 @@ PreparedModel& model_prepare(const std::string& label) {
     if (P.cv2.size() < 8 || *reinterpret_cast<uint32_t*>(P.cv2.data()) != 0x11B65D || *reinterpret_cast<uint32_t*>(P.cv2.data() + 4) < 21) { P.error = "cv2 check failed"; return P; }
     P.bank = *reinterpret_cast<uint32_t*>(P.kms.data() + 0x10) & 0xFFFFFF;
     char b8[16]; std::snprintf(b8, sizeof b8, "%08x", P.bank);
+    // The model's texture bank gets a private id: the kms binds its textures when it is registered
+    // (0x95D0F -> 0x8AE20 -> 0x83520(bank = kms+0x10, texid)), and a bank with the same id already in
+    // the area (e.g. r_vr_b's rai_tex_mt and r_plt0's: 7 of the ninja body's 32 textures) made the
+    // loader skip the tri, so 25 slots fell back to an unrelated texture (the silver ninja).
+    P.newbank = h24("coop_tex_" + label);
+    if (!P.newbank || P.newbank == P.bank) P.newbank = h24("coop_tex2_" + label);
+    *reinterpret_cast<uint32_t*>(P.kms.data() + 0x10) = P.newbank;
+    char n8[16]; std::snprintf(n8, sizeof n8, "%08x", P.newbank);
     std::string tri_p = col1_for(man, std::string("/") + b8 + ".tri");
     if (tri_p.empty() || !read_whole(resolve_path(tri_p), P.tri)) { P.error = "tri for bank " + std::string(b8) + " not found"; return P; }
     uint32_t tn = P.tri.size() >= 0x20 ? *reinterpret_cast<uint32_t*>(P.tri.data() + 0x10) : 0;
@@ -424,7 +435,7 @@ PreparedModel& model_prepare(const std::string& label) {
         if (r.size() < 3) continue;
         if (r[2].find(std::string("/") + b8 + "/") != std::string::npos && ends_with(r[2], ".ctxr")) {
             HdFile h; h.src = insert_win(r[0]);
-            h.name_tail = std::string(b8) + "/_win/" + r[2].substr(r[2].rfind('/') + 1);
+            h.name_tail = std::string(n8) + "/_win/" + r[2].substr(r[2].rfind('/') + 1);
             if (!read_whole(resolve_path(h.src), h.data) || h.data.size() < 4 || std::memcmp(h.data.data(), "TXTR", 4) != 0) { P.error = "ctxr " + h.src; return P; }
             P.hd.push_back(std::move(h));
         }
@@ -439,10 +450,34 @@ PreparedModel& model_prepare(const std::string& label) {
             break;
         }
     if (P.hd.empty() || !ends_with(P.hd.back().name_tail, ".cmdl")) { P.error = "no cmdl in bp_assets"; return P; }
-    size_t bytes = P.kms.size() + P.cv2.size() + P.tri.size(); for (auto& h : P.hd) bytes += h.data.size();
+    if (label == "nin") {   // the helmet (0x579560 attaches these to the head joint); optional: the body works without
+        auto piece = [&](uint32_t src_key, const char* tag, std::vector<unsigned char>& out) -> uint32_t {
+            char s8k[16]; std::snprintf(s8k, sizeof s8k, "%08x", src_key);
+            std::string kp = col1_for(man, std::string("/") + s8k + ".kms");
+            std::vector<unsigned char> d;
+            if (kp.empty() || !read_whole(resolve_path(kp), d) || d.size() < 0x40) { logf("model nin: no %s piece", tag); return 0; }
+            uint32_t km2 = *reinterpret_cast<uint32_t*>(d.data());
+            if (!(km2 == 0xC81371 || km2 == 0xB253A3 || km2 == 0x4DD2C1 || km2 == 0x4E9AE2)) { logf("model nin: %s piece check failed", tag); return 0; }
+            *reinterpret_cast<uint32_t*>(d.data() + 0x10) = P.newbank;   // its textures are in the same bank
+            uint32_t key = h24(std::string("coop_nin_") + tag);
+            char d8[16]; std::snprintf(d8, sizeof d8, "%08x", key);
+            for (auto& r : bp)
+                if (r.size() >= 3 && ends_with(r[2], std::string("/") + s8k + ".cmdl")) {
+                    HdFile h; h.src = insert_win(r[0]); h.name_tail = std::string("_win/") + d8 + ".cmdl";
+                    if (read_whole(resolve_path(h.src), h.data) && h.data.size() >= 4 && std::memcmp(h.data.data(), "MODL", 4) == 0) P.hd.insert(P.hd.end() - 1, std::move(h));
+                    break;
+                }
+            out = std::move(d);
+            return key;
+        };
+        P.FO = piece(0x77FA05, "face_open", P.face_open);
+        P.FC = piece(0x3D69B3, "face_close", P.face_close);
+        if (!P.FO || !P.FC) { P.FO = P.FC = 0; P.face_open.clear(); P.face_close.clear(); }
+    }
+    size_t bytes = P.kms.size() + P.cv2.size() + P.tri.size() + P.face_open.size() + P.face_close.size(); for (auto& h : P.hd) bytes += h.data.size();
     P.ok = true;
-    logf("model %s: prepared from %s (key %06X -> slot %06X, bank %06X, %zu HD files, %zu bytes, %llu ms)", label.c_str(), m->stage, m->key, P.S, P.bank,
-         P.hd.size(), bytes, static_cast<unsigned long long>(GetTickCount64() - t0));
+    logf("model %s: prepared from %s (key %06X -> slot %06X, bank %06X -> %06X, %zu HD files, helmet %s, %zu bytes, %llu ms)", label.c_str(), m->stage, m->key, P.S, P.bank, P.newbank,
+         P.hd.size(), P.FO ? "yes" : "no", bytes, static_cast<unsigned long long>(GetTickCount64() - t0));
     return P;
 }
 bool tri_bank_present(uint32_t bank) {
@@ -461,14 +496,14 @@ std::string model_load(const std::string& label) {
     if (!P.ok) return "prepare failed: " + P.error;
     using Find = void* (*)(uint32_t);
     auto find = reinterpret_cast<Find>(g_base + 0x0AEAE0);
-    uint32_t kk = 0x0A000000u | P.S, kc = 0x02000000u | P.S, kt = 0x13000000u | P.bank;
+    uint32_t kk = 0x0A000000u | P.S, kc = 0x02000000u | P.S, kt = 0x13000000u | P.newbank;
     bool hk = find(kk) != nullptr, hc = find(kc) != nullptr;
     if (hk && hc) return "READY";
     if (hk != hc) return "half loaded: refusing";
     if (!stage_loader_idle()) return "stage loader busy";
     if (at<int>(0x15520E4) >= 127) return "tri table full";
-    bool need_tri = !tri_bank_present(P.bank);
-    size_t heap_need = P.kms.size() + P.cv2.size() + (need_tri ? P.tri.size() + 0x460 : 0) + 0x200000;
+    bool need_tri = !tri_bank_present(P.newbank);
+    size_t heap_need = P.kms.size() + P.cv2.size() + P.face_open.size() + P.face_close.size() + (need_tri ? P.tri.size() + 0x460 : 0) + 0x200000;
     if (static_cast<uint64_t>(at<uint32_t>(0x17DBC54)) < heap_need) return "heap 2 too full";
     using Alloc = void* (*)(int, void**, uint64_t, int);
     auto alloc = reinterpret_cast<Alloc>(g_base + 0x0AAEA0);
@@ -478,6 +513,13 @@ std::string model_load(const std::string& label) {
     if (!kb || !cb || (need_tri && !tb)) return "heap 2 allocation failed";
     std::memcpy(kb, P.kms.data(), P.kms.size()); std::memcpy(cb, P.cv2.data(), P.cv2.size());
     if (tb) std::memcpy(tb, P.tri.data(), P.tri.size());
+    unsigned char* fob = nullptr; unsigned char* fcb = nullptr;
+    if (P.FO && !find(0x0A000000u | P.FO)) {
+        fob = static_cast<unsigned char*>(alloc(2, nullptr, P.face_open.size(), 0x80));
+        fcb = static_cast<unsigned char*>(alloc(2, nullptr, P.face_close.size(), 0x80));
+        if (fob && fcb) { std::memcpy(fob, P.face_open.data(), P.face_open.size()); std::memcpy(fcb, P.face_close.data(), P.face_close.size()); }
+        else fob = fcb = nullptr;
+    }
     char area[16]; current_area(area);
     std::string folder = std::string(region_dir()) + "/stage/" + area + "/cache/";
     uint64_t pend0 = at<uint64_t>(0xAAA478);
@@ -497,6 +539,8 @@ std::string model_load(const std::string& label) {
     int rt = tb ? reg(tb, kt, 1) : 1;
     int rk = reg(kb, kk, 1);
     int rc = reg(cb, kc, 1);
+    int rfo = fob ? reg(fob, 0x0A000000u | P.FO, 1) : 0, rfc = fcb ? reg(fcb, 0x0A000000u | P.FC, 1) : 0;
+    if (fob) logf("model %s: helmet pieces %06X -> %d, %06X -> %d", label.c_str(), P.FO, rfo, P.FC, rfc);
     reinterpret_cast<void (*)()>(g_base + 0x025550)();
     uint64_t pend = at<uint64_t>(0xAAA478);
     char msg[200];
@@ -1457,6 +1501,32 @@ Value p2_spawn(const Value& p) {
         VirtualProtect(g_base + 0x52FE2A, 1, op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + 0x52FE2A, 1);
         hs_patched = true;
     }
+    // Ninja look: the init builds the helmet (0x579560: the two face pieces on head joint 12, in
+    // place of the holster / hair helpers 0x579490) only when the player's -f option has 0x40 (the
+    // VR ninja stage sets it). While P2 is built: the je at 0x52FDEF that skips it is nopped, and
+    // the two kms hashes it attaches (imm32 at 0x5795C2 / 0x57960B) are the mod's private keys.
+    struct CodePatch { uint32_t rva; std::vector<unsigned char> old_, new_; };
+    std::vector<CodePatch> ninja;
+    if (g_p2_model_label == "nin") {
+        auto it = g_models.find("nin");
+        auto findk = reinterpret_cast<void* (*)(uint32_t)>(g_base + 0x0AEAE0);
+        static const unsigned char je7[] = {0x74, 0x07}, imm_open[] = {0x05, 0xFA, 0x77, 0x00}, imm_close[] = {0xB3, 0x69, 0x3D, 0x00};
+        if (it != g_models.end() && it->second.FO && findk(0x0A000000u | it->second.FO) && findk(0x0A000000u | it->second.FC) &&
+            std::memcmp(g_base + 0x52FDEF, je7, 2) == 0 && std::memcmp(g_base + 0x5795C2, imm_open, 4) == 0 && std::memcmp(g_base + 0x57960B, imm_close, 4) == 0) {
+            auto u32 = [](uint32_t v) { return std::vector<unsigned char>{static_cast<unsigned char>(v), static_cast<unsigned char>(v >> 8), static_cast<unsigned char>(v >> 16), 0}; };
+            ninja.push_back({0x52FDEF, {je7, je7 + 2}, {0x90, 0x90}});
+            ninja.push_back({0x5795C2, {imm_open, imm_open + 4}, u32(it->second.FO)});
+            ninja.push_back({0x57960B, {imm_close, imm_close + 4}, u32(it->second.FC)});
+        } else logf("P2 spawn: ninja helmet not available (pieces not loaded or code differs)");
+    }
+    auto apply = [&](bool on) {
+        for (auto& c : ninja) {
+            DWORD op = 0; VirtualProtect(g_base + c.rva, c.old_.size(), PAGE_EXECUTE_READWRITE, &op);
+            std::memcpy(g_base + c.rva, on ? c.new_.data() : c.old_.data(), c.old_.size());
+            VirtualProtect(g_base + c.rva, c.old_.size(), op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + c.rva, c.old_.size());
+        }
+    };
+    apply(true);
     unsigned char* actor = nullptr;
     {
         GclStateGuard gcl;
@@ -1465,6 +1535,8 @@ Value p2_spawn(const Value& p) {
         actor = ctor(name, 0);
         g_spawning = false;
     }
+    apply(false);
+    if (!ninja.empty()) logf("P2 spawn: built with the ninja helmet");
     if (hs_patched) {
         DWORD op = 0; VirtualProtect(g_base + 0x52FE2A, 1, PAGE_EXECUTE_READWRITE, &op);
         g_base[0x52FE2A] = 0x74;
@@ -3621,6 +3693,12 @@ void lobby_start(bool host) {
     bool loop = !host && g_lobby_ip == "127.0.0.1";
     // host binds the port; a guest binds any free port (port+1 for same-PC tests on loopback)
     if (!lobby_open_socket(host ? port : (loop ? port + 1 : 0), !loop || host)) { g_lobby_msg = "CANNOT OPEN THE PORT"; return; }
+    {   // packets left from an earlier session (resent HELLO / WELCOME / BYE) must not start or end this one
+        char buf[2048]; int drained = 0;
+        u_long nb = 1; ioctlsocket(g_sock, FIONBIO, &nb);
+        while (drained < 4096 && recv(g_sock, buf, sizeof buf, 0) > 0) ++drained;
+        if (drained) logf("lobby: dropped %d old packets", drained);
+    }
     if (host) { g_lobby_state = 1; g_lobby_msg = "WAITING FOR A PLAYER"; logf("lobby: hosting on port %d", port); }
     else {
         g_peer = sockaddr_in{}; g_peer.sin_family = AF_INET; g_peer.sin_port = htons(static_cast<u_short>(port));
