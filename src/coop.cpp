@@ -459,6 +459,7 @@ bool g_fp_sound = false;         // config "fpsound 1": include real-time sound 
 bool g_cam_twin = false;         // config "camtwin 1": slot-1 copies of the zone cameras, switched by P2's zone checks
 bool g_p2_updating = false;     // true while P2's update runs (globals swapped to P2)
 void trap_relay_run(unsigned char* p1w);   // runs trap entries P2 set off, as P1 (see hooked_traprun)
+uint32_t g_p2_own_name = 0x4E6010;         // P2's own trap/control name (P1's is lent during P2's update)
 void p2_adopt_equipment(unsigned char* p2);   // P2's weapon / item actors run with P2's globals
 
 // ---- P2's drawables -------------------------------------------------------------------------
@@ -545,6 +546,7 @@ void hooked_player_update(unsigned char* actor) {
         // filter below lets only the camera commands of those traps through.
         auto* p1w = at<unsigned char*>(kPlayerWorkRva);
         uint32_t p2_name = *reinterpret_cast<uint32_t*>(actor + 0x190);
+        g_p2_own_name = p2_name;
         if (g_cam_twin && p1w) *reinterpret_cast<uint32_t*>(actor + 0x190) = *reinterpret_cast<uint32_t*>(p1w + 0x190);
         std::vector<unsigned char*> pb;
         if (g_p2_prim_watch > 0 || g_p2) pb = prim_snapshot();
@@ -815,6 +817,7 @@ void p2_adopt_helpers(const std::vector<unsigned char*>& before, unsigned char* 
 
 void p2_destroy_twins();
 void p2_shadow_release(unsigned char* p2);
+void p2_doors_release();
 void hooked_player_die(unsigned char* actor) {
     if (g_view_active) {
         if (actor && actor == g_p2) {
@@ -832,6 +835,7 @@ void hooked_player_die(unsigned char* actor) {
     }
     if (actor && actor == g_p2) {
         logf("P2 die (after %llu updates, %llu helper dies so far)", static_cast<unsigned long long>(g_p2_updates), static_cast<unsigned long long>(g_p2h_dies));
+        p2_doors_release();
         swap_in();
         g_p2h_active = true;   // helpers destroyed from inside run without a second swap
         p2_destroy_twins();
@@ -1484,12 +1488,14 @@ void note_blocked(uint32_t h, uintptr_t rsp) {
         logf("camtwin: P2 pass blocked script command %06X", h);
     }
 }
+extern int g_p2_trap_wild;
 void hooked_gcldisp(SafetyHookContext& ctx) {
     if (!g_p2_updating || !g_cam_twin) return;
     auto* entry = reinterpret_cast<unsigned char*>(ctx.rdi);
     auto* fn = *reinterpret_cast<unsigned char**>(entry + 8);
     if (fn == g_base + 0x07E930) return;                                  // chara (filtered by the chara lookup hook)
     if (fn == g_base + 0x07E9A0) return;                                  // chara-call with a result (filtered there too)
+    if (g_p2_trap_wild && fn == g_base + 0x07E9F0) return;                // mesg from an "any actor" trap (filtered in hooked_msgsend)
     if (fn >= g_base + 0x0A8000 && fn < g_base + 0x0A8400) return;        // the interpreter's own built-ins (if, ...)
     note_blocked(*reinterpret_cast<uint32_t*>(entry), ctx.rsp);
     ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry);
@@ -1566,6 +1572,16 @@ size_t readable_span(unsigned char* p, size_t want) {
 // state work+0x180): stage events fire for the team, e.g. the stairs cutscene's second cut, whose
 // trigger P2 (spawned on P1's spot) entered first, so P1's lean never ran.
 const char* pass_name();
+// P2 opens doors like any other actor (p2doors): a door counts the actors inside its zone from
+// "any actor" trap scripts (trap name 0x14C9: mesg <door> 1 on enter, 2 on leave; door update
+// 0x5C4B50 reads them by its name at +0xB8). In P2's pass those mesg commands now go through, but
+// only to live door actors and only types 1/2; the player-only doorway walls (0x547670 actors,
+// driven by traps for P1's name) never get P2's messages. A per-door ledger keeps P2's enters and
+// leaves paired; P2's open enters are closed when P2 dies (area change, cutscene cut).
+bool g_p2_doors = true;
+int g_p2_trap_wild = 0;
+std::map<uint32_t, int> g_p2_door_net;
+char g_p2_door_area[16] = {};
 struct TrapRelay { uint64_t trap, ev, arg; };
 std::vector<TrapRelay> g_trap_relay;
 bool g_trap_relay_on = false, g_trap_relaying = false;   // off: relaying door traps left doors open but solid
@@ -1592,6 +1608,8 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     }
     if (!(g_p2_updating && g_cam_twin && g_trap_sandbox)) { g_traprun_hook.call<void>(trap, zs, ev, arg); return; }
     uint64_t blocked0 = g_p2_blocked;
+    bool wild = g_p2_doors && (*reinterpret_cast<uint32_t*>(trap + 4) & 0xFFFFFF) == 0x14C9;   // "any actor" trap
+    if (wild) ++g_p2_trap_wild;
     unsigned char* sb = at<unsigned char*>(0x949340);
     unsigned char* bases[3] = { sb ? sb + 0x200 : nullptr, g_base + 0x1670320, at<unsigned char*>(0x949330) };
     // sizes from the script-state setup 0x0A6992 (one static buffer at 0x17D51E0: state block
@@ -1604,6 +1622,7 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
         if (a.n) std::memcpy(a.save.data(), a.p, a.n);
     }
     g_traprun_hook.call<void>(trap, zs, ev, arg);
+    if (wild) --g_p2_trap_wild;
     if (g_trap_relay_on && (ev & 0xFFFFFF) == 0x670D6B && g_p2_blocked != blocked0) g_trap_relay.push_back({trap, ev, arg});
     size_t changed[3] = {};
     for (int i = 0; i < 3; ++i) {
@@ -1630,7 +1649,48 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
 SafetyHookInline g_msgsend_hook, g_walkto_hook, g_pose_hook;
 int g_msg_logs = 0;
 const char* pass_name() { return g_p2h_active ? "P2-helper" : g_p2_updating ? "P2" : "P1/world"; }
+bool is_live_door(uint32_t name) {
+    for (auto* p = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + 6 * 0x78); p; p = *reinterpret_cast<unsigned char**>(p)) {
+        uint64_t upd; std::memcpy(&upd, p + 8, 8);
+        if (upd == reinterpret_cast<uint64_t>(g_base + 0x5C4B50) && (*reinterpret_cast<uint32_t*>(p + 0xB8) & 0xFFFFFF) == name) return true;
+    }
+    return false;
+}
+int g_door_logs = 0;
+int64_t door_msg_filter(unsigned char* m) {   // P2's mesg from an "any actor" trap: returns -2 to forward, else the result
+    uint32_t addr = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
+    int n = *reinterpret_cast<int*>(m + 0x3C);
+    auto* w = *reinterpret_cast<int32_t**>(m + 8);
+    char area[16]; current_area(area);
+    if (std::strncmp(area, g_p2_door_area, 15) != 0) { g_p2_door_net.clear(); std::memcpy(g_p2_door_area, area, 16); }
+    bool ok = w && (n == 1 || n == 2) && (w[0] == 1 || w[0] == 2) && is_live_door(addr);
+    if (!ok) { note_blocked(0x3000000 | addr, 0); return 0; }
+    if (n == 2 && static_cast<uint32_t>(w[1] & 0xFFFFFF) == (*reinterpret_cast<uint32_t*>(g_p2 + 0x190) & 0xFFFFFF)) w[1] = static_cast<int32_t>(g_p2_own_name);
+    int& net = g_p2_door_net[addr];
+    if (w[0] == 2) { if (net <= 0) return 0; --net; } else ++net;
+    if (g_door_logs++ < 40) logf("p2doors: P2 %s door %06X (P2 inside %d, frame %llu)", w[0] == 1 ? "enters" : "leaves", addr, net, static_cast<unsigned long long>(g_frames));
+    return -2;
+}
+void p2_doors_release() {
+    char area[16]; current_area(area);
+    if (std::strncmp(area, g_p2_door_area, 15) == 0)
+        for (auto& [addr, net] : g_p2_door_net)
+            for (; net > 0; --net) {
+                if (!is_live_door(addr)) break;
+                alignas(16) unsigned char msg[0x40] = {}; int32_t word = 2;
+                *reinterpret_cast<uint32_t*>(msg) = addr;
+                *reinterpret_cast<int32_t**>(msg + 8) = &word;
+                *reinterpret_cast<int*>(msg + 0x3C) = 1;
+                g_msgsend_hook.call<int64_t>(msg);
+                logf("p2doors: P2 removed inside door %06X: leave sent", addr);
+            }
+    g_p2_door_net.clear();
+}
 int64_t hooked_msgsend(unsigned char* m) {
+    if (g_p2_trap_wild && g_p2_updating && __builtin_return_address(0) == g_base + 0x07EA6D) {
+        int64_t r = door_msg_filter(m);
+        if (r != -2) return r;
+    }
     uint32_t addr = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
     if ((addr == 0x9B1527 || addr == 0x4E6010) && g_msg_logs < 300) {
         ++g_msg_logs;
@@ -2312,6 +2372,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "menulend %d", &v) == 1) g_menu_lend = v != 0;
         else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
         else if (std::sscanf(line, "invswap %d", &v) == 1) g_inv_per_player = v != 0;
+        else if (std::sscanf(line, "p2doors %d", &v) == 1) g_p2_doors = v != 0;
         else if (std::sscanf(line, "p2persist %d", &v) == 1) g_p2_persist_on = v != 0;
         else if (std::sscanf(line, "blockswap %63s", a) == 1) g_block_swap_full = std::strcmp(a, "full") == 0;
         else if (std::sscanf(line, "hitwrap %d", &v) == 1) g_hit_wrap = v != 0;
