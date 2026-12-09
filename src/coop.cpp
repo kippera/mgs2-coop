@@ -332,7 +332,18 @@ const ModelSrc kModelCatalogue[] = {
     {"iro", "r_vr_p", 0x413AA8},   // Pliskin (iro_def_mt + sna_def_stage_r_vr_p_r.cv2)
     {"gbs", "r_plt4", 0xC13A4E},   // Raiden in the guard disguise (rai_gbs_mt + rai_def_stage_r_plt4_r.cv2)
     {"dvr", "r_plt1", 0xC13A4E},   // Raiden at the start of the Plant (rai_def_stage_r_plt1_r + its cv2)
+    {"nin", "r_vr_b", 0xC13A4E},   // Ninja Raiden, VR missions (rai_def_stage_r_vr_b_r + its cv2)
 };
+// Names for the co-op panel ("" = P1's model, Raiden on the Plant).
+const char* model_display_name(const std::string& label) {
+    if (label.empty()) return "SAME AS PLAYER 1";
+    if (label == "dvr") return "RAIDEN (DIVING SUIT)";
+    if (label == "sna") return "SNAKE (TANKER)";
+    if (label == "iro") return "PLISKIN";
+    if (label == "gbs") return "RAIDEN (GUARD DISGUISE)";
+    if (label == "nin") return "NINJA RAIDEN";
+    return label.c_str();
+}
 struct HdFile { std::string name_tail, src; std::vector<unsigned char> data; };   // name_tail: after the folder
 struct PreparedModel {
     std::string label, error;
@@ -3975,6 +3986,7 @@ void sync_pump() {
     if (g_ls_role == 1 && g_sync == 3 && now - g_sync_tx > 100) { g_sync_tx = now; lobby_send(LP_LOADGO); }
 }
 // Panel input (in the pad post hook, before the game's own use of the pads).
+extern const char* const kModelCycle[6];
 void lobby_input() {
     auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
     auto edge = [&](int vk) { return keys[vk] && !g_lobby_prevkey[vk]; };
@@ -3985,11 +3997,19 @@ void lobby_input() {
     if (toggle && (g_lobby_open || main_menu_idle()) && !g_ls_active) { g_lobby_open = !g_lobby_open; g_lobby_suppress = true; press = 0; }
     if (g_lobby_open) {
         uint32_t confirm = reinterpret_cast<uint32_t (*)()>(g_base + 0xCCB0)(), cancel = reinterpret_cast<uint32_t (*)()>(g_base + 0xCC90)();
-        int rows = 4;
+        int rows = 5;   // MODE, IP, PORT, P2 LOOK, HOST/JOIN (or LEAVE)
         if (press & 0x1000) g_lobby_row = (g_lobby_row + rows - 1) % rows;
         if (press & 0x4000) g_lobby_row = (g_lobby_row + 1) % rows;
         bool editable = g_lobby_state == 0;
         if (editable && g_lobby_row == 0 && (press & 0xA000)) g_lobby_mode ^= 1;
+        // P2 LOOK: the guest picks its model before joining (sent in HELLO, the host adopts it)
+        if (editable && g_lobby_row == 3 && g_lobby_mode == 1 && (press & 0xA000)) {
+            int n = 6, cur = 0;
+            for (int i = 0; i < n; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
+            cur = (cur + ((press & 0x2000) ? 1 : n - 1)) % n;
+            g_p2_model_label = kModelCycle[cur]; g_p2_model.clear();
+            logf("lobby: P2 look -> %s", model_display_name(g_p2_model_label));
+        }
         std::string* field = g_lobby_row == 1 ? &g_lobby_ip : g_lobby_row == 2 ? &g_lobby_port : nullptr;
         if (editable && field) {
             for (int vk = 0x30; vk <= 0x39; ++vk) if (edge(vk) && field->size() < 15) *field += static_cast<char>(vk);
@@ -3999,7 +4019,7 @@ void lobby_input() {
         }
         bool go = (press & confirm) || edge(0x0D);
         bool back = (press & cancel) || edge(0x1B);
-        if (go && g_lobby_row == 3) {
+        if (go && g_lobby_row == 4) {
             if (g_lobby_state == 0) lobby_start(g_lobby_mode == 0);
             else if (g_lobby_state <= 3) lobby_leave("LEFT THE SESSION");
         }
@@ -4053,11 +4073,15 @@ void lobby_draw() {
         std::snprintf(line, sizeof line, "%s MODE: %s", g_lobby_row == 0 ? ">" : " ", g_lobby_mode == 0 ? "HOST" : "JOIN"); row(0, line);
         std::snprintf(line, sizeof line, "%s IP:   %s%s", g_lobby_row == 1 ? ">" : " ", g_lobby_mode == 0 ? "(any)" : g_lobby_ip.c_str(), g_lobby_row == 1 && g_lobby_state == 0 ? "_" : ""); row(1, line);
         std::snprintf(line, sizeof line, "%s PORT: %s%s", g_lobby_row == 2 ? ">" : " ", g_lobby_port.c_str(), g_lobby_row == 2 && g_lobby_state == 0 ? "_" : ""); row(2, line);
-        std::snprintf(line, sizeof line, "%s %s", g_lobby_row == 3 ? ">" : " ", g_lobby_state == 0 ? (g_lobby_mode == 0 ? "HOST GAME" : "JOIN GAME") : "LEAVE"); row(3, line);
+        if (g_lobby_mode == 1 || g_lobby_state == 3 || g_lobby_state == 4)
+            std::snprintf(line, sizeof line, "%s P2 LOOK: %s%s", g_lobby_row == 3 ? ">" : " ", model_display_name(g_p2_model_label), g_lobby_row == 3 && g_lobby_state == 0 && g_lobby_mode == 1 ? "  <>" : "");
+        else std::snprintf(line, sizeof line, "%s P2 LOOK: PLAYER 2 PICKS", g_lobby_row == 3 ? ">" : " ");
+        row(3, line);
+        std::snprintf(line, sizeof line, "%s %s", g_lobby_row == 4 ? ">" : " ", g_lobby_state == 0 ? (g_lobby_mode == 0 ? "HOST GAME" : "JOIN GAME") : "LEAVE"); row(4, line);
         y += 8;
         std::snprintf(line, sizeof line, "STATUS: %s", states[g_lobby_state]); lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
         if (!g_lobby_msg.empty()) { lobby_text(x, y, 0x80, 0x70, 0x40, g_lobby_msg.c_str()); y += 16; }
-        lobby_text(x, y + 8, 0x50, 0x50, 0x50, "UP/DOWN: ROW   LEFT/RIGHT: MODE");
+        lobby_text(x, y + 8, 0x50, 0x50, 0x50, "UP/DOWN: ROW   LEFT/RIGHT: CHANGE");
         lobby_text(x, y + 24, 0x50, 0x50, 0x50, "KEYBOARD: DIGITS . BACKSPACE");
         lobby_text(x, y + 40, 0x50, 0x50, 0x50, "F8 / SELECT: CLOSE");
     } else if (status) {
@@ -4102,7 +4126,8 @@ void lockstep_spawn_p2(const char* why) {
 // (model_load), P2 and its helpers are destroyed as at an area change (0x0A8CB0; the die hook saves
 // P2's life / equipment / inventory), and P2 is built again with the new model 32 ticks later (after
 // the drawable purge window) at the position it had.
-const char* const kModelCycle[] = {"", "dvr", "sna", "iro", "gbs"};
+extern const char* const kModelCycle[6];
+const char* const kModelCycle[6] = {"", "dvr", "sna", "iro", "gbs", "nin"};
 int g_switch_wait = 0, g_switch_select = 0;
 float g_switch_pos[3];
 // diagnostic: who destroys actors immediately (0x0A8D40) around a model switch
@@ -4428,7 +4453,7 @@ void register_ls_methods(coopbridge::Server& s) {
         if (g_menu_drv) { v.set("drv78", static_cast<double>(*reinterpret_cast<int*>(g_menu_drv + 0x78))); v.set("drv7C", static_cast<double>(*reinterpret_cast<int*>(g_menu_drv + 0x7C))); }
         v.set("idle", main_menu_idle()); v.set("open", g_lobby_open); v.set("suppress", g_lobby_suppress);
         v.set("state", static_cast<double>(g_lobby_state)); v.set("row", static_cast<double>(g_lobby_row)); v.set("mode", static_cast<double>(g_lobby_mode));
-        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg);
+        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_model_label);
         v.set("role", static_cast<double>(g_ls_role)); v.set("active", g_ls_active); v.set("draws", static_cast<double>(g_lobby_draws));
         std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(at<uint64_t>(0x1541068) - reinterpret_cast<uint64_t>(g_base))); v.set("fontUpd", std::string(b));
         std::snprintf(b, sizeof b, "%llX/%llX", static_cast<unsigned long long>(at<uint64_t>(0x15410C8)), static_cast<unsigned long long>(at<uint64_t>(0x15410D8))); v.set("fontBuf", std::string(b));

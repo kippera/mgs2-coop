@@ -5,7 +5,7 @@ copy 1 opens the CO-OP panel (F8) and hosts, copy 2 opens it, switches to JOIN a
 intro; the host's confirm presses advance it (the guest's pad follows the host's) until the player
 appears on both and lockstep runs. Prints the lobby and lockstep state at each stage and takes
 screenshots (local/shots/lobbytest_*).
-Usage: python3 -I lobby_test.py [--chapter tanker-plant|tanker|plant] [--ticks N]"""
+Usage: python3 -I lobby_test.py [--chapter tanker-plant|tanker|plant] [--ticks N] [--load] [--p2look LABEL]"""
 import argparse
 import os
 import sys
@@ -74,6 +74,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chapter", default="plant", choices=sorted(CHAPTER_ROW))
     ap.add_argument("--ticks", type=int, default=600, help="lockstep ticks to watch after P2 spawns")
+    ap.add_argument("--p2look", default="", help="model label the guest picks on the P2 LOOK row (dvr sna iro gbs nin)")
     ap.add_argument("--load", action="store_true", help="the host loads its newest save (LOAD GAME) instead of NEW GAME")
     a = ap.parse_args()
     host, guest = Copy("game"), Copy("game2")
@@ -81,7 +82,7 @@ def main():
         if not c.lobby()["idle"]:
             print(f"{c.game} is not on the idle main menu"); return 1
     # host: open the panel, go to the last row (HOST GAME), confirm
-    host.key(0x77); host.set_mode(0); host.goto_row(3)
+    host.key(0x77); host.set_mode(0); host.goto_row(4)
     host.key(0x0D)
     # guest: open the panel, MODE -> JOIN, type the host's address, last row (JOIN GAME), confirm
     guest.key(0x77); guest.set_mode(1)
@@ -90,7 +91,13 @@ def main():
     print(f"guest typed ip '{typed}'", flush=True)
     if typed != "127.0.0.1":
         print("FAILED: IP entry"); return 1
-    guest.goto_row(3)
+    if a.p2look:   # P2 LOOK row: right until the wanted label is set
+        guest.goto_row(3)
+        for _ in range(8):
+            if guest.lobby().get("p2look") == a.p2look: break
+            guest.pad("RIGHT")
+        print(f"guest P2 look '{guest.lobby().get('p2look')}'", flush=True)
+    guest.goto_row(4)
     guest.key(0x0D)
     for _ in range(20):
         if host.lobby()["state"] == 3 and guest.lobby()["state"] == 3: break
