@@ -49,6 +49,7 @@ def main():
         rb.call("pad.raw", {"buttons": "8", "frames": 20, "wait": False})        # release Square (fires)
         time.sleep(1.0)
         shot(rb, f"{tag}_guest_3_after")
+        shot(ra, f"{tag}_host_3_after")
         time.sleep(1.5)
         a, b = ma.call("ls.state"), mb.call("ls.state")
         print("mismatches new:", a["mismatches"] - before[0], b["mismatches"] - before[1])

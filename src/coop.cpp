@@ -182,7 +182,8 @@ size_t log_data_diff(const char* what, size_t max) {
 }
 
 // ---- P2: second player actor ------------------------------------------------------------------
-struct Saved { unsigned char globals[8192]; unsigned char block[kStateBlockSwap]; };
+constexpr size_t kBlockSaveSize = 0x400;   // the saved copy also holds the inventory arrays (+0x15C..+0x3FB)
+struct Saved { unsigned char globals[8192]; unsigned char block[kBlockSaveSize]; };
 unsigned char* g_p2 = nullptr;
 Saved g_p1_saved, g_p2_saved;
 int g_p2_diag_updates = 0;      // P2 updates left to diff
@@ -196,20 +197,78 @@ uint64_t g_p2_updates = 0;
 // previous weapon/item ids +0x104..+0x119 (cold +0x108.., saved bleed bit +0x114), grip times and
 // experience +0x11E..+0x131, damage stat +0x146. "blockswap full" restores the whole-0x200 swap.
 struct BlockRange { uint32_t off, size; };
-constexpr BlockRange kBlockPlayerRanges[] = {{0xE8, 0x10}, {0xFA, 0x20}, {0x11E, 0x14}, {0x146, 2}};
+// Inventory (+0x15C..+0x3FB): ammo/item counts and maxima, Snake's set then Raiden's (selector
+// 0x074A20 points 0x1540C20..38 at one of them), int16 per id, -1 = not owned. Per player with
+// "invswap 1" (default): each player has their own ammo and item counts.
+constexpr BlockRange kBlockPlayerRanges[] = {{0xE8, 0x10}, {0xFA, 0x20}, {0x11E, 0x14}, {0x146, 2}, {0x15C, 0x2A0}};
 bool g_block_swap_full = false;
+bool g_inv_per_player = true;
+bool block_range_on(const BlockRange& r) { return r.off != 0x15C || g_inv_per_player; }
 void save_globals(Saved& s) {
     size_t o = 0;
     for (auto& gl : kPlayerGlobals) { std::memcpy(s.globals + o, g_base + gl.rva, gl.size); o += gl.size; }
     if (g_block_swap_full) std::memcpy(s.block, state_block(), kStateBlockSwap);
-    else for (auto& r : kBlockPlayerRanges) std::memcpy(s.block + r.off, state_block() + r.off, r.size);
+    else for (auto& r : kBlockPlayerRanges) if (block_range_on(r)) std::memcpy(s.block + r.off, state_block() + r.off, r.size);
 }
 void load_globals(const Saved& s) {
     size_t o = 0;
     for (auto& gl : kPlayerGlobals) { std::memcpy(g_base + gl.rva, s.globals + o, gl.size); o += gl.size; }
     if (g_block_swap_full) std::memcpy(state_block(), s.block, kStateBlockSwap);
-    else for (auto& r : kBlockPlayerRanges) std::memcpy(state_block() + r.off, s.block + r.off, r.size);
+    else for (auto& r : kBlockPlayerRanges) if (block_range_on(r)) std::memcpy(state_block() + r.off, s.block + r.off, r.size);
 }
+// Inventory sharing rules with per-player counts: a weapon or item one player gets for the first
+// time (count -1 -> owned: story grants, pickups of new gear) is given to the other player too, with
+// the same count; one taken away (owned -> -1, e.g. by the script) is taken from both; maxima follow
+// P1's (story progression). Ammo and consumable counts stay with whoever picked up or used them.
+// Run before P2's update (P1 -> P2, P1's block live) and after it (P2 -> P1).
+constexpr BlockRange kInvCounts[] = {{0x15C, 36}, {0x1EC, 48}, {0x2AC, 36}, {0x33C, 48}};
+constexpr BlockRange kInvMax[] = {{0x1A4, 36}, {0x24C, 48}, {0x2F4, 36}, {0x39C, 48}};
+int16_t g_inv_prev1[kBlockSaveSize / 2], g_inv_prev2[kBlockSaveSize / 2];
+bool g_inv_prev_ok = false;
+int g_inv_logs = 0;
+void inv_mirror(const unsigned char* cur, int16_t* prev, unsigned char* other, const char* dir) {
+    for (auto& r : kInvCounts)
+        for (uint32_t i = 0; i < r.size; ++i) {
+            uint32_t o = r.off + i * 2;
+            int16_t c, ot; std::memcpy(&c, cur + o, 2); std::memcpy(&ot, other + o, 2);
+            int16_t pv = prev[o / 2];
+            if (pv == -1 && c != -1 && ot == -1) { std::memcpy(other + o, &c, 2); if (g_inv_logs++ < 40) logf("inventory: %s gets new %s +%X (count %d)", dir, r.off == 0x15C || r.off == 0x2AC ? "weapon" : "item", o, c); }
+            else if (pv != -1 && c == -1 && ot != -1) { int16_t m = -1; std::memcpy(other + o, &m, 2); if (g_inv_logs++ < 40) logf("inventory: %s loses +%X", dir, o); }
+        }
+}
+void inv_before_p2() {   // world pass: P1's block live
+    if (!g_inv_per_player || g_block_swap_full || !state_block()) return;
+    unsigned char* live = state_block();
+    if (g_inv_prev_ok) inv_mirror(live, g_inv_prev1, g_p2_saved.block, "P2");
+    for (auto& r : kInvMax) std::memcpy(g_p2_saved.block + r.off, live + r.off, r.size * 2);
+    std::memcpy(reinterpret_cast<unsigned char*>(g_inv_prev1) + 0x15C, live + 0x15C, 0x2A0);
+    if (!g_inv_prev_ok) std::memcpy(reinterpret_cast<unsigned char*>(g_inv_prev2) + 0x15C, g_p2_saved.block + 0x15C, 0x2A0);
+    g_inv_prev_ok = true;
+}
+void inv_after_p2() {    // after swap_out: P2's in g_p2_saved, P1's live
+    if (!g_inv_per_player || g_block_swap_full || !state_block() || !g_inv_prev_ok) return;
+    unsigned char* live = state_block();
+    inv_mirror(g_p2_saved.block, g_inv_prev2, live, "P1");
+    std::memcpy(reinterpret_cast<unsigned char*>(g_inv_prev2) + 0x15C, g_p2_saved.block + 0x15C, 0x2A0);
+    std::memcpy(reinterpret_cast<unsigned char*>(g_inv_prev1) + 0x15C, live + 0x15C, 0x2A0);
+}
+// P2 is destroyed and built again at every area change and cutscene cut, from P1's values. Its own
+// life, equipment, inventory and stats are kept across that (not its position).
+bool g_p2_persist_on = true, g_p2_persist_ok = false;
+unsigned char g_p2_persist[kBlockSaveSize];
+void p2_persist_save() {
+    if (!g_p2_persist_on || g_block_swap_full) return;
+    std::memcpy(g_p2_persist, g_p2_saved.block, kBlockSaveSize);
+    g_p2_persist_ok = true;
+}
+void p2_persist_restore() {
+    if (!g_p2_persist_on || g_block_swap_full || !g_p2_persist_ok) return;
+    for (auto& r : kBlockPlayerRanges)
+        if (r.off != 0xE8 && block_range_on(r)) std::memcpy(g_p2_saved.block + r.off, g_p2_persist + r.off, r.size);
+    int16_t life; std::memcpy(&life, g_p2_saved.block + 0xFA, 2);
+    logf("P2 spawn: own life %d, equipment and inventory restored", life);
+}
+
 // P2's saved copy of a per-player global (nullptr if rva is not in kPlayerGlobals).
 unsigned char* p2_saved_global(uint32_t rva) {
     size_t o = 0;
@@ -483,6 +542,7 @@ void hooked_player_update(unsigned char* actor) {
         if (g_cam_twin && p1w) *reinterpret_cast<uint32_t*>(actor + 0x190) = *reinterpret_cast<uint32_t*>(p1w + 0x190);
         std::vector<unsigned char*> pb;
         if (g_p2_prim_watch > 0 || g_p2) pb = prim_snapshot();
+        inv_before_p2();
         swap_in();
         at<uint32_t>(0x16E9944) = 0;   // P2's item-change flag (the item menu clears only P1's)
         g_p2_updating = true;
@@ -498,6 +558,7 @@ void hooked_player_update(unsigned char* actor) {
         // first-person camera (slot 1) looked level and straight ahead: give it P2's rotation.
         if (g_cam_twin) std::memcpy(g_base + 0x17B4958, g_base + 0x17B4950, 8);
         swap_out();
+        inv_after_p2();
         *reinterpret_cast<uint32_t*>(actor + 0x190) = p2_name;
         trap_relay_run(at<unsigned char*>(kPlayerWorkRva));
         ++g_p2_updates;
@@ -608,6 +669,21 @@ uint64_t hit_call(int i, uint64_t a, uint64_t b, uint64_t ctx) {
 }
 uint64_t hit_cb0(uint64_t a, uint64_t b, uint64_t c) { return hit_call(0, a, b, c); }
 uint64_t hit_cb1(uint64_t a, uint64_t b, uint64_t c) { return hit_call(1, a, b, c); }
+
+// Pickups (update 0x2B7190; box test of the pickup at +0x260 against the player position 0x16E9AE0,
+// then grant 0x074930 into the current inventory): run with P2's globals when P2 is nearer, so the
+// item goes to whoever picks it up.
+SafetyHookInline g_pickup_hook;
+void hooked_pickup(unsigned char* a) {
+    if (!g_p2 || !g_inv_per_player || g_block_swap_full || g_p2_updating || g_p2h_active) { g_pickup_hook.call<void>(a); return; }
+    auto* p2pos = reinterpret_cast<float*>(p2_saved_global(0x16E9AE0));
+    float pk[3]; std::memcpy(pk, a + 0x260, 12);
+    auto d2 = [&](const float* q) { float dx = q[0] - pk[0], dy = q[1] - pk[1], dz = q[2] - pk[2]; return dx * dx + dy * dy + dz * dz; };
+    if (!p2pos || d2(p2pos) >= d2(reinterpret_cast<float*>(g_base + 0x16E9AE0))) { g_pickup_hook.call<void>(a); return; }
+    swap_in(); g_p2h_active = true;
+    g_pickup_hook.call<void>(a);
+    g_p2h_active = false; swap_out();
+}
 
 // Weapon / item menus (menu manager 0x1E2FC0 builds them on pad 0 only: +0x38 = pad 0; they run
 // at level 10, outside the player swaps, and write the equipped ids into the state block +0x104 /
@@ -757,6 +833,7 @@ void hooked_player_die(unsigned char* actor) {
         g_die_hook.call<void>(actor);
         g_p2h_active = false;
         swap_out();
+        p2_persist_save();
         g_p2 = nullptr;
         p2_prims_purge();
         g_p2_prim_purge = 30;
@@ -1033,6 +1110,8 @@ Value p2_spawn(const Value& p) {
     save_globals(g_p2_saved);
     load_globals(g_p1_saved);
     if (auto* q = p2_saved_global(0x16E9950)) std::memset(q, 0, 0xC);   // P2 starts with no pending life changes
+    p2_persist_restore();
+    g_inv_prev_ok = false;
     {
         size_t o98 = 0, o = 0;
         for (auto& gl : kPlayerGlobals) { if (gl.rva == 0x1552098) o98 = o; o += gl.size; }
@@ -2159,6 +2238,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "viewfold %d", &v) == 1) g_view_fold = v != 0;
         else if (std::sscanf(line, "menulend %d", &v) == 1) g_menu_lend = v != 0;
         else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
+        else if (std::sscanf(line, "invswap %d", &v) == 1) g_inv_per_player = v != 0;
+        else if (std::sscanf(line, "p2persist %d", &v) == 1) g_p2_persist_on = v != 0;
         else if (std::sscanf(line, "blockswap %63s", a) == 1) g_block_swap_full = std::strcmp(a, "full") == 0;
         else if (std::sscanf(line, "hitwrap %d", &v) == 1) g_hit_wrap = v != 0;
         else if (std::sscanf(line, "camview %d", &v) == 1) g_cam_view_p2 = v != 0;
@@ -3274,6 +3355,8 @@ DWORD WINAPI worker(LPVOID) {
         logf("menus: weapon (Snake 0x1ED240) %s", hook(g_menu_hooks[1], 0x1ED240, mw_s, sizeof mw_s, &menu_w_snake));
         logf("menus: item (Raiden 0x1EDF30) %s", hook(g_menu_hooks[2], 0x1EDF30, mi_r, sizeof mi_r, &menu_i_raiden));
         logf("menus: item (Snake 0x1EC2A0) %s", hook(g_menu_hooks[3], 0x1EC2A0, mi_s, sizeof mi_s, &menu_i_snake));
+        static const unsigned char pickup_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20};
+        logf("p2: pickup hook (0x2B7190) %s", hook(g_pickup_hook, 0x2B7190, pickup_bytes, sizeof pickup_bytes, &hooked_pickup));
         static const unsigned char hit0[] = {0x40, 0x53, 0x56, 0x57, 0x41, 0x54, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00};
         static const unsigned char hit1[] = {0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x40};
         logf("p2: hit callback 0x53FB60 %s", hook(g_hit_hooks[0], 0x53FB60, hit0, sizeof hit0, &hit_cb0));
