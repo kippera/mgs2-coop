@@ -94,6 +94,19 @@ constexpr Global kPlayerGlobals[] = {
     // pointed it at P2's camera, so P1's first-person exit switched off P2's camera and P1 stayed
     // in first person forever (the exit waits for its own camera's request to clear).
     {0x16E9C10, 8},
+    // Equipment (weapons research, 2026-12-09): the weapon change flag (the per-tick handler
+    // 0x526D10 rebuilds the gun when it is set: shared, P1's weapon change rebuilt P2's gun), clip
+    // size and magazine (0x16E9948 / 0x16E994C: reload 0x551420, fire 0x550FB0), the per-tick
+    // weapon/item forbid masks the player update rebuilds (0x16E9A64, 0x16E9A90, 0x16E9A98,
+    // 0x16E9AB0), the player's pad copy and fire-button state machine (0x17DF844..0x17DF880:
+    // 0x5221CF..0x5225E2), the current gun's model globals (0x17DF670, 0x17DF688, 0x17DF690,
+    // 0x97FF4C, 0x16E8454/58) and first-person hands pointer 0x17DF698 (P1's gun drew its first-
+    // person model on P2's hands: set by each player's hands helper 0x57D5DA), helper bytes
+    // 0x16E8958 / 0x17DF7CC, the one-shot forced weapon/item bytes 0x97FF48, and the per-pad slot
+    // 0x17DF7E4 (see p2_index_mid). The last group is less traced (few references).
+    {0x16E9940, 4}, {0x16E9948, 8}, {0x16E9A64, 4}, {0x16E9A90, 8}, {0x16E9A98, 8}, {0x16E9AB0, 4},
+    {0x17DF844, 0x3C}, {0x17DF670, 4}, {0x17DF688, 8}, {0x17DF690, 8}, {0x17DF698, 8},
+    {0x97FF4C, 4}, {0x16E8454, 8}, {0x16E8958, 1}, {0x17DF7CC, 1}, {0x97FF48, 2}, {0x17DF7E4, 4},
 };
 
 HMODULE g_self = nullptr;
@@ -335,6 +348,8 @@ bool g_snd_sync = true;          // config "soundsync 0": no agreed sound state 
 bool g_fp_sound = false;         // config "fpsound 1": include real-time sound state in the desync hash (diagnostic)
 bool g_cam_twin = false;         // config "camtwin 1": slot-1 copies of the zone cameras, switched by P2's zone checks
 bool g_p2_updating = false;     // true while P2's update runs (globals swapped to P2)
+void trap_relay_run(unsigned char* p1w);   // runs trap entries P2 set off, as P1 (see hooked_traprun)
+void p2_adopt_equipment(unsigned char* p2);   // P2's weapon / item actors run with P2's globals
 
 // ---- P2's drawables -------------------------------------------------------------------------
 // The draw step walks a list of draw entries (head [0x1651188], sentinel 0x16511B0, next at +8); an
@@ -427,12 +442,14 @@ void hooked_player_update(unsigned char* actor) {
         g_p2_updating = true;
         g_update_hook.call<void>(actor);
         g_p2_updating = false;
+        p2_adopt_equipment(actor);
         { size_t n0 = g_p2_prims.size(); p2_prims_note(pb); if (g_p2_prim_watch > 0) --g_p2_prim_watch; if (g_p2_prims.size() != n0) logf("P2 drawables: %zu so far", g_p2_prims.size()); }
         // the player writes its camera target into slot 0's entry of the per-slot table 0x15401A0
         // (16 bytes per slot, read by the camera objects of that slot); give it to slot 1
         if (g_cam_twin) std::memcpy(g_base + 0x15401B0, g_base + 0x15401A0, 16);
         swap_out();
         *reinterpret_cast<uint32_t*>(actor + 0x190) = p2_name;
+        trap_relay_run(at<unsigned char*>(kPlayerWorkRva));
         ++g_p2_updates;
         if (diag) { --g_p2_diag_updates; logf("P2 update %llu diff:", static_cast<unsigned long long>(g_p2_updates)); log_data_diff("p2upd", 120); }
         return;
@@ -491,6 +508,64 @@ void p2h_die_thunk(unsigned char* actor) {
     g_p2h_active = false;
     swap_out();
 }
+// P2's weapon and item actors (work+0xB98 / +0xBC0, built by 0x53B510 / 0x53AC80 inside P2's
+// update when P2's equipped id changes) are adopted like the helpers, so the gun's update and die
+// (player index, hands pointer, magazine, status bits) run with P2's globals.
+void p2_adopt_equipment(unsigned char* p2) {
+    for (uint32_t off : {0xB98u, 0xBC0u}) {
+        auto* a = *reinterpret_cast<unsigned char**>(p2 + off);
+        if (!a || g_p2h_orig.count(a)) continue;
+        uint64_t upd; std::memcpy(&upd, a + 8, 8);
+        uint64_t die; std::memcpy(&die, a + 0x20, 8);
+        if (!upd || upd == reinterpret_cast<uint64_t>(&p2h_thunk)) continue;
+        g_p2h_orig[a] = upd;
+        uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(a + 8, &t, 8);
+        if (die) { g_p2h_die[a] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(a + 0x20, &dt, 8); }
+        logf("P2 equip adopt: +%X actor %p update %06X (frame %llu)", off, static_cast<void*>(a),
+             static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)), static_cast<unsigned long long>(g_frames));
+    }
+}
+
+// The knock-down / stun path (0x52789A, 0x52797E) indexes a slot array at 0x17DF7E4 by the pad
+// index; for P2 (pad 1) that is 0x17DF7E8, P2's player index, which it rewrote to 3. P2 uses its
+// own (swapped) slot 0 instead.
+SafetyHookMid g_p2_index_mid[2];
+void p2_index_mid(SafetyHookContext& ctx) {
+    if (g_p2 && ctx.rdi == reinterpret_cast<uintptr_t>(g_p2)) ctx.rcx = 0;
+}
+
+// Weapon / item menus (menu manager 0x1E2FC0 builds them on pad 0 only: +0x38 = pad 0; they run
+// at level 10, outside the player swaps, and write the equipped ids into the state block +0x104 /
+// +0x106 through 0x1E4F30.. and the change flag 0x16E9940). P2 borrows a menu: while it is idle
+// (+0x44 == 0) and only controller 2 holds its button (R2 weapon, L2 item), the menu belongs to P2
+// until it is idle again; then it reads pad 1 and runs with P2's globals (P2's state block, so it
+// equips for P2; P2's update then builds P2's gun). The world pauses for both, as in single player.
+SafetyHookInline g_menu_hooks[4];
+int g_menu_owner[2];   // [0] weapon, [1] item: 0 = P1, 1 = P2
+bool g_menu_lend = true;
+void menu_update(int hk, int k, unsigned char* m) {
+    auto& h = g_menu_hooks[hk];
+    if (!g_menu_lend || !g_p2 || g_p2_updating || g_p2h_active) { g_menu_owner[k] = 0; h.call<void>(m); return; }
+    const uint32_t btn = k == 0 ? 0x2 : 0x1;
+    uint32_t b0 = at<uint32_t>(0x167D710 + 4), b1 = at<uint32_t>(kPad1Rva + 4);
+    if (*reinterpret_cast<int*>(m + 0x44) == 0) {
+        int was = g_menu_owner[k];
+        g_menu_owner[k] = (!(b0 & btn) && (b1 & btn)) ? 1 : 0;
+        if (g_menu_owner[k] != was) logf("menu: %s menu now %s (frame %llu)", k == 0 ? "weapon" : "item", g_menu_owner[k] ? "P2's" : "P1's", static_cast<unsigned long long>(g_frames));
+    }
+    if (g_menu_owner[k] == 0) { h.call<void>(m); return; }
+    uint64_t pad; std::memcpy(&pad, m + 0x38, 8);
+    uint64_t p1 = reinterpret_cast<uint64_t>(g_base + kPad1Rva); std::memcpy(m + 0x38, &p1, 8);
+    swap_in(); g_p2h_active = true;
+    h.call<void>(m);
+    g_p2h_active = false; swap_out();
+    std::memcpy(m + 0x38, &pad, 8);
+}
+void menu_w_raiden(unsigned char* m) { menu_update(0, 0, m); }
+void menu_w_snake(unsigned char* m) { menu_update(1, 0, m); }
+void menu_i_raiden(unsigned char* m) { menu_update(2, 1, m); }
+void menu_i_snake(unsigned char* m) { menu_update(3, 1, m); }
+
 std::vector<unsigned char*> all_actors() {
     std::vector<unsigned char*> v;
     for (int lvl = 0; lvl < 12; ++lvl)
@@ -1149,8 +1224,26 @@ uint64_t g_p2_blocked = 0;
 std::vector<uint32_t> g_p2_blocked_hashes;
 int64_t gcl_noop(void*) { return 0; }
 struct { uint32_t hash, pad; void* fn; } g_noop_entry{0, 0, reinterpret_cast<void*>(&gcl_noop)};
-void note_blocked(uint32_t h) {
+extern bool g_p2h_active;
+int g_blocked_stack_logs = 0;
+// rsp: the game's stack at the block; the raw qwords above it that point into the game's code
+// (return-address candidates, plus noise) show which routine ran the script in P2's pass.
+void note_blocked(uint32_t h, uintptr_t rsp) {
     ++g_p2_blocked;
+    if (g_blocked_stack_logs < 60) {
+        ++g_blocked_stack_logs;
+        char stack[700] = {}; size_t sl = 0;
+        auto lo = reinterpret_cast<uint64_t>(g_base) + 0x1000, hi = reinterpret_cast<uint64_t>(g_base) + 0x722000;
+        ULONG_PTR slo = 0, shi = 0; GetCurrentThreadStackLimits(&slo, &shi);
+        for (int i = 0; i < 0x300 && rsp && sl < sizeof stack - 12; ++i) {
+            if (rsp + (i + 1) * 8 > shi || rsp < slo) break;   // stay inside this thread's stack
+            uint64_t a = reinterpret_cast<uint64_t*>(rsp)[i];
+            if (a >= lo && a < hi)
+                sl += std::snprintf(stack + sl, sizeof stack - sl, " %06llX", static_cast<unsigned long long>(a - reinterpret_cast<uint64_t>(g_base)));
+        }
+        logf("P2 pass block %06X (frame %llu, %s, exec %llX) stack:%s", h, static_cast<unsigned long long>(g_frames),
+             g_p2h_active ? "helper" : "P2", static_cast<unsigned long long>(at<uint64_t>(0x1674968)), stack);
+    }
     if (std::find(g_p2_blocked_hashes.begin(), g_p2_blocked_hashes.end(), h) == g_p2_blocked_hashes.end() && g_p2_blocked_hashes.size() < 64) {
         g_p2_blocked_hashes.push_back(h);
         logf("camtwin: P2 pass blocked script command %06X", h);
@@ -1162,9 +1255,132 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
     auto* fn = *reinterpret_cast<unsigned char**>(entry + 8);
     if (fn == g_base + 0x07E930) return;                                  // chara (filtered by the chara lookup hook)
     if (fn >= g_base + 0x0A8000 && fn < g_base + 0x0A8400) return;        // the interpreter's own built-ins (if, ...)
-    note_blocked(*reinterpret_cast<uint32_t*>(entry));
+    note_blocked(*reinterpret_cast<uint32_t*>(entry), ctx.rsp);
     ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry);
 }
+// Trap runner 0x0B18F0(trap, zone state, event, arg): runs a trap's script procedure for an actor
+// entering / staying in / leaving a trap zone (from the player's control routine 0x0730D0 ->
+// 0x0B2C10). P2's zone state carries P1's name (camtwin: so P2 switches P1's zone cameras for its
+// own twins), so P2 also runs P1's other traps, cutscene triggers included. The script filter
+// above blocks their commands, but assignments and nested procedures still ran and changed the
+// shared script variables (e.g. a cutscene's step flags: P1 then skipped the stairs-cutscene lean
+// and walk). During P2's update the variable areas are saved before a trap runs and put back after
+// it, so only its camera commands (P2's own twins) have an effect. Variable areas (0x0A6240, by
+// bits 20..23 of the variable code): 0x8 -> [0x949340] + offset (the state block, 0x1598 bytes; the
+// first 0x200 are already per player), 0x1 -> 0x1670320 + offset (0x200), other -> [0x949330] + offset (0x1C00).
+SafetyHookInline g_traprun_hook;
+bool g_trap_sandbox = true;
+uint64_t g_trap_sandboxed = 0;
+int g_trap_sandbox_logs = 0;
+struct VarArea { unsigned char* p = nullptr; size_t n = 0; std::vector<unsigned char> save; };
+VarArea g_var_areas[3];
+size_t readable_span(unsigned char* p, size_t want) {
+    size_t got = 0;
+    while (got < want) {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery(p + got, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
+            !(mi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY))) break;
+        got = static_cast<size_t>(static_cast<unsigned char*>(mi.BaseAddress) + mi.RegionSize - p);
+    }
+    return got < want ? got : want;
+}
+// Trap entries P2 sets off (event 0x670D6B) whose script wants more than cameras (a command was
+// blocked in P2's pass) are run again right after P2's update, as P1 (P1's globals, P1's zone
+// state work+0x180): stage events fire for the team, e.g. the stairs cutscene's second cut, whose
+// trigger P2 (spawned on P1's spot) entered first, so P1's lean never ran.
+const char* pass_name();
+struct TrapRelay { uint64_t trap, ev, arg; };
+std::vector<TrapRelay> g_trap_relay;
+bool g_trap_relay_on = false, g_trap_relaying = false;   // off: relaying door traps left doors open but solid
+int g_trap_logs = 0;
+void trap_relay_run(unsigned char* p1w) {
+    if (g_trap_relay.empty()) return;
+    auto q = std::move(g_trap_relay); g_trap_relay.clear();
+    if (!p1w) return;
+    for (auto& r : q) {
+        logf("trap relay: trap %06X event %06llX run as P1 (frame %llu)", *reinterpret_cast<uint32_t*>(r.trap) & 0xFFFFFF,
+             static_cast<unsigned long long>(r.ev & 0xFFFFFF), static_cast<unsigned long long>(g_frames));
+        g_trap_relaying = true;
+        g_traprun_hook.call<void>(r.trap, reinterpret_cast<uint64_t>(p1w + 0x180), r.ev, r.arg);
+        g_trap_relaying = false;
+    }
+}
+void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
+    bool stay = (ev & 0xFFFFFF) == 0x54A56B;
+    if (!stay && g_trap_logs < 200 && !g_trap_relaying) {
+        ++g_trap_logs;
+        logf("trap: %06X event %06llX in %s pass (frame %llu, name %06X)", *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF,
+             static_cast<unsigned long long>(ev & 0xFFFFFF), pass_name(), static_cast<unsigned long long>(g_frames),
+             *reinterpret_cast<uint32_t*>(zs + 0x10) & 0xFFFFFF);
+    }
+    if (!(g_p2_updating && g_cam_twin && g_trap_sandbox)) { g_traprun_hook.call<void>(trap, zs, ev, arg); return; }
+    uint64_t blocked0 = g_p2_blocked;
+    unsigned char* sb = at<unsigned char*>(0x949340);
+    unsigned char* bases[3] = { sb ? sb + 0x200 : nullptr, g_base + 0x1670320, at<unsigned char*>(0x949330) };
+    // sizes from the script-state setup 0x0A6992 (one static buffer at 0x17D51E0: state block
+    // 0x1598 bytes, the [0x949330] area 0x1C00) and the next global after 0x1670320 (0x1670520)
+    size_t wants[3] = { 0x1598 - 0x200, 0x200, 0x1C00 };
+    for (int i = 0; i < 3; ++i) {
+        auto& a = g_var_areas[i];
+        a.p = bases[i]; a.n = a.p ? readable_span(a.p, wants[i]) : 0;
+        a.save.resize(a.n);
+        if (a.n) std::memcpy(a.save.data(), a.p, a.n);
+    }
+    g_traprun_hook.call<void>(trap, zs, ev, arg);
+    if (g_trap_relay_on && (ev & 0xFFFFFF) == 0x670D6B && g_p2_blocked != blocked0) g_trap_relay.push_back({trap, ev, arg});
+    size_t changed[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        auto& a = g_var_areas[i];
+        if (!a.n) continue;
+        if (g_trap_sandbox_logs < 40)
+            for (size_t k = 0; k < a.n; ++k) if (a.p[k] != a.save[k]) ++changed[i];
+        std::memcpy(a.p, a.save.data(), a.n);
+    }
+    ++g_trap_sandboxed;
+    if (g_trap_sandbox_logs < 40 && (changed[0] || changed[1] || changed[2])) {
+        ++g_trap_sandbox_logs;
+        auto* t = reinterpret_cast<unsigned char*>(trap);
+        logf("P2 trap sandbox: trap %06X event %06llX (frame %llu): put back %zu / %zu / %zu changed bytes (state block / static vars / heap vars)",
+             *reinterpret_cast<uint32_t*>(t) & 0xFFFFFF, static_cast<unsigned long long>(ev & 0xFFFFFF), static_cast<unsigned long long>(g_frames),
+             changed[0], changed[1], changed[2]);
+    }
+}
+
+// Diagnostics for scripted player actions (cutscene walk/lean): messages to either player
+// (GV_SendMessage 0x0AF910(msg): +0 address, +8 words, +0x3C count; word 0 = action code, e.g.
+// 0xC walk-to, 0xA pose/turn) and the global walk-to / pose handlers 0x541D30 / 0x542070
+// (return 0 = keep for next frame, 1 = done, -1 = dropped).
+SafetyHookInline g_msgsend_hook, g_walkto_hook, g_pose_hook;
+int g_msg_logs = 0;
+const char* pass_name() { return g_p2h_active ? "P2-helper" : g_p2_updating ? "P2" : "P1/world"; }
+int64_t hooked_msgsend(unsigned char* m) {
+    uint32_t addr = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
+    if ((addr == 0x9B1527 || addr == 0x4E6010) && g_msg_logs < 300) {
+        ++g_msg_logs;
+        auto* w = *reinterpret_cast<int32_t**>(m + 8);
+        int n = *reinterpret_cast<int*>(m + 0x3C);
+        char b[160] = {}; size_t bl = 0;
+        for (int i = 0; i < n && i < 8 && w; ++i) bl += std::snprintf(b + bl, sizeof b - bl, " %X", w[i]);
+        logf("msg -> %06X (frame %llu, %s pass, %s):%s", addr, static_cast<unsigned long long>(g_frames), pass_name(),
+             g_p2_blocked ? "" : "", b);
+    }
+    return g_msgsend_hook.call<int64_t>(m);
+}
+int64_t action_log(const char* what, SafetyHookInline& h, unsigned char* a, unsigned char* b, uint64_t c) {
+    int64_t r = h.call<int64_t>(a, b, c);
+    if (g_msg_logs < 300) {
+        ++g_msg_logs;
+        auto* p1 = at<unsigned char*>(kPlayerWorkRva);
+        logf("%s handler (frame %llu, %s pass) work %p (P1 %p, P2 %p) -> %lld | [0x1552098] %016llX work+C90 %016llX",
+             what, static_cast<unsigned long long>(g_frames), pass_name(), static_cast<void*>(a), static_cast<void*>(p1), static_cast<void*>(g_p2),
+             static_cast<long long>(r), static_cast<unsigned long long>(at<uint64_t>(0x1552098)),
+             p1 ? static_cast<unsigned long long>(*reinterpret_cast<uint64_t*>(p1 + 0xC90)) : 0ULL);
+    }
+    return r;
+}
+int64_t hooked_walkto(unsigned char* a, unsigned char* b, uint64_t c) { return action_log("walk-to", g_walkto_hook, a, b, c); }
+int64_t hooked_pose(unsigned char* a, unsigned char* b, uint64_t c) { return action_log("pose", g_pose_hook, a, b, c); }
+
 // GM_GetCharaID 0x0767C0(hash) -> the chara's command function. Called from the "chara" command
 // (return address 0x07E942) during P2's pass, anything but the camera chara (0x06C4F0) gets a no-op.
 SafetyHookInline g_charaid_hook;
@@ -1173,7 +1389,7 @@ void* hooked_charaid(uint32_t h) {
     void* fn = g_charaid_hook.call<void*>(h);
     if (g_p2_updating && g_cam_twin && fn && fn != g_base + 0x06C4F0 &&
         __builtin_return_address(0) == g_base + 0x07E942) {
-        note_blocked(0x1000000 | h);
+        note_blocked(0x1000000 | h, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
         return reinterpret_cast<void*>(&chara_noop);
     }
     return fn;
@@ -1234,6 +1450,7 @@ void cam_slot1_set(bool on) {
 // camtwin: slot 1 only runs its camera choice (both copies, so it stays in lockstep) and draws
 // nothing; with camview 1 the main screen is set up from slot 1's choice (P2's zone camera).
 bool g_cam_view_p2 = false;
+bool g_view_fold = true;   // guest: draw the main screen as view 1 (P2's per-view hides), see hooked_render
 SafetyHookInline g_slotview_hook;
 // Slot 1's view setup inside the director (both copies) ends by making slot 1's camera the game's
 // current camera (0x014090) and writes other shared view state; afterwards the game would see P2's
@@ -1365,7 +1582,33 @@ uint64_t hooked_render(void* a) {
         auto* live = reinterpret_cast<const uint32_t*>(data);
         for (size_t i = 0; i < g_rv_full.size(); ++i) if (live[i] != g_rv_full[i]) rv_add_range(static_cast<uint32_t>(i * 4));
     }
+    // First person hides a player's body per view: 0x1000 << pad index on the body and its bones
+    // (0x52A3F2, 0x576620); Raiden's hair copies those bits >> 4 (0x100 << view) from its owner's
+    // body (0x0C2D00). P2's pad index is 1, so P2's first person hid P2 only in view 1, and the guest
+    // draws its main screen as view 0 ([0x15527C4], read only by the renderer to build hide masks):
+    // P2's hair (and body) stayed visible to P2, and P1 in first person vanished from P2's screen.
+    // The guest's main draw now runs as view 1; P2's view-0-only hides (0x520FBD, 0x521A60,
+    // 0x557576 hard-code 0x1000) are folded into view 1 for the draw. All put back afterwards.
+    int32_t& view_idx = at<int32_t>(0x15527C4);
+    int32_t view_old = view_idx;
+    std::vector<std::pair<uint32_t*, uint32_t>> folded;
+    if (g_view_fold) {
+        view_idx = 1;
+        auto fold = [&](unsigned char* p, uint32_t have, uint32_t add) {
+            auto* f = reinterpret_cast<uint32_t*>(p);
+            if ((*f & have) && !(*f & add)) { *f |= add; folded.emplace_back(f, add); }
+        };
+        if (auto* body = *reinterpret_cast<unsigned char**>(g_p2 + 0x290)) {
+            fold(body + 0x58, 0x1000, 0x2000);
+            int nb = *reinterpret_cast<int16_t*>(body + 0x64);
+            for (int i = 0; i < nb && i < 64; ++i) fold(body + 0x1D0 + i * 0x180, 0x1000, 0x2000);
+        }
+        for (auto* t : g_p2_twins)
+            if (auto* dg = *reinterpret_cast<unsigned char**>(t + 0x68)) fold(dg + 0x58, 0x100, 0x200);
+    }
     uint64_t r = g_render_hook.call<uint64_t>(a);
+    for (auto& [f, add] : folded) *f &= ~add;
+    view_idx = view_old;
     // put back what the view setup changed (the draw's own writes stay)
     if (learn) {
         for (auto& rg : g_rv_ranges) std::memcpy(data + rg.first, reinterpret_cast<unsigned char*>(g_rv_full.data()) + rg.first, rg.second);
@@ -1387,9 +1630,57 @@ uint64_t hooked_render(void* a) {
 
 // Camera director L7:0x074F60. camtwin: slot 1 is switched on only while the director runs, so
 // it picks P2's camera every tick but the renderer never sees the slot (no picture-in-picture box).
+// Slot camera follow 0x075750(slot block): while a camera change is blending (flag 0x100 in
+// +0xBC4) it calls the blend routine at +0xBB8 (the routine clears 0x100 when the blend ends).
+// The pick routine 0x075170 takes that routine from the new camera (+0x38), or keeps the previous
+// one (+0x9D0). Slot 1 has no previous one, so a camera without a blend routine (the twin of a
+// cinematic camera) left a null call there. With no routine, cut instead of blending.
+SafetyHookInline g_slotfollow_hook;
+int g_slotfollow_cuts = 0;
+void hooked_slotfollow(unsigned char* slot) {
+    auto& fl = *reinterpret_cast<uint32_t*>(slot + 0xBC4);
+    if ((fl & 0x100) && !*reinterpret_cast<uint64_t*>(slot + 0xBB8)) {
+        fl &= ~0x100u;
+        if (g_slotfollow_cuts++ < 20)
+            logf("camera: slot %p camera %p has no blend routine; cutting instead (frame %llu)", static_cast<void*>(slot),
+                 *reinterpret_cast<void**>(slot + 0xBB0), static_cast<unsigned long long>(g_frames));
+    }
+    auto* dir = at<unsigned char*>(0x1540C40);
+    if (dir && slot == dir + 0x40 + 0xBD0 && g_frames % 60 == 0) {
+        auto* cam = *reinterpret_cast<unsigned char**>(slot + 0xBB0);
+        unsigned char* src = nullptr;
+        for (auto& [t, sr] : g_twin_pairs) if (t == cam) src = sr;
+        if (cam) {
+            float a[9], b[9] = {}; std::memcpy(a, cam, 36); if (src) std::memcpy(b, src, 36);
+            float sa[3]; std::memcpy(sa, slot + 0x990, 12);
+            logf("camdiag: slot1 cam %p id %06X layer %d %s src %p | cam %.0f %.0f %.0f / %.0f %.0f %.0f %.2f | src %.0f %.0f %.0f / %.0f %.0f %.0f %.2f | slot %.0f %.0f %.0f fl %X",
+                 static_cast<void*>(cam), *reinterpret_cast<uint32_t*>(cam + 0x9C), *reinterpret_cast<int*>(cam + 0xA8), src ? "twin" : "own",
+                 static_cast<void*>(src), a[0], a[1], a[2], a[4], a[5], a[6], a[8], b[0], b[1], b[2], b[4], b[5], b[6], b[8], sa[0], sa[1], sa[2], fl);
+        }
+    }
+    g_slotfollow_hook.call<void>(slot);
+}
+
 SafetyHookInline g_director_hook;
+// Event cameras (layers 0..3: cutscene / scripted cameras, driven every tick by the script or the
+// cutscene, not by a zone) show P2 what P1 sees: the twin takes the source's whole view state each
+// tick (the twin was copied once at creation, often before the cutscene filled it in: P2's screen
+// went white, eye and target at the origin). Not copied: +0x2C (on flag, mirrored separately),
+// +0x30 (list link), +0xA4 (slot), +0xD0..+0xE0 (blend buffer owned by the source).
+void cam_twin_follow_events() {
+    for (auto& [t, src] : g_twin_pairs) {
+        int layer = *reinterpret_cast<int*>(src + 0xA8);
+        if (layer < 0 || layer > 3) continue;
+        std::memcpy(t, src, 0x2C);
+        std::memcpy(t + 0x38, src + 0x38, 0xA4 - 0x38);
+        std::memcpy(t + 0xA8, src + 0xA8, 0xD0 - 0xA8);
+        std::memcpy(t + 0xE0, src + 0xE0, 0x110 - 0xE0);
+    }
+}
+
 void hooked_director(unsigned char* actor) {
     if (!g_cam_twin || !g_p2) { g_director_hook.call<void>(actor); return; }
+    cam_twin_follow_events();
     uint32_t old = at<uint32_t>(0x1552AD4);
     auto& fl = *reinterpret_cast<uint32_t*>(actor + 0x40 + 0xBD0 + 0xBC4);
     if (fl & 0x10) fl = (fl & ~0x10u) | 0x01u;
@@ -1683,6 +1974,7 @@ bool g_net = false, g_auto_spawn = true, g_bginput = false;
 int g_trace_frames = 0;          // see "determinism trace" below
 bool g_fixed_time = false;       // see "deterministic time" below
 int g_autostart = 0;
+bool g_follow_host = true;       // outside lockstep (cinematics, area loads) the guest's pad follows the host's
 int g_ls_role = 0;               // lockstep: 0 off, 1 host (P1 local), 2 guest (P2 local); see "lockstep" below
 int g_ls_delay = 3, g_ls_spawn_tick = 60;
 std::wstring g_plugin_dir;
@@ -1719,6 +2011,11 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "delay %d", &v) == 1) g_ls_delay = v;
         else if (std::sscanf(line, "spawntick %d", &v) == 1) g_ls_spawn_tick = v;
         else if (std::sscanf(line, "camtwin %d", &v) == 1) g_cam_twin = v != 0;
+        else if (std::sscanf(line, "followhost %d", &v) == 1) g_follow_host = v != 0;
+        else if (std::sscanf(line, "trapsandbox %d", &v) == 1) g_trap_sandbox = v != 0;
+        else if (std::sscanf(line, "traprelay %d", &v) == 1) g_trap_relay_on = v != 0;
+        else if (std::sscanf(line, "viewfold %d", &v) == 1) g_view_fold = v != 0;
+        else if (std::sscanf(line, "menulend %d", &v) == 1) g_menu_lend = v != 0;
         else if (std::sscanf(line, "camview %d", &v) == 1) g_cam_view_p2 = v != 0;
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
         else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
@@ -2136,7 +2433,19 @@ void ls_build_packet(uint32_t newest_tick) {
 // the pad's previous buttons. With filter, apply what the pad update (0x0AC180..) does to pad 0
 // for its flags at +0x24: 0x103 -> no buttons, centred sticks (0x20: demo buttons from 0x17DBB10
 // instead, else type 2); otherwise 0x04/0x08 AND the masks at 0x17DBB20/24, 0x20 ORs 0x17DBB10.
-uint32_t g_ls_prev_buttons[3];   // what lockstep last wrote into the direct pad, pad 0, pad 1
+uint32_t g_ls_prev_buttons[3];
+// Scripted input: when pad 0's flags (0x167D734) have 0x1000, the pad writer parses an injected
+// report (0x167D868, length 0x167D854) into pad 0 instead of the controller, then clears the bit
+// (0x0AC1C8..0x0AC1FF). Cutscenes move the player this way (the stairs cutscene's walk to the wall).
+// The injection is simulation state (the same on both copies), so on those ticks pad 0 is left as
+// the game built it; lockstep still writes the direct pad and pad 1.
+SafetyHookMid g_pad_inject_mid;
+bool g_pad0_injected = false;
+uint64_t g_pad0_injections = 0;
+void pad_inject_mid(SafetyHookContext& ctx) {
+    g_pad0_injected = (ctx.r10 & 0x1000) != 0;
+    if (g_pad0_injected && g_pad0_injections++ < 5) logf("pad: pad 0 takes injected (scripted) input (frame %llu)", static_cast<unsigned long long>(g_frames));
+}   // what lockstep last wrote into the direct pad, pad 0, pad 1
 void ls_apply(unsigned char* pad, const unsigned char* in, bool filter, int slot) {
     // Edges against what lockstep wrote last tick: the pad's own +4 already holds this copy's
     // real local input from the pad update that just ran.
@@ -2274,12 +2583,60 @@ void ls_pads() {
     const unsigned char* host = g_ls_role == 1 ? local : remote;
     const unsigned char* guest = g_ls_role == 1 ? remote : local;
     ls_apply(g_base + 0x167D7B0, host, false, 0);
-    ls_apply(pad0, host, true, 1);
+    if (g_pad0_injected) std::memcpy(&g_ls_prev_buttons[1], pad0 + 4, 4);
+    else ls_apply(pad0, host, true, 1);
     ls_apply(pad1, guest, false, 2);
 }
 
+// Outside lockstep (no player: cinematics, their skip prompts, area loads) each copy runs on its
+// own, so P1 skipping a cinematic did not skip it on the guest. After the first epoch, the host
+// sends its direct pad every frame while lockstep is off, and the guest applies it to its pads
+// (OR-ed with its own buttons; buttons pressed in any packet since the last frame are latched,
+// so a one-frame tap is never lost). The lockstep receiver ignores these packets (other size).
+constexpr uint32_t kIdleMagic = 0x314C4449;   // 'IDL1'
+struct IdlePacket { uint32_t magic, seq; unsigned char e[kIn]; };
+uint32_t g_idle_seq = 0, g_idle_last_seq = 0, g_idle_latched = 0;
+unsigned char g_idle_e[kIn];
+ULONGLONG g_idle_time = 0;
+uint64_t g_idle_rx = 0, g_idle_applied = 0;
+bool g_idle_was = false;
+void idle_follow() {
+    if (!g_follow_host || g_ls_epoch == 0) return;   // not before the first epoch (save loading by the bots)
+    if (!g_idle_was) { g_idle_was = true; g_idle_last_seq = 0; std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons); logf("followhost: lockstep off, %s", g_ls_role == 1 ? "sending the host's pad" : "guest pad follows the host"); }
+    if (g_ls_role == 1) {
+        IdlePacket p{kIdleMagic, ++g_idle_seq, {}};
+        std::memcpy(p.e, g_base + 0x167D7B0, kIn);
+        sendto(g_sock, reinterpret_cast<const char*>(&p), sizeof p, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+        return;
+    }
+    LsPacket buf;
+    for (int i = 0; i < 256; ++i) {
+        int n = recv(g_sock, reinterpret_cast<char*>(&buf), sizeof buf, 0);
+        if (n <= 0) break;
+        if (n != static_cast<int>(sizeof(IdlePacket))) continue;
+        IdlePacket p; std::memcpy(&p, &buf, sizeof p);
+        if (p.magic != kIdleMagic) continue;
+        ++g_idle_rx;
+        if (p.seq < g_idle_last_seq && g_idle_last_seq - p.seq < 100000) continue;   // old (host restarts reset seq)
+        g_idle_last_seq = p.seq;
+        std::memcpy(g_idle_e, p.e, kIn);
+        uint32_t b; std::memcpy(&b, p.e + 4, 4); g_idle_latched |= b;
+        g_idle_time = GetTickCount64();
+    }
+    if (!g_idle_time || GetTickCount64() - g_idle_time > 500) return;   // host silent: keep the guest's own input
+    unsigned char e[kIn]; std::memcpy(e, g_idle_e, kIn);
+    uint32_t b, own; std::memcpy(&b, e + 4, 4); std::memcpy(&own, g_base + 0x167D7B0 + 4, 4);
+    b |= g_idle_latched | own; g_idle_latched = 0;
+    std::memcpy(e + 4, &b, 4);
+    ls_apply(g_base + 0x167D7B0, e, false, 0);
+    if (g_pad0_injected) std::memcpy(&g_ls_prev_buttons[1], g_base + 0x167D710 + 4, 4);
+    else ls_apply(g_base + 0x167D710, e, true, 1);
+    ++g_idle_applied;
+}
+
 void hooked_padpost(void* a, void* b) {   // 0x0AB020, called by the pad actor right after the pad update
-    if (g_ls_role && g_ls_active && g_sock != INVALID_SOCKET) ls_pads();
+    if (g_ls_role && g_ls_active && g_sock != INVALID_SOCKET) { g_idle_was = false; ls_pads(); }
+    else if (g_ls_role && !g_ls_active && g_sock != INVALID_SOCKET) idle_follow();
     g_padpost_hook.call<void>(a, b);
 }
 
@@ -2755,6 +3112,37 @@ DWORD WINAPI worker(LPVOID) {
     logf("camera: slot view hook (0x0759C0) %s", hook(g_slotview_hook, 0x0759C0, slotview_bytes, sizeof slotview_bytes, &hooked_slotview));
     static const unsigned char director_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C, 0x24, 0x20, 0x56};
     logf("camera: director hook (0x074F60) %s", hook(g_director_hook, 0x074F60, director_bytes, sizeof director_bytes, &hooked_director));
+    static const unsigned char traprun_bytes[] = {0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00};
+    logf("camera: trap runner hook (0x0B18F0) %s", hook(g_traprun_hook, 0x0B18F0, traprun_bytes, sizeof traprun_bytes, &hooked_traprun));
+    static const unsigned char msgsend_bytes[] = {0x40, 0x56, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xBE, 0x80, 0x00, 0x00, 0x00};
+    logf("diag: message send hook (0x0AF910) %s", hook(g_msgsend_hook, 0x0AF910, msgsend_bytes, sizeof msgsend_bytes, &hooked_msgsend));
+    static const unsigned char walkto_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20};
+    logf("diag: walk-to handler hook (0x541D30) %s", hook(g_walkto_hook, 0x541D30, walkto_bytes, sizeof walkto_bytes, &hooked_walkto));
+    static const unsigned char pose_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20};
+    logf("diag: pose handler hook (0x542070) %s", hook(g_pose_hook, 0x542070, pose_bytes, sizeof pose_bytes, &hooked_pose));
+    {
+        static const unsigned char mw_r[] = {0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x40};
+        static const unsigned char mw_s[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10};
+        static const unsigned char mi_r[] = {0x40, 0x53, 0x57, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x40};
+        static const unsigned char mi_s[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18};
+        logf("menus: weapon (Raiden 0x1EFA50) %s", hook(g_menu_hooks[0], 0x1EFA50, mw_r, sizeof mw_r, &menu_w_raiden));
+        logf("menus: weapon (Snake 0x1ED240) %s", hook(g_menu_hooks[1], 0x1ED240, mw_s, sizeof mw_s, &menu_w_snake));
+        logf("menus: item (Raiden 0x1EDF30) %s", hook(g_menu_hooks[2], 0x1EDF30, mi_r, sizeof mi_r, &menu_i_raiden));
+        logf("menus: item (Snake 0x1EC2A0) %s", hook(g_menu_hooks[3], 0x1EC2A0, mi_s, sizeof mi_s, &menu_i_snake));
+        static const unsigned char idx_bytes[] = {0x48, 0x8D, 0x05};
+        for (int i = 0; i < 2; ++i) {
+            uint32_t rva = i == 0 ? 0x5278A1 : 0x527985;
+            if (std::memcmp(g_base + rva, idx_bytes, sizeof idx_bytes) == 0) g_p2_index_mid[i] = safetyhook::create_mid(g_base + rva, p2_index_mid);
+            logf("p2: slot index fix at %06X %s", rva, g_p2_index_mid[i] ? "ok" : "failed");
+        }
+    }
+    {
+        static const unsigned char inj_bytes[] = {0x41, 0x0F, 0xBA, 0xE2, 0x0C};
+        if (std::memcmp(g_base + 0x0AC1C8, inj_bytes, sizeof inj_bytes) == 0) g_pad_inject_mid = safetyhook::create_mid(g_base + 0x0AC1C8, pad_inject_mid);
+        logf("pad: injected-input mid hook (0x0AC1C8) %s", g_pad_inject_mid ? "ok" : "failed");
+    }
+    static const unsigned char slotfollow_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x81, 0xC4, 0x0B, 0x00, 0x00};
+    logf("camera: slot follow hook (0x075750) %s", hook(g_slotfollow_hook, 0x075750, slotfollow_bytes, sizeof slotfollow_bytes, &hooked_slotfollow));
     static const unsigned char vecread_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20};
     logf("camera: vector reader hook (0x0A6B60) %s", hook(g_vecread_hook, 0x0A6B60, vecread_bytes, sizeof vecread_bytes, &hooked_vecread));
     static const unsigned char render_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xF6, 0x05};

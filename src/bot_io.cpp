@@ -275,6 +275,25 @@ int xinput_report(const unsigned char* raw, int len) {
     return len;
 }
 
+// A report of 9 bytes or more makes the pad writer (0x0AC2AC) copy 12 pressure bytes from
+// raw+9 (shorter ones get 0xFF/0 synthesized from the buttons). Our reports were 9 bytes, so the
+// pressure was whatever followed (zeros): Square was "pressed" with no pressure and releasing it
+// never fired. Make the report 21 bytes and give each pressed button full pressure, using the
+// game's own button -> pressure index table (0x949588 + k for button bit 15 - k, <0 = none).
+// keep: the incoming report already had real pressure bytes (merge mode); keep those.
+int fill_pressure(int len, bool keep) {
+    if (len < 9) return len;
+    bool had = keep && len >= 21;
+    uint32_t b = ~((static_cast<uint32_t>(g_raw_copy[2]) << 8) | g_raw_copy[3]) & 0xFFFF;
+    for (int k = 0; k < 16; ++k) {
+        auto idx = *reinterpret_cast<const signed char*>(g_base + 0x949588 + k);
+        if (idx < 0 || idx >= 12) continue;
+        if (b & (1u << (15 - k))) g_raw_copy[9 + idx] = 0xFF;
+        else if (!had) g_raw_copy[9 + idx] = 0;
+    }
+    return len < 21 ? 21 : len;
+}
+
 void hooked_pad_parse(void* out, void* pad, unsigned char* raw, int len) {
     if (raw == g_base + kRawPadRva) {
         g_raw_calls.fetch_add(1, std::memory_order_relaxed);
@@ -296,10 +315,11 @@ void hooked_pad_parse(void* out, void* pad, unsigned char* raw, int len) {
                 uint32_t st = g_raw_sticks.load();
                 std::memcpy(g_raw_copy + 5, &st, 4);
             }
+            len = fill_pressure(len, true);
             g_parse_hook.call<void>(out, pad, g_raw_copy, len);
             return;
         }
-        if (int xl = xinput_report(raw, len)) { g_parse_hook.call<void>(out, pad, g_raw_copy, xl); return; }
+        if (int xl = xinput_report(raw, len)) { xl = fill_pressure(xl, g_xmerge); g_parse_hook.call<void>(out, pad, g_raw_copy, xl); return; }
     }
     g_parse_hook.call<void>(out, pad, raw, len);
 }
