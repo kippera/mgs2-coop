@@ -275,6 +275,45 @@ void p2_persist_restore() {
     logf("P2 spawn: own life %d, equipment and inventory restored", life);
 }
 
+// Runtime cv2 registration (step 1 of P2 models, config "p2cv2 <hash> <path>"): some models are in
+// an area's cache without the cv2 the player init needs (w14a has Pliskin's kms iro_def_mt under
+// 0x1A1AB0 but no 'c' entry). At tick p2cv2tick of each epoch, on both copies, the file is read from
+// the copy's folder, checked (magic 0x11B65D, at least 21 entries: the player reads entries 13..20),
+// copied into heap 2 (0x0AAEA0) and registered with the resource cache (0x0AEB40, key 'c'<<24|hash),
+// only while no stage load is running (game control state 1, no pending HD/stage work).
+extern std::wstring g_plugin_dir;
+std::string g_p2cv2_path; uint32_t g_p2cv2_hash = 0; int g_p2cv2_tick = 30;
+std::string p2_cv2_load() {
+    if (!g_p2cv2_hash || g_p2cv2_path.empty()) return "off";
+    using Find = void* (*)(uint32_t);
+    auto find = reinterpret_cast<Find>(g_base + 0x0AEAE0);
+    uint32_t kk = 0x0A000000u | g_p2cv2_hash, kc = 0x02000000u | g_p2cv2_hash;
+    if (!find(kk)) return "model not in this area";
+    if (find(kc)) return "already registered";
+    if (!(at<uint32_t>(0x15400F8) == 1 && static_cast<int32_t>(at<uint32_t>(0x15400FC)) <= 0 && at<uint32_t>(0x1659BB0) == 0 &&
+          static_cast<int32_t>(at<uint32_t>(0x17B49F8)) == -1 && at<int64_t>(0x853038) == -1))
+        return "stage loader busy";
+    std::wstring path = g_plugin_dir + L"\\..\\";
+    for (char c : g_p2cv2_path) path += static_cast<wchar_t>(c == '/' ? '\\' : c);
+    std::vector<unsigned char> data;
+    if (FILE* f = _wfopen(path.c_str(), L"rb")) {
+        unsigned char buf[65536]; size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) data.insert(data.end(), buf, buf + n);
+        std::fclose(f);
+    } else return "cannot open the file";
+    if (data.size() < 8 || *reinterpret_cast<uint32_t*>(data.data()) != 0x11B65D || *reinterpret_cast<uint32_t*>(data.data() + 4) < 21)
+        return "not a usable cv2 (magic 0x11B65D, >= 21 entries)";
+    if (static_cast<uint64_t>(at<uint32_t>(0x17DBC54)) < data.size() + 0x200000) return "heap 2 too full";
+    using Alloc = void* (*)(int, void**, uint64_t, int);
+    auto* buf = static_cast<unsigned char*>(reinterpret_cast<Alloc>(g_base + 0x0AAEA0)(2, nullptr, data.size(), 0x80));
+    if (!buf) return "heap 2 allocation failed";
+    std::memcpy(buf, data.data(), data.size());
+    using Reg = int (*)(void*, uint32_t, int);
+    int r = reinterpret_cast<Reg>(g_base + 0x0AEB40)(buf, kc, 1);
+    if (r != 1 || !find(kc)) return "registration failed (" + std::to_string(r) + ")";
+    return "READY";
+}
+
 // P2's saved copy of a per-player global (nullptr if rva is not in kPlayerGlobals).
 unsigned char* p2_saved_global(uint32_t rva) {
     size_t o = 0;
@@ -1127,6 +1166,7 @@ Value p2_spawn(const Value& p) {
     // Optional "model": another model for P2, by name (e.g. "rai_mag") or 24-bit hash (hex). It must
     // already be loaded in this area (resource cache); P1's option bytes are copied and the -m hash
     // in the copy replaced. The name hash is the game's (0x0AE990: h = ((h >> 19) | (h << 5)) + c).
+    uint32_t p1_model = model;
     std::string want = p.get("model").asString("");
     if (!want.empty() && model) {
         uint32_t h = 0;
@@ -1138,6 +1178,9 @@ Value p2_spawn(const Value& p) {
     using Lookup = void* (*)(uint32_t);
     if (!model || !reinterpret_cast<Lookup>(g_base + 0x0AEAE0)((('k' - 'a') << 24) | model))
         throw coopbridge::Error(-32000, "the -m model is not in this area's resource cache; not spawning");
+    // the player init also takes the model's 'c' (cv2) entry (0x5333D2) and uses it unchecked (0x6895D0)
+    if (!reinterpret_cast<Lookup>(g_base + 0x0AEAE0)((('c' - 'a') << 24) | model))
+        throw coopbridge::Error(-32000, "the -m model's cv2 is not in this area's resource cache; not spawning");
     // GCL_GetOption reads the option list from [[cursor]-8]; P1's cursor slot has been reused by
     // other script calls since, so point a holder of our own at P1's option bytes (in place: the
     // options can hold script expressions that do not survive being copied elsewhere). A model
@@ -1254,7 +1297,8 @@ Value p2_spawn(const Value& p) {
             *reinterpret_cast<int*>(h + 0x238) = 1;
             logf("P2 spawn: hands actor %p drawn in view 1", static_cast<void*>(h));
         }
-    p2_make_hair(actor, name);
+    if (model == p1_model) p2_make_hair(actor, name);   // Raiden's hair only on Raiden's model
+    else logf("P2 spawn: model %06X is not P1's %06X: no hair replay", model, p1_model);
     p2_prims_note(prims_before);
     g_p2_prim_watch = 120;
     logf("P2 drawables: %zu registered by the constructor", g_p2_prims.size());
@@ -2496,6 +2540,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "p2hair %d", &v) == 1) g_p2_hair = v != 0;
         else if (std::sscanf(line, "p2shadow %d", &v) == 1) g_p2_shadow = v != 0;
         else if (std::sscanf(line, "p2model %63s", a) == 1) g_p2_model = a;
+        else if (char pth[200] = {}; std::sscanf(line, "p2cv2 %x %199s", &g_p2cv2_hash, pth) == 2) g_p2cv2_path = pth;
+        else if (std::sscanf(line, "p2cv2tick %d", &v) == 1) g_p2cv2_tick = v;
         else if (std::sscanf(line, "soundsync %d", &v) == 1) g_snd_sync = v != 0;
         else if (std::sscanf(line, "camfollow %d", &v) == 1) { g_cam_follow_p2 = v != 0; g_cam_follow_mode = v; }
         else if (std::sscanf(line, "bginput %d", &v) == 1 && v) {
@@ -3147,6 +3193,10 @@ void ls_pre_tick() {
         } else {
             g_ls_active = false;
         }
+    }
+    if (g_ls_active && g_p2cv2_hash && g_ls_T == static_cast<uint32_t>(g_p2cv2_tick)) {
+        std::string r = p2_cv2_load();
+        logf("p2cv2: %06X %s at tick %u: %s", g_p2cv2_hash, g_p2cv2_path.c_str(), g_ls_T, r.c_str());
     }
     if (g_ls_active && g_ls_T == static_cast<uint32_t>(g_ls_spawn_tick) && !g_p2) {
         try {
