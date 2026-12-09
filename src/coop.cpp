@@ -459,6 +459,7 @@ bool g_fp_sound = false;         // config "fpsound 1": include real-time sound 
 bool g_cam_twin = false;         // config "camtwin 1": slot-1 copies of the zone cameras, switched by P2's zone checks
 bool g_p2_updating = false;     // true while P2's update runs (globals swapped to P2)
 void trap_relay_run(unsigned char* p1w);   // runs trap entries P2 set off, as P1 (see hooked_traprun)
+unsigned char* g_p1w_cache = nullptr;   // P1's work while P2's update runs ([0x17DF780] is swapped then)
 uint32_t g_p2_own_name = 0x4E6010;         // P2's own trap/control name (P1's is lent during P2's update)
 void p2_adopt_equipment(unsigned char* p2);   // P2's weapon / item actors run with P2's globals
 
@@ -551,6 +552,7 @@ void hooked_player_update(unsigned char* actor) {
         std::vector<unsigned char*> pb;
         if (g_p2_prim_watch > 0 || g_p2) pb = prim_snapshot();
         inv_before_p2();
+        g_p1w_cache = at<unsigned char*>(kPlayerWorkRva);
         swap_in();
         at<uint32_t>(0x16E9944) = 0;   // P2's item-change flag (the item menu clears only P1's)
         g_p2_updating = true;
@@ -660,6 +662,75 @@ void p2_index_mid(SafetyHookContext& ctx) {
     if (g_p2 && ctx.rdi == reinterpret_cast<uintptr_t>(g_p2)) ctx.rcx = 0;
 }
 
+// ---- players collide and can hit each other (collide, friendlyfire) -----------------------------
+// Collision: the game has no player-vs-player push (characters push only the control at
+// [0x1552088], P1). Mid-hook at 0x521593 (the player update's call to its control routine 0x0730D0,
+// after the player's own step logic): each player adds a push away from the other player to its own
+// step (control +0x10/+0x18) before the engine integrates it and runs the wall check. Pure function
+// of simulation state, the same on both copies.
+bool g_collide = true;
+float g_collide_r = 450.0f;   // body half-width is 286; melee reach is short, so keep it tight
+SafetyHookMid g_collide_mid;
+void collide_mid(SafetyHookContext& ctx) {
+    if (!g_collide || !g_p2) return;
+    auto* w = reinterpret_cast<unsigned char*>(ctx.rbx);
+    unsigned char* p1w = g_p2_updating ? g_p1w_cache : at<unsigned char*>(kPlayerWorkRva);
+    if (!p1w || p1w == g_p2 || (w != p1w && w != g_p2)) return;
+    unsigned char* c = w + 0x60;
+    unsigned char* o = (w == g_p2 ? p1w : g_p2) + 0x60;
+    if ((*reinterpret_cast<uint32_t*>(c + 0x44) & 0x100) || (*reinterpret_cast<uint32_t*>(o + 0x44) & 0x100)) return;
+    if ((*reinterpret_cast<uint32_t*>(c + 0xC4) & *reinterpret_cast<uint32_t*>(o + 0xC4)) == 0) return;
+    auto* cp = reinterpret_cast<float*>(c); auto* op = reinterpret_cast<float*>(o);
+    if (std::fabs(cp[1] - op[1]) >= 1000.0f) return;
+    float dx = cp[0] - op[0], dz = cp[2] - op[2], d = std::sqrt(dx * dx + dz * dz);
+    if (d >= g_collide_r) return;
+    float ux, uz;
+    if (d < 1.0f) { ux = w == g_p2 ? 1.0f : -1.0f; uz = 0.0f; }   // coincident (spawn): split by identity
+    else { ux = dx / d; uz = dz / d; }
+    float push = (g_collide_r - d) * 0.5f;
+    reinterpret_cast<float*>(c + 0x10)[0] += ux * push;
+    reinterpret_cast<float*>(c + 0x18)[0] += uz * push;
+}
+// Hits: both player bodies (target at work+0x7D0) are on side mask 1 and player attacks use mask 2,
+// so the hit manager's pair filter (0x798F5: mov eax,[rbx+0x10]; test [rsi+0x10],eax) skipped every
+// player-vs-player pair. With friendly fire, a body (rbx) passes against the other player's attack
+// (rsi): their melee target (inside the other work) or a bullet tagged as theirs. Bullets from the
+// player gun path (0x4CB6E0 returning to 0x4AFE6C) are tagged with the player running the shot.
+bool g_friendly_fire = false;   // off: a landed punch desynced the copies (game clock +2 on one copy); under investigation
+int g_ff_punch = 8;
+uint64_t g_ff_pairs = 0;
+std::map<unsigned char*, int> g_bullet_owner;   // bullet actor -> 1 P1, 2 P2
+SafetyHookMid g_ff_filter_mid, g_ff_bullet_mid;
+int ff_owner(unsigned char* t, unsigned char* p1w) {
+    if (!t) return 0;
+    if (p1w && t >= p1w && t < p1w + 0x14D0) return 1;
+    if (g_p2 && t >= g_p2 && t < g_p2 + 0x14D0) return 2;
+    if (*reinterpret_cast<uint64_t*>(t + 0xD8) == reinterpret_cast<uint64_t>(g_base + 0x4CB140)) {
+        auto it = g_bullet_owner.find(*reinterpret_cast<unsigned char**>(t + 0xE0));
+        if (it != g_bullet_owner.end()) return it->second;
+    }
+    return 0;
+}
+void ff_filter_mid(SafetyHookContext& ctx) {
+    if (!g_friendly_fire || !g_p2) return;
+    auto* tgt = reinterpret_cast<unsigned char*>(ctx.rbx);
+    unsigned char* p1w = g_p2_updating ? g_p1w_cache : at<unsigned char*>(kPlayerWorkRva);
+    if (!p1w) return;
+    int body = tgt == p1w + 0x7D0 ? 1 : tgt == g_p2 + 0x7D0 ? 2 : 0;
+    if (!body) return;
+    int atk = ff_owner(reinterpret_cast<unsigned char*>(ctx.rsi), p1w);
+    if (!atk || atk == body) return;
+    ctx.rax = 0xFFFFFFFF;   // the side-mask test passes; later class/group checks still apply
+    if (g_ff_pairs++ < 20) logf("friendlyfire: P%d's attack %p may hit P%d's body (frame %llu)", atk, reinterpret_cast<void*>(ctx.rsi), body, static_cast<unsigned long long>(g_frames));
+}
+void ff_bullet_mid(SafetyHookContext& ctx) {
+    if (!g_p2 || !ctx.rax) return;
+    g_bullet_owner[reinterpret_cast<unsigned char*>(ctx.rax)] = at<unsigned char*>(kPlayerWorkRva) == g_p2 ? 2 : 1;
+    if (g_bullet_owner.size() > 4096) g_bullet_owner.clear();
+}
+alignas(16) unsigned char g_ff_blk[32];
+int g_ff_logs = 0;
+
 // Hit callbacks: the player registers 0x53FB60 (with its work as context, init 0x52FB8F) and
 // 0x540E20 (work+0xA30, 0x52FC43) with the hit manager, which calls them at level 10 (0x79570 /
 // 0x795B6), outside every P2 swap. P2's ran with P1's globals: its bleed bit landed in P1's status,
@@ -668,11 +739,42 @@ SafetyHookInline g_hit_hooks[2];
 bool g_hit_wrap = true;
 uint64_t hit_call(int i, uint64_t a, uint64_t b, uint64_t ctx) {
     auto* w = reinterpret_cast<unsigned char*>(ctx);
+    // Friendly fire, melee: player punches carry the engine's zeroed placeholder damage block
+    // (0x1551990, set by 0x79373..0x79388 for attackers without one); for a punch from the other
+    // player, give it a real block for this call (mode 3, damage ffpunch).
+    unsigned char* atk = reinterpret_cast<unsigned char*>(a);
+    unsigned char* p1w = g_p2_updating ? g_p1w_cache : at<unsigned char*>(kPlayerWorkRva);
+    bool ff = false;
+    if (i == 0 && g_friendly_fire && g_p2 && p1w && atk && *reinterpret_cast<uint64_t*>(atk + 0xB8) == reinterpret_cast<uint64_t>(g_base + 0x1551990)) {
+        unsigned char* other = w == g_p2 ? p1w : w == p1w ? g_p2 : nullptr;
+        if (other && atk >= other && atk < other + 0x14D0) {
+            std::memset(g_ff_blk, 0, sizeof g_ff_blk);
+            *reinterpret_cast<int16_t*>(g_ff_blk + 0x10) = 3;
+            *reinterpret_cast<int16_t*>(g_ff_blk + 0x12) = 0xFF;
+            *reinterpret_cast<int16_t*>(g_ff_blk + 0x14) = static_cast<int16_t>(g_ff_punch);
+            *reinterpret_cast<unsigned char**>(atk + 0xB8) = g_ff_blk;
+            ff = true;
+            if (g_ff_logs++ < 30) logf("friendlyfire: %s punches %s (damage %d, frame %llu)", w == g_p2 ? "P1" : "P2", w == g_p2 ? "P2" : "P1", g_ff_punch, static_cast<unsigned long long>(g_frames));
+        }
+    }
+    if (g_friendly_fire && g_p2 && p1w && atk && g_ff_logs < 60) {
+        unsigned char* other = w == g_p2 ? p1w : w == p1w ? g_p2 : nullptr;
+        if (other && atk >= other && atk < other + 0x14D0) {
+            ++g_ff_logs;
+            logf("friendlyfire: hit callback %d on %s from +%llX, block %llX (placeholder %llX), frame %llu", i, w == g_p2 ? "P2" : "P1",
+                 static_cast<unsigned long long>(atk - other), static_cast<unsigned long long>(*reinterpret_cast<uint64_t*>(atk + 0xB8)),
+                 static_cast<unsigned long long>(reinterpret_cast<uint64_t>(g_base + 0x1551990)), static_cast<unsigned long long>(g_frames));
+        }
+    }
     bool p2 = g_hit_wrap && g_p2 && (w == g_p2 || w == g_p2 + 0xA30) && !g_p2_updating && !g_p2h_active;
-    if (!p2) return g_hit_hooks[i].call<uint64_t>(a, b, ctx);
-    swap_in(); g_p2h_active = true;
-    uint64_t r = g_hit_hooks[i].call<uint64_t>(a, b, ctx);
-    g_p2h_active = false; swap_out();
+    uint64_t r;
+    if (!p2) r = g_hit_hooks[i].call<uint64_t>(a, b, ctx);
+    else {
+        swap_in(); g_p2h_active = true;
+        r = g_hit_hooks[i].call<uint64_t>(a, b, ctx);
+        g_p2h_active = false; swap_out();
+    }
+    if (ff) *reinterpret_cast<uint64_t*>(atk + 0xB8) = reinterpret_cast<uint64_t>(g_base + 0x1551990);
     return r;
 }
 uint64_t hit_cb0(uint64_t a, uint64_t b, uint64_t c) { return hit_call(0, a, b, c); }
@@ -2373,6 +2475,10 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
         else if (std::sscanf(line, "invswap %d", &v) == 1) g_inv_per_player = v != 0;
         else if (std::sscanf(line, "p2doors %d", &v) == 1) g_p2_doors = v != 0;
+        else if (std::sscanf(line, "collide %d", &v) == 1) g_collide = v != 0;
+        else if (std::sscanf(line, "friendlyfire %d", &v) == 1) g_friendly_fire = v != 0;
+        else if (std::sscanf(line, "ffpunch %d", &v) == 1) g_ff_punch = v;
+        else if (std::sscanf(line, "collider %d", &v) == 1) g_collide_r = static_cast<float>(v);
         else if (std::sscanf(line, "p2persist %d", &v) == 1) g_p2_persist_on = v != 0;
         else if (std::sscanf(line, "blockswap %63s", a) == 1) g_block_swap_full = std::strcmp(a, "full") == 0;
         else if (std::sscanf(line, "hitwrap %d", &v) == 1) g_hit_wrap = v != 0;
@@ -3497,6 +3603,17 @@ DWORD WINAPI worker(LPVOID) {
         logf("menus: item (Snake 0x1EC2A0) %s", hook(g_menu_hooks[3], 0x1EC2A0, mi_s, sizeof mi_s, &menu_i_snake));
         static const unsigned char pickup_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20};
         logf("p2: pickup hook (0x2B7190) %s", hook(g_pickup_hook, 0x2B7190, pickup_bytes, sizeof pickup_bytes, &hooked_pickup));
+        {
+            static const unsigned char col_bytes[] = {0x48, 0x8D, 0x4B, 0x60, 0xE8};
+            if (std::memcmp(g_base + 0x521593, col_bytes, sizeof col_bytes) == 0) g_collide_mid = safetyhook::create_mid(g_base + 0x521593, collide_mid);
+            logf("p2: collision mid hook (0x521593) %s", g_collide_mid ? "ok" : "failed");
+            static const unsigned char filt_bytes[] = {0x85, 0x46, 0x10, 0x0F, 0x84};
+            if (std::memcmp(g_base + 0x798F8, filt_bytes, sizeof filt_bytes) == 0) g_ff_filter_mid = safetyhook::create_mid(g_base + 0x798F8, ff_filter_mid);
+            logf("p2: hit pair filter mid hook (0x798F8) %s", g_ff_filter_mid ? "ok" : "failed");
+            static const unsigned char bul_bytes[] = {0x48, 0x8B, 0x96, 0x40, 0x02, 0x00, 0x00};
+            if (std::memcmp(g_base + 0x4AFE6C, bul_bytes, sizeof bul_bytes) == 0) g_ff_bullet_mid = safetyhook::create_mid(g_base + 0x4AFE6C, ff_bullet_mid);
+            logf("p2: bullet owner mid hook (0x4AFE6C) %s", g_ff_bullet_mid ? "ok" : "failed");
+        }
         static const unsigned char hit0[] = {0x40, 0x53, 0x56, 0x57, 0x41, 0x54, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00};
         static const unsigned char hit1[] = {0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x40};
         logf("p2: hit callback 0x53FB60 %s", hook(g_hit_hooks[0], 0x53FB60, hit0, sizeof hit0, &hit_cb0));
