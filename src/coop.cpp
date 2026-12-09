@@ -1394,6 +1394,10 @@ void cam_twin_tick() {
     for (auto& [t, src] : g_twin_pairs) {
         uint32_t id = *reinterpret_cast<uint32_t*>(src + 0x9C);
         if (std::find(g_zone_cam_ids.begin(), g_zone_cam_ids.end(), id) != g_zone_cam_ids.end()) continue;
+        // Zone cameras (layer 6) are requested by each player's own zone checks: never mirror P1's
+        // (mirroring them made P2's view pick zone cameras that were requested only for P1, e.g. a
+        // camera for the floor below, and overwrote P2's own zone requests).
+        if (*reinterpret_cast<int*>(src + 0xA8) == 6) continue;
         *reinterpret_cast<int*>(t + 0x2C) = *reinterpret_cast<int*>(src + 0x2C);
     }
     cam_twin_watch();
