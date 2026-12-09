@@ -1013,6 +1013,20 @@ void p2_attach_hide(unsigned char* a, uint64_t orig) {
     auto& f = *reinterpret_cast<uint32_t*>(obj + 0x58);
     f = (f & ~0x3000u) | (*reinterpret_cast<uint32_t*>(body + 0x58) & 0x3000u);
 }
+// P2's held camera (item update 0x4EDA20, model at +0x60): in first person the game hides it with
+// view 0's bit 0x1000 only (both players' models read D012; its own attachment update rewrites the
+// bits every frame, so a change after the item's update does not stick). At draw time: the guest's
+// draw (view 1) also hides it when 0x1000 is set; the host's draw (view 0) shows it (P2's own hide).
+extern std::map<unsigned char*, uint64_t> g_p2h_orig;
+unsigned char* p2_held_item_model() {
+    if (!g_p2) return nullptr;
+    auto* it = *reinterpret_cast<unsigned char**>(g_p2 + 0xBC0);
+    if (!it) return nullptr;
+    auto o = g_p2h_orig.find(it);
+    uint64_t upd = o != g_p2h_orig.end() ? o->second : *reinterpret_cast<uint64_t*>(it + 8);
+    if (upd != reinterpret_cast<uint64_t>(g_base + 0x4EDA20)) return nullptr;
+    return *reinterpret_cast<unsigned char**>(it + 0x60);
+}
 void p2_visor_force(unsigned char* a, uint64_t orig) {
     p2_attach_hide(a, orig);
     if (!g_nin_visor_tanker || orig != reinterpret_cast<uint64_t>(g_base + 0x578FD0) || !tanker_now()) return;
@@ -1098,6 +1112,10 @@ void zoomcam_mid(SafetyHookContext& ctx) {
     ctx.rdx = at<uint64_t>(0x17DF6A0 + i * 8);
     ctx.r8 = reinterpret_cast<uintptr_t>(g_base + 0x167D710 + i * 0x28);
 }
+// The camera's viewfinder (0x4A3F10) takes slot 0's chosen camera (xor ecx,ecx; call 0x80E90 at
+// 0x4A3F1D) to draw against: P2's (adopted, runs as P2) takes slot 1, where P2's zoom camera is.
+SafetyHookMid g_vfslot_mid;
+void vfslot_mid(SafetyHookContext& ctx) { if (g_p2_updating || g_p2h_active) ctx.rcx = 1; }
 SafetyHookMid g_aimcam_mid[2];
 void aimcam_slot_mid(SafetyHookContext& ctx) { ctx.rdx = at<uint32_t>(0x17DF7E8); }
 SafetyHookMid g_p2_index_mid[2];
@@ -2592,8 +2610,13 @@ uint64_t render_inner(void* a) {
     auto* dir = at<unsigned char*>(0x1540C40);
     unsigned char* b1 = dir ? dir + 0x40 + 0xBD0 : nullptr;
     unsigned char* c1 = b1 ? *reinterpret_cast<unsigned char**>(b1 + 0xBB0) : nullptr;
-    if (!(g_cam_twin && g_cam_view_p2 && g_p2 && c1 && cam_registered(c1) && *reinterpret_cast<int*>(c1 + 0xA4) == 1))
-        return g_render_hook.call<uint64_t>(a);
+    if (!(g_cam_twin && g_cam_view_p2 && g_p2 && c1 && cam_registered(c1) && *reinterpret_cast<int*>(c1 + 0xA4) == 1)) {
+        uint32_t* hf = nullptr; uint32_t hold = 0;   // P2's held camera stays visible in P1's view
+        if (auto* m = p2_held_item_model()) { hf = reinterpret_cast<uint32_t*>(m + 0x58); hold = *hf; *hf &= ~0x1000u; }
+        uint64_t rr = g_render_hook.call<uint64_t>(a);
+        if (hf) *hf = hold;
+        return rr;
+    }
     unsigned char dsave[0x40 + 2 * 0xBD0]; std::memcpy(dsave, dir, sizeof dsave);
     unsigned char csave[0x150]; std::memcpy(csave, c1 - 0x40, sizeof csave);
     auto* data = g_base + kDataRva;
@@ -2649,6 +2672,7 @@ uint64_t render_inner(void* a) {
         }
         for (auto* t : g_p2_twins)
             if (auto* dg = *reinterpret_cast<unsigned char**>(t + 0x68)) fold(dg + 0x58, 0x100, 0x200);
+        if (auto* m = p2_held_item_model()) fold(m + 0x58, 0x1000, 0x2000);   // P2's held camera in P2's first person
     }
     // Rooms: the draw skips map geometry whose draw group (obj+0x5C) is not in view block 0's mask
     // +0x308 (0x15525A8), which 0x06D4B0 builds from P1's room (P1 updates last). When P2 is outside
@@ -5327,6 +5351,12 @@ DWORD WINAPI worker(LPVOID) {
             if (ok) g_zoomcam_mid[i] = safetyhook::create_mid(g_base + zs[i].rva, zoomcam_mid);
             logf("camera: zoom camera slot hook (0x%06X) %s", zs[i].rva, ok && g_zoomcam_mid[i] ? "ok" : "bytes differ; not hooked");
         }
+    }
+    {
+        static const unsigned char vf[] = {0x33, 0xC9, 0xE8};
+        bool ok = std::memcmp(g_base + 0x4A3F1D, vf, sizeof vf) == 0;
+        if (ok) g_vfslot_mid = safetyhook::create_mid(g_base + 0x4A3F1F, vfslot_mid);
+        logf("camera: viewfinder slot hook (0x4A3F1F) %s", ok && g_vfslot_mid ? "ok" : "bytes differ; not hooked");
     }
     logf("gameover: stream answer hook (0x07DEF0) %s", hook_leaf(g_stream_hook, 0x07DEF0, st_bytes, sizeof st_bytes, 0x1A, &hooked_stream));
         static const unsigned char go_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x83, 0x3D};
