@@ -89,6 +89,11 @@ constexpr Global kPlayerGlobals[] = {
     // [0x16E9B20] -> +0x390. Unrestored after the spawn, doors, ledges and traps used P2's control:
     // P1 looped door animations and vaulted a railing he stops at without P2.
     {0x1552088, 8}, {0x17B3D00, 8}, {0x1551960, 8}, {0x17DF660, 8}, {0x16E9B20, 8},
+    // The player's first-person camera object: the helpers 0x57DCC0 / 0x57DCA0 (first person on /
+    // off) write its request field through [0x16E9C10] (+0x6C = camera +0x2C). P2's constructor
+    // pointed it at P2's camera, so P1's first-person exit switched off P2's camera and P1 stayed
+    // in first person forever (the exit waits for its own camera's request to clear).
+    {0x16E9C10, 8},
 };
 
 HMODULE g_self = nullptr;
@@ -153,8 +158,13 @@ void load_globals(const Saved& s) {
     for (auto& gl : kPlayerGlobals) { std::memcpy(g_base + gl.rva, s.globals + o, gl.size); o += gl.size; }
     std::memcpy(state_block(), s.block, kStateBlockSwap);
 }
-void swap_in() { save_globals(g_p1_saved); load_globals(g_p2_saved); }
-void swap_out() { save_globals(g_p2_saved); load_globals(g_p1_saved); }
+// Extra per-player globals set at run time (diagnostic: p2.swapextra), swapped like kPlayerGlobals.
+std::vector<std::pair<uint32_t, uint32_t>> g_xglobals;
+std::vector<unsigned char> g_x_p1, g_x_p2;
+void x_save(std::vector<unsigned char>& b) { size_t o = 0; for (auto& [r, n] : g_xglobals) { std::memcpy(b.data() + o, g_base + r, n); o += n; } }
+void x_load(const std::vector<unsigned char>& b) { size_t o = 0; for (auto& [r, n] : g_xglobals) { std::memcpy(g_base + r, b.data() + o, n); o += n; } }
+void swap_in() { save_globals(g_p1_saved); load_globals(g_p2_saved); if (!g_xglobals.empty()) { x_save(g_x_p1); x_load(g_x_p2); } }
+void swap_out() { save_globals(g_p2_saved); load_globals(g_p1_saved); if (!g_xglobals.empty()) { x_save(g_x_p2); x_load(g_x_p1); } }
 
 // "Enemy view" experiment: run the whole actor-system tick with P2's player pointers in the
 // globals (view 1), plus P2's position/facing in the state block (view 2), so every other actor
@@ -223,6 +233,59 @@ uint64_t g_p1_cursor = 0;
 unsigned char g_p1_opts[96];
 unsigned char* g_p1_opts_ptr = nullptr;
 
+// Script procedure context. Option values can be procedure arguments, read through the current
+// frame: [[[0x17DBA00] - 8] + 8][index - 1] (0x0A708D), and locals below the frame (0x0A70C2). The
+// player (and the hair) are constructed inside the area's script procedure; the mod constructs P2's
+// later, outside any procedure, where that read hit a null frame (crash at 0x0A70A1 after the stairs
+// cutscene, whose area builds the player with procedure arguments). So the frame is captured when the
+// script runs the constructor and a copy is installed while the mod repeats it.
+struct ProcCtx { bool have = false; uint64_t below[32]; uint64_t hdr[2]; uint64_t args[16]; };
+bool readable(uint64_t addr, size_t n) {
+    MEMORY_BASIC_INFORMATION mi{};
+    if (!addr || !VirtualQuery(reinterpret_cast<void*>(addr), &mi, sizeof mi)) return false;
+    if (mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    return addr + n <= reinterpret_cast<uint64_t>(mi.BaseAddress) + mi.RegionSize;
+}
+bool proc_capture(ProcCtx& c) {
+    c.have = false;
+    auto f = at<uint64_t>(0x17DBA00);
+    if (!f || !readable(f - sizeof c.below, sizeof c.below)) return false;
+    std::memcpy(c.below, reinterpret_cast<void*>(f - sizeof c.below), sizeof c.below);   // includes [f-8]
+    uint64_t sp = c.below[31];
+    if (!readable(sp, sizeof c.hdr)) return false;
+    std::memcpy(c.hdr, reinterpret_cast<void*>(sp), sizeof c.hdr);
+    std::memset(c.args, 0, sizeof c.args);
+    if (c.hdr[1] && readable(c.hdr[1], sizeof c.args)) std::memcpy(c.args, reinterpret_cast<void*>(c.hdr[1]), sizeof c.args);
+    c.have = true;
+    return true;
+}
+struct ProcInstall {
+    uint64_t old = 0; bool on = false;
+    alignas(16) uint64_t frame[33]; uint64_t hdr[2]; uint64_t args[16];
+    void install(const ProcCtx& c) {
+        if (!c.have) return;
+        std::memcpy(frame, c.below, sizeof c.below);
+        std::memcpy(args, c.args, sizeof args);
+        hdr[0] = c.hdr[0]; hdr[1] = reinterpret_cast<uint64_t>(args);
+        frame[31] = reinterpret_cast<uint64_t>(hdr);
+        old = at<uint64_t>(0x17DBA00);
+        at<uint64_t>(0x17DBA00) = reinterpret_cast<uint64_t>(&frame[32]);
+        on = true;
+    }
+    ~ProcInstall() { if (on) at<uint64_t>(0x17DBA00) = old; }
+};
+ProcCtx g_p1_proc;
+// The script interpreter's own state (0x1674500..: expression/position pointers such as [0x1674530],
+// the exec pointer [0x1674968]; 0x17DB900..: argument cursors, the frame [0x17DBA00]). Running a
+// constructor from the mod (outside the script that normally runs it) moved [0x1674530], and the area
+// script later resumed in the wrong place (crash in the codec after the stairs cutscene). Saved and
+// put back around every constructor the mod runs.
+struct GclStateGuard {
+    unsigned char a[0x500], b[0x120];
+    GclStateGuard() { std::memcpy(a, g_base + 0x1674500, sizeof a); std::memcpy(b, g_base + 0x17DB900, sizeof b); }
+    ~GclStateGuard() { std::memcpy(g_base + 0x1674500, a, sizeof a); std::memcpy(g_base + 0x17DB900, b, sizeof b); }
+};
+
 unsigned char* hooked_player_ctor(uint32_t name, uint32_t where) {
     if (!g_spawning) {
         g_p1_cursor = at<uint64_t>(kGclArgCursorRva);
@@ -231,6 +294,7 @@ unsigned char* hooked_player_ctor(uint32_t name, uint32_t where) {
         char hex[3 * 48 + 1] = {};
         for (int i = 0; i < 48 && g_p1_opts_ptr; ++i) std::snprintf(hex + i * 3, 4, "%02X ", g_p1_opts[i]);
         logf("player ctor: name %06X, GCL cursor %llX, options at %p: %s", name, static_cast<unsigned long long>(g_p1_cursor), g_p1_opts_ptr, hex);
+        logf("player ctor: script procedure frame %s", proc_capture(g_p1_proc) ? "captured" : "none");
     }
     return g_ctor_hook.call<unsigned char*>(name, where);
 }
@@ -272,6 +336,62 @@ bool g_fp_sound = false;         // config "fpsound 1": include real-time sound 
 bool g_cam_twin = false;         // config "camtwin 1": slot-1 copies of the zone cameras, switched by P2's zone checks
 bool g_p2_updating = false;     // true while P2's update runs (globals swapped to P2)
 
+// ---- P2's drawables -------------------------------------------------------------------------
+// The draw step walks a list of draw entries (head [0x1651188], sentinel 0x16511B0, next at +8); an
+// entry's +0x20 points at a group {+4 count, +8 array of drawable pointers}, and 0x095410 calls each
+// drawable's [+0x30] with [+0x28]. Drawables registered for P2 (at its spawn and in its first updates)
+// were left in those arrays after P2 was destroyed (area change back to the roof, cutscenes), and the
+// draw step later called into freed memory. So: remember them, and when P2 is gone remove any that are
+// still listed (logged with their callback, so the leak can be fixed at the source).
+std::vector<unsigned char*> prim_snapshot() {
+    std::vector<unsigned char*> v;
+    auto* sentinel = g_base + 0x16511B0;
+    auto* e = *reinterpret_cast<unsigned char**>(g_base + 0x1651188);
+    for (int k = 0; e && e != sentinel && k < 4096; ++k, e = *reinterpret_cast<unsigned char**>(e + 8)) {
+        auto* grp = *reinterpret_cast<unsigned char**>(e + 0x20);
+        if (!grp) continue;
+        int n = *reinterpret_cast<int*>(grp + 4);
+        auto** arr = *reinterpret_cast<unsigned char***>(grp + 8);
+        if (!arr || n <= 0 || n > 100000) continue;
+        for (int i = 0; i < n; ++i) v.push_back(arr[i]);
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+}
+std::vector<unsigned char*> g_p2_prims;   // drawables that appeared with P2
+int g_p2_prim_watch = 0;                  // P2 updates left to watch for new drawables
+int g_p2_prim_purge = 0;                  // ticks left to purge after P2 died
+void p2_prims_note(const std::vector<unsigned char*>& before) {
+    auto after = prim_snapshot();
+    for (auto* q : after)
+        if (!std::binary_search(before.begin(), before.end(), q) && std::find(g_p2_prims.begin(), g_p2_prims.end(), q) == g_p2_prims.end())
+            g_p2_prims.push_back(q);
+}
+void p2_prims_purge() {
+    if (g_p2_prims.empty()) return;
+    auto* sentinel = g_base + 0x16511B0;
+    auto* e = *reinterpret_cast<unsigned char**>(g_base + 0x1651188);
+    int removed = 0;
+    for (int k = 0; e && e != sentinel && k < 4096; ++k, e = *reinterpret_cast<unsigned char**>(e + 8)) {
+        auto* grp = *reinterpret_cast<unsigned char**>(e + 0x20);
+        if (!grp) continue;
+        int n = *reinterpret_cast<int*>(grp + 4);
+        auto** arr = *reinterpret_cast<unsigned char***>(grp + 8);
+        if (!arr || n <= 0 || n > 100000) continue;
+        int w = 0;
+        for (int i = 0; i < n; ++i) {
+            if (std::find(g_p2_prims.begin(), g_p2_prims.end(), arr[i]) != g_p2_prims.end()) {
+                ++removed;
+                if (removed <= 16) logf("P2 drawables: removing leftover %p from group %p (draw entry %p)", static_cast<void*>(arr[i]), static_cast<void*>(grp), static_cast<void*>(e));
+                continue;
+            }
+            arr[w++] = arr[i];
+        }
+        *reinterpret_cast<int*>(grp + 4) = w;
+    }
+    if (removed) logf("P2 drawables: removed %d leftovers of %zu", removed, g_p2_prims.size());
+}
+
 void hooked_player_update(unsigned char* actor) {
     if (g_sh_ticks > 0 && g_p2 && !g_view_active) {
         if (actor == g_p2) {
@@ -301,10 +421,13 @@ void hooked_player_update(unsigned char* actor) {
         auto* p1w = at<unsigned char*>(kPlayerWorkRva);
         uint32_t p2_name = *reinterpret_cast<uint32_t*>(actor + 0x190);
         if (g_cam_twin && p1w) *reinterpret_cast<uint32_t*>(actor + 0x190) = *reinterpret_cast<uint32_t*>(p1w + 0x190);
+        std::vector<unsigned char*> pb;
+        if (g_p2_prim_watch > 0 || g_p2) pb = prim_snapshot();
         swap_in();
         g_p2_updating = true;
         g_update_hook.call<void>(actor);
         g_p2_updating = false;
+        { size_t n0 = g_p2_prims.size(); p2_prims_note(pb); if (g_p2_prim_watch > 0) --g_p2_prim_watch; if (g_p2_prims.size() != n0) logf("P2 drawables: %zu so far", g_p2_prims.size()); }
         // the player writes its camera target into slot 0's entry of the per-slot table 0x15401A0
         // (16 bytes per slot, read by the camera objects of that slot); give it to slot 1
         if (g_cam_twin) std::memcpy(g_base + 0x15401B0, g_base + 0x15401A0, 16);
@@ -325,6 +448,83 @@ void hooked_player_update(unsigned char* actor) {
     g_update_hook.call<void>(actor);
 }
 
+// ---- P2's helper actors (p2helpers 1, default on) ----------------------------------------------
+// The player constructor runs while P1's "current player" globals are loaded, so the helper actors
+// it creates for P2 (e.g. 0x5ADFD0, 0x57DCE0: they kept [0x17DF790] = P1's work+0x1690) point into
+// P1's work, and they update outside the players' updates, where the globals are P1's. After the
+// spawn, pointers into P1's work in those actors are moved to the same offset in P2's work, and
+// their updates run with P2's globals swapped in (like P2's own update). P2's cameras are left alone.
+bool g_p2_helpers = true;
+bool g_p2_bit37 = true;   // config "p2bit37 0": leave P2's init tests of status bit 37 alone
+std::string g_p2_model;   // config "p2model <name|hash>": P2's model in lockstep (default: P1's)
+std::map<unsigned char*, uint64_t> g_p2h_orig;   // P2 helper actor -> its real update
+std::map<unsigned char*, uint64_t> g_p2h_die;    // P2 helper actor -> its real die callback
+bool g_p2h_active = false;                       // inside a P2 helper's update (globals swapped to P2)
+uint64_t g_p2h_dies = 0;
+void p2h_thunk(unsigned char* actor) {
+    auto it = g_p2h_orig.find(actor);
+    if (it == g_p2h_orig.end()) return;
+    auto fn = reinterpret_cast<void (*)(unsigned char*)>(it->second);
+    if (!g_p2 || g_p2_updating || g_p2h_active) { fn(actor); return; }
+    auto pb = prim_snapshot();
+    swap_in();
+    g_p2h_active = true;
+    fn(actor);
+    g_p2h_active = false;
+    swap_out();
+    p2_prims_note(pb);
+}
+// Their die callbacks too: they unlink what they registered (draw entries etc.) through the
+// "current player" globals; run with P1's, P2's entries stayed in the draw lists after the helper
+// was freed, and a cutscene that removes P2 mid-area crashed the draw step (call through freed memory).
+void p2h_die_thunk(unsigned char* actor) {
+    auto it = g_p2h_die.find(actor);
+    if (it == g_p2h_die.end()) return;
+    auto fn = reinterpret_cast<void (*)(unsigned char*)>(it->second);
+    g_p2h_die.erase(it);
+    g_p2h_orig.erase(actor);
+    ++g_p2h_dies;
+    if (g_p2_updating || g_p2h_active) { fn(actor); return; }
+    swap_in();
+    g_p2h_active = true;
+    fn(actor);
+    g_p2h_active = false;
+    swap_out();
+}
+std::vector<unsigned char*> all_actors() {
+    std::vector<unsigned char*> v;
+    for (int lvl = 0; lvl < 12; ++lvl)
+        for (auto* p = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + lvl * 0x78); p && v.size() < 20000; p = *reinterpret_cast<unsigned char**>(p))
+            v.push_back(p);
+    return v;
+}
+void p2_adopt_helpers(const std::vector<unsigned char*>& before, unsigned char* p2, unsigned char* p1w) {
+    g_p2h_orig.clear(); g_p2h_die.clear();
+    if (!g_p2_helpers || !p1w) return;
+    constexpr size_t kWork = 0x1800;
+    for (auto* a : all_actors()) {
+        if (a == p2 || std::find(before.begin(), before.end(), a) != before.end()) continue;
+        uint64_t upd; std::memcpy(&upd, a + 8, 8);
+        uint32_t u = upd > reinterpret_cast<uint64_t>(g_base) ? static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)) : 0;
+        if (!upd || u == 0x06B5F0 || u == kPlayerUpdateRva) continue;   // cameras, players
+        uint32_t size = *reinterpret_cast<uint32_t*>(a - 4);
+        if (size > 0x4000) size = 0x4000;
+        int moved = 0;
+        for (uint32_t o = 0x10; o + 8 <= size; o += 8) {   // past the list link and update pointer
+            uint64_t q; std::memcpy(&q, a + o, 8);
+            uint64_t lo = reinterpret_cast<uint64_t>(p1w);
+            if (q >= lo && q < lo + kWork) { uint64_t n = reinterpret_cast<uint64_t>(p2) + (q - lo); std::memcpy(a + o, &n, 8); ++moved; }
+        }
+        g_p2h_orig[a] = upd;
+        uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(a + 8, &t, 8);
+        uint64_t die; std::memcpy(&die, a + 0x20, 8);
+        if (die) { g_p2h_die[a] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(a + 0x20, &dt, 8); }
+        logf("P2 helper: actor %p update %06X size %#x, %d pointers moved from P1 to P2", static_cast<void*>(a), u, size, moved);
+    }
+}
+
+void p2_destroy_twins();
+void p2_shadow_release(unsigned char* p2);
 void hooked_player_die(unsigned char* actor) {
     if (g_view_active) {
         if (actor && actor == g_p2) {
@@ -341,14 +541,163 @@ void hooked_player_die(unsigned char* actor) {
         return;
     }
     if (actor && actor == g_p2) {
-        logf("P2 die (after %llu updates)", static_cast<unsigned long long>(g_p2_updates));
+        logf("P2 die (after %llu updates, %llu helper dies so far)", static_cast<unsigned long long>(g_p2_updates), static_cast<unsigned long long>(g_p2h_dies));
         swap_in();
+        g_p2h_active = true;   // helpers destroyed from inside run without a second swap
+        p2_destroy_twins();
+        p2_shadow_release(actor);
         g_die_hook.call<void>(actor);
+        g_p2h_active = false;
         swap_out();
         g_p2 = nullptr;
+        p2_prims_purge();
+        g_p2_prim_purge = 30;
         return;
     }
     g_die_hook.call<void>(actor);
+}
+
+// ---- P2's hair (stage-script actor) ------------------------------------------------------------
+// Raiden's hair is not part of the player: the stage script makes it (chara ctor 0x0C9820, update
+// 0x0C2D00 L8, model rai_hair_mh_mt) and ties it to its owner by name (option -y 0x9B1527, resolved
+// by 0x074250 through the control registry 0x17B3D00). So only P1 had hair. The script's call is
+// recorded at area load; at P2's spawn the same constructor runs again for P2: owner name patched to
+// P2's (in place, the options can hold script expressions), P2's globals swapped in (registry slot 0 =
+// P2's control), the new actors' update/die wrapped like P2's helpers. It is destroyed before P2 is.
+struct ScriptCtorRec { uint32_t name, where; unsigned char* opts; size_t owner_at; unsigned char check[32]; ProcCtx proc; char area[16]; };
+void current_area(char* out) {   // state block +0x2C: area name
+    std::memset(out, 0, 16);
+    if (auto* blk = state_block()) std::memcpy(out, blk + 0x2C, 15);
+}
+std::vector<ScriptCtorRec> g_hair_recs;
+std::vector<unsigned char*> g_p2_twins;
+SafetyHookInline g_hair_ctor_hook;
+bool g_p2_hair = true;   // config "p2hair 0" to turn off
+unsigned char* hooked_hair_ctor(uint32_t name, uint32_t where) {
+    if (!g_spawning) {
+        uint64_t cur = at<uint64_t>(kGclArgCursorRva);
+        auto* opts = cur ? *reinterpret_cast<unsigned char**>(cur - 8) : nullptr;
+        if (opts) {
+            ScriptCtorRec r{name, where, opts, 0, {}, {}, {}};
+            proc_capture(r.proc);
+            current_area(r.area);
+            for (size_t i = 0; i + 5 < 96; ++i)
+                if (opts[i] == 0x55 && opts[i + 1] == 'y' && opts[i + 2] == 0x06) { r.owner_at = i + 3; break; }
+            std::memcpy(r.check, opts, sizeof r.check);
+            uint32_t owner = r.owner_at ? (opts[r.owner_at] | (opts[r.owner_at + 1] << 8) | (opts[r.owner_at + 2] << 16)) : 0;
+            if (owner == 0x9B1527) {
+                if (g_hair_recs.size() > 8) g_hair_recs.erase(g_hair_recs.begin());
+                g_hair_recs.push_back(r);
+            }
+            logf("hair ctor: name %06X owner %06X options %p (recorded %zu)", name, owner, opts, g_hair_recs.size());
+        }
+    }
+    return g_hair_ctor_hook.call<unsigned char*>(name, where);
+}
+void p2_make_hair(unsigned char* p2, uint32_t p2name) {
+    g_p2_twins.clear();
+    if (!g_p2_hair || !g_hair_ctor_hook) return;
+    char area[16]; current_area(area);
+    for (auto it = g_hair_recs.rbegin(); it != g_hair_recs.rend(); ++it) {   // newest first, this area only
+        auto& r = *it;
+        if (std::memcmp(r.area, area, sizeof area) != 0) continue;           // recorded in another area: its script is gone
+        if (!r.owner_at || std::memcmp(r.opts, r.check, sizeof r.check) != 0) continue;   // script memory changed: stale
+        alignas(16) static uint64_t holder[512] = {};   // the script pushes argument entries past the cursor: keep room after it
+        holder[0] = reinterpret_cast<uint64_t>(r.opts);
+        uint64_t old_cursor = at<uint64_t>(kGclArgCursorRva);
+        unsigned char saved[3]; std::memcpy(saved, r.opts + r.owner_at, 3);
+        r.opts[r.owner_at] = p2name & 0xFF; r.opts[r.owner_at + 1] = (p2name >> 8) & 0xFF; r.opts[r.owner_at + 2] = (p2name >> 16) & 0xFF;
+        auto before = all_actors();
+        at<uint64_t>(kGclArgCursorRva) = reinterpret_cast<uint64_t>(&holder[1]);
+        GclStateGuard gcl;
+        ProcInstall pi; pi.install(r.proc);
+        swap_in();
+        g_p2h_active = true; g_spawning = true;
+        unsigned char* a = g_hair_ctor_hook.call<unsigned char*>(r.name, r.where);
+        g_p2h_active = false; g_spawning = false;
+        swap_out();
+        at<uint64_t>(kGclArgCursorRva) = old_cursor;
+        std::memcpy(r.opts + r.owner_at, saved, 3);
+        int adopted = 0;
+        for (auto* n : all_actors()) {
+            if (std::find(before.begin(), before.end(), n) != before.end()) continue;
+            uint64_t upd; std::memcpy(&upd, n + 8, 8);
+            if (!upd) continue;
+            g_p2h_orig[n] = upd;
+            uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(n + 8, &t, 8);
+            uint64_t die; std::memcpy(&die, n + 0x20, 8);
+            if (die) { g_p2h_die[n] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(n + 0x20, &dt, 8); }
+            g_p2_twins.push_back(n);
+            ++adopted;
+            logf("P2 hair: actor %p update %06X", static_cast<void*>(n), static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)));
+        }
+        { int used = 0; for (int k = 2; k < 512; ++k) if (holder[k]) used = k; logf("P2 hair: ctor -> %p, %d actors adopted; argument holder written up to slot %d", static_cast<void*>(a), adopted, used); }
+        break;   // one hair
+    }
+}
+void p2_destroy_twins() {
+    auto live = all_actors();
+    for (auto* t : g_p2_twins)
+        if (std::find(live.begin(), live.end(), t) != live.end())
+            reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8D40)(t);
+    g_p2_twins.clear();
+}
+
+// ---- P2's shadow (stage-script shadow-light manager, update 0x588210 L8) ------------------------
+// The manager keeps slots of 0xF0 bytes at +0x60: +0 character name, +8 bound body, +0x40.. an
+// embedded light (position +0x70, caster +0xE0). Each frame it looks every named slot up in the
+// control registry (0x17B3D00, count [0x17B4900]; match ctrl+0x50 == name and ctrl+0xC0 & [mgr+0x3C])
+// and binds that body, or releases the slot when the name is not registered. Only P1's slot existed,
+// and P2's control is not in the registry outside its own update. So while P2 exists the manager runs
+// with a slot copied from P1's under P2's name and with P2's control appended to the registry.
+SafetyHookInline g_shadowmgr_hook;
+bool g_p2_shadow = true;   // config "p2shadow 0" to turn off
+std::vector<unsigned char*> g_shadow_mgrs;   // managers that got a P2 slot
+void hooked_shadowmgr(unsigned char* mgr) {
+    if (!g_p2_shadow || !g_p2) { g_shadowmgr_hook.call<void>(mgr); return; }
+    uint32_t p2name = *reinterpret_cast<uint32_t*>(g_p2 + 0xB0);   // control +0x50
+    auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+    uint32_t p1name = p1w ? *reinterpret_cast<uint32_t*>(p1w + 0xB0) : 0;
+    unsigned char* slots = mgr + 0x60;
+    unsigned char* src = nullptr; unsigned char* mine = nullptr; unsigned char* freeslot = nullptr;
+    for (int i = 0; i < 0x40; ++i) {
+        unsigned char* sl = slots + i * 0xF0;
+        uint32_t n = *reinterpret_cast<uint32_t*>(sl);
+        if (n == p1name && !src) src = sl;
+        if (n == p2name && !mine) mine = sl;
+        if (!n && !freeslot) freeslot = sl;
+    }
+    int& count = at<int>(0x17B4900);
+    auto** reg = reinterpret_cast<unsigned char**>(g_base + 0x17B3D00);
+    bool added = false;
+    if (count >= 0 && count < 0x100) { reg[count] = g_p2 + 0x60; ++count; added = true; }
+    // Add P2 the game's way (0x5889C0(manager, name, param, caster flag): fills a free slot from the
+    // registry, marks the body as a caster and registers the slot's light with the renderer 0x089AE0),
+    // with P1's slot param.
+    if (!mine && src && freeslot && added) {
+        uint32_t param = *reinterpret_cast<uint32_t*>(src + 0xD8);
+        reinterpret_cast<void (*)(unsigned char*, uint32_t, uint32_t, uint32_t)>(g_base + 0x5889C0)(mgr, p2name, param, 1);
+        if (std::find(g_shadow_mgrs.begin(), g_shadow_mgrs.end(), mgr) == g_shadow_mgrs.end()) g_shadow_mgrs.push_back(mgr);
+        logf("P2 shadow: manager %p: added P2 (name %06X, param %X) -> slot name %06X body %p", static_cast<void*>(mgr), p2name, param,
+             *reinterpret_cast<uint32_t*>(freeslot), *reinterpret_cast<void**>(freeslot + 8));
+    }
+    g_shadowmgr_hook.call<void>(mgr);
+    if (added) { --count; reg[count] = nullptr; }
+}
+void p2_shadow_release(unsigned char* p2) {   // before P2 is freed: drop its slots
+    uint32_t p2name = *reinterpret_cast<uint32_t*>(p2 + 0xB0);
+    auto live = all_actors();
+    for (auto* mgr : g_shadow_mgrs) {
+        if (std::find(live.begin(), live.end(), mgr) == live.end()) continue;
+        for (int i = 0; i < 0x40; ++i) {
+            unsigned char* sl = mgr + 0x60 + i * 0xF0;
+            if (*reinterpret_cast<uint32_t*>(sl) == p2name) {   // the game's removal: clear the name, unregister the light
+                *reinterpret_cast<uint32_t*>(sl) = 0;
+                reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0894A0)(sl + 0x40);
+            }
+        }
+    }
+    g_shadow_mgrs.clear();
 }
 
 Value p2_spawn(const Value& p) {
@@ -367,21 +716,44 @@ Value p2_spawn(const Value& p) {
     // Refuse unless the -m model (token 0x55 'm', value type 0x06 = 24-bit hash) is in the
     // resource cache (lookup 0x0AEAE0, key = ('k' - 'a') << 24 | hash); a missing model crashes the init.
     uint32_t model = 0;
+    size_t model_at = 0;
     for (size_t i = 0; i + 5 < sizeof g_p1_opts; ++i)
         if (g_p1_opts[i] == 0x55 && g_p1_opts[i + 1] == 'm' && g_p1_opts[i + 2] == 0x06) {
             model = g_p1_opts[i + 3] | (g_p1_opts[i + 4] << 8) | (g_p1_opts[i + 5] << 16);
+            model_at = i + 3;
             break;
         }
+    // Optional "model": another model for P2, by name (e.g. "rai_mag") or 24-bit hash (hex). It must
+    // already be loaded in this area (resource cache); P1's option bytes are copied and the -m hash
+    // in the copy replaced. The name hash is the game's (0x0AE990: h = ((h >> 19) | (h << 5)) + c).
+    std::string want = p.get("model").asString("");
+    if (!want.empty() && model) {
+        uint32_t h = 0;
+        bool hex = want.size() <= 6 && want.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+        if (hex) h = static_cast<uint32_t>(std::stoul(want, nullptr, 16));
+        else for (unsigned char c : want) h = (((h >> 19) | (h << 5)) + c) & 0xFFFFFF;
+        model = h;
+    }
     using Lookup = void* (*)(uint32_t);
     if (!model || !reinterpret_cast<Lookup>(g_base + 0x0AEAE0)((('k' - 'a') << 24) | model))
-        throw coopbridge::Error(-32000, "player 1's -m model is not in the resource cache; not spawning");
+        throw coopbridge::Error(-32000, "the -m model is not in this area's resource cache; not spawning");
     // GCL_GetOption reads the option list from [[cursor]-8]; P1's cursor slot has been reused by
-    // other script calls since, so point a holder of our own at P1's option bytes.
-    static uint64_t holder[2];
+    // other script calls since, so point a holder of our own at P1's option bytes (in place: the
+    // options can hold script expressions that do not survive being copied elsewhere). A model
+    // choice patches the 3-byte -m hash in place for the constructor only.
+    alignas(16) static uint64_t holder[512] = {};   // the script pushes argument entries past the cursor: keep room after it
     holder[0] = reinterpret_cast<uint64_t>(g_p1_opts_ptr);
+    unsigned char model_saved[3] = {0, 0, 0};
+    if (model_at) {
+        std::memcpy(model_saved, g_p1_opts_ptr + model_at, 3);
+        g_p1_opts_ptr[model_at] = model & 0xFF; g_p1_opts_ptr[model_at + 1] = (model >> 8) & 0xFF; g_p1_opts_ptr[model_at + 2] = (model >> 16) & 0xFF;
+    }
     uint64_t old_cursor = at<uint64_t>(kGclArgCursorRva);
 
     snap_data();
+    std::vector<unsigned char*> actors_before = all_actors();
+    std::vector<unsigned char*> prims_before = prim_snapshot();
+    g_p2_prims.clear(); g_p2_prim_purge = 0;
     save_globals(g_p1_saved);
     // The init forces the player index [0x17DF7E8] to 0 (mov [0x17DF7E8], r14d at 0x52F72D) and
     // then creates a per-index helper actor (id 0x72EF36 + index) that refuses duplicates. For P2,
@@ -397,19 +769,83 @@ Value p2_spawn(const Value& p) {
     FlushInstructionCache(GetCurrentProcess(), g_base + kIdxStoreRva, sizeof idx_store);
     at<uint32_t>(0x17DF7E8) = index;
     at<uint64_t>(kGclArgCursorRva) = reinterpret_cast<uint64_t>(&holder[1]);
-    g_spawning = true;
-    unsigned char* actor = ctor(name, 0);
-    g_spawning = false;
+    // P2's constructor sets status bit 37 ([0x1552098] 0x2000000000) where P1 has it clear, and the
+    // init then takes the other branch: no hair and body shadow helpers (rai_hair_shadow_mt,
+    // 0x57C2C0 / 0x579490) and another option table. While P2 is built, the init's two tests of that
+    // bit (mov rcx, 0x2000000000 at 0x52F9F3 and 0x52FDCD) test P1's value instead.
+    static const unsigned char bit37_mov[] = {0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
+    const uint32_t bit37_sites[] = {0x52F9F3, 0x52FDCD};
+    bool p1_bit37 = (at<uint64_t>(0x1552098) & 0x2000000000ull) != 0 || !g_p2_bit37;
+    int patched = 0;
+    for (uint32_t rva : bit37_sites) {
+        if (p1_bit37 || std::memcmp(g_base + rva, bit37_mov, sizeof bit37_mov) != 0) continue;
+        DWORD op = 0; VirtualProtect(g_base + rva, sizeof bit37_mov, PAGE_EXECUTE_READWRITE, &op);
+        std::memset(g_base + rva + 2, 0, 8);   // mov rcx, 0: the test then sees "bit clear", as for P1
+        VirtualProtect(g_base + rva, sizeof bit37_mov, op, &op);
+        FlushInstructionCache(GetCurrentProcess(), g_base + rva, sizeof bit37_mov);
+        ++patched;
+    }
+    // P2's name is not P1's script name 0x9B1527, and the init (0x532F42: cmp esi, 0x9B1527; jnz) then
+    // takes Snake's branch: status bit 37, the sna_shadow proxy, Snake values in the shared table
+    // 0x97F154. While P2 is built the jnz at 0x532F48 is skipped, so P2 is set up as P1 is.
+    static const unsigned char snake_jnz[] = {0x75, 0x04};
+    bool snake_patched = false;
+    if (std::memcmp(g_base + 0x532F48, snake_jnz, 2) == 0 && g_p2_bit37) {
+        DWORD op = 0; VirtualProtect(g_base + 0x532F48, 2, PAGE_EXECUTE_READWRITE, &op);
+        g_base[0x532F48] = 0x90; g_base[0x532F49] = 0x90;
+        VirtualProtect(g_base + 0x532F48, 2, op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + 0x532F48, 2);
+        snake_patched = true;
+    }
+    unsigned char* actor = nullptr;
+    {
+        GclStateGuard gcl;
+        ProcInstall pi; pi.install(g_p1_proc);
+        g_spawning = true;
+        actor = ctor(name, 0);
+        g_spawning = false;
+    }
+    if (snake_patched) {
+        DWORD op = 0; VirtualProtect(g_base + 0x532F48, 2, PAGE_EXECUTE_READWRITE, &op);
+        std::memcpy(g_base + 0x532F48, snake_jnz, 2);
+        VirtualProtect(g_base + 0x532F48, 2, op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + 0x532F48, 2);
+    }
+    if (model_at) std::memcpy(g_p1_opts_ptr + model_at, model_saved, 3);
+    for (uint32_t rva : bit37_sites) {
+        if (p1_bit37 || std::memcmp(g_base + rva, bit37_mov, sizeof bit37_mov) == 0) continue;
+        DWORD op = 0; VirtualProtect(g_base + rva, sizeof bit37_mov, PAGE_EXECUTE_READWRITE, &op);
+        std::memcpy(g_base + rva, bit37_mov, sizeof bit37_mov);
+        VirtualProtect(g_base + rva, sizeof bit37_mov, op, &op);
+        FlushInstructionCache(GetCurrentProcess(), g_base + rva, sizeof bit37_mov);
+    }
+    logf("P2 spawn: status bit 37 for P1 %d; init tests patched %d", p1_bit37 ? 1 : 0, patched);
     std::memcpy(g_base + kIdxStoreRva, idx_store, sizeof idx_store);
     FlushInstructionCache(GetCurrentProcess(), g_base + kIdxStoreRva, sizeof idx_store);
     VirtualProtect(g_base + kIdxStoreRva, sizeof idx_store, oldp, &oldp);
     at<uint64_t>(kGclArgCursorRva) = old_cursor;
     save_globals(g_p2_saved);
     load_globals(g_p1_saved);
+    {
+        size_t o98 = 0, o = 0;
+        for (auto& gl : kPlayerGlobals) { if (gl.rva == 0x1552098) o98 = o; o += gl.size; }
+        uint64_t s1, s2, s1b, s2b;
+        std::memcpy(&s1, g_p1_saved.globals + o98, 8); std::memcpy(&s2, g_p2_saved.globals + o98, 8);
+        std::memcpy(&s1b, g_p1_saved.globals + o98 + 8, 8); std::memcpy(&s2b, g_p2_saved.globals + o98 + 8, 8);
+        if (!(s1 & 0x2000000000ull) && (s2 & 0x2000000000ull)) {   // P2 keeps P1's value of bit 37
+            uint64_t fixed = s2 & ~0x2000000000ull; std::memcpy(g_p2_saved.globals + o98, &fixed, 8);
+        }
+        logf("P2 spawn: status [0x1552098] P1 %016llX P2 %016llX, [0x15520A0] P1 %016llX P2 %016llX",
+             static_cast<unsigned long long>(s1), static_cast<unsigned long long>(s2), static_cast<unsigned long long>(s1b), static_cast<unsigned long long>(s2b));
+    }
+    { int used = 0; for (int k = 2; k < 512; ++k) if (holder[k]) used = k; logf("P2 spawn: argument holder written up to slot %d", used); }
     logf("P2 spawn: ctor %llX name %06X model %06X index %u -> actor %p", static_cast<unsigned long long>(reinterpret_cast<unsigned char*>(ctor) - g_base), name, model, index, actor);
     size_t changed = log_data_diff("spawn", 300);
     if (!actor) throw coopbridge::Error(-32000, "player constructor failed");
     g_p2 = actor;
+    p2_adopt_helpers(actors_before, actor, at<unsigned char*>(kPlayerWorkRva));
+    p2_make_hair(actor, name);
+    p2_prims_note(prims_before);
+    g_p2_prim_watch = 120;
+    logf("P2 drawables: %zu registered by the constructor", g_p2_prims.size());
     // Own pad: the update copies pad[work+0x1428] into the shared input block 0x17DF844 and points
     // work+0xD00 at that block, so the pad index is what selects P2's pad (slot 1 = 0x167D738).
     // 0x16E9010 mirrors it (init: [0x16E9010] = [work+0x1428]); it is in P2's swapped globals.
@@ -575,9 +1011,18 @@ int64_t hooked_vecread(int32_t* out) {
     return r;
 }
 
+std::vector<uint32_t> g_zone_cam_ids;   // cameras switched from a player's zone check (0x0730D0)
 uint64_t hooked_gclcam(uint32_t id) {
     void* frames[20] = {};
     USHORT n = RtlCaptureStackBackTrace(0, 20, frames, nullptr);
+    for (USHORT i = 0; i < n; ++i)
+        if (frames[i] == g_base + 0x073664 || frames[i] == g_base + 0x07367F) {
+            if (std::find(g_zone_cam_ids.begin(), g_zone_cam_ids.end(), id) == g_zone_cam_ids.end()) {
+                g_zone_cam_ids.push_back(id);
+                logf("camtwin: camera %06X is zone-driven", id);
+            }
+            break;
+        }
     char stack[300] = {}; size_t sl = 0;
     for (USHORT i = 0; i < n && sl < sizeof stack - 12; ++i) {
         auto a = reinterpret_cast<uint64_t>(frames[i]);
@@ -648,6 +1093,13 @@ void cam_twin_tick() {
     // twins die with their stage: forget the ones no longer registered
     g_twin_pairs.erase(std::remove_if(g_twin_pairs.begin(), g_twin_pairs.end(),
         [](auto& pr) { return !cam_registered(pr.first) || !cam_registered(pr.second); }), g_twin_pairs.end());
+    // Cameras the stage switches on by itself (not from a zone, e.g. the area's default camera
+    // 3D568C on the Strut A roof) are on for P2 whenever they are on for P1.
+    for (auto& [t, src] : g_twin_pairs) {
+        uint32_t id = *reinterpret_cast<uint32_t*>(src + 0x9C);
+        if (std::find(g_zone_cam_ids.begin(), g_zone_cam_ids.end(), id) != g_zone_cam_ids.end()) continue;
+        *reinterpret_cast<int*>(t + 0x2C) = *reinterpret_cast<int*>(src + 0x2C);
+    }
     cam_twin_watch();
     if (!g_cam_twin || !g_p2 || !at<unsigned char*>(0x1540C40)) return;
     auto find = reinterpret_cast<CamLookup2>(g_base + 0x075560);
@@ -758,6 +1210,15 @@ void hooked_guard(unsigned char* actor) {
     std::memcpy(g_base + 0x16E9AE0, keep, 0x30);
 }
 
+// The first-person entry/exit read and write the camera director's slot-0 state directly
+// ([0x1540C40] + 0xA60/0xA62: the view angles the player turns to on entry; + 0xC08: slot 0's view
+// function, set on exit). While P2's update runs these three accesses are moved to slot 1's block
+// (+0xBD0), so P2 faces P2's camera and P2's exit does not change P1's view.
+SafetyHookMid g_fp_mid[3];
+void fp_slot_mid(SafetyHookContext& ctx) {
+    if (g_p2_updating && g_cam_twin && ctx.rax == reinterpret_cast<uintptr_t>(at<unsigned char*>(0x1540C40))) ctx.rax += 0xBD0;
+}
+
 // Turn the director's slot 1 on or off: enable word (player slot data 0x15522A0 + 0x530, +0x304),
 // director state flags (+0xC04 from [0x1540C40]; 0x10 = skip this slot, 0x01 = pick a camera again).
 void cam_slot1_set(bool on) {
@@ -774,8 +1235,59 @@ void cam_slot1_set(bool on) {
 // nothing; with camview 1 the main screen is set up from slot 1's choice (P2's zone camera).
 bool g_cam_view_p2 = false;
 SafetyHookInline g_slotview_hook;
+// Slot 1's view setup inside the director (both copies) ends by making slot 1's camera the game's
+// current camera (0x014090) and writes other shared view state; afterwards the game would see P2's
+// camera as "the" camera for the rest of the tick (P1's first-person exit then stalled). Shared state
+// it changes is put back; only slot 1's own data stays. The ranges are learned by diffing all of .data
+// around the call for the first frames (config "slot1learn N", default 30), then saved/restored.
+int g_s1_learn = 30;
+std::vector<uint32_t> g_s1_full;
+std::vector<std::pair<uint32_t, uint32_t>> g_s1_ranges;
+std::vector<unsigned char> g_s1_saved;
+bool s1_own(uint32_t rva) {   // slot 1's own data: its view block, its per-slot words
+    if (rva >= 0x15522A0 + 0x530 && rva < 0x15522A0 + 2 * 0x530) return true;
+    for (uint32_t base : {0x1540C48u, 0x1540C58u, 0x1540DE8u, 0x1540DF0u, 0x17B3CF0u, 0x17B4960u})
+        if (rva == base + 4) return true;
+    return false;
+}
+void s1_add(uint32_t off) {
+    off &= ~15u;
+    for (auto& r : g_s1_ranges) if (off >= r.first && off < r.first + r.second) return;
+    for (auto& r : g_s1_ranges) if (off == r.first + r.second) { r.second += 16; return; }
+    g_s1_ranges.emplace_back(off, 16);
+}
 uint64_t hooked_slotview(int slot, unsigned char* interp, unsigned char* chosen, unsigned char* st, uint64_t x) {
-    return g_slotview_hook.call<uint64_t>(slot, interp, chosen, st, x);   // diagnostic pass-through
+    if (slot != 1 || !g_cam_twin) return g_slotview_hook.call<uint64_t>(slot, interp, chosen, st, x);
+    auto* data = g_base + kDataRva;
+    if (g_s1_learn > 0) {
+        g_s1_full.resize(kDataSize / 4);
+        std::memcpy(g_s1_full.data(), data, g_s1_full.size() * 4);
+        uint64_t r = g_slotview_hook.call<uint64_t>(slot, interp, chosen, st, x);
+        auto* live = reinterpret_cast<const uint32_t*>(data);
+        for (size_t i = 0; i < g_s1_full.size(); ++i)
+            if (live[i] != g_s1_full[i] && !s1_own(kDataRva + static_cast<uint32_t>(i * 4))) s1_add(static_cast<uint32_t>(i * 4));
+        for (auto& rg : g_s1_ranges)
+            for (uint32_t o = rg.first; o < rg.first + rg.second; o += 4)
+                if (!s1_own(kDataRva + o)) std::memcpy(data + o, reinterpret_cast<unsigned char*>(g_s1_full.data()) + o, 4);
+        if (--g_s1_learn == 0) {
+            std::string l; char b[32]; size_t tot = 0;
+            for (auto& rg : g_s1_ranges) { std::snprintf(b, sizeof b, " %06X+%X", kDataRva + rg.first, rg.second); l += b; tot += rg.second; }
+            logf("camtwin: slot 1 view setup writes %zu shared ranges, %zu bytes:%s", g_s1_ranges.size(), tot, l.c_str());
+            g_s1_full.clear(); g_s1_full.shrink_to_fit();
+        }
+        return r;
+    }
+    size_t n = 0; for (auto& rg : g_s1_ranges) n += rg.second;
+    g_s1_saved.resize(n); n = 0;
+    for (auto& rg : g_s1_ranges) { std::memcpy(g_s1_saved.data() + n, data + rg.first, rg.second); n += rg.second; }
+    uint64_t r = g_slotview_hook.call<uint64_t>(slot, interp, chosen, st, x);
+    n = 0;
+    for (auto& rg : g_s1_ranges) {
+        for (uint32_t o = 0; o < rg.second; o += 4)
+            if (!s1_own(kDataRva + rg.first + o)) std::memcpy(data + rg.first + o, g_s1_saved.data() + n + o, 4);
+        n += rg.second;
+    }
+    return r;
 }
 
 // camview 1, render-only: the frame is drawn by the level-11 static actor (0x084C90 -> 0x085400),
@@ -800,7 +1312,38 @@ void rv_add_range(uint32_t off) {
     for (auto& r : g_rv_ranges) if (off == r.first + r.second) { r.second += 64; return; }
     g_rv_ranges.emplace_back(off, 64);
 }
+// Safety net before each draw step: a drawable whose callback is not code in the exe has been freed
+// (its memory reused); drop it from its array instead of calling into it.
+uint64_t g_bad_prims = 0;
+void prims_sanitize() {
+    auto* sentinel = g_base + 0x16511B0;
+    auto* e = *reinterpret_cast<unsigned char**>(g_base + 0x1651188);
+    auto lo = reinterpret_cast<uint64_t>(g_base) + 0x1000, hi = reinterpret_cast<uint64_t>(g_base) + 0x722000;
+    for (int k = 0; e && e != sentinel && k < 4096; ++k, e = *reinterpret_cast<unsigned char**>(e + 8)) {
+        // only groups drawn by 0x095410, which calls each drawable's +0x30
+        if (*reinterpret_cast<unsigned char**>(e + 0x28) != g_base + 0x095410) continue;
+        auto* grp = *reinterpret_cast<unsigned char**>(e + 0x20);
+        if (!grp) continue;
+        int n = *reinterpret_cast<int*>(grp + 4);
+        auto** arr = *reinterpret_cast<unsigned char***>(grp + 8);
+        if (!arr || n <= 0 || n > 100000) continue;
+        int w = 0;
+        for (int i = 0; i < n; ++i) {
+            uint64_t cb; std::memcpy(&cb, arr[i] + 0x30, 8);
+            if (cb && (cb < lo || cb >= hi)) {
+                if (++g_bad_prims <= 20) logf("draw safety: dropped drawable %p (callback %llX) from group %p", static_cast<void*>(arr[i]), static_cast<unsigned long long>(cb), static_cast<void*>(grp));
+                continue;
+            }
+            arr[w++] = arr[i];
+        }
+        *reinterpret_cast<int*>(grp + 4) = w;
+    }
+}
+
 uint64_t hooked_render(void* a) {
+    static bool p2_ever = false;
+    if (g_p2) p2_ever = true;
+    if (p2_ever) prims_sanitize();
     auto* dir = at<unsigned char*>(0x1540C40);
     unsigned char* b1 = dir ? dir + 0x40 + 0xBD0 : nullptr;
     unsigned char* c1 = b1 ? *reinterpret_cast<unsigned char**>(b1 + 0xBB0) : nullptr;
@@ -1011,6 +1554,10 @@ void register_methods(coopbridge::Server& s) {
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva)));
         v.set("p2", pos_value(g_p2));
         v.set("p2Updates", static_cast<double>(g_p2_updates));
+        if (auto* blk = state_block()) {   // health: state block +0xFA (P2's lives in its swapped copy)
+            int16_t h1, h2; std::memcpy(&h1, blk + 0xFA, 2); std::memcpy(&h2, g_p2_saved.block + 0xFA, 2);
+            v.set("p1Health", static_cast<double>(h1)); v.set("p2Health", static_cast<double>(h2));
+        }
         auto* pad1 = reinterpret_cast<uint16_t*>(g_base + kPad1Rva);
         char b[64]; std::snprintf(b, sizeof b, "%08X dir %u flags %u", *reinterpret_cast<uint32_t*>(pad1 + 2), pad1[8], pad1[9]);
         v.set("pad1", b);
@@ -1036,6 +1583,27 @@ void register_methods(coopbridge::Server& s) {
     s.Register("p2.view", [](const Value& p) {   // 0 off, 1 P2 every frame, 2 also block position, 3 P2 on odd frames
         g_view = static_cast<int>(p.get("mode").asNumber(0));
         Value v = Value::object(); v.set("mode", static_cast<double>(g_view)); return v;
+    });
+    s.Register("p2.swapextra", [](const Value& p) {   // {"list": [["rva hex", size], ...]} -> extra per-player globals
+        const Value& l = p.get("list");
+        g_xglobals.clear();
+        size_t total = 0;
+        if (l.isArray())
+            for (const Value& e : l.items()) {
+                if (!e.isArray() || e.items().size() < 2) continue;
+                uint32_t r = static_cast<uint32_t>(std::stoul(e.items()[0].asString("0"), nullptr, 16));
+                uint32_t n = static_cast<uint32_t>(e.items()[1].asNumber(4));
+                if (r < kDataRva || r + n > kDataRva + kDataSize) continue;
+                g_xglobals.emplace_back(r, n); total += n;
+            }
+        g_x_p1.assign(total, 0); g_x_p2.assign(total, 0);
+        x_save(g_x_p2);   // P2 starts from the current (P1's) values
+        Value v = Value::object(); v.set("ranges", static_cast<double>(g_xglobals.size())); v.set("bytes", static_cast<double>(total)); return v;
+    });
+    s.Register("diag.p2writes", [](const Value&) {   // after diag.shared: unswapped dwords P2's update wrote
+        Value v = Value::array();
+        for (auto& [rva, ba] : g_sh_p2) if (!sh_swapped(rva)) { char b[24]; std::snprintf(b, sizeof b, "%08X", rva); v.push(Value(std::string(b))); }
+        return v;
     });
     s.Register("mem.w32", [](const Value& p) {   // debug: write a u32 at an rva (runs on the game thread, in Pump)
         uint32_t rva = static_cast<uint32_t>(std::stoul(p.get("rva").asString("0"), nullptr, 16));
@@ -1153,8 +1721,14 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "camtwin %d", &v) == 1) g_cam_twin = v != 0;
         else if (std::sscanf(line, "camview %d", &v) == 1) g_cam_view_p2 = v != 0;
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
+        else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
         else if (std::sscanf(line, "fpsound %d", &v) == 1) g_fp_sound = v != 0;
         else if (std::sscanf(line, "guardnear %d", &v) == 1) g_guard_near = v != 0;
+        else if (std::sscanf(line, "p2helpers %d", &v) == 1) g_p2_helpers = v != 0;
+        else if (std::sscanf(line, "p2bit37 %d", &v) == 1) g_p2_bit37 = v != 0;
+        else if (std::sscanf(line, "p2hair %d", &v) == 1) g_p2_hair = v != 0;
+        else if (std::sscanf(line, "p2shadow %d", &v) == 1) g_p2_shadow = v != 0;
+        else if (std::sscanf(line, "p2model %63s", a) == 1) g_p2_model = a;
         else if (std::sscanf(line, "soundsync %d", &v) == 1) g_snd_sync = v != 0;
         else if (std::sscanf(line, "camfollow %d", &v) == 1) { g_cam_follow_p2 = v != 0; g_cam_follow_mode = v; }
         else if (std::sscanf(line, "bginput %d", &v) == 1 && v) {
@@ -1739,6 +2313,7 @@ void ls_pre_tick() {
     if (g_ls_active && g_ls_T == static_cast<uint32_t>(g_ls_spawn_tick) && !g_p2) {
         try {
             Value args = Value::object(); args.set("diagUpdates", 0.0);
+            if (!g_p2_model.empty()) args.set("model", g_p2_model);   // must be the same on both copies
             p2_spawn(args);
             logf("lockstep: P2 spawned at tick %u", g_ls_T);
         } catch (const std::exception& e) { logf("lockstep: P2 spawn failed at tick %u: %s", g_ls_T, e.what()); }
@@ -1774,6 +2349,8 @@ void ls_post_tick() {
             uint64_t upd; std::memcpy(&upd, p + 8, 8);
             if (upd == reinterpret_cast<uint64_t>(&cw_thunk)) {   // a camera-wrapped actor: report its real update
                 auto it = g_cw_orig.find(p); if (it != g_cw_orig.end()) upd = it->second;
+            } else if (upd == reinterpret_cast<uint64_t>(&p2h_thunk)) {
+                auto it = g_p2h_orig.find(p); if (it != g_p2h_orig.end()) upd = it->second;
             } else if (upd == reinterpret_cast<uint64_t>(&dir_thunk)) {
                 auto it = g_dir_orig.find(p); if (it != g_dir_orig.end()) upd = it->second;
             } else if (upd == reinterpret_cast<uint64_t>(&l8_thunk)) {
@@ -2063,6 +2640,7 @@ void hooked_frame() {
         if (auto* app = at<unsigned char*>(0x13D5280)) app[0x94C] = 1;
     }
     cw_pre_tick();
+    if (g_p2_prim_purge > 0) { p2_prims_purge(); if (--g_p2_prim_purge == 0) g_p2_prims.clear(); }
     cam_twin_tick();
     fixed_time_pre_tick();
     autostart_pre_tick();
@@ -2185,6 +2763,20 @@ DWORD WINAPI worker(LPVOID) {
     logf("camera: render hook (0x085400) %s", g_render_hook ? "ok" : "failed");
     static const unsigned char guard_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9};
     logf("guards: update hook (0x138AF0) %s, nearer player %s", hook(g_guard_hook, 0x138AF0, guard_bytes, sizeof guard_bytes, &hooked_guard), g_guard_near ? "on" : "off");
+    {
+        struct { uint32_t rva; unsigned char b[7]; } sites[3] = {
+            {0x535679, {0x0F, 0xBF, 0x88, 0x60, 0x0A, 0x00, 0x00}},
+            {0x535693, {0x0F, 0xBF, 0x88, 0x62, 0x0A, 0x00, 0x00}},
+            {0x5358F1, {0x48, 0x89, 0x88, 0x08, 0x0C, 0x00, 0x00}}};
+        int ok = 0;
+        for (int i = 0; i < 3; ++i)
+            if (std::memcmp(g_base + sites[i].rva, sites[i].b, 7) == 0) { g_fp_mid[i] = safetyhook::create_mid(g_base + sites[i].rva, fp_slot_mid); if (g_fp_mid[i]) ++ok; }
+        logf("camera: first-person slot hooks %d/3", ok);
+    }
+    static const unsigned char hair_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20};
+    logf("P2 hair: script hair ctor hook (0x0C9820) %s", hook(g_hair_ctor_hook, 0x0C9820, hair_bytes, sizeof hair_bytes, &hooked_hair_ctor));
+    static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
+    logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
