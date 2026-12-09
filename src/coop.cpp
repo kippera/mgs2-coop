@@ -696,8 +696,8 @@ void collide_mid(SafetyHookContext& ctx) {
 // player-vs-player pair. With friendly fire, a body (rbx) passes against the other player's attack
 // (rsi): their melee target (inside the other work) or a bullet tagged as theirs. Bullets from the
 // player gun path (0x4CB6E0 returning to 0x4AFE6C) are tagged with the player running the shot.
-bool g_friendly_fire = false;   // off: a landed punch desynced the copies (game clock +2 on one copy); under investigation
-int g_ff_punch = 8;
+bool g_friendly_fire = true;
+int g_ff_punch = 0;   // extra life damage for player punches (vanilla punches only stun: damage 0, stun 2)
 uint64_t g_ff_pairs = 0;
 std::map<unsigned char*, int> g_bullet_owner;   // bullet actor -> 1 P1, 2 P2
 SafetyHookMid g_ff_filter_mid, g_ff_bullet_mid;
@@ -729,6 +729,7 @@ void ff_bullet_mid(SafetyHookContext& ctx) {
     if (g_bullet_owner.size() > 4096) g_bullet_owner.clear();
 }
 alignas(16) unsigned char g_ff_blk[32];
+int g_ff_trace = 0;   // ticks left to trace the clock after a cross-player hit
 int g_ff_logs = 0;
 
 // Hit callbacks: the player registers 0x53FB60 (with its work as context, init 0x52FB8F) and
@@ -745,13 +746,14 @@ uint64_t hit_call(int i, uint64_t a, uint64_t b, uint64_t ctx) {
     unsigned char* atk = reinterpret_cast<unsigned char*>(a);
     unsigned char* p1w = g_p2_updating ? g_p1w_cache : at<unsigned char*>(kPlayerWorkRva);
     bool ff = false;
-    if (i == 0 && g_friendly_fire && g_p2 && p1w && atk && *reinterpret_cast<uint64_t*>(atk + 0xB8) == reinterpret_cast<uint64_t>(g_base + 0x1551990)) {
+    unsigned char* ff_saved_blk = nullptr;
+    if (i == 0 && g_friendly_fire && g_ff_punch > 0 && g_p2 && p1w && atk && *reinterpret_cast<unsigned char**>(atk + 0xB8)) {
         unsigned char* other = w == g_p2 ? p1w : w == p1w ? g_p2 : nullptr;
         if (other && atk >= other && atk < other + 0x14D0) {
-            std::memset(g_ff_blk, 0, sizeof g_ff_blk);
-            *reinterpret_cast<int16_t*>(g_ff_blk + 0x10) = 3;
-            *reinterpret_cast<int16_t*>(g_ff_blk + 0x12) = 0xFF;
-            *reinterpret_cast<int16_t*>(g_ff_blk + 0x14) = static_cast<int16_t>(g_ff_punch);
+            // the punch's own block (mode 3, damage 0, stun 2 for Raiden's punches) plus ffpunch damage
+            ff_saved_blk = *reinterpret_cast<unsigned char**>(atk + 0xB8);
+            std::memcpy(g_ff_blk, ff_saved_blk, sizeof g_ff_blk);
+            *reinterpret_cast<int16_t*>(g_ff_blk + 0x14) = static_cast<int16_t>(*reinterpret_cast<int16_t*>(g_ff_blk + 0x14) + g_ff_punch);
             *reinterpret_cast<unsigned char**>(atk + 0xB8) = g_ff_blk;
             ff = true;
             if (g_ff_logs++ < 30) logf("friendlyfire: %s punches %s (damage %d, frame %llu)", w == g_p2 ? "P1" : "P2", w == g_p2 ? "P2" : "P1", g_ff_punch, static_cast<unsigned long long>(g_frames));
@@ -761,9 +763,11 @@ uint64_t hit_call(int i, uint64_t a, uint64_t b, uint64_t ctx) {
         unsigned char* other = w == g_p2 ? p1w : w == p1w ? g_p2 : nullptr;
         if (other && atk >= other && atk < other + 0x14D0) {
             ++g_ff_logs;
-            logf("friendlyfire: hit callback %d on %s from +%llX, block %llX (placeholder %llX), frame %llu", i, w == g_p2 ? "P2" : "P1",
-                 static_cast<unsigned long long>(atk - other), static_cast<unsigned long long>(*reinterpret_cast<uint64_t*>(atk + 0xB8)),
-                 static_cast<unsigned long long>(reinterpret_cast<uint64_t>(g_base + 0x1551990)), static_cast<unsigned long long>(g_frames));
+            g_ff_trace = 40;
+            auto* blk = *reinterpret_cast<unsigned char**>(atk + 0xB8);
+            char hex[100] = {}; if (blk) for (int k = 0; k < 32; ++k) std::snprintf(hex + k * 3, 4, "%02X ", blk[k]);
+            logf("friendlyfire: hit callback %d on %s from +%llX, block %p [%s], frame %llu", i, w == g_p2 ? "P2" : "P1",
+                 static_cast<unsigned long long>(atk - other), static_cast<void*>(blk), hex, static_cast<unsigned long long>(g_frames));
         }
     }
     bool p2 = g_hit_wrap && g_p2 && (w == g_p2 || w == g_p2 + 0xA30) && !g_p2_updating && !g_p2h_active;
@@ -774,7 +778,7 @@ uint64_t hit_call(int i, uint64_t a, uint64_t b, uint64_t ctx) {
         r = g_hit_hooks[i].call<uint64_t>(a, b, ctx);
         g_p2h_active = false; swap_out();
     }
-    if (ff) *reinterpret_cast<uint64_t*>(atk + 0xB8) = reinterpret_cast<uint64_t>(g_base + 0x1551990);
+    if (ff) *reinterpret_cast<unsigned char**>(atk + 0xB8) = ff_saved_blk;
     return r;
 }
 uint64_t hit_cb0(uint64_t a, uint64_t b, uint64_t c) { return hit_call(0, a, b, c); }
@@ -2752,6 +2756,7 @@ struct LsPacket {
     uint8_t count, fp_have, pad_[2];
     uint32_t fp_tick, fp;
     uint32_t clock0;          // host: state block clock (+0x138) at the start of this epoch
+    uint32_t frame0;          // host: engine frame counter [0x17DBC78] at the start of this epoch
     unsigned char e[8][kIn];
     uint32_t snd_first;       // host: agreed sound state for ticks snd_first .. snd_first + snd_count - 1
     uint8_t snd_count, spad_[3];
@@ -2786,6 +2791,11 @@ uint64_t g_ls_stalls = 0, g_ls_stall_ms = 0, g_ls_fp_checked = 0, g_ls_rx = 0, g
 int64_t g_ls_desync = -1;
 uint64_t g_ls_mismatches = 0, g_ls_match_run = 0; int g_ls_relogs = 0;
 uint32_t g_ls_clock0 = 0; bool g_ls_have_clock0 = false;
+// The engine's frame counter [0x17DBC78] (incremented once per tick by the pad actor 0x0AAA20; 325
+// readers: timers, alternations, hit timestamps such as work+0x14B0 in the hit callback 0x53FC76)
+// counts from boot, so the copies differed by however long each took to load. A landed punch then
+// picked a different reaction on each copy (desync). The guest takes the host's value at each epoch.
+uint32_t g_ls_frame0 = 0;
 uint32_t g_ls_remote_max = 0;
 LsPacket g_ls_last{};
 SafetyHookInline g_padpost_hook;
@@ -2842,7 +2852,7 @@ void ls_receive() {
         if (n != sizeof pk || pk.magic != kLsMagic || pk.count > 8) continue;
         ++g_ls_rx;
         if (pk.epoch != g_ls_epoch || !g_ls_active) continue;   // the peer resends while it waits
-        if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_have_clock0 = true; }
+        if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_have_clock0 = true; }
         for (int k = 0; k < pk.count; ++k) {
             uint32_t t = pk.first_tick + k;
             InSlot& s = g_ls_remote[t % kRing];
@@ -2870,7 +2880,7 @@ void ls_send() {
 void ls_build_packet(uint32_t newest_tick) {
     LsPacket& pk = g_ls_last;
     pk = LsPacket{};
-    pk.magic = kLsMagic; pk.epoch = g_ls_epoch; pk.clock0 = g_ls_clock0;
+    pk.magic = kLsMagic; pk.epoch = g_ls_epoch; pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0;
     uint32_t first = newest_tick >= 7 ? newest_tick - 7 : 0;
     while (first <= newest_tick) {   // only ticks we actually have
         const InSlot& s = g_ls_local[first % kRing];
@@ -3121,12 +3131,17 @@ void ls_pre_tick() {
             g_ls_have_clock0 = false;
             if (g_ls_role == 1) {
                 g_ls_clock0 = at<unsigned char*>(kStateBlockPtrRva) ? *reinterpret_cast<uint32_t*>(state_block() + 0x138) : 0;
+                g_ls_frame0 = at<uint32_t>(0x17DBC78);
                 g_ls_have_clock0 = true;
                 ls_build_packet(0); ls_send();
             } else {
                 ULONGLONG t0 = GetTickCount64();
                 while (!g_ls_have_clock0 && GetTickCount64() - t0 < 300000) { ls_receive(); Sleep(1); }
-                if (g_ls_have_clock0) *reinterpret_cast<uint32_t*>(state_block() + 0x138) = g_ls_clock0;
+                if (g_ls_have_clock0) {
+                    *reinterpret_cast<uint32_t*>(state_block() + 0x138) = g_ls_clock0;
+                    logf("lockstep: guest frame counter %u -> host's %u", at<uint32_t>(0x17DBC78), g_ls_frame0);
+                    at<uint32_t>(0x17DBC78) = g_ls_frame0;
+                }
                 logf("lockstep: guest clock set to the host's %u after %llu ms", g_ls_clock0, GetTickCount64() - t0);
             }
         } else {
@@ -3156,8 +3171,27 @@ void snd_write_through() {
     for (int i = 0; i < 64; ++i)
         if (i != 1 && g_snd_shadow[i] != g_snd_start[i]) { real[i] = g_snd_shadow[i]; g_snd_start[i] = g_snd_shadow[i]; }
 }
+extern int g_ff_trace;
+extern std::wstring g_plugin_dir;
 void ls_post_tick() {
     if (!g_ls_active) { g_snd_active = false; return; }
+    if (g_ff_trace > 0) {
+        --g_ff_trace;
+        if (g_ff_trace >= 34) {   // dump both players' work for the first ticks after the hit
+            unsigned char* p1w = at<unsigned char*>(kPlayerWorkRva);
+            for (int k = 0; k < 2; ++k) {
+                unsigned char* w = k == 0 ? p1w : g_p2;
+                if (!w) continue;
+                wchar_t name[64]; std::swprintf(name, 64, L"\\ffdump_%u_p%d.bin", g_ls_T, k + 1);
+                if (FILE* f = _wfopen((g_plugin_dir + name).c_str(), L"wb")) { std::fwrite(w, 1, 0x1800, f); std::fclose(f); }
+            }
+        }
+        auto* blk = state_block();
+        logf("fftrace: tick %u refresh %u delta %u prev %u clock %u blk+E4 %04X E8 %04X F0 %04X pause %X flags %X",
+             g_ls_T, at<uint32_t>(0x15520F8), at<uint32_t>(0x15520FC), at<uint32_t>(0x1552108), blk ? *reinterpret_cast<uint32_t*>(blk + 0x138) : 0,
+             blk ? *reinterpret_cast<uint16_t*>(blk + 0xE4) : 0, blk ? *reinterpret_cast<uint16_t*>(blk + 0xE8) : 0, blk ? *reinterpret_cast<uint16_t*>(blk + 0xF0) : 0,
+             at<uint32_t>(0x17DBC7C), at<uint32_t>(0x1540048));
+    }
     snd_write_through();
     // Desync fingerprint: simulation state only (raw actor memory also holds rendered text and
     // glyph buffers that legitimately differ between copies): which actors exist per level, both
