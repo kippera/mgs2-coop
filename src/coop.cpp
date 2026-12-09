@@ -1304,11 +1304,18 @@ void menu_update(int hk, int k, unsigned char* m) {
     if (g_menu_lend) {
         const uint32_t btn = k == 0 ? 0x2 : 0x1;
         uint32_t b0 = at<uint32_t>(0x167D710 + 4), b1 = at<uint32_t>(kPad1Rva + 4);
+        // The choice is applied after the menu has gone idle again (no button held any more): the
+        // menu stays P2's for a while after P2 used it, or that apply ran with P1's state block and
+        // equipped P1 (owner: P2 chose the camera, P1 got it). P1 pressing its button takes it back.
+        static int hold[2] = {0, 0};
         if (*reinterpret_cast<int*>(m + 0x44) == 0) {
             int was = g_menu_owner[k];
-            g_menu_owner[k] = (!(b0 & btn) && (b1 & btn)) ? 1 : 0;
+            if (b0 & btn) { g_menu_owner[k] = 0; hold[k] = 0; }
+            else if (b1 & btn) g_menu_owner[k] = 1;
+            else if (hold[k] > 0) --hold[k];
+            else g_menu_owner[k] = 0;
             if (g_menu_owner[k] != was) logf("menu: %s menu now %s (frame %llu)", k == 0 ? "weapon" : "item", g_menu_owner[k] ? "P2's" : "P1's", static_cast<unsigned long long>(g_frames));
-        }
+        } else if (g_menu_owner[k] == 1) hold[k] = 30;
     } else g_menu_owner[k] = 0;
     bool screens = g_menu_screens && g_ls_role && at<unsigned char*>(0x16CBB80);
     DrawCursors d;
