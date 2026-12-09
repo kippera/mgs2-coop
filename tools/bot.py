@@ -60,7 +60,7 @@ def bmp_to_png(src, dst, scale):
     return ow, oh
 
 
-PAD = {"CONFIRM": 0x00980000, "START": 0x0800, "UP": 0x1000, "RIGHT": 0x2000, "DOWN": 0x4000, "LEFT": 0x8000}
+PAD = {"CONFIRM": 0x00980000, "START": 0x0800, "TRIANGLE": 0x10, "SELECT": 0x100, "UP": 0x1000, "RIGHT": 0x2000, "DOWN": 0x4000, "LEFT": 0x8000}
 
 
 def padbits(s):

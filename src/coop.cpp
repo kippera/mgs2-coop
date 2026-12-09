@@ -2321,9 +2321,17 @@ std::vector<uint32_t> g_rv_full;                        // .data snapshot (learn
 std::vector<std::pair<uint32_t, uint32_t>> g_rv_ranges; // learned .data ranges (offset, length), 64-byte granules
 std::vector<unsigned char> g_rv_saved;
 int g_rv_learn = 0;   // config "viewlearn N": learn the ranges over N frames (diagnostic, slow frames)
-void rv_default_ranges() {   // learned on the Plant roof: 15521C0+40 1552280+340 17D75C0+80
+// What the view setup writes depends on the area's camera: learned on the Plant roof 15521C0+40
+// 1552280+340 17D75C0+80; in w01a also AA9F40+40 17D72C0+40; on the Tanker deck also 1540DC0+40
+// 17D5680+80 (left in place, the deck's game camera moved on the guest and the camera-relative rain
+// spawned other particles: the copies split). So every frame a small set of candidate regions
+// around all of those is compared before / after the setup and the changed 64-byte granules are
+// put back after the draw; every 64th frame the whole .data is compared too, and a changed granule
+// outside the candidates becomes a candidate (logged).
+void rv_default_ranges() {
     if (!g_rv_ranges.empty()) return;
-    g_rv_ranges = {{0x15521C0 - kDataRva, 0x40}, {0x1552280 - kDataRva, 0x340}, {0x17D75C0 - kDataRva, 0x80}};
+    g_rv_ranges = {{0xAA9E00 - kDataRva, 0x400}, {0x1540C00 - kDataRva, 0x400}, {0x1552100 - kDataRva, 0x600},
+                   {0x17D5600 - kDataRva, 0x200}, {0x17D7200 - kDataRva, 0x500}};
 }
 uint64_t g_rv_frames = 0;
 void rv_add_range(uint32_t off) {
@@ -2382,18 +2390,34 @@ uint64_t render_inner(void* a) {
     unsigned char dsave[0x40 + 2 * 0xBD0]; std::memcpy(dsave, dir, sizeof dsave);
     unsigned char csave[0x150]; std::memcpy(csave, c1 - 0x40, sizeof csave);
     auto* data = g_base + kDataRva;
-    bool learn = g_rv_learn > 0;
-    if (!learn) rv_default_ranges();
-    if (learn) { g_rv_full.resize(kDataSize / 4); std::memcpy(g_rv_full.data(), data, g_rv_full.size() * 4); }
-    else {
-        size_t n = 0; for (auto& r : g_rv_ranges) n += r.second;
-        g_rv_saved.resize(n); n = 0;
-        for (auto& r : g_rv_ranges) { std::memcpy(g_rv_saved.data() + n, data + r.first, r.second); n += r.second; }
-    }
+    rv_default_ranges();
+    bool full = g_rv_learn > 0 || (g_rv_frames % 64) == 0;
+    size_t nsave = 0; for (auto& r : g_rv_ranges) nsave += r.second;
+    g_rv_saved.resize(nsave); nsave = 0;
+    for (auto& r : g_rv_ranges) { std::memcpy(g_rv_saved.data() + nsave, data + r.first, r.second); nsave += r.second; }
+    if (full) { g_rv_full.resize(kDataSize / 4); std::memcpy(g_rv_full.data(), data, g_rv_full.size() * 4); }
     g_slotview_hook.call<uint64_t>(0, b1 + 0x990, c1, b1 + 0xAA0, *reinterpret_cast<uint64_t*>(b1 + 0xBC8));
-    if (learn) {
+    // changed granules: (offset in .data, saved bytes)
+    std::vector<std::pair<uint32_t, const unsigned char*>> changed;
+    nsave = 0;
+    for (auto& r : g_rv_ranges) {
+        for (uint32_t o = 0; o < r.second; o += 64)
+            if (std::memcmp(data + r.first + o, g_rv_saved.data() + nsave + o, 64) != 0) changed.emplace_back(r.first + o, g_rv_saved.data() + nsave + o);
+        nsave += r.second;
+    }
+    if (full) {
         auto* live = reinterpret_cast<const uint32_t*>(data);
-        for (size_t i = 0; i < g_rv_full.size(); ++i) if (live[i] != g_rv_full[i]) rv_add_range(static_cast<uint32_t>(i * 4));
+        for (size_t i = 0; i < g_rv_full.size(); ++i) {
+            if (live[i] == g_rv_full[i]) continue;
+            uint32_t off = static_cast<uint32_t>(i * 4) & ~63u;
+            bool known = false;
+            for (auto& r : g_rv_ranges) if (off >= r.first && off < r.first + r.second) known = true;
+            if (known) continue;
+            logf("camview: the view setup also writes %06X (frame %llu): now restored too", kDataRva + off, static_cast<unsigned long long>(g_rv_frames));
+            changed.emplace_back(off, reinterpret_cast<const unsigned char*>(g_rv_full.data()) + off);
+            rv_add_range(off);
+            i = (off + 64) / 4 - 1;
+        }
     }
     // First person hides a player's body per view: 0x1000 << pad index on the body and its bones
     // (0x52A3F2, 0x576620); Raiden's hair copies those bits >> 4 (0x100 << view) from its owner's
@@ -2422,19 +2446,9 @@ uint64_t render_inner(void* a) {
     uint64_t r = g_render_hook.call<uint64_t>(a);
     for (auto& [f, add] : folded) *f &= ~add;
     view_idx = view_old;
-    // put back what the view setup changed (the draw's own writes stay)
-    if (learn) {
-        for (auto& rg : g_rv_ranges) std::memcpy(data + rg.first, reinterpret_cast<unsigned char*>(g_rv_full.data()) + rg.first, rg.second);
-        if (--g_rv_learn == 0) {
-            std::string l; char b[32]; size_t tot = 0;
-            for (auto& rg : g_rv_ranges) { std::snprintf(b, sizeof b, " %06X+%X", kDataRva + rg.first, rg.second); l += b; tot += rg.second; }
-            logf("camview: view setup writes %zu ranges, %zu bytes:%s", g_rv_ranges.size(), tot, l.c_str());
-            g_rv_full.clear(); g_rv_full.shrink_to_fit();
-        }
-    } else {
-        size_t n = 0;
-        for (auto& rg : g_rv_ranges) { std::memcpy(data + rg.first, g_rv_saved.data() + n, rg.second); n += rg.second; }
-    }
+    // put back what the view setup changed (the draw's own writes elsewhere stay)
+    for (auto& [off, saved] : changed) std::memcpy(data + off, saved, 64);
+    if (g_rv_learn > 0) --g_rv_learn;
     std::memcpy(dir, dsave, sizeof dsave);
     std::memcpy(c1 - 0x40, csave, sizeof csave);
     ++g_rv_frames;
@@ -4332,6 +4346,7 @@ void scene_tick() {
     }
 }
 
+void r2_view(bool post);
 void ls_pre_tick() {
     auto* work = at<unsigned char*>(kPlayerWorkRva);
     if (work != g_ls_work) {
@@ -4381,6 +4396,7 @@ void ls_pre_tick() {
             g_ls_active = false;
         }
     }
+    r2_view(false);
     if (g_ls_active && g_ls_T == kRng2Tick) {
         if (g_ls_role == 1) { g_ls_rng2k = at<uint32_t>(0x98AE08); g_ls_rng2k_have = true; }
         else {
@@ -4426,18 +4442,26 @@ extern std::wstring g_plugin_dir;
 bool g_r2_probe = false;
 SafetyHookMid g_r2_mid;
 uint32_t g_r2_last = 0, g_r2_prev_rva = 0;
-struct R2Tick { uint32_t epoch = 0, tick = 0xFFFFFFFF; std::vector<std::pair<uint32_t, uint32_t>> ch; };
+struct R2Tick { uint32_t epoch = 0, tick = 0xFFFFFFFF; std::vector<std::pair<uint32_t, uint32_t>> ch; uint32_t view_pre = 0, view_post = 0; float cam[8] = {}; };
 R2Tick g_r2_ring[128];
 void r2_mid(SafetyHookContext& ctx) {
     uint32_t v = at<uint32_t>(0x98AE08);
     R2Tick& r = g_r2_ring[g_ls_T % 128];
-    if (r.tick != g_ls_T || r.epoch != g_ls_epoch) { r.tick = g_ls_T; r.epoch = g_ls_epoch; r.ch.clear(); }
+    if (r.tick != g_ls_T || r.epoch != g_ls_epoch) { r.tick = g_ls_T; r.epoch = g_ls_epoch; r.ch.clear(); r.view_pre = r.view_post = 0; }
     if (v != g_r2_last && r.ch.size() < 64) r.ch.emplace_back(g_r2_prev_rva, v);
     g_r2_last = v;
     auto* a = reinterpret_cast<unsigned char*>(ctx.rcx);
     g_r2_prev_rva = a ? static_cast<uint32_t>(*reinterpret_cast<uint64_t*>(a + 8) - reinterpret_cast<uint64_t>(g_base)) : 0;
 }
+void r2_view(bool post) {   // rng2probe: the main view block (0x1552280, 0x340) at the start / end of each tick
+    if (!g_r2_probe || !g_ls_active) return;
+    R2Tick& r = g_r2_ring[g_ls_T % 128];
+    if (r.tick != g_ls_T || r.epoch != g_ls_epoch) { r.tick = g_ls_T; r.epoch = g_ls_epoch; r.ch.clear(); r.view_pre = r.view_post = 0; }
+    uint32_t h = fnv(g_base + 0x1552280, 0x340);
+    if (post) r.view_post = h; else { r.view_pre = h; std::memcpy(r.cam, g_base + 0x1552350, 16); std::memcpy(r.cam + 4, g_base + 0x17DF1A8, 16); }
+}
 void ls_post_tick() {
+    r2_view(true);
     if (!g_ls_active) { g_snd_active = false; return; }
     if (g_ff_trace > 0) {
         --g_ff_trace;
@@ -4542,13 +4566,21 @@ void register_ls_methods(coopbridge::Server& s) {
         ls_refuse("TEST", 1);
         Value v = Value::object(); v.set("off", g_ls_off); return v;
     });
+    s.Register("camview.ranges", [](const Value&) {   // the .data ranges the guest's view setup is known to write
+        Value arr = Value::array();
+        for (auto& r : g_rv_ranges) { char b[40]; std::snprintf(b, sizeof b, "%06X+%X", kDataRva + r.first, r.second); arr.push(Value(std::string(b))); }
+        Value v = Value::object(); v.set("ranges", arr); v.set("learning", static_cast<double>(g_rv_learn)); v.set("frames", static_cast<double>(g_rv_frames)); return v;
+    });
     s.Register("diag.rng2", [](const Value& p) {   // effect-RNG changes per tick: [[update rva, value after], ...]
         uint32_t t = static_cast<uint32_t>(p.get("tick").asNumber(0));
         const R2Tick& r = g_r2_ring[t % 128];
         Value v = Value::object(); v.set("epoch", static_cast<double>(r.epoch)); v.set("tick", static_cast<double>(r.tick));
         Value arr = Value::array();
         for (auto& [rva, val] : r.ch) { char b[32]; std::snprintf(b, sizeof b, "%06X:%08X", rva, val); arr.push(Value(std::string(b))); }
-        v.set("changes", arr); return v;
+        v.set("changes", arr);
+        char b[24]; std::snprintf(b, sizeof b, "%08X", r.view_pre); v.set("viewPre", b); std::snprintf(b, sizeof b, "%08X", r.view_post); v.set("viewPost", b);
+        Value cam = Value::array(); for (float f : r.cam) cam.push(Value(static_cast<double>(f))); v.set("cam", cam);
+        return v;
     });
     s.Register("dual.ranges", [](const Value&) {   // the .data qwords the view pass changes, as rva ranges
         Value v = Value::array();
