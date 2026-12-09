@@ -2168,7 +2168,8 @@ void cam_slot1_set(bool on) {
 // camtwin: slot 1 only runs its camera choice (both copies, so it stays in lockstep) and draws
 // nothing; with camview 1 the main screen is set up from slot 1's choice (P2's zone camera).
 bool g_cam_view_p2 = false;
-bool g_scene_hold = true;   // config "scenehold 0|1": P2 sits out scripted scenes (scene_tick)
+bool g_scene_hold = true;
+extern bool g_r2_probe;   // config "scenehold 0|1": P2 sits out scripted scenes (scene_tick)
 bool g_view_fold = true;   // guest: draw the main screen as view 1 (P2's per-view hides), see hooked_render
 SafetyHookInline g_slotview_hook;
 // Slot 1's view setup inside the director (both copies) ends by making slot 1's camera the game's
@@ -2757,6 +2758,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "hitwrap %d", &v) == 1) g_hit_wrap = v != 0;
         else if (std::sscanf(line, "camview %d", &v) == 1) g_cam_view_p2 = v != 0;
         else if (std::sscanf(line, "scenehold %d", &v) == 1) g_scene_hold = v != 0;
+        else if (std::sscanf(line, "rng2probe %d", &v) == 1) g_r2_probe = v != 0;
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
         else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
         else if (std::sscanf(line, "fpsound %d", &v) == 1) g_fp_sound = v != 0;
@@ -3036,6 +3038,10 @@ struct LsPacket {
     uint32_t clock0;          // host: state block clock (+0x138) at the start of this epoch
     uint32_t frame0;          // host: engine frame counter [0x17DBC78] at the start of this epoch
     uint32_t rng2;            // host: effect RNG [0x98AE08] at the start of this epoch
+    uint32_t world;           // this copy's world id at the start of this epoch (ls_world), 0 = not yet
+    char area[16];            // and its area name (state block +0x2C)
+    uint32_t rng2k;           // host: effect RNG at the start of tick kRng2Tick (valid when rng2k_have)
+    uint8_t rng2k_have, rpad_[3];
     unsigned char e[8][kIn];
     uint32_t snd_first;       // host: agreed sound state for ticks snd_first .. snd_first + snd_count - 1
     uint8_t snd_count, spad_[3];
@@ -3065,6 +3071,44 @@ InSlot g_ls_local[kRing], g_ls_remote[kRing];
 FpSlot g_fp_local[kRing], g_fp_remote[kRing];
 uint32_t g_ls_epoch = 0, g_ls_T = 0;
 bool g_ls_active = false, g_ls_dead = false;
+// World check: at each epoch start both copies hash their state block (first 0x200 bytes, the
+// clock +0x138 left out: the guest takes the host's) and send it with the area name. The block
+// holds the area, the checkpoint and the player's state, so two different saves (or copies that
+// drifted into different areas) differ; the per-tick fingerprint already requires it to be equal
+// on tick 0. On a difference lockstep stays off ("g_ls_off") until the guest loads the host's
+// save (sync_*), instead of running two worlds with the same inputs.
+uint32_t g_ls_world = 0, g_ls_peer_world = 0;
+char g_ls_area[16] = {}, g_ls_peer_area[16] = {};
+bool g_ls_off = false;
+int g_sync = 0;   // loading the host's save: 1 guest asked, 2 host sending it, 3 host sent the start, 4 restarted (until the next epoch)
+uint64_t g_ls_refusals = 0;
+uint32_t fnv(const void* p, size_t n);
+uint32_t ls_world(char* area16) {
+    auto* blk = state_block();
+    if (!blk) return 0;
+    unsigned char b[0x200]; std::memcpy(b, blk, sizeof b); std::memset(b + 0x138, 0, 4);
+    std::memset(b + 6, 0, 0x16);   // +6..+0x1B: per-PC fields the start routine keeps from the old block (options)
+    if (area16) { std::memcpy(area16, blk + 0x2C, 15); area16[15] = 0; }
+    uint32_t h = fnv(b, sizeof b);
+    return h ? h : 1;
+}
+std::string g_sync_msg, g_sync_hint;
+void ls_refuse(const char* peer_area, uint32_t peer_world) {
+    if (g_ls_off) return;
+    g_ls_off = true; g_ls_active = false; g_ls_dead = true; ++g_ls_refusals;
+    g_ls_peer_world = peer_world; std::memcpy(g_ls_peer_area, peer_area, 15); g_ls_peer_area[15] = 0;
+    logf("lockstep: REFUSED at epoch %u: the peer's game (%s, world %08X) is not this one (%s, world %08X); co-op is paused",
+         g_ls_epoch, g_ls_peer_area, g_ls_peer_world, g_ls_area, g_ls_world);
+    char b[96];
+    std::snprintf(b, sizeof b, "CO-OP PAUSED: %s HAS A DIFFERENT GAME (%s, HERE %s)", g_ls_role == 1 ? "PLAYER 2" : "THE HOST", g_ls_peer_area, g_ls_area);
+    g_sync_msg = b;
+    g_sync_hint = g_ls_role == 2 ? "F8 OR L1+R1+SELECT: LOAD THE HOST'S SAVE" : "PLAYER 2 CAN LOAD YOUR SAVE (YOU RESTART FROM IT)";
+}
+// A new session or a new start from the title ends any pause / resync.
+void sync_reset(const char* why) {
+    if (g_ls_off || g_sync) logf("sync: reset (%s)", why);
+    g_ls_off = false; g_sync = 0; g_sync_msg.clear(); g_sync_hint.clear(); g_ls_peer_world = 0; g_ls_peer_area[0] = 0;
+}
 unsigned char* g_ls_work = nullptr;
 uint64_t g_ls_stalls = 0, g_ls_stall_ms = 0, g_ls_fp_checked = 0, g_ls_rx = 0, g_ls_tx = 0;
 int64_t g_ls_desync = -1;
@@ -3079,6 +3123,14 @@ uint32_t g_ls_frame0 = 0;
 // touched by loading, so each copy carried its own value from its own menus and load: in w12b the
 // rain drops then landed on different ticks. The guest takes the host's value at each epoch start.
 uint32_t g_ls_rng2 = 0;
+// Second effect-RNG hand-over at tick kRng2Tick of each epoch: work queued while an area loads
+// (e.g. a rain emitter's first message) can run just before tick 0 on one copy and on tick 0 on
+// the other (seen after the in-game restart from the host's save), so the copies use the same
+// draws at different moments. At the start of tick kRng2Tick the guest waits for the host's value
+// and takes it; until then the effect RNG is left out of the fingerprint (actors, the main RNG,
+// the state block and the players still count).
+constexpr uint32_t kRng2Tick = 20;
+uint32_t g_ls_rng2k = 0; bool g_ls_rng2k_have = false;
 uint32_t g_ls_remote_max = 0;
 LsPacket g_ls_last{};
 SafetyHookInline g_padpost_hook;
@@ -3137,7 +3189,9 @@ void ls_receive() {
         if (n != sizeof pk || pk.magic != kLsMagic || pk.count > 8) continue;
         ++g_ls_rx;
         if (pk.epoch != g_ls_epoch || !g_ls_active) continue;   // the peer resends while it waits
-        if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_have_clock0 = true; }
+        if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_peer_world = pk.world; std::memcpy(g_ls_peer_area, pk.area, 16); g_ls_peer_area[15] = 0; g_ls_have_clock0 = true; }
+        if (g_ls_role == 2 && pk.rng2k_have && !g_ls_rng2k_have) { g_ls_rng2k = pk.rng2k; g_ls_rng2k_have = true; }
+        if (g_ls_role == 1 && pk.world && g_ls_world && pk.world != g_ls_world) { char a[16]; std::memcpy(a, pk.area, 16); a[15] = 0; ls_refuse(a, pk.world); return; }
         for (int k = 0; k < pk.count; ++k) {
             uint32_t t = pk.first_tick + k;
             InSlot& s = g_ls_remote[t % kRing];
@@ -3165,7 +3219,7 @@ void ls_send() {
 void ls_build_packet(uint32_t newest_tick) {
     LsPacket& pk = g_ls_last;
     pk = LsPacket{};
-    pk.magic = kLsMagic; pk.epoch = g_ls_epoch; pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0; pk.rng2 = g_ls_rng2;
+    pk.magic = kLsMagic; pk.epoch = g_ls_epoch; pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0; pk.rng2 = g_ls_rng2; pk.world = g_ls_world; std::memcpy(pk.area, g_ls_area, 16); pk.rng2k = g_ls_rng2k; pk.rng2k_have = g_ls_rng2k_have && g_ls_role == 1;
     uint32_t first = newest_tick >= 7 ? newest_tick - 7 : 0;
     while (first <= newest_tick) {   // only ticks we actually have
         const InSlot& s = g_ls_local[first % kRing];
@@ -3308,6 +3362,7 @@ void ls_pads() {
             ls_receive();
             const InSlot& r = g_ls_remote[T % kRing];
             if (r.have && r.epoch == g_ls_epoch && r.tick == T) { remote = r.e; break; }
+            if (g_ls_off) break;   // refused: the peer's game is another one
             ULONGLONG now = GetTickCount64();
             // Until the peer's first input of this epoch arrives (it may still be loading), wait up to
             // 5 minutes; after that, 10 s without input means the peer is gone.
@@ -3364,7 +3419,7 @@ bool g_idle_was = false;
 void idle_follow() {
     extern int g_lobby_state;
     // not before the first epoch (save loading by the bots), except in a lobby session that is starting
-    if (!g_follow_host || (g_ls_epoch == 0 && g_lobby_state != 4)) return;
+    if (!g_follow_host || (g_ls_epoch == 0 && g_lobby_state != 4 && g_sync != 4)) return;
     if (!g_idle_was) { g_idle_was = true; g_idle_last_seq = 0; std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons); logf("followhost: lockstep off, %s", g_ls_role == 1 ? "sending the host's pad" : "guest pad follows the host"); }
     if (g_ls_role == 1) {
         IdlePacket p{kIdleMagic, ++g_idle_seq, {}};
@@ -3417,7 +3472,7 @@ bool main_menu_idle() {
 }
 constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
 constexpr uint32_t kLobbyProto = 1;
-enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO };
+enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED };
 #pragma pack(push, 1)
 struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
 #pragma pack(pop)
@@ -3509,6 +3564,8 @@ void lobby_send(uint8_t type, const char* text = "") {
 // runs its own 0xDA8B0 on the host's body, writes the fields, runs 0xDB1F0 and drops its menu.
 // The guest's save files are never read or written.
 constexpr size_t kSaveBody = 0x72A6, kBlobChunk = 1200;
+std::vector<unsigned char> g_last_save;   // the last save body this copy decoded (scrambled form), for sync_*
+int g_last_save_mode = 0; uint32_t g_last_save_ver = 0;
 std::vector<unsigned char> g_lobby_blob;   // host: the save body being sent; guest: being received
 uint32_t g_lobby_blob_have = 0, g_lobby_blob_hash = 0, g_lobby_blob_ver = 0; int g_lobby_blob_mode = 0, g_lobby_blob_id = 0;
 bool g_lobby_blob_sending = false, g_lobby_pending_load = false;
@@ -3519,6 +3576,7 @@ void lobby_send_blob_chunk(int i) {
     LobbyPacket p{}; p.magic = kLobbyMagic; p.type = LP_BLOB; p.proto = kLobbyProto; p.build = lobby_build();
     p.seq = g_lobby_blob_id; p.proc = i; p.arg[0] = static_cast<int16_t>(lobby_blob_chunks()); p.arg[1] = static_cast<int16_t>(g_lobby_blob_mode);
     p.blk6 = static_cast<uint32_t>(kSaveBody); p.blk158a = g_lobby_blob_hash; std::memcpy(p.text, &g_lobby_blob_ver, 4);
+    if (g_sync) p.arg[3] = 0x5359;   // a resync's chunk (kSyncTag)
     size_t off = static_cast<size_t>(i) * kBlobChunk, n = std::min(kBlobChunk, kSaveBody - off);
     std::string out(reinterpret_cast<const char*>(&p), sizeof p);
     out.append(reinterpret_cast<const char*>(g_lobby_blob.data() + off), n);
@@ -3542,6 +3600,8 @@ void lobby_leave(const char* why) {
     logf("lobby: %s", why);
     g_lobby_msg = why;
     g_lobby_state = 0;
+    g_lobby_pending_load = g_lobby_pending_newgame = false;   // a start that arrived before leaving must not run later
+    sync_reset("lobby left");
     if (!g_ls_work) { g_ls_role = 0; }
 }
 void lobby_start(bool host) {
@@ -3559,6 +3619,7 @@ void lobby_start(bool host) {
     }
 }
 void lobby_connected(int role) {
+    sync_reset("lobby connected");
     g_lobby_state = 3; g_ls_role = role; g_fixed_time = true; g_lobby_last_rx = GetTickCount64();
     g_lobby_msg = role == 1 ? "PLAYER 2 JOINED" : "WAITING FOR THE HOST";
     logf("lobby: connected as %s", role == 1 ? "host (P1)" : "guest (P2)");
@@ -3567,12 +3628,15 @@ void lobby_connected(int role) {
 // receive loops pass theirs through this too (from = nullptr: the peer), so a lobby packet that
 // arrives while they own the socket (NEWGAME resends, ACKs) is not lost, and the lobby's own drain
 // leaves their packets alone once a game is starting.
+bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n);
 bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     if (n < static_cast<int>(sizeof(LobbyPacket))) return false;
     LobbyPacket p; std::memcpy(&p, data, sizeof p);
     if (p.magic != kLobbyMagic) return false;
     const char* extra = data + sizeof p; size_t extra_n = static_cast<size_t>(n) - sizeof p;
+    if (sync_handle(p, extra, extra_n)) return true;
     if (g_lobby_state == 0) return true;
+    if (p.arg[3] == 0x5359 && (p.type == LP_BLOB || p.type == LP_BLOBACK || p.type == LP_LOADGO || p.type == LP_ACK)) return true;   // a resync's, not ours
     if (g_lobby_state == 1 && p.type == LP_HELLO && from) {
         g_peer = *from;
         char why[48] = "";
@@ -3661,6 +3725,7 @@ void hooked_ngdie(unsigned char* sm) {
     int proc = *reinterpret_cast<int*>(sm + 0x70);
     int16_t args[4]; std::memcpy(args, sm + 0x90, 8);
     g_ngdie_hook.call<void>(sm);
+    if (result == 1 && proc > 1) { g_last_save.clear(); sync_reset("new game"); }
     if (g_lobby_state == 3 && g_ls_role == 1 && result == 1 && proc > 1) {
         auto* blk = state_block();
         g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.seq = ++g_lobby_seq; g_lobby_newgame.proc = proc;
@@ -3677,6 +3742,7 @@ void hooked_ngdie(unsigned char* sm) {
 void lobby_apply_newgame() {
     if (!g_lobby_pending_newgame || !main_menu_idle()) return;
     g_lobby_pending_newgame = false;
+    g_last_save.clear(); sync_reset("new game");
     auto& n = g_lobby_newgame;
     if (auto* blk = state_block()) {
         auto& w6 = *reinterpret_cast<uint16_t*>(blk + 6); w6 = static_cast<uint16_t>((w6 & ~0x0824u) | n.blk6);
@@ -3698,7 +3764,9 @@ int hooked_savedec(unsigned char* body, int mode) {   // 0xDA8B0
     std::vector<unsigned char> copy;
     if (cap) copy.assign(body, body + kSaveBody);
     uint32_t ver = at<uint32_t>(0x17D51CC);
+    std::vector<unsigned char> keep(body, body + kSaveBody);
     int r = g_savedec_hook.call<int>(body, mode);
+    if (r == 1) { g_last_save = std::move(keep); g_last_save_mode = mode; g_last_save_ver = ver; }
     logf("lobby: save decode 0xDA8B0 (mode %d, version %08X) -> %d, from %p", mode, ver, r, __builtin_return_address(0));
     if (cap && r == 1) {
         g_lobby_blob = std::move(copy); g_lobby_blob_mode = mode; g_lobby_blob_ver = ver; g_lobby_blob_id = ++g_lobby_seq;
@@ -3711,6 +3779,7 @@ int hooked_savedec(unsigned char* body, int mode) {   // 0xDA8B0
 // +0x18, +0x1A (bytes 6..0x1B) and +0x158A; they travel in LP_LOADGO's text.
 struct LoadKeep { unsigned char head[0x16]; uint16_t w158a; };
 int hooked_loadstart() {   // 0xDB1F0
+    sync_reset("load start");
     auto* blk = state_block();
     logf("lobby: load start 0xDB1F0 from %p (block +6 %04X +8 %08X +0x158A %04X)", __builtin_return_address(0),
          blk ? *reinterpret_cast<uint16_t*>(blk + 6) : 0, blk ? *reinterpret_cast<uint32_t*>(blk + 8) : 0, blk ? *reinterpret_cast<uint16_t*>(blk + 0x158A) : 0);
@@ -3749,6 +3818,161 @@ void lobby_apply_load() {
     g_lobby_state = 4; g_ls_epoch = 0; g_lobby_open = false; g_lobby_suppress = true; g_lobby_msg = "STARTING";
     logf("lobby: started the host's save (area %s)", reinterpret_cast<const char*>(blk + 0x2C));
     lobby_send(LP_ACK);
+}
+
+// Loading the host's save in game, after the world check found different games (g_ls_off). The
+// guest asks (F8, or L1+R1+Select on its pad: LP_SYNCREQ); the host sends the last save it decoded
+// (g_last_save, kept from its own load: no file is read) in the LP_BLOB chunks of LOAD GAME, then
+// LP_LOADGO with its live head fields. The guest decodes it in memory, writes the fields and runs
+// the start routine 0xDB1F0 (restore the checkpoint, request the stage), then LP_ACK; on the ACK
+// the host restarts from the same save the same way. Both count epochs from 0 again, so the next
+// player that appears is epoch 1 on both, and the world check runs again there.
+constexpr int16_t kSyncTag = 0x5359;   // arg[3] of BLOB / BLOBACK / LOADGO / ACK that belong to a resync
+uint64_t g_sync_tx = 0;
+int g_sync_go_seq = -1;   // guest: the resync start it acknowledged
+int g_sync_prevkey = 0;
+// After this restart the host usually reloads an area it already has loaded (faster) and the guest
+// comes from another one, so actors that run while the area loads can start a tick apart (seen:
+// w14a's emitters 0x1A7770, the effect RNG a tick behind on the guest). A second restart at tick 10
+// or 300 did not line them up either (area loading is not frame-exact). Actors, the main RNG, the
+// state block and the players matched; the effect RNG is therefore only logged, not hashed.
+bool sync_restart(const std::vector<unsigned char>& saved, int mode, uint32_t ver, const LoadKeep& k, bool guest) {
+    auto* blk = state_block();
+    if (!blk || !at<uint64_t>(0x1675340)) { g_sync_msg = "GAME NOT READY"; return false; }
+    if (ver != at<uint32_t>(0x17D51CC)) { g_sync_msg = "THE SAVE IS FROM ANOTHER GAME DATA VERSION"; return false; }
+    std::vector<unsigned char> body = saved;   // descrambled in place
+    int r = reinterpret_cast<int (*)(unsigned char*, int)>(g_base + 0x0DA8B0)(body.data(), mode);
+    logf("sync: decoded the %s save -> %d", guest ? "host's" : "own", r);
+    if (r != 1) { g_sync_msg = "THE SAVE DID NOT DECODE"; return false; }
+    std::memcpy(blk + 6, k.head, sizeof k.head); *reinterpret_cast<uint16_t*>(blk + 0x158A) = k.w158a;
+    reinterpret_cast<int (*)()>(g_base + 0x0DB1F0)();
+    if (guest) { at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000; }   // no save slot of this PC is in use
+    // Restarted epochs are numbered from 1000, so packets of the
+    // epochs before (the peer resends while it waits) are never taken for the new ones.
+    g_ls_off = false; g_ls_epoch = 1000; g_sync = 4;
+    g_ls_active = false;   // the rest of this epoch (until the area unloads) runs without lockstep
+    g_sync_msg = "RESTARTING FROM THE HOST'S SAVE"; g_sync_hint = "";
+    logf("sync: restarted from the host's save (area %s)", reinterpret_cast<const char*>(blk + 0x2C));
+    return true;
+}
+void sync_send(uint8_t type, const char* text = "", int seq = 0, uint32_t world = 0) {
+    LobbyPacket n{}; n.magic = kLobbyMagic; n.type = type; n.seq = seq; n.blk6 = world; n.arg[3] = kSyncTag;
+    std::snprintf(n.text, sizeof n.text, "%s", text);
+    sendto(g_sock, reinterpret_cast<const char*>(&n), sizeof n, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+}
+bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n) {
+    if (!g_ls_role) return false;
+    bool tagged = p.arg[3] == kSyncTag;
+    if ((p.type == LP_BLOB || p.type == LP_BLOBACK || p.type == LP_LOADGO || p.type == LP_ACK) && !tagged) return false;
+    switch (p.type) {
+    case LP_REFUSED:   // the host refused this epoch (e.g. our clock wait timed out before its world arrived)
+        if (g_ls_role == 2 && !g_ls_off && g_ls_work && p.seq == static_cast<int>(g_ls_epoch)) { char a[16]; std::memcpy(a, p.text, 15); a[15] = 0; ls_refuse(a, p.blk6); }
+        return true;
+    case LP_SYNCREQ:
+        if (g_ls_role != 1 || !g_ls_off) return true;
+        if (g_sync >= 2) return true;   // already sending
+        if (g_last_save.size() != kSaveBody) {
+            sync_send(LP_SYNCNO, "THE HOST HAS NO LOADED SAVE");
+            logf("sync: the guest asked for the save, but this copy has none (new game?)");
+            return true;
+        }
+        g_lobby_blob = g_last_save; g_lobby_blob_mode = g_last_save_mode; g_lobby_blob_ver = g_last_save_ver; g_lobby_blob_id = ++g_lobby_seq;
+        g_lobby_blob_hash = fnv(g_lobby_blob.data(), g_lobby_blob.size()); g_lobby_blob_have = 0; g_lobby_blob_sending = true; g_lobby_blob_tx = 0;
+        g_sync = 2; g_sync_msg = "PLAYER 2 IS LOADING YOUR SAVE"; g_sync_hint = "";
+        logf("sync: the guest asked for the save: sending it (%d chunks)", lobby_blob_chunks());
+        return true;
+    case LP_SYNCNO:
+        if (g_ls_role == 2 && g_sync == 1) { g_sync = 0; g_sync_msg = p.text; logf("sync: refused by the host: %s", p.text); }
+        if (g_ls_role == 1 && (g_sync == 2 || g_sync == 3)) {   // the guest could not take the save
+            g_sync = 0; g_lobby_blob_sending = false; g_sync_msg = std::string("PLAYER 2 COULD NOT LOAD: ") + p.text;
+            logf("sync: the guest could not load the save: %s", p.text);
+        }
+        return true;
+    case LP_BLOB:
+        if (g_ls_role != 2 || g_sync != 1) return false;
+        if (p.blk6 != kSaveBody || p.arg[0] != lobby_blob_chunks() || p.proc < 0 || p.proc >= p.arg[0]) return true;
+        if (p.seq != g_lobby_blob_id || g_lobby_blob.size() != kSaveBody) { g_lobby_blob.assign(kSaveBody, 0); g_lobby_blob_have = 0; g_lobby_blob_id = p.seq; }
+        {
+            size_t off = static_cast<size_t>(p.proc) * kBlobChunk, want = std::min(kBlobChunk, kSaveBody - off);
+            if (extra_n != want) return true;
+            std::memcpy(g_lobby_blob.data() + off, extra, want);
+            g_lobby_blob_have |= 1u << p.proc; g_lobby_blob_hash = p.blk158a; g_lobby_blob_mode = p.arg[1]; std::memcpy(&g_lobby_blob_ver, p.text, 4);
+            LobbyPacket a{}; a.magic = kLobbyMagic; a.type = LP_BLOBACK; a.seq = g_lobby_blob_id; a.blk6 = g_lobby_blob_have; a.arg[3] = kSyncTag;
+            sendto(g_sock, reinterpret_cast<const char*>(&a), sizeof a, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+        }
+        return true;
+    case LP_BLOBACK:
+        if (g_ls_role != 1 || g_sync != 2) return false;
+        if (p.seq == g_lobby_blob_id) g_lobby_blob_have |= p.blk6;
+        if (g_lobby_blob_have == lobby_blob_full()) {
+            auto* blk = state_block();
+            LoadKeep k{}; if (blk) { std::memcpy(k.head, blk + 6, sizeof k.head); k.w158a = *reinterpret_cast<uint16_t*>(blk + 0x158A); }
+            g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.type = LP_LOADGO; g_lobby_newgame.seq = ++g_lobby_seq;
+            g_lobby_newgame.proc = g_lobby_blob_id; g_lobby_newgame.blk158a = g_lobby_blob_hash; g_lobby_newgame.arg[3] = kSyncTag;
+            std::memcpy(g_lobby_newgame.text, &k, sizeof k);
+            g_lobby_blob_sending = false; g_sync = 3; g_sync_tx = 0;
+            logf("sync: the guest has the save; start sent");
+        }
+        return true;
+    case LP_LOADGO:
+        if (g_ls_role != 2 || (g_sync != 1 && g_sync != 4)) return false;
+        if (g_sync == 4) { if (p.seq == g_sync_go_seq) sync_send(LP_ACK, "", p.seq); return true; }   // our ACK was lost
+        if (g_lobby_blob_id != p.proc || g_lobby_blob_have != lobby_blob_full()) return true;   // still receiving
+        if (fnv(g_lobby_blob.data(), g_lobby_blob.size()) != p.blk158a) {
+            g_sync = 0; g_sync_msg = "SAVE DATA DAMAGED IN TRANSFER"; g_lobby_blob_have = 0; g_lobby_blob_id = 0;
+            sync_send(LP_SYNCNO, g_sync_msg.c_str()); return true;
+        }
+        {
+            LoadKeep k; std::memcpy(&k, p.text, sizeof k);
+            if (!sync_restart(g_lobby_blob, g_lobby_blob_mode, g_lobby_blob_ver, k, true)) {
+                sync_send(LP_SYNCNO, g_sync_msg.c_str());
+                g_sync = 0; return true;
+            }
+            g_sync_go_seq = p.seq;
+            sync_send(LP_ACK, "", p.seq);
+        }
+        return true;
+    case LP_ACK:
+        if (g_ls_role != 1 || g_sync != 3) return false;
+        if (p.seq != g_lobby_newgame.seq) return true;
+        {
+            LoadKeep k; std::memcpy(&k, g_lobby_newgame.text, sizeof k);
+            if (!sync_restart(g_last_save, g_last_save_mode, g_last_save_ver, k, false)) logf("sync: the host could not restart: %s", g_sync_msg.c_str());
+        }
+        return true;
+    }
+    return false;
+}
+// Pad post hook, every frame while co-op is paused or a restart is in flight.
+void sync_pump() {
+    if (g_sock == INVALID_SOCKET) return;
+    if (!g_ls_active && g_ls_off && g_ls_work) {   // nothing else reads the socket now (lockstep and pad-follow are off)
+        char buf[2048];
+        for (int i = 0; i < 64; ++i) {
+            int n = recv(g_sock, buf, sizeof buf, 0);
+            if (n <= 0) break;
+            lobby_handle(buf, n, nullptr);
+        }
+    }
+    uint64_t now = GetTickCount64();
+    if (g_ls_role == 2 && g_ls_off && g_sync == 0 && g_ls_work) {
+        auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
+        uint32_t held = at<uint32_t>(0x167D7B0 + 4);
+        int k = (keys[0x77] ? 1 : 0) | ((held & 0x10C) == 0x10C ? 2 : 0);
+        if (k & ~g_sync_prevkey) { g_sync = 1; g_sync_tx = 0; g_sync_msg = "ASKING THE HOST FOR ITS SAVE"; g_sync_hint = ""; logf("sync: asking the host for its save"); }
+        g_sync_prevkey = k;
+    }
+    if (g_ls_role == 2 && g_ls_off && now - g_sync_tx > 300) {   // keep the host informed (its world check) and ask again
+        g_sync_tx = now;
+        ls_build_packet(0); ls_send();
+        if (g_sync == 1) lobby_send(LP_SYNCREQ);
+    }
+    if (g_ls_role == 1 && g_ls_off && g_sync == 0 && now - g_sync_tx > 300) { g_sync_tx = now; sync_send(LP_REFUSED, g_ls_area, static_cast<int>(g_ls_epoch), g_ls_world); }
+    if (g_ls_role == 1 && g_sync == 2 && now - g_lobby_blob_tx > 100) {
+        g_lobby_blob_tx = now;
+        for (int i = 0; i < lobby_blob_chunks(); ++i) if (!(g_lobby_blob_have & (1u << i))) lobby_send_blob_chunk(i);
+    }
+    if (g_ls_role == 1 && g_sync == 3 && now - g_sync_tx > 100) { g_sync_tx = now; lobby_send(LP_LOADGO); }
 }
 // Panel input (in the pad post hook, before the game's own use of the pads).
 void lobby_input() {
@@ -3803,9 +4027,10 @@ void lobby_text(int x, int y, int r, int g, int b, const char* s) {
 }
 uint64_t g_lobby_draws = 0;
 void lobby_draw() {
+    bool syncmsg = (g_ls_off || g_sync) && !g_sync_msg.empty() && g_ls_work;
     bool hint = !g_lobby_open && main_menu_idle() && !g_ls_active;
     bool status = !g_lobby_open && g_lobby_state != 0 && !g_ls_work && main_menu_idle();
-    if (!g_lobby_open && !hint && !status) return;
+    if (!g_lobby_open && !hint && !status && !syncmsg) return;
     if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8)) return;
     // text buffer: starts at 0x15411B0, [0x15410C8] is its end, [0x15410D8] the write cursor
     auto cur = at<uint64_t>(0x15410D8), lo = reinterpret_cast<uint64_t>(g_base + 0x15411B0), hi = at<uint64_t>(0x15410C8);
@@ -3813,7 +4038,10 @@ void lobby_draw() {
     float inset = at<float>(0x15410EC); unsigned char slots[0x30]; std::memcpy(slots, g_base + 0x15410F0, sizeof slots);
     reinterpret_cast<void (*)(float)>(g_base + 0x77840)(0.0f);
     ++g_lobby_draws;
-    if (g_lobby_open) {
+    if (syncmsg) {
+        lobby_text(20, 250, 0x80, 0x70, 0x40, g_sync_msg.c_str());
+        if (!g_sync_hint.empty()) lobby_text(20, 266, 0x70, 0x80, 0x70, g_sync_hint.c_str());
+    } else if (g_lobby_open) {
         int x = 300, y = 70;   // the empty right half of the main menu (screen x ~ 2.15 * x + 47 at 1280 wide)
         lobby_text(x, y, 0x80, 0x80, 0x80, "CO-OP"); y += 24;
         static const char* states[] = {"OFF", "HOSTING", "JOINING", "CONNECTED", "STARTING"};
@@ -3841,8 +4069,9 @@ void lobby_draw() {
 }
 
 void hooked_padpost(void* a, void* b) {   // 0x0AB020, called by the pad actor right after the pad update
+    if (g_ls_role && (g_ls_off || g_sync)) sync_pump();   // drains the socket itself only while co-op is paused in game
     if (g_ls_role && g_ls_active && g_sock != INVALID_SOCKET) { g_idle_was = false; ls_pads(); }
-    else if (g_ls_role && !g_ls_active && g_sock != INVALID_SOCKET) idle_follow();
+    else if (g_ls_role && !g_ls_active && !g_ls_off && (g_sync == 0 || g_sync == 4) && g_sock != INVALID_SOCKET) idle_follow();
     lobby_tick();
     g_padpost_hook.call<void>(a, b);
 }
@@ -4006,7 +4235,7 @@ void ls_pre_tick() {
         g_ls_work = work;
         if (work) {
             ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0;
-            g_scene_held = false;
+            g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0;
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
@@ -4014,10 +4243,16 @@ void ls_pre_tick() {
             // The state block clock drifted while loading (a different number of ticks in each
             // copy); the guest takes the host's value before running tick 0.
             g_ls_have_clock0 = false;
-            if (g_ls_role == 1) {
+            g_ls_world = 0; g_ls_area[0] = 0; g_ls_rng2k_have = false;
+            if (g_sync == 4) g_sync = 0;   // the restart from the host's save is done
+            if (g_ls_off) {   // the copies' games differ: no lockstep until the guest loads the host's save
+                g_ls_active = false;
+                logf("lockstep: epoch %u: co-op still paused (different games)", g_ls_epoch);
+            } else if (g_ls_role == 1) {
                 g_ls_clock0 = at<unsigned char*>(kStateBlockPtrRva) ? *reinterpret_cast<uint32_t*>(state_block() + 0x138) : 0;
                 g_ls_frame0 = at<uint32_t>(0x17DBC78);
                 g_ls_rng2 = at<uint32_t>(0x98AE08);
+                g_ls_world = ls_world(g_ls_area);
                 g_ls_have_clock0 = true;
                 ls_build_packet(0); ls_send();
             } else {
@@ -4031,9 +4266,27 @@ void ls_pre_tick() {
                     at<uint32_t>(0x98AE08) = g_ls_rng2;
                 }
                 logf("lockstep: guest clock set to the host's %u after %llu ms", g_ls_clock0, GetTickCount64() - t0);
+                g_ls_world = ls_world(g_ls_area);
+                logf("lockstep: world %08X (%s), the host's %08X (%s)", g_ls_world, g_ls_area, g_ls_peer_world, g_ls_peer_area);
+                if (g_ls_have_clock0 && g_ls_peer_world && g_ls_peer_world != g_ls_world) {
+                    char a[16]; std::memcpy(a, g_ls_peer_area, 16);
+                    ls_build_packet(0); ls_send();   // the host learns it from our world id
+                    ls_refuse(a, g_ls_peer_world);
+                }
             }
         } else {
             g_ls_active = false;
+        }
+    }
+    if (g_ls_active && g_ls_T == kRng2Tick) {
+        if (g_ls_role == 1) { g_ls_rng2k = at<uint32_t>(0x98AE08); g_ls_rng2k_have = true; }
+        else {
+            ULONGLONG t0 = GetTickCount64();
+            while (!g_ls_rng2k_have && !g_ls_off && GetTickCount64() - t0 < 5000) { ls_receive(); Sleep(1); }
+            if (g_ls_rng2k_have) {
+                if (at<uint32_t>(0x98AE08) != g_ls_rng2k) logf("lockstep: effect RNG at tick %u: %08X -> host's %08X", kRng2Tick, at<uint32_t>(0x98AE08), g_ls_rng2k);
+                at<uint32_t>(0x98AE08) = g_ls_rng2k;
+            } else logf("lockstep: no effect RNG from the host at tick %u", kRng2Tick);
         }
     }
     if (g_ls_active && g_p2cv2_hash && g_ls_T == static_cast<uint32_t>(g_p2cv2_tick)) {
@@ -4063,6 +4316,24 @@ void snd_write_through() {
 }
 extern int g_ff_trace;
 extern std::wstring g_plugin_dir;
+
+// Diagnostic (config "rng2probe 1"): which actor updates advance the effect RNG [0x98AE08], per
+// lockstep tick. A mid hook on the actor pass's loop head (0x0A8E30, rcx = the next actor) charges
+// any change since the previous head to the previous actor's update.
+bool g_r2_probe = false;
+SafetyHookMid g_r2_mid;
+uint32_t g_r2_last = 0, g_r2_prev_rva = 0;
+struct R2Tick { uint32_t epoch = 0, tick = 0xFFFFFFFF; std::vector<std::pair<uint32_t, uint32_t>> ch; };
+R2Tick g_r2_ring[128];
+void r2_mid(SafetyHookContext& ctx) {
+    uint32_t v = at<uint32_t>(0x98AE08);
+    R2Tick& r = g_r2_ring[g_ls_T % 128];
+    if (r.tick != g_ls_T || r.epoch != g_ls_epoch) { r.tick = g_ls_T; r.epoch = g_ls_epoch; r.ch.clear(); }
+    if (v != g_r2_last && r.ch.size() < 64) r.ch.emplace_back(g_r2_prev_rva, v);
+    g_r2_last = v;
+    auto* a = reinterpret_cast<unsigned char*>(ctx.rcx);
+    g_r2_prev_rva = a ? static_cast<uint32_t>(*reinterpret_cast<uint64_t*>(a + 8) - reinterpret_cast<uint64_t>(g_base)) : 0;
+}
 void ls_post_tick() {
     if (!g_ls_active) { g_snd_active = false; return; }
     if (g_ff_trace > 0) {
@@ -4134,7 +4405,7 @@ void ls_post_tick() {
     parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(at<unsigned char*>(kPlayerWorkRva) + 0x60, 12) : 0;
     parts.p2 = g_p2 ? fnv(g_p2 + 0x60, 12) : 0;
     parts.guard = 0;
-    mix(g_base + 0x85278C, 4); mix(g_base + 0x16CB9C4, 4); mix(g_base + 0x98AE08, 4);
+    mix(g_base + 0x85278C, 4); mix(g_base + 0x16CB9C4, 4);   // the effect RNG [0x98AE08] is a logged part only (see sync_restart)
     mix(g_base + 0x1540048, 8);   // game-status word (the camera director writes bit 0x40)
     if (auto* blk = state_block()) mix(blk, 0x200);
     if (auto* w = at<unsigned char*>(kPlayerWorkRva)) mix(w + 0x60, 12);
@@ -4164,6 +4435,18 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("keyF8", static_cast<double>(reinterpret_cast<int*>(g_base + 0x167D8D0)[0x77]));
         return v;
     });
+    s.Register("sync.force", [](const Value&) {   // test: pause co-op as if the games differed (the next F8 restarts both)
+        ls_refuse("TEST", 1);
+        Value v = Value::object(); v.set("off", g_ls_off); return v;
+    });
+    s.Register("diag.rng2", [](const Value& p) {   // effect-RNG changes per tick: [[update rva, value after], ...]
+        uint32_t t = static_cast<uint32_t>(p.get("tick").asNumber(0));
+        const R2Tick& r = g_r2_ring[t % 128];
+        Value v = Value::object(); v.set("epoch", static_cast<double>(r.epoch)); v.set("tick", static_cast<double>(r.tick));
+        Value arr = Value::array();
+        for (auto& [rva, val] : r.ch) { char b[32]; std::snprintf(b, sizeof b, "%06X:%08X", rva, val); arr.push(Value(std::string(b))); }
+        v.set("changes", arr); return v;
+    });
     s.Register("dual.ranges", [](const Value&) {   // the .data qwords the view pass changes, as rva ranges
         Value v = Value::array();
         uint32_t start = 0, prev = 0; bool open = false;
@@ -4188,6 +4471,9 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva))); v.set("p2", pos_value(g_p2));
         v.set("dualPasses", static_cast<double>(g_dual_passes)); v.set("dualKilled", static_cast<double>(g_dual_killed));
         v.set("dualDataQwords", static_cast<double>(g_dual_p2data.size()));
+        v.set("off", g_ls_off); v.set("sync", static_cast<double>(g_sync)); v.set("syncMsg", g_sync_msg);
+        { char b[16]; std::snprintf(b, sizeof b, "%08X", g_ls_world); v.set("world", b); std::snprintf(b, sizeof b, "%08X", g_ls_peer_world); v.set("peerWorld", b); }
+        v.set("area", g_ls_area); v.set("peerArea", g_ls_peer_area); v.set("lobbyDraws", static_cast<double>(g_lobby_draws));
         v.set("renderRng2", static_cast<double>(g_render_rng2_changed)); v.set("rng2", static_cast<double>(at<uint32_t>(0x98AE08)));
         v.set("sceneQuiet", static_cast<double>(g_scene_quiet)); v.set("sceneHeld", g_scene_held); v.set("scenes", static_cast<double>(g_scene_count));
         v.set("cam6Shown", static_cast<double>(g_c6_shown)); v.set("cam6Changed", static_cast<double>(g_c6_changed.size()));
@@ -4598,6 +4884,7 @@ DWORD WINAPI worker(LPVOID) {
     if (std::memcmp(g_base + 0x085400, render_bytes, sizeof render_bytes) == 0)
         g_render_hook = safetyhook::create_inline(g_base + 0x085400, reinterpret_cast<void*>(&hooked_render));
     logf("camera: render hook (0x085400) %s", g_render_hook ? "ok" : "failed");
+    if (g_r2_probe) { g_r2_mid = safetyhook::create_mid(g_base + 0x0A8E30, r2_mid); logf("rng2probe: actor pass head hook %s", g_r2_mid ? "ok" : "failed"); }
     static const unsigned char guard_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9};
     logf("guards: update hook (0x138AF0) %s, nearer player %s", hook(g_guard_hook, 0x138AF0, guard_bytes, sizeof guard_bytes, &hooked_guard), g_guard_near ? "on" : "off");
     {
