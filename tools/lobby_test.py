@@ -74,6 +74,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chapter", default="plant", choices=sorted(CHAPTER_ROW))
     ap.add_argument("--ticks", type=int, default=600, help="lockstep ticks to watch after P2 spawns")
+    ap.add_argument("--load", action="store_true", help="the host loads its newest save (LOAD GAME) instead of NEW GAME")
     a = ap.parse_args()
     host, guest = Copy("game"), Copy("game2")
     for c in (host, guest):
@@ -100,14 +101,24 @@ def main():
         print("FAILED: not connected"); return 1
     # host: close the panel, NEW GAME, chapter, then default options until the game starts
     host.key(0x77)
-    host.pad("UP")   # the menu opens on LOAD GAME when a save exists; NEW GAME is the top row either way
-    host.pad("CONFIRM"); time.sleep(1.5)
-    for _ in range(CHAPTER_ROW[a.chapter]): host.pad("DOWN")
-    for i in range(8):
-        host.pad("CONFIRM"); time.sleep(2)
-        if host.lobby()["state"] == 4: break
+    if a.load:   # the menu opens on LOAD GAME when a save exists; the load list opens on the newest save
+        host.pad("CONFIRM"); time.sleep(3)
+        host.pad("CONFIRM"); time.sleep(2.5)   # that slot -> "Load?" with No selected
+        host.pad("LEFT"); time.sleep(0.6)       # Yes
+        host.pad("CONFIRM")
+        for i in range(30):
+            time.sleep(1)
+            if host.lobby()["state"] == 4: break
+            if i == 2: print(f"loading: host '{host.lobby()['msg']}' guest '{guest.lobby()['msg']}'", flush=True)
+    else:
+        host.pad("UP")   # NEW GAME is the top row
+        host.pad("CONFIRM"); time.sleep(1.5)
+        for _ in range(CHAPTER_ROW[a.chapter]): host.pad("DOWN")
+        for i in range(8):
+            host.pad("CONFIRM"); time.sleep(2)
+            if host.lobby()["state"] == 4: break
     time.sleep(1)
-    show("new game", (host, guest))
+    show("load" if a.load else "new game", (host, guest))
     if guest.lobby()["state"] != 4:
         print("FAILED: the guest did not start"); return 1
     time.sleep(3)

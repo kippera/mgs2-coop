@@ -3394,7 +3394,7 @@ bool main_menu_idle() {
 }
 constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
 constexpr uint32_t kLobbyProto = 1;
-enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK };
+enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO };
 #pragma pack(push, 1)
 struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
 #pragma pack(pop)
@@ -3469,12 +3469,37 @@ void lobby_send(uint8_t type, const char* text = "") {
     if (g_sock == INVALID_SOCKET) return;
     LobbyPacket p{}; p.magic = kLobbyMagic; p.type = type; p.proto = kLobbyProto; p.build = lobby_build(); p.region = lobby_region(); p.swap = lobby_swap();
     std::snprintf(p.text, sizeof p.text, "%s", text);
-    if (type == LP_NEWGAME) { p = g_lobby_newgame; p.magic = kLobbyMagic; p.type = LP_NEWGAME; }
+    if (type == LP_NEWGAME || type == LP_LOADGO) { p = g_lobby_newgame; p.magic = kLobbyMagic; p.type = type; }
     if (type == LP_ACK) p.seq = g_lobby_newgame.seq;
     std::string out(reinterpret_cast<const char*>(&p), sizeof p);
     if (type == LP_HELLO || type == LP_WELCOME) out += sim_settings_text(type == LP_HELLO);   // extra payload: settings
     sendto(g_sock, out.data(), static_cast<int>(out.size()), 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
     g_lobby_last_tx = GetTickCount64();
+}
+// LOAD GAME: the host's save goes to the guest in memory. On the host the save decoder 0xDA8B0
+// (rcx = the 0x72A6-byte inner save body, still scrambled; edx = mode) is hooked: its input is
+// copied at entry (it is descrambled in place) and, when it returns 1, sent to the guest in chunks
+// (LP_BLOB, acknowledged with a bitmap in LP_BLOBACK). The load screen then hands over to the
+// title script, which runs the start routine 0xDB1F0 (no arguments: restores the checkpoint copy
+// into the live block, keeps a few per-PC fields of the old live block, requests the stage).
+// Its entry on the host sends LP_LOADGO with those fields; the guest, on its idle main menu,
+// runs its own 0xDA8B0 on the host's body, writes the fields, runs 0xDB1F0 and drops its menu.
+// The guest's save files are never read or written.
+constexpr size_t kSaveBody = 0x72A6, kBlobChunk = 1200;
+std::vector<unsigned char> g_lobby_blob;   // host: the save body being sent; guest: being received
+uint32_t g_lobby_blob_have = 0, g_lobby_blob_hash = 0, g_lobby_blob_ver = 0; int g_lobby_blob_mode = 0, g_lobby_blob_id = 0;
+bool g_lobby_blob_sending = false, g_lobby_pending_load = false;
+uint64_t g_lobby_blob_tx = 0;
+int lobby_blob_chunks() { return static_cast<int>((kSaveBody + kBlobChunk - 1) / kBlobChunk); }
+uint32_t lobby_blob_full() { return lobby_blob_chunks() >= 32 ? 0xFFFFFFFFu : (1u << lobby_blob_chunks()) - 1; }
+void lobby_send_blob_chunk(int i) {
+    LobbyPacket p{}; p.magic = kLobbyMagic; p.type = LP_BLOB; p.proto = kLobbyProto; p.build = lobby_build();
+    p.seq = g_lobby_blob_id; p.proc = i; p.arg[0] = static_cast<int16_t>(lobby_blob_chunks()); p.arg[1] = static_cast<int16_t>(g_lobby_blob_mode);
+    p.blk6 = static_cast<uint32_t>(kSaveBody); p.blk158a = g_lobby_blob_hash; std::memcpy(p.text, &g_lobby_blob_ver, 4);
+    size_t off = static_cast<size_t>(i) * kBlobChunk, n = std::min(kBlobChunk, kSaveBody - off);
+    std::string out(reinterpret_cast<const char*>(&p), sizeof p);
+    out.append(reinterpret_cast<const char*>(g_lobby_blob.data() + off), n);
+    sendto(g_sock, out.data(), static_cast<int>(out.size()), 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
 }
 bool lobby_open_socket(int port, bool any) {
     if (g_sock != INVALID_SOCKET) return true;
@@ -3552,6 +3577,31 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
         }
         break;
     case LP_ACK: if (g_ls_role == 1 && p.seq == g_lobby_newgame.seq) g_lobby_acked = p.seq; break;
+    case LP_BLOB:   // guest: a chunk of the host's save body
+        if (g_ls_role == 2 && (g_lobby_state == 3 || g_lobby_state == 4) && p.blk6 == kSaveBody && p.arg[0] == lobby_blob_chunks() && p.proc >= 0 && p.proc < p.arg[0]) {
+            if (p.seq != g_lobby_blob_id || g_lobby_blob.size() != kSaveBody) {
+                if (g_lobby_state == 4) break;   // a game is already starting
+                g_lobby_blob.assign(kSaveBody, 0); g_lobby_blob_have = 0; g_lobby_blob_id = p.seq;
+            }
+            size_t off = static_cast<size_t>(p.proc) * kBlobChunk, want = std::min(kBlobChunk, kSaveBody - off);
+            if (extra_n != want) break;
+            std::memcpy(g_lobby_blob.data() + off, extra, want);
+            g_lobby_blob_have |= 1u << p.proc; g_lobby_blob_hash = p.blk158a; g_lobby_blob_mode = p.arg[1]; std::memcpy(&g_lobby_blob_ver, p.text, 4);
+            LobbyPacket a{}; a.magic = kLobbyMagic; a.type = LP_BLOBACK; a.seq = g_lobby_blob_id; a.blk6 = g_lobby_blob_have;
+            sendto(g_sock, reinterpret_cast<const char*>(&a), sizeof a, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+            if (g_lobby_blob_have == lobby_blob_full()) {
+                static int logged = -1;
+                if (logged != g_lobby_blob_id) { logged = g_lobby_blob_id; logf("lobby: received the host's save (%zu bytes, mode %d, version %08X)", kSaveBody, g_lobby_blob_mode, g_lobby_blob_ver); g_lobby_msg = "HOST IS LOADING A SAVE"; }
+            }
+        }
+        break;
+    case LP_BLOBACK: if (g_ls_role == 1 && p.seq == g_lobby_blob_id) { g_lobby_blob_have |= p.blk6; if (g_lobby_blob_have == lobby_blob_full() && g_lobby_blob_sending) { g_lobby_blob_sending = false; logf("lobby: the guest has the save"); } } break;
+    case LP_LOADGO:
+        if (g_ls_role == 2 && (g_lobby_state == 3 || g_lobby_state == 4)) {
+            if (g_lobby_state == 4) { if (p.seq == g_lobby_newgame.seq) lobby_send(LP_ACK); break; }
+            g_lobby_newgame = p; g_lobby_pending_load = true;
+        }
+        break;
     }
     return true;
 }
@@ -3575,7 +3625,11 @@ void lobby_pump() {
     if (g_lobby_state == 2 && now - g_lobby_last_rx > 10000) { g_lobby_state = 0; g_lobby_msg = "NO ANSWER FROM THE HOST"; }
     if (g_lobby_state == 3 && now - g_lobby_last_tx > 1000) lobby_send(LP_PING);
     if (g_lobby_state == 3 && now - g_lobby_last_rx > 6000) lobby_leave("CONNECTION LOST");
-    if (g_lobby_state == 4 && g_ls_role == 1 && g_lobby_acked != g_lobby_newgame.seq && now - g_lobby_last_tx > 100) lobby_send(LP_NEWGAME);
+    if (g_lobby_state == 4 && g_ls_role == 1 && g_lobby_acked != g_lobby_newgame.seq && now - g_lobby_last_tx > 100) lobby_send(g_lobby_newgame.type == LP_LOADGO ? LP_LOADGO : LP_NEWGAME);
+    if (g_ls_role == 1 && g_lobby_blob_sending && now - g_lobby_blob_tx > 100) {
+        g_lobby_blob_tx = now;
+        for (int i = 0; i < lobby_blob_chunks(); ++i) if (!(g_lobby_blob_have & (1u << i))) lobby_send_blob_chunk(i);
+    }
 }
 // Host: the NEW GAME submenu's die (0xDE1D0) with result 1 starts the game through the menu's
 // script proc; its choices are captured and sent to the guest.
@@ -3613,6 +3667,64 @@ void lobby_apply_newgame() {
     reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(g_menu_drv);
     g_lobby_state = 4; g_ls_epoch = 0; g_lobby_open = false; g_lobby_suppress = true;
     g_lobby_msg = "STARTING";
+    lobby_send(LP_ACK);
+}
+SafetyHookInline g_savedec_hook, g_loadstart_hook;
+int hooked_savedec(unsigned char* body, int mode) {   // 0xDA8B0
+    bool cap = g_lobby_state == 3 && g_ls_role == 1;
+    std::vector<unsigned char> copy;
+    if (cap) copy.assign(body, body + kSaveBody);
+    uint32_t ver = at<uint32_t>(0x17D51CC);
+    int r = g_savedec_hook.call<int>(body, mode);
+    logf("lobby: save decode 0xDA8B0 (mode %d, version %08X) -> %d, from %p", mode, ver, r, __builtin_return_address(0));
+    if (cap && r == 1) {
+        g_lobby_blob = std::move(copy); g_lobby_blob_mode = mode; g_lobby_blob_ver = ver; g_lobby_blob_id = ++g_lobby_seq;
+        g_lobby_blob_hash = fnv(g_lobby_blob.data(), g_lobby_blob.size()); g_lobby_blob_have = 0; g_lobby_blob_sending = true; g_lobby_blob_tx = 0;
+        logf("lobby: sending the save to the guest (%d chunks)", lobby_blob_chunks());
+    }
+    return r;
+}
+// The host's live state-block fields that 0xDB1F0 may keep from before the load: +6, +8, +0x14,
+// +0x18, +0x1A (bytes 6..0x1B) and +0x158A; they travel in LP_LOADGO's text.
+struct LoadKeep { unsigned char head[0x16]; uint16_t w158a; };
+int hooked_loadstart() {   // 0xDB1F0
+    auto* blk = state_block();
+    logf("lobby: load start 0xDB1F0 from %p (block +6 %04X +8 %08X +0x158A %04X)", __builtin_return_address(0),
+         blk ? *reinterpret_cast<uint16_t*>(blk + 6) : 0, blk ? *reinterpret_cast<uint32_t*>(blk + 8) : 0, blk ? *reinterpret_cast<uint16_t*>(blk + 0x158A) : 0);
+    if (g_lobby_state == 3 && g_ls_role == 1 && blk && !g_lobby_blob.empty()) {
+        LoadKeep k{}; std::memcpy(k.head, blk + 6, sizeof k.head); k.w158a = *reinterpret_cast<uint16_t*>(blk + 0x158A);
+        g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.type = LP_LOADGO; g_lobby_newgame.seq = ++g_lobby_seq;
+        g_lobby_newgame.proc = g_lobby_blob_id; g_lobby_newgame.blk158a = g_lobby_blob_hash;
+        static_assert(sizeof(LoadKeep) <= sizeof(LobbyPacket::text));
+        std::memcpy(g_lobby_newgame.text, &k, sizeof k);
+        g_lobby_state = 4; g_ls_epoch = 0; g_lobby_msg = "STARTING";
+        logf("lobby: LOAD GAME start sent to the guest");
+        lobby_send(LP_LOADGO);
+    }
+    return g_loadstart_hook.call<int>();
+}
+// Guest: load the host's save from memory (on the idle main menu, once the whole body is here).
+void lobby_apply_load() {
+    if (!g_lobby_pending_load || !main_menu_idle()) return;
+    auto& n = g_lobby_newgame;
+    if (g_lobby_blob_id != n.proc || g_lobby_blob_have != lobby_blob_full()) return;   // still receiving
+    g_lobby_pending_load = false;
+    auto fail = [&](const char* why) { logf("lobby: cannot load the host's save: %s", why); g_lobby_msg = why; lobby_leave(why); };
+    if (fnv(g_lobby_blob.data(), g_lobby_blob.size()) != n.blk158a || n.blk158a != g_lobby_blob_hash) return fail("SAVE DATA DAMAGED IN TRANSFER");
+    if (g_lobby_blob_ver != at<uint32_t>(0x17D51CC)) return fail("SAVE FROM ANOTHER GAME DATA VERSION");
+    auto* blk = state_block();
+    if (!blk || !at<uint64_t>(0x1675340)) return fail("GAME NOT READY");
+    std::vector<unsigned char> body = g_lobby_blob;   // descrambled in place
+    int r = reinterpret_cast<int (*)(unsigned char*, int)>(g_base + 0x0DA8B0)(body.data(), g_lobby_blob_mode);
+    logf("lobby: decoded the host's save -> %d", r);
+    if (r != 1) return fail("THE HOST'S SAVE DID NOT DECODE");
+    LoadKeep k; std::memcpy(&k, n.text, sizeof k);
+    std::memcpy(blk + 6, k.head, sizeof k.head); *reinterpret_cast<uint16_t*>(blk + 0x158A) = k.w158a;
+    reinterpret_cast<int (*)()>(g_base + 0x0DB1F0)();
+    at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000;   // no save slot of this PC is in use
+    reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(g_menu_drv);
+    g_lobby_state = 4; g_ls_epoch = 0; g_lobby_open = false; g_lobby_suppress = true; g_lobby_msg = "STARTING";
+    logf("lobby: started the host's save (area %s)", reinterpret_cast<const char*>(blk + 0x2C));
     lobby_send(LP_ACK);
 }
 // Panel input (in the pad post hook, before the game's own use of the pads).
@@ -3658,6 +3770,7 @@ void lobby_tick() {   // pad post hook, every frame
     if (g_ls_active) { if (g_lobby_state) { g_lobby_state = 0; g_lobby_msg = ""; } g_lobby_open = false; return; }
     lobby_pump();
     lobby_apply_newgame();
+    lobby_apply_load();
     lobby_input();
 }
 void lobby_text(int x, int y, int r, int g, int b, const char* s) {
@@ -4340,6 +4453,10 @@ DWORD WINAPI worker(LPVOID) {
         logf("lobby: main menu driver hook (0x0DBD20) %s", hook(g_menudrv_hook, 0x0DBD20, md_bytes, sizeof md_bytes, &hooked_menudrv));
         static const unsigned char ng_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57};
         logf("lobby: NEW GAME submenu die hook (0x0DE1D0) %s", hook(g_ngdie_hook, 0x0DE1D0, ng_bytes, sizeof ng_bytes, &hooked_ngdie));
+        static const unsigned char sd_bytes[] = {0x40, 0x53, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x28};
+        logf("lobby: save decode hook (0x0DA8B0) %s", hook(g_savedec_hook, 0x0DA8B0, sd_bytes, sizeof sd_bytes, &hooked_savedec));
+        static const unsigned char ls_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10};
+        logf("lobby: load start hook (0x0DB1F0) %s", hook(g_loadstart_hook, 0x0DB1F0, ls_bytes, sizeof ls_bytes, &hooked_loadstart));
     }
     static const unsigned char zonecheck_bytes[] = {0x40, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50};
     logf("camera: zone check hook (0x0B2C10) %s", hook(g_zonecheck_hook, 0x0B2C10, zonecheck_bytes, sizeof zonecheck_bytes, &hooked_zonecheck));
