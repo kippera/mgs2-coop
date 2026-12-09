@@ -2252,7 +2252,8 @@ void cam_slot1_set(bool on) {
 // nothing; with camview 1 the main screen is set up from slot 1's choice (P2's zone camera).
 bool g_cam_view_p2 = false;
 bool g_scene_hold = true;
-extern bool g_r2_probe;   // config "scenehold 0|1": P2 sits out scripted scenes (scene_tick)
+extern bool g_r2_probe;
+extern bool g_save_dry;   // config "scenehold 0|1": P2 sits out scripted scenes (scene_tick)
 bool g_view_fold = true;   // guest: draw the main screen as view 1 (P2's per-view hides), see hooked_render
 SafetyHookInline g_slotview_hook;
 // Slot 1's view setup inside the director (both copies) ends by making slot 1's camera the game's
@@ -2856,6 +2857,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "camview %d", &v) == 1) g_cam_view_p2 = v != 0;
         else if (std::sscanf(line, "scenehold %d", &v) == 1) g_scene_hold = v != 0;
         else if (std::sscanf(line, "rng2probe %d", &v) == 1) g_r2_probe = v != 0;
+        else if (std::sscanf(line, "savedry %d", &v) == 1) g_save_dry = v != 0;
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
         else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
         else if (std::sscanf(line, "fpsound %d", &v) == 1) g_fp_sound = v != 0;
@@ -3139,6 +3141,8 @@ struct LsPacket {
     char area[16];            // and its area name (state block +0x2C)
     uint32_t rng2k;           // host: effect RNG at the start of tick kRng2Tick (valid when rng2k_have)
     uint8_t rng2k_have, rpad_[3];
+    uint32_t sv_seq, sv_epoch, sv_tick, sv_op;   // host: the latest save result (see save_handler)
+    int32_t sv_res;
     unsigned char e[8][kIn];
     uint32_t snd_first;       // host: agreed sound state for ticks snd_first .. snd_first + snd_count - 1
     uint8_t snd_count, spad_[3];
@@ -3228,6 +3232,19 @@ uint32_t g_ls_rng2 = 0;
 // the state block and the players still count).
 constexpr uint32_t kRng2Tick = 20;
 uint32_t g_ls_rng2k = 0; bool g_ls_rng2k_have = false;
+// Saving in a session: the host's game writes its save as usual, the guest's never does. The card
+// manager's write handlers (op 8 save 0xFB450, op 4 0xFBA80, op 6 0xF88A0, op 10 0xF8590; rcx =
+// manager) return 0 while busy, then 1 / -1 / -2, and 0xF55A0 runs the game's own epilogue (on a
+// save: +0x14C, and state block +0x13C = +0x138, which the fingerprint covers). So the host keeps
+// its handler's result and hands it to its game only at tick + delay + 3, sending it with its
+// lockstep packets; the guest returns 0 until that tick and then the host's result.
+struct SaveRes { uint32_t seq = 0, epoch = 0, tick = 0, op = 0; int32_t res = 0; bool have = false; };
+SaveRes g_sv_host, g_sv_guest;
+uint32_t g_sv_seq = 0, g_sv_guest_done = 0;
+bool g_save_dry = false;   // config "savedry 1" (tests): the host's handlers report success without writing
+uint64_t g_saves_blocked = 0;
+std::string g_toast; uint64_t g_toast_until = 0;
+void toast(const char* s) { g_toast = s; g_toast_until = GetTickCount64() + 4000; }
 uint32_t g_ls_remote_max = 0;
 LsPacket g_ls_last{};
 SafetyHookInline g_padpost_hook;
@@ -3288,6 +3305,10 @@ void ls_receive() {
         if (pk.epoch != g_ls_epoch || !g_ls_active) continue;   // the peer resends while it waits
         if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_peer_world = pk.world; std::memcpy(g_ls_peer_area, pk.area, 16); g_ls_peer_area[15] = 0; g_ls_have_clock0 = true; }
         if (g_ls_role == 2 && pk.rng2k_have && !g_ls_rng2k_have) { g_ls_rng2k = pk.rng2k; g_ls_rng2k_have = true; }
+        if (g_ls_role == 2 && pk.sv_seq && pk.sv_seq != g_sv_guest.seq && pk.sv_seq != g_sv_guest_done && pk.sv_tick) {
+            g_sv_guest = SaveRes{pk.sv_seq, pk.sv_epoch, pk.sv_tick, pk.sv_op, pk.sv_res, true};
+            logf("save: the host's op %u result %d for tick %u (epoch %u)", pk.sv_op, pk.sv_res, pk.sv_tick, pk.sv_epoch);
+        }
         if (g_ls_role == 1 && pk.world && g_ls_world && pk.world != g_ls_world) { char a[16]; std::memcpy(a, pk.area, 16); a[15] = 0; ls_refuse(a, pk.world); return; }
         for (int k = 0; k < pk.count; ++k) {
             uint32_t t = pk.first_tick + k;
@@ -3317,6 +3338,7 @@ void ls_build_packet(uint32_t newest_tick) {
     LsPacket& pk = g_ls_last;
     pk = LsPacket{};
     pk.magic = kLsMagic; pk.epoch = g_ls_epoch; pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0; pk.rng2 = g_ls_rng2; pk.world = g_ls_world; std::memcpy(pk.area, g_ls_area, 16); pk.rng2k = g_ls_rng2k; pk.rng2k_have = g_ls_rng2k_have && g_ls_role == 1;
+    if (g_ls_role == 1 && g_sv_seq) { pk.sv_seq = g_sv_host.seq ? g_sv_host.seq : g_sv_seq; pk.sv_epoch = g_sv_host.epoch; pk.sv_tick = g_sv_host.tick; pk.sv_op = g_sv_host.op; pk.sv_res = g_sv_host.res; }
     uint32_t first = newest_tick >= 7 ? newest_tick - 7 : 0;
     while (first <= newest_tick) {   // only ticks we actually have
         const InSlot& s = g_ls_local[first % kRing];
@@ -3898,6 +3920,42 @@ int hooked_loadstart() {   // 0xDB1F0
     }
     return g_loadstart_hook.call<int>();
 }
+SafetyHookInline g_sv8_hook, g_sv4_hook, g_sv6_hook, g_sv10_hook;
+int save_handler(uint32_t op, SafetyHookInline& h, unsigned char* mgr) {
+    if (!g_ls_role) return h.call<int>(mgr);
+    if (g_ls_role == 2) {
+        if (!g_ls_active) {   // paused / between epochs: the guest never writes
+            if (g_saves_blocked++ < 20) logf("save: guest op %u refused (no lockstep)", op);
+            toast("SAVING HAPPENS ON THE HOST'S GAME");
+            return -1;
+        }
+        if (g_sv_guest.have && g_sv_guest.epoch == g_ls_epoch && g_ls_T >= g_sv_guest.tick) {
+            if (g_ls_T != g_sv_guest.tick) logf("save: guest late for the host's result (tick %u, wanted %u)", g_ls_T, g_sv_guest.tick);
+            int r = g_sv_guest.res; g_sv_guest_done = g_sv_guest.seq; g_sv_guest.have = false; ++g_saves_blocked;
+            logf("save: guest op %u takes the host's result %d at tick %u (nothing written here)", op, r, g_ls_T);
+            if (op == 8) toast(r == 1 ? "SAVED ON THE HOST'S GAME" : "THE HOST'S SAVE FAILED");
+            return r;
+        }
+        return 0;
+    }
+    if (!g_ls_active) return g_save_dry ? 1 : h.call<int>(mgr);
+    if (g_sv_host.have) {
+        if (g_ls_T < g_sv_host.tick) return 0;
+        g_sv_host.have = false;
+        logf("save: host op %u hands its result %d to the game at tick %u", op, g_sv_host.res, g_ls_T);
+        return g_sv_host.res;
+    }
+    int r = g_save_dry ? 1 : h.call<int>(mgr);
+    if (r == 0) return 0;
+    g_sv_host = SaveRes{++g_sv_seq, g_ls_epoch, g_ls_T + static_cast<uint32_t>(g_ls_delay) + 3, op, r, true};
+    logf("save: host op %u result %d at tick %u%s (index %d), applied at tick %u on both copies", op, r, g_ls_T, g_save_dry ? " (dry run, nothing written)" : "",
+         *reinterpret_cast<int*>(mgr + 0x13C), g_sv_host.tick);
+    return 0;
+}
+int hooked_sv8(unsigned char* m) { return save_handler(8, g_sv8_hook, m); }
+int hooked_sv4(unsigned char* m) { return save_handler(4, g_sv4_hook, m); }
+int hooked_sv6(unsigned char* m) { return save_handler(6, g_sv6_hook, m); }
+int hooked_sv10(unsigned char* m) { return save_handler(10, g_sv10_hook, m); }
 // Guest: load the host's save from memory (on the idle main menu, once the whole body is here).
 void lobby_apply_load() {
     if (!g_lobby_pending_load || !main_menu_idle()) return;
@@ -4140,9 +4198,10 @@ void lobby_text(int x, int y, int r, int g, int b, const char* s) {
 uint64_t g_lobby_draws = 0;
 void lobby_draw() {
     bool syncmsg = (g_ls_off || g_sync) && !g_sync_msg.empty() && g_ls_work;
+    bool toastmsg = !syncmsg && g_ls_work && GetTickCount64() < g_toast_until;
     bool hint = !g_lobby_open && main_menu_idle() && !g_ls_active;
     bool status = !g_lobby_open && g_lobby_state != 0 && !g_ls_work && main_menu_idle();
-    if (!g_lobby_open && !hint && !status && !syncmsg) return;
+    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg) return;
     if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8)) return;
     // text buffer: starts at 0x15411B0, [0x15410C8] is its end, [0x15410D8] the write cursor
     auto cur = at<uint64_t>(0x15410D8), lo = reinterpret_cast<uint64_t>(g_base + 0x15411B0), hi = at<uint64_t>(0x15410C8);
@@ -4150,7 +4209,9 @@ void lobby_draw() {
     float inset = at<float>(0x15410EC); unsigned char slots[0x30]; std::memcpy(slots, g_base + 0x15410F0, sizeof slots);
     reinterpret_cast<void (*)(float)>(g_base + 0x77840)(0.0f);
     ++g_lobby_draws;
-    if (syncmsg) {
+    if (toastmsg) {
+        lobby_text(20, 250, 0x80, 0x80, 0x60, g_toast.c_str());
+    } else if (syncmsg) {
         lobby_text(20, 250, 0x80, 0x70, 0x40, g_sync_msg.c_str());
         if (!g_sync_hint.empty()) lobby_text(20, 266, 0x70, 0x80, 0x70, g_sync_hint.c_str());
     } else if (g_lobby_open) {
@@ -4606,6 +4667,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva))); v.set("p2", pos_value(g_p2));
         v.set("dualPasses", static_cast<double>(g_dual_passes)); v.set("dualKilled", static_cast<double>(g_dual_killed));
         v.set("dualDataQwords", static_cast<double>(g_dual_p2data.size()));
+        v.set("savesBlocked", static_cast<double>(g_saves_blocked)); v.set("saveSeq", static_cast<double>(g_sv_seq));
         v.set("off", g_ls_off); v.set("sync", static_cast<double>(g_sync)); v.set("syncMsg", g_sync_msg);
         { char b[16]; std::snprintf(b, sizeof b, "%08X", g_ls_world); v.set("world", b); std::snprintf(b, sizeof b, "%08X", g_ls_peer_world); v.set("peerWorld", b); }
         v.set("area", g_ls_area); v.set("peerArea", g_ls_peer_area); v.set("lobbyDraws", static_cast<double>(g_lobby_draws));
@@ -4955,6 +5017,10 @@ DWORD WINAPI worker(LPVOID) {
         logf("lobby: save decode hook (0x0DA8B0) %s", hook(g_savedec_hook, 0x0DA8B0, sd_bytes, sizeof sd_bytes, &hooked_savedec));
         static const unsigned char ls_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10};
         logf("lobby: load start hook (0x0DB1F0) %s", hook(g_loadstart_hook, 0x0DB1F0, ls_bytes, sizeof ls_bytes, &hooked_loadstart));
+        static const unsigned char sva[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x63, 0x81, 0x40, 0x01, 0x00};
+        static const unsigned char svb[] = {0x48, 0x89, 0x6C, 0x24, 0x20, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x63, 0x81, 0x40, 0x01, 0x00};
+        logf("save: write handler hooks op8 %s op4 %s op6 %s op10 %s", hook(g_sv8_hook, 0x0FB450, sva, sizeof sva, &hooked_sv8), hook(g_sv4_hook, 0x0FBA80, sva, sizeof sva, &hooked_sv4),
+             hook(g_sv6_hook, 0x0F88A0, svb, sizeof svb, &hooked_sv6), hook(g_sv10_hook, 0x0F8590, svb, sizeof svb, &hooked_sv10));
     }
     static const unsigned char zonecheck_bytes[] = {0x40, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50};
     logf("camera: zone check hook (0x0B2C10) %s", hook(g_zonecheck_hook, 0x0B2C10, zonecheck_bytes, sizeof zonecheck_bytes, &hooked_zonecheck));
