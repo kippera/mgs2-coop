@@ -135,6 +135,12 @@ constexpr Global kPlayerGlobals[] = {
     {0x16E9020, 0x10}, {0x16E9970, 0xC},
     // HF blade weapon-action hook (tail-called at 0x534C94).
     {0x17DF6D8, 8},
+    // Zone-check scratch and caches (0x0B2C10 -> 0x0B2280.. -> 0x0B19B0): the region lookup keeps
+    // the last found entry (0x949A80/84/88, 0x16936A0) and returns it while it still matches
+    // (0x0B31E2), and the check keeps candidate regions in 0x1693600..0x169386F; the matcher keeps
+    // 0x1688474/78. Shared, each player's lookup started from the other's last region: where regions
+    // overlap (a walkway above another floor) P2 matched the lower floor's camera traps.
+    {0x949A80, 0xC}, {0x1693600, 0x270}, {0x1688474, 8},
 };
 
 HMODULE g_self = nullptr;
@@ -1311,14 +1317,22 @@ std::vector<uint32_t> g_zone_cam_ids;   // cameras switched from a player's zone
 uint64_t hooked_gclcam(uint32_t id) {
     void* frames[20] = {};
     USHORT n = RtlCaptureStackBackTrace(0, 20, frames, nullptr);
-    for (USHORT i = 0; i < n; ++i)
-        if (frames[i] == g_base + 0x073664 || frames[i] == g_base + 0x07367F) {
-            if (std::find(g_zone_cam_ids.begin(), g_zone_cam_ids.end(), id) == g_zone_cam_ids.end()) {
-                g_zone_cam_ids.push_back(id);
-                logf("camtwin: camera %06X is zone-driven", id);
+    // Zone-driven cameras: requested from a player's zone check (return address 0x073664 / 0x07367F
+    // in the player's control routine on the stack). The system stack walk cannot get out of the hook
+    // trampoline, so the raw stack is scanned (bounded by this thread's stack).
+    {
+        auto* sp = reinterpret_cast<uint64_t*>(__builtin_frame_address(0));
+        ULONG_PTR slo = 0, shi = 0; GetCurrentThreadStackLimits(&slo, &shi);
+        uint64_t z1 = reinterpret_cast<uint64_t>(g_base + 0x073664), z2 = reinterpret_cast<uint64_t>(g_base + 0x07367F);
+        for (int i = 0; i < 0x400 && reinterpret_cast<ULONG_PTR>(sp + i + 1) <= shi; ++i)
+            if (sp[i] == z1 || sp[i] == z2) {
+                if (std::find(g_zone_cam_ids.begin(), g_zone_cam_ids.end(), id) == g_zone_cam_ids.end()) {
+                    g_zone_cam_ids.push_back(id);
+                    logf("camtwin: camera %06X is zone-driven", id);
+                }
+                break;
             }
-            break;
-        }
+    }
     char stack[300] = {}; size_t sl = 0;
     for (USHORT i = 0; i < n && sl < sizeof stack - 12; ++i) {
         auto a = reinterpret_cast<uint64_t>(frames[i]);
@@ -1394,10 +1408,6 @@ void cam_twin_tick() {
     for (auto& [t, src] : g_twin_pairs) {
         uint32_t id = *reinterpret_cast<uint32_t*>(src + 0x9C);
         if (std::find(g_zone_cam_ids.begin(), g_zone_cam_ids.end(), id) != g_zone_cam_ids.end()) continue;
-        // Zone cameras (layer 6) are requested by each player's own zone checks: never mirror P1's
-        // (mirroring them made P2's view pick zone cameras that were requested only for P1, e.g. a
-        // camera for the floor below, and overwrote P2's own zone requests).
-        if (*reinterpret_cast<int*>(src + 0xA8) == 6) continue;
         *reinterpret_cast<int*>(t + 0x2C) = *reinterpret_cast<int*>(src + 0x2C);
     }
     cam_twin_watch();
@@ -1479,6 +1489,7 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
     auto* entry = reinterpret_cast<unsigned char*>(ctx.rdi);
     auto* fn = *reinterpret_cast<unsigned char**>(entry + 8);
     if (fn == g_base + 0x07E930) return;                                  // chara (filtered by the chara lookup hook)
+    if (fn == g_base + 0x07E9A0) return;                                  // chara-call with a result (filtered there too)
     if (fn >= g_base + 0x0A8000 && fn < g_base + 0x0A8400) return;        // the interpreter's own built-ins (if, ...)
     note_blocked(*reinterpret_cast<uint32_t*>(entry), ctx.rsp);
     ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry);
@@ -1493,6 +1504,43 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
 // it, so only its camera commands (P2's own twins) have an effect. Variable areas (0x0A6240, by
 // bits 20..23 of the variable code): 0x8 -> [0x949340] + offset (the state block, 0x1598 bytes; the
 // first 0x200 are already per player), 0x1 -> 0x1670320 + offset (0x200), other -> [0x949330] + offset (0x1C00).
+// Auto-pause: the pause toggle (0x06A46F) pauses when Engine.dll's
+// BP_COsContext_ShouldPauseApplication (IAT 0x722350, thunk 0x67DABA) says so (window focus, overlay).
+// That is local OS state: under lockstep a copy that lost focus paused on its own (desync), and with
+// both windows unfocused both copies sat paused. While lockstep is on it answers "no"; Start still pauses.
+using ShouldPauseFn = uint64_t (*)(uint64_t, uint64_t);
+ShouldPauseFn g_should_pause_orig = nullptr;
+extern int g_ls_role;
+uint64_t hooked_should_pause(uint64_t a, uint64_t b) {
+    if (g_ls_role) return 0;
+    return g_should_pause_orig ? g_should_pause_orig(a, b) : 0;
+}
+void install_should_pause_hook() {
+    auto** slot = reinterpret_cast<ShouldPauseFn*>(g_base + 0x722350);
+    DWORD oldp;
+    if (!VirtualProtect(slot, 8, PAGE_READWRITE, &oldp)) { logf("pause: IAT hook failed"); return; }
+    g_should_pause_orig = *slot;
+    *slot = reinterpret_cast<ShouldPauseFn>(&hooked_should_pause);
+    VirtualProtect(slot, 8, oldp, &oldp);
+    logf("pause: OS auto-pause disabled under lockstep (IAT 0x722350, was %p)", reinterpret_cast<void*>(g_should_pause_orig));
+}
+
+// Zone check 0x0B2C10 (called from the player's control routine): traps whose entry has flag 8 match
+// the name of the current player's control, [[0x1552088]+0x50] (0x0B1A65..0x0B1A72), not the trap
+// name at zone state +0x10 that P2 borrows from P1. In P2's update that was P2's own name, so P2
+// never set off those traps (w14a's camera zones: P2 kept the area's default camera where P1 got
+// zone camera E1E294). P2's control name reads as P1's for the zone check only (lent for the whole
+// update, P2 would also take P1's script messages).
+SafetyHookInline g_zonecheck_hook;
+uint64_t hooked_zonecheck(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+    if (!(g_p2_updating && g_cam_twin && g_p2 && p1w && p1w != g_p2)) return g_zonecheck_hook.call<uint64_t>(a, b, c, d);
+    uint32_t own = *reinterpret_cast<uint32_t*>(g_p2 + 0xB0);
+    *reinterpret_cast<uint32_t*>(g_p2 + 0xB0) = *reinterpret_cast<uint32_t*>(p1w + 0xB0);
+    uint64_t r = g_zonecheck_hook.call<uint64_t>(a, b, c, d);
+    *reinterpret_cast<uint32_t*>(g_p2 + 0xB0) = own;
+    return r;
+}
 SafetyHookInline g_traprun_hook;
 bool g_trap_sandbox = true;
 uint64_t g_trap_sandboxed = 0;
@@ -1610,8 +1658,25 @@ int64_t hooked_pose(unsigned char* a, unsigned char* b, uint64_t c) { return act
 // (return address 0x07E942) during P2's pass, anything but the camera chara (0x06C4F0) gets a no-op.
 SafetyHookInline g_charaid_hook;
 int64_t chara_noop(uint32_t, uint32_t) { return 0; }
+// Chara-calls with a result (command 0x082BC9, fn 0x07E9A0, lookup returning to 0x07E9B0) in P2's
+// pass: camera-zone scripts ask the player's state every frame (stance, motion) and switch cameras on
+// the answer; blocked, the call returned 0 and P2's view took the wrong branch (a camera for another
+// part of the walkway). Pure player-state queries run (with P2's globals, so they answer for P2):
+// 0x5160A0 status mask, 0x5164C0 player value, 0x5166F0 control query, 0x516630 motion test.
+bool p2_query_chara(void* fn) {
+    return fn == g_base + 0x5160A0 || fn == g_base + 0x5164C0 || fn == g_base + 0x5166F0 || fn == g_base + 0x516630
+        // pure reads of world state the zone scripts also ask: status flags (0x06A5A0), a byte of
+        // [0x16CB580] (0x1C7110), two pointers 0x1551F80/88 (0x5C4300 -> 0x07DEF0)
+        || fn == g_base + 0x06A5A0 || fn == g_base + 0x1C7110 || fn == g_base + 0x5C4300;
+}
+int64_t chara_query_noop() { return 0; }
 void* hooked_charaid(uint32_t h) {
     void* fn = g_charaid_hook.call<void*>(h);
+    if (g_p2_updating && g_cam_twin && fn && __builtin_return_address(0) == g_base + 0x07E9B0) {
+        if (p2_query_chara(fn)) return fn;
+        note_blocked(0x2000000 | h, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
+        return reinterpret_cast<void*>(&chara_query_noop);
+    }
     if (g_p2_updating && g_cam_twin && fn && fn != g_base + 0x06C4F0 &&
         __builtin_return_address(0) == g_base + 0x07E942) {
         note_blocked(0x1000000 | h, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
@@ -2903,6 +2968,9 @@ void ls_pre_tick() {
             if (!g_p2_model.empty()) args.set("model", g_p2_model);   // must be the same on both copies
             p2_spawn(args);
             logf("lockstep: P2 spawned at tick %u", g_ls_T);
+            // P2's camera twins must exist before P2's first update: P2 is built inside zones, and the
+            // zone's camera request on P2's first check found no twin (lost until P2 left and re-entered).
+            if (g_cam_twin) cam_twin_tick();
         } catch (const std::exception& e) { logf("lockstep: P2 spawn failed at tick %u: %s", g_ls_T, e.what()); }
     }
 }
@@ -3342,6 +3410,9 @@ DWORD WINAPI worker(LPVOID) {
     logf("camera: slot view hook (0x0759C0) %s", hook(g_slotview_hook, 0x0759C0, slotview_bytes, sizeof slotview_bytes, &hooked_slotview));
     static const unsigned char director_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C, 0x24, 0x20, 0x56};
     logf("camera: director hook (0x074F60) %s", hook(g_director_hook, 0x074F60, director_bytes, sizeof director_bytes, &hooked_director));
+    install_should_pause_hook();
+    static const unsigned char zonecheck_bytes[] = {0x40, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50};
+    logf("camera: zone check hook (0x0B2C10) %s", hook(g_zonecheck_hook, 0x0B2C10, zonecheck_bytes, sizeof zonecheck_bytes, &hooked_zonecheck));
     static const unsigned char traprun_bytes[] = {0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00};
     logf("camera: trap runner hook (0x0B18F0) %s", hook(g_traprun_hook, 0x0B18F0, traprun_bytes, sizeof traprun_bytes, &hooked_traprun));
     static const unsigned char msgsend_bytes[] = {0x40, 0x56, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xBE, 0x80, 0x00, 0x00, 0x00};
