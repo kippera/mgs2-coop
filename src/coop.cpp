@@ -331,6 +331,7 @@ std::string p2_cv2_load() {
     return "READY";
 }
 
+bool tanker_now();
 // ---- runtime model loading (any area) ------------------------------------------------------------
 // A player model is a kms ('k'), its cv2 ('c'), a texture bank (tri, key type 0x13) and the HD
 // assets the PC port draws (.cmdl model, .ctxr textures, registered by name in the map 0xAAA470 by
@@ -504,6 +505,100 @@ bool tri_bank_present(uint32_t bank) {
 bool stage_loader_idle() {
     return at<uint32_t>(0x15400F8) == 1 && static_cast<int32_t>(at<uint32_t>(0x15400FC)) <= 0 && at<uint32_t>(0x1659BB0) == 0 &&
            static_cast<int32_t>(at<uint32_t>(0x17B49F8)) == -1 && at<int64_t>(0x853038) == -1 && at<uint64_t>(0xAAA478) == 0;
+}
+// Raiden looks on the Tanker wear the brown wig. The Tanker's resident (r_tnk*) has none of Raiden's
+// hair files, and the brown wig (item 0x24) is its own hair model rai_zura_mugen_mh_mt (0xCB92C4, the
+// 'bk' brown textures of bank rai_tex_mw 0x31EAD4) built by the hair constructor 0xC9CC0 (0x4B6520).
+// The model, its collision kms rai_hair_bounding (optional) and the bank are loaded from r_plt0 under
+// private keys (as the other models), then the hair is built for P2 at its spawn.
+struct WigFiles { bool ok = false; std::string error; std::vector<unsigned char> evm, kms, tri; std::vector<HdFile> hd; uint32_t SZ = 0, SB = 0, WB = 0; };
+WigFiles g_wig;
+bool tanker_now() { auto* blk = state_block(); return blk && std::memcmp(blk + 0x1C, "r_tnk", 5) == 0; }
+WigFiles& wig_prepare() {
+    auto& W = g_wig;
+    if (W.ok || !W.error.empty()) return W;
+    std::string base = std::string(region_dir()) + "/stage/r_plt0/";
+    auto man = read_csv(base + "manifest.txt"), bp = read_csv(base + "bp_assets.txt");
+    auto col1 = [&](const std::vector<std::vector<std::string>>& rows, const std::string& suf) -> std::string {
+        for (auto& r : rows) if (r.size() >= 2 && ends_with(r[1], suf)) return r[0];
+        return "";
+    };
+    W.SZ = h24("coop_zura"); W.SB = h24("coop_hairbnd"); W.WB = h24("coop_tex_wig");
+    std::string pe = col1(man, "/00cb92c4.evm"), pk = col1(man, "/00bb062d.kms"), pt = col1(man, "/0031ead4.tri");
+    if (pe.empty() || pt.empty() || !read_whole(resolve_path(pe), W.evm) || !read_whole(resolve_path(pt), W.tri)) { W.error = "wig files not found in r_plt0"; return W; }
+    if (W.evm.size() < 0x30 || *reinterpret_cast<uint32_t*>(W.evm.data() + 0x20) != 0x31EAD4) { W.error = "wig evm check failed"; return W; }
+    uint32_t tn = W.tri.size() >= 0x20 ? *reinterpret_cast<uint32_t*>(W.tri.data() + 0x10) : 0;
+    if (!tn || W.tri.size() < 0x20 + tn * 0xC0ull) { W.error = "wig tri check failed"; return W; }
+    *reinterpret_cast<uint32_t*>(W.evm.data() + 0x20) = W.WB;
+    if (!pk.empty() && read_whole(resolve_path(pk), W.kms) && W.kms.size() >= 0x40 && *reinterpret_cast<uint32_t*>(W.kms.data()) == 0xC81371) *reinterpret_cast<uint32_t*>(W.kms.data() + 0x10) = W.WB;
+    else W.kms.clear();   // optional (0xC3DC0 skips a zero hash)
+    char w8[16]; std::snprintf(w8, sizeof w8, "%08x", W.WB);
+    for (auto& r : bp)
+        if (r.size() >= 3 && r[2].find("/0031ead4/") != std::string::npos && ends_with(r[2], ".ctxr")) {
+            HdFile h; h.src = insert_win(r[0]); h.name_tail = std::string(w8) + "/_win/" + r[2].substr(r[2].rfind('/') + 1);
+            if (!read_whole(resolve_path(h.src), h.data) || h.data.size() < 4 || std::memcmp(h.data.data(), "TXTR", 4) != 0) { W.error = "wig ctxr " + h.src; return W; }
+            W.hd.push_back(std::move(h));
+        }
+    auto cmdl = [&](const char* suf, uint32_t key) {
+        char k8[16]; std::snprintf(k8, sizeof k8, "%08x", key);
+        for (auto& r : bp)
+            if (r.size() >= 3 && ends_with(r[2], suf)) {
+                HdFile h; h.src = insert_win(r[0]); h.name_tail = std::string("_win/") + k8 + ".cmdl";
+                if (read_whole(resolve_path(h.src), h.data) && h.data.size() >= 4 && std::memcmp(h.data.data(), "MODL", 4) == 0) W.hd.push_back(std::move(h));
+                return;
+            }
+    };
+    cmdl("/00cb92c4.cmdl", W.SZ);
+    if (!W.kms.empty()) cmdl("/00bb062d.cmdl", W.SB);
+    W.ok = true;
+    logf("wig: prepared from r_plt0 (zura %06X, bounding %s, bank %06X, %zu HD files)", W.SZ, W.kms.empty() ? "no" : "yes", W.WB, W.hd.size());
+    return W;
+}
+std::string wig_load() {
+    auto& W = wig_prepare();
+    if (!W.ok) return "prepare failed: " + W.error;
+    auto find = reinterpret_cast<void* (*)(uint32_t)>(g_base + 0x0AEAE0);
+    if (find(0x04000000u | W.SZ)) return "READY";
+    if (!stage_loader_idle()) return "stage loader busy";
+    if (at<int>(0x15520E4) >= 127) return "tri table full";
+    bool need_tri = !tri_bank_present(W.WB);
+    size_t heap_need = W.evm.size() + W.kms.size() + (need_tri ? W.tri.size() + 0x460 : 0) + 0x200000;
+    if (static_cast<uint64_t>(at<uint32_t>(0x17DBC54)) < heap_need) return "heap 2 too full";
+    using Alloc = void* (*)(int, void**, uint64_t, int);
+    auto alloc = reinterpret_cast<Alloc>(g_base + 0x0AAEA0);
+    auto* eb = static_cast<unsigned char*>(alloc(2, nullptr, W.evm.size(), 0x80));
+    unsigned char* kb = W.kms.empty() ? nullptr : static_cast<unsigned char*>(alloc(2, nullptr, W.kms.size(), 0x80));
+    unsigned char* tb = need_tri ? static_cast<unsigned char*>(alloc(2, nullptr, W.tri.size(), 0x80)) : nullptr;
+    if (!eb || (!W.kms.empty() && !kb) || (need_tri && !tb)) return "heap 2 allocation failed";
+    std::memcpy(eb, W.evm.data(), W.evm.size());
+    if (kb) std::memcpy(kb, W.kms.data(), W.kms.size());
+    if (tb) std::memcpy(tb, W.tri.data(), W.tri.size());
+    char area[16]; current_area(area);
+    std::string folder = std::string(region_dir()) + "/stage/" + area + "/cache/";
+    using HdReg = void* (*)(intptr_t, const char*, const char*, void*, int);
+    auto hdreg = reinterpret_cast<HdReg>(g_base + 0x017F90);
+    for (auto& h : W.hd) {
+        if (!need_tri && ends_with(h.name_tail, ".ctxr")) continue;
+        std::string name = folder + h.name_tail; std::vector<unsigned char> copy(h.data);
+        hdreg(0, name.c_str(), h.src.c_str(), copy.data(), static_cast<int>(copy.size()));
+    }
+    using Reg = int (*)(void*, uint32_t, int);
+    auto reg = reinterpret_cast<Reg>(g_base + 0x0AEB40);
+    reinterpret_cast<void (*)(intptr_t, const char*)>(g_base + 0x025530)(0, folder.c_str());
+    int rt = tb ? reg(tb, 0x13000000u | W.WB, 1) : 1;
+    int rk = kb ? reg(kb, 0x0A000000u | W.SB, 1) : 0;
+    int re = reg(eb, 0x04000000u | W.SZ, 1);
+    reinterpret_cast<void (*)()>(g_base + 0x025550)();
+    logf("wig: loaded into %s (tri %d bounding %d evm %d)", area, rt, rk, re);
+    return find(0x04000000u | W.SZ) ? "READY" : "registration failed";
+}
+bool wig_look(const std::string& label) { return label == "gbs" || label == "dvr"; }
+bool wig_ready(uint32_t& SZ, uint32_t& SB) {
+    if (!g_wig.ok) return false;
+    auto find = reinterpret_cast<void* (*)(uint32_t)>(g_base + 0x0AEAE0);
+    if (!find(0x04000000u | g_wig.SZ)) return false;
+    SZ = g_wig.SZ; SB = find(0x0A000000u | g_wig.SB) ? g_wig.SB : 0;
+    return true;
 }
 // Loads a catalogue model into the current area. Returns "READY" (also when already loaded) or why not.
 std::string model_load(const std::string& label) {
@@ -902,17 +997,41 @@ std::map<unsigned char*, uint64_t> g_p2h_orig;   // P2 helper actor -> its real 
 std::map<unsigned char*, uint64_t> g_p2h_die;    // P2 helper actor -> its real die callback
 bool g_p2h_active = false;                       // inside a P2 helper's update (globals swapped to P2)
 uint64_t g_p2h_dies = 0;
+// Ninja look on the Tanker: the visor is closed. The face actor (update 0x578FD0) shows +0x60 (open
+// piece) unless P2 wears goggles, then +0x64 (closed); after its update the open one is swapped for
+// the closed one (what 0x578FD0 itself writes at 0x57900F with goggles). Render state only.
+bool g_nin_visor_tanker = true;
+bool tanker_now();
+// Helmet pieces (attach actors, update 0x276530; the attached model at +0x68) only get view 0's hide
+// bit 0x1000 from their update; P2's first person hides P2's body with 0x2000 (view 1), so P2's own
+// view looked out from inside the helmet. They now copy the body's per-view hide bits.
+void p2_attach_hide(unsigned char* a, uint64_t orig) {
+    if (orig != reinterpret_cast<uint64_t>(g_base + 0x276530) || !g_p2) return;
+    auto* obj = *reinterpret_cast<unsigned char**>(a + 0x68);
+    auto* body = *reinterpret_cast<unsigned char**>(g_p2 + 0x290);
+    if (!obj || !body) return;
+    auto& f = *reinterpret_cast<uint32_t*>(obj + 0x58);
+    f = (f & ~0x3000u) | (*reinterpret_cast<uint32_t*>(body + 0x58) & 0x3000u);
+}
+void p2_visor_force(unsigned char* a, uint64_t orig) {
+    p2_attach_hide(a, orig);
+    if (!g_nin_visor_tanker || orig != reinterpret_cast<uint64_t>(g_base + 0x578FD0) || !tanker_now()) return;
+    auto* open = reinterpret_cast<int32_t*>(a + 0x60); auto* close = reinterpret_cast<int32_t*>(a + 0x64);
+    if (*open != 0) { *close = *open; *open = 0; }
+}
 void p2h_thunk(unsigned char* actor) {
     auto it = g_p2h_orig.find(actor);
     if (it == g_p2h_orig.end()) return;
     auto fn = reinterpret_cast<void (*)(unsigned char*)>(it->second);
-    if (!g_p2 || g_p2_updating || g_p2h_active) { fn(actor); return; }
+    uint64_t orig = it->second;
+    if (!g_p2 || g_p2_updating || g_p2h_active) { fn(actor); p2_visor_force(actor, orig); return; }
     auto pb = prim_snapshot();
     swap_in();
     g_p2h_active = true;
     fn(actor);
     g_p2h_active = false;
     swap_out();
+    p2_visor_force(actor, orig);
     p2_prims_note(pb);
 }
 // Their die callbacks too: they unlink what they registered (draw entries etc.) through the
@@ -1364,6 +1483,33 @@ void p2_make_hair(unsigned char* p2, uint32_t p2name) {
         break;   // one hair
     }
 }
+struct WigFiles; extern WigFiles g_wig; bool wig_ready(uint32_t& SZ, uint32_t& SB);
+void p2_make_wig(unsigned char* p2) {   // the brown-wig hair for P2 (0x4B6520's 0xC9CC0 call, P2 as owner)
+    g_p2_twins.clear();
+    uint32_t SZ = 0, SB = 0;
+    if (!wig_ready(SZ, SB)) { logf("P2 wig: not loaded"); return; }
+    static const unsigned char kJ[4] = {0x02, 0x0B, 0x0C, 0};   // joints the wig follows (0x4B65A0)
+    using HairCtor = unsigned char* (*)(uint32_t, uint32_t, uint32_t, void*, uint32_t, uint64_t, uint64_t, float, uint32_t, const unsigned char*, uint32_t, uint32_t, uint32_t);
+    auto before = all_actors();
+    swap_in();
+    g_p2h_active = true; g_spawning = true;
+    unsigned char* w = reinterpret_cast<HairCtor>(g_base + 0x0C9CC0)(h24("coop_p2wig"), SZ, 0, p2 + 0x290, 0x0C, 0, 0, 1.0f, 3, kJ, 0, 0, SB);
+    g_p2h_active = false; g_spawning = false;
+    swap_out();
+    int adopted = 0;
+    for (auto* n : all_actors()) {
+        if (std::find(before.begin(), before.end(), n) != before.end()) continue;
+        uint64_t upd; std::memcpy(&upd, n + 8, 8);
+        if (!upd) continue;
+        g_p2h_orig[n] = upd;
+        uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(n + 8, &t, 8);
+        uint64_t die; std::memcpy(&die, n + 0x20, 8);
+        if (die) { g_p2h_die[n] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(n + 0x20, &dt, 8); }
+        g_p2_twins.push_back(n);
+        ++adopted;
+    }
+    logf("P2 wig: ctor -> %p, %d actors adopted", static_cast<void*>(w), adopted);
+}
 void p2_destroy_twins() {
     auto live = all_actors();
     for (auto* t : g_p2_twins)
@@ -1523,7 +1669,9 @@ Value p2_spawn(const Value& p) {
     // 0x97F154. While P2 is built the jnz at 0x532F48 is skipped, so P2 is set up as P1 is.
     static const unsigned char snake_jnz[] = {0x75, 0x04};
     bool snake_patched = false;
-    if (std::memcmp(g_base + 0x532F48, snake_jnz, 2) == 0 && g_p2_bit37) {
+    // (on the Tanker P1 is Snake and took that branch itself: P2 does too, else its init rewrote the
+    // shared table 0x97F154.. from Snake's values to Raiden's under P1)
+    if (std::memcmp(g_base + 0x532F48, snake_jnz, 2) == 0 && g_p2_bit37 && !(at<uint64_t>(0x1552098) & 0x2000000000ull)) {
         DWORD op = 0; VirtualProtect(g_base + 0x532F48, 2, PAGE_EXECUTE_READWRITE, &op);
         g_base[0x532F48] = 0x90; g_base[0x532F49] = 0x90;
         VirtualProtect(g_base + 0x532F48, 2, op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + 0x532F48, 2);
@@ -1552,6 +1700,11 @@ Value p2_spawn(const Value& p) {
             std::memcmp(g_base + 0x52FDEF, je7, 2) == 0 && std::memcmp(g_base + 0x5795C2, imm_open, 4) == 0 && std::memcmp(g_base + 0x57960B, imm_close, 4) == 0) {
             auto u32 = [](uint32_t v) { return std::vector<unsigned char>{static_cast<unsigned char>(v), static_cast<unsigned char>(v >> 8), static_cast<unsigned char>(v >> 16), 0}; };
             ninja.push_back({0x52FDEF, {je7, je7 + 2}, {0x90, 0x90}});
+            // on the Tanker P1 is Snake (status bit 37), and P2's init took Snake's jne at 0x52FDE2 before
+            // the helmet test: its bit-37 test (mov rcx, 0x2000000000 at 0x52FDCD) is made to test 0
+            static const unsigned char b37[] = {0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
+            if ((at<uint64_t>(0x1552098) & 0x2000000000ull) && std::memcmp(g_base + 0x52FDCD, b37, sizeof b37) == 0)
+                ninja.push_back({0x52FDCD, {b37, b37 + sizeof b37}, {0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0, 0}});
             ninja.push_back({0x5795C2, {imm_open, imm_open + 4}, u32(it->second.FO)});
             ninja.push_back({0x57960B, {imm_close, imm_close + 4}, u32(it->second.FC)});
         } else logf("P2 spawn: ninja helmet not available (pieces not loaded or code differs)");
@@ -1634,7 +1787,9 @@ Value p2_spawn(const Value& p) {
             logf("P2 spawn: hands actor %p drawn in view 1", static_cast<void*>(h));
         }
     // Raiden's hair on Raiden's model and on the guard disguise (its head is bare without it)
-    if (model == p1_model || g_p2_model_label == "gbs") p2_make_hair(actor, name);
+    bool wig_look(const std::string& label);
+    if (tanker_now() && wig_look(g_p2_model_label)) p2_make_wig(actor);
+    else if (model == p1_model || g_p2_model_label == "gbs") p2_make_hair(actor, name);
     else logf("P2 spawn: model %06X is not P1's %06X: no hair replay", model, p1_model);
     p2_prims_note(prims_before);
     g_p2_prim_watch = 120;
@@ -3326,6 +3481,7 @@ const unsigned char kNeutral[kIn] = {3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 
 // Fingerprint parts per tick, logged by each copy at the first desync so the two logs can be compared.
 struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, snd; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; };
+void inert_update(unsigned char*);
 FpParts g_fp_parts[kRing];
 void ls_log_parts(uint32_t tick) {
     for (uint32_t t = tick >= 2 ? tick - 2 : 0; t <= tick; ++t) {
@@ -4460,6 +4616,7 @@ void p2_model_switch_tick() {
     int next = (cur + ((press & 0x08) ? 1 : n - 1)) % n;
     std::string target = kModelCycle[next];
     std::string r = target.empty() ? "READY" : model_load(target);
+    if (r == "READY" && tanker_now() && wig_look(target)) logf("wig for the switch: %s", wig_load().c_str());
     if (r != "READY") { logf("model switch to %s refused at tick %u: %s", target.empty() ? "P1's" : target.c_str(), g_ls_T, r.c_str()); return; }
     std::memcpy(g_switch_pos, g_p2 + 0x60, 12);
     g_p2_model_label = target;
@@ -4596,6 +4753,7 @@ void ls_pre_tick() {
     }
     if (g_ls_active && !g_p2_model_label.empty() && g_ls_T == static_cast<uint32_t>(g_p2cv2_tick)) {
         std::string r = model_load(g_p2_model_label);
+        if (r == "READY" && tanker_now() && wig_look(g_p2_model_label)) logf("wig at tick %u: %s", g_ls_T, wig_load().c_str());
         logf("model %s at tick %u: %s", g_p2_model_label.c_str(), g_ls_T, r.c_str());
     }
     if (g_ls_active && g_ls_T == static_cast<uint32_t>(g_ls_spawn_tick) && !g_p2) {
@@ -4686,7 +4844,8 @@ void ls_post_tick() {
             } else if (upd == reinterpret_cast<uint64_t>(&l8_thunk)) {
                 auto it = g_l8_orig.find(p); if (it != g_l8_orig.end()) upd = it->second;
             } else if (upd == reinterpret_cast<uint64_t>(&c7_thunk)) {
-                auto it = g_c7_orig.find(p); if (it != g_c7_orig.end()) upd = it->second;
+                auto it = g_c7_orig.find(p); if (it != g_c7_orig.end()) upd = it->second;            } else if (upd == reinterpret_cast<uint64_t>(&inert_update)) {
+                upd = reinterpret_cast<uint64_t>(g_base) + 0x57C440;   // P2's inert hands (model switch): a mod address differs per copy
             }
             uint32_t u = upd ? static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)) : 0;
             bool clock = (lvl == 0 && u == 0x084C30) || (lvl == 11 && u == 0x084C90);
