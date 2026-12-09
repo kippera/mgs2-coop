@@ -329,6 +329,7 @@ const ModelSrc kModelCatalogue[] = {
     {"sna", "r_tnk0", 0x413AA8},   // Snake, Tanker outfit (sna_def_stage_r_plt10_r + sna_def.cv2)
     {"iro", "r_vr_p", 0x413AA8},   // Pliskin (iro_def_mt + sna_def_stage_r_vr_p_r.cv2)
     {"gbs", "r_plt4", 0xC13A4E},   // Raiden in the guard disguise (rai_gbs_mt + rai_def_stage_r_plt4_r.cv2)
+    {"dvr", "r_plt1", 0xC13A4E},   // Raiden at the start of the Plant (rai_def_stage_r_plt1_r + its cv2)
 };
 struct HdFile { std::string name_tail, src; std::vector<unsigned char> data; };   // name_tail: after the folder
 struct PreparedModel {
@@ -1501,7 +1502,8 @@ Value p2_spawn(const Value& p) {
             *reinterpret_cast<int*>(h + 0x238) = 1;
             logf("P2 spawn: hands actor %p drawn in view 1", static_cast<void*>(h));
         }
-    if (model == p1_model) p2_make_hair(actor, name);   // Raiden's hair only on Raiden's model
+    // Raiden's hair on Raiden's model and on the guard disguise (its head is bare without it)
+    if (model == p1_model || g_p2_model_label == "gbs") p2_make_hair(actor, name);
     else logf("P2 spawn: model %06X is not P1's %06X: no hair replay", model, p1_model);
     p2_prims_note(prims_before);
     g_p2_prim_watch = 120;
@@ -3390,7 +3392,7 @@ void lockstep_spawn_p2(const char* why) {
 // (model_load), P2 and its helpers are destroyed as at an area change (0x0A8CB0; the die hook saves
 // P2's life / equipment / inventory), and P2 is built again with the new model 32 ticks later (after
 // the drawable purge window) at the position it had.
-const char* const kModelCycle[] = {"", "sna", "iro", "gbs"};
+const char* const kModelCycle[] = {"", "dvr", "sna", "iro", "gbs"};
 int g_switch_wait = 0, g_switch_select = 0;
 float g_switch_pos[3];
 // diagnostic: who destroys actors immediately (0x0A8D40) around a model switch
