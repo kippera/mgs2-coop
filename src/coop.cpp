@@ -2267,7 +2267,9 @@ void prims_sanitize() {
     }
 }
 
+void lobby_draw();
 uint64_t hooked_render(void* a) {
+    lobby_draw();
     static bool p2_ever = false;
     if (g_p2) p2_ever = true;
     if (p2_ever) prims_sanitize();
@@ -3102,11 +3104,13 @@ void ls_check_fp(uint32_t tick) {
     }
 }
 
+bool lobby_handle(const char* data, int n, const sockaddr_in* from);
 void ls_receive() {
     LsPacket pk;
     for (int i = 0; i < 256; ++i) {
         int n = recv(g_sock, reinterpret_cast<char*>(&pk), sizeof pk, 0);
         if (n <= 0) break;
+        if (lobby_handle(reinterpret_cast<const char*>(&pk), n, nullptr)) continue;
         if (n != sizeof pk || pk.magic != kLsMagic || pk.count > 8) continue;
         ++g_ls_rx;
         if (pk.epoch != g_ls_epoch || !g_ls_active) continue;   // the peer resends while it waits
@@ -3335,7 +3339,9 @@ ULONGLONG g_idle_time = 0;
 uint64_t g_idle_rx = 0, g_idle_applied = 0;
 bool g_idle_was = false;
 void idle_follow() {
-    if (!g_follow_host || g_ls_epoch == 0) return;   // not before the first epoch (save loading by the bots)
+    extern int g_lobby_state;
+    // not before the first epoch (save loading by the bots), except in a lobby session that is starting
+    if (!g_follow_host || (g_ls_epoch == 0 && g_lobby_state != 4)) return;
     if (!g_idle_was) { g_idle_was = true; g_idle_last_seq = 0; std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons); logf("followhost: lockstep off, %s", g_ls_role == 1 ? "sending the host's pad" : "guest pad follows the host"); }
     if (g_ls_role == 1) {
         IdlePacket p{kIdleMagic, ++g_idle_seq, {}};
@@ -3347,6 +3353,7 @@ void idle_follow() {
     for (int i = 0; i < 256; ++i) {
         int n = recv(g_sock, reinterpret_cast<char*>(&buf), sizeof buf, 0);
         if (n <= 0) break;
+        if (lobby_handle(reinterpret_cast<const char*>(&buf), n, nullptr)) continue;
         if (n != static_cast<int>(sizeof(IdlePacket))) continue;
         IdlePacket p; std::memcpy(&p, &buf, sizeof p);
         if (p.magic != kIdleMagic) continue;
@@ -3368,9 +3375,339 @@ void idle_follow() {
     ++g_idle_applied;
 }
 
+// ---- co-op lobby: title-screen panel, join by IP, host-driven NEW GAME ---------------------------
+// The main menu (area n_title) is a script-built O2D menu: the driver actor (update 0xDBD20,
+// +0x78 state, +0x7C pending; 1 = list up) owns a cursor actor that reads the direct pad. On the
+// idle main menu F8 (or Select) opens a panel drawn with the game's 2D font (text slot 1: position
+// 0x77970, colour 0x77940, printf 0x777A0); while it is open the pads are cleared so the menu does
+// not react. The panel opens a UDP socket at run time: the host waits, the guest sends HELLO with
+// the protocol, mod build and game region; the host answers WELCOME (or REJECT) and both take
+// their lockstep roles. When the host confirms NEW GAME, its submenu's choices (script proc and its
+// four arguments, state block bits) go to the guest, whose copy runs the same proc (GCL_ExecProc
+// 0xA7920) and drops its menu, so both start the same game; from then on the guest's pad follows the
+// host's until the player appears (intro movies, skips) and lockstep takes over.
+SafetyHookInline g_menudrv_hook, g_ngdie_hook;
+unsigned char* g_menu_drv = nullptr; uint64_t g_menu_drv_frame = 0;
+void hooked_menudrv(unsigned char* d) { g_menu_drv = d; g_menu_drv_frame = g_frames; g_menudrv_hook.call<void>(d); }
+bool main_menu_idle() {
+    return g_menu_drv && g_frames - g_menu_drv_frame <= 2 && *reinterpret_cast<int*>(g_menu_drv + 0x78) == 1 && *reinterpret_cast<int*>(g_menu_drv + 0x7C) == 0;
+}
+constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
+constexpr uint32_t kLobbyProto = 1;
+enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK };
+#pragma pack(push, 1)
+struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
+#pragma pack(pop)
+uint32_t lobby_build() { static uint32_t h = h24(std::string(__DATE__ " " __TIME__)); return h; }
+int g_lobby_state = 0;   // 0 off, 1 hosting (waiting), 2 joining, 3 connected, 4 starting (new game sent / applied)
+bool g_lobby_open = false;
+int g_lobby_row = 0, g_lobby_mode = 0;   // mode 0 host, 1 join
+std::string g_lobby_ip = "127.0.0.1", g_lobby_port = "47011", g_lobby_msg = "";
+uint64_t g_lobby_last_rx = 0, g_lobby_last_tx = 0;
+int g_lobby_seq = 0, g_lobby_acked = -1;
+LobbyPacket g_lobby_newgame{};
+bool g_lobby_suppress = false, g_lobby_pending_newgame = false;
+int g_lobby_prevkey[0x200];
+int lobby_region() { return at<int>(0x1659B40); }
+int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722118); return ctx ? *reinterpret_cast<int*>(*reinterpret_cast<unsigned char**>(ctx) + 0x24) : 0; }
+// Gameplay settings both copies must share (they change what the simulation does or what the
+// desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
+// them. P2's model is the guest's choice: its HELLO carries those and the host adopts them.
+struct SimSetting { const char* name; char kind; void* p; bool guest_owned; };
+const std::vector<SimSetting>& sim_settings() {
+    static const std::vector<SimSetting> v = {
+        {"delay", 'i', &g_ls_delay, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
+        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"traprelay", 'b', &g_trap_relay_on, false},
+        {"viewfold", 'b', &g_view_fold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
+        {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
+        {"friendlyfire", 'b', &g_friendly_fire, false}, {"ffpunch", 'i', &g_ff_punch, false}, {"collider", 'f', &g_collide_r, false},
+        {"p2persist", 'b', &g_p2_persist_on, false}, {"blockswapfull", 'b', &g_block_swap_full, false}, {"hitwrap", 'b', &g_hit_wrap, false},
+        {"fpsound", 'b', &g_fp_sound, false}, {"guardnear", 'b', &g_guard_near, false}, {"p2helpers", 'b', &g_p2_helpers, false},
+        {"p2bit37", 'b', &g_p2_bit37, false}, {"p2hair", 'b', &g_p2_hair, false}, {"p2shadow", 'b', &g_p2_shadow, false},
+        {"modelswitch", 'b', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
+        {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
+    };
+    return v;
+}
+std::string sim_settings_text(bool guest_owned) {
+    std::string out; char b[96];
+    for (auto& st : sim_settings()) {
+        if (st.guest_owned != guest_owned) continue;
+        switch (st.kind) {
+        case 'b': std::snprintf(b, sizeof b, "%s %d\n", st.name, *static_cast<bool*>(st.p) ? 1 : 0); break;
+        case 'i': std::snprintf(b, sizeof b, "%s %d\n", st.name, *static_cast<int*>(st.p)); break;
+        case 'f': std::snprintf(b, sizeof b, "%s %g\n", st.name, *static_cast<float*>(st.p)); break;
+        default: std::snprintf(b, sizeof b, "%s =%s\n", st.name, static_cast<std::string*>(st.p)->c_str()); break;
+        }
+        out += b;
+    }
+    return out;
+}
+void sim_settings_apply(const char* text, size_t n, bool guest_owned) {
+    std::string all(text, strnlen(text, n)), changed;
+    size_t pos = 0;
+    while (pos < all.size()) {
+        size_t e = all.find('\n', pos); if (e == std::string::npos) e = all.size();
+        std::string line = all.substr(pos, e - pos); pos = e + 1;
+        size_t sp = line.find(' '); if (sp == std::string::npos) continue;
+        std::string name = line.substr(0, sp), val = line.substr(sp + 1);
+        for (auto& st : sim_settings()) {
+            if (name != st.name || st.guest_owned != guest_owned) continue;
+            bool diff = false;
+            switch (st.kind) {
+            case 'b': { bool v = std::atoi(val.c_str()) != 0; diff = *static_cast<bool*>(st.p) != v; *static_cast<bool*>(st.p) = v; break; }
+            case 'i': { int v = std::atoi(val.c_str()); diff = *static_cast<int*>(st.p) != v; *static_cast<int*>(st.p) = v; break; }
+            case 'f': { float v = static_cast<float>(std::atof(val.c_str())); diff = *static_cast<float*>(st.p) != v; *static_cast<float*>(st.p) = v; break; }
+            default: { std::string v = val.size() && val[0] == '=' ? val.substr(1) : val; diff = *static_cast<std::string*>(st.p) != v; *static_cast<std::string*>(st.p) = v; break; }
+            }
+            if (diff) changed += " " + line;
+        }
+    }
+    logf("lobby: adopted the %s's settings%s", guest_owned ? "guest" : "host", changed.empty() ? " (all the same)" : (", changed:" + changed).c_str());
+}
+void lobby_send(uint8_t type, const char* text = "") {
+    if (g_sock == INVALID_SOCKET) return;
+    LobbyPacket p{}; p.magic = kLobbyMagic; p.type = type; p.proto = kLobbyProto; p.build = lobby_build(); p.region = lobby_region(); p.swap = lobby_swap();
+    std::snprintf(p.text, sizeof p.text, "%s", text);
+    if (type == LP_NEWGAME) { p = g_lobby_newgame; p.magic = kLobbyMagic; p.type = LP_NEWGAME; }
+    if (type == LP_ACK) p.seq = g_lobby_newgame.seq;
+    std::string out(reinterpret_cast<const char*>(&p), sizeof p);
+    if (type == LP_HELLO || type == LP_WELCOME) out += sim_settings_text(type == LP_HELLO);   // extra payload: settings
+    sendto(g_sock, out.data(), static_cast<int>(out.size()), 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+    g_lobby_last_tx = GetTickCount64();
+}
+bool lobby_open_socket(int port, bool any) {
+    if (g_sock != INVALID_SOCKET) return true;
+    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
+    g_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in me{}; me.sin_family = AF_INET; me.sin_port = htons(static_cast<u_short>(port));
+    me.sin_addr.s_addr = htonl(any ? INADDR_ANY : INADDR_LOOPBACK);
+    if (g_sock == INVALID_SOCKET || bind(g_sock, reinterpret_cast<sockaddr*>(&me), sizeof me) != 0) {
+        if (g_sock != INVALID_SOCKET) closesocket(g_sock);
+        g_sock = INVALID_SOCKET; return false;
+    }
+    u_long nb = 1; ioctlsocket(g_sock, FIONBIO, &nb);
+    return true;
+}
+void lobby_leave(const char* why) {
+    if (g_lobby_state >= 2 && g_lobby_state <= 3) lobby_send(LP_BYE);
+    logf("lobby: %s", why);
+    g_lobby_msg = why;
+    g_lobby_state = 0;
+    if (!g_ls_work) { g_ls_role = 0; }
+}
+void lobby_start(bool host) {
+    int port = std::atoi(g_lobby_port.c_str());
+    if (port <= 0 || port > 65535) { g_lobby_msg = "BAD PORT"; return; }
+    bool loop = !host && g_lobby_ip == "127.0.0.1";
+    // host binds the port; a guest binds any free port (port+1 for same-PC tests on loopback)
+    if (!lobby_open_socket(host ? port : (loop ? port + 1 : 0), !loop || host)) { g_lobby_msg = "CANNOT OPEN THE PORT"; return; }
+    if (host) { g_lobby_state = 1; g_lobby_msg = "WAITING FOR A PLAYER"; logf("lobby: hosting on port %d", port); }
+    else {
+        g_peer = sockaddr_in{}; g_peer.sin_family = AF_INET; g_peer.sin_port = htons(static_cast<u_short>(port));
+        if (inet_pton(AF_INET, g_lobby_ip.c_str(), &g_peer.sin_addr) != 1) { g_lobby_msg = "BAD IP ADDRESS"; return; }
+        g_lobby_state = 2; g_lobby_msg = "CONNECTING..."; g_lobby_last_rx = GetTickCount64();
+        logf("lobby: joining %s:%d", g_lobby_ip.c_str(), port);
+    }
+}
+void lobby_connected(int role) {
+    g_lobby_state = 3; g_ls_role = role; g_fixed_time = true; g_lobby_last_rx = GetTickCount64();
+    g_lobby_msg = role == 1 ? "PLAYER 2 JOINED" : "WAITING FOR THE HOST";
+    logf("lobby: connected as %s", role == 1 ? "host (P1)" : "guest (P2)");
+}
+// One received datagram: true when it was a lobby packet (handled here). The lockstep and idle
+// receive loops pass theirs through this too (from = nullptr: the peer), so a lobby packet that
+// arrives while they own the socket (NEWGAME resends, ACKs) is not lost, and the lobby's own drain
+// leaves their packets alone once a game is starting.
+bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
+    if (n < static_cast<int>(sizeof(LobbyPacket))) return false;
+    LobbyPacket p; std::memcpy(&p, data, sizeof p);
+    if (p.magic != kLobbyMagic) return false;
+    const char* extra = data + sizeof p; size_t extra_n = static_cast<size_t>(n) - sizeof p;
+    if (g_lobby_state == 0) return true;
+    if (g_lobby_state == 1 && p.type == LP_HELLO && from) {
+        g_peer = *from;
+        char why[48] = "";
+        if (p.proto != kLobbyProto) std::snprintf(why, sizeof why, "PROTOCOL %u VS %u", p.proto, kLobbyProto);
+        else if (p.build != lobby_build()) std::snprintf(why, sizeof why, "DIFFERENT MOD BUILD");
+        else if (p.region != lobby_region()) std::snprintf(why, sizeof why, "DIFFERENT GAME REGION");
+        else if (p.swap != lobby_swap()) std::snprintf(why, sizeof why, "DIFFERENT CONFIRM BUTTON SETTING");
+        if (why[0]) { lobby_send(LP_REJECT, why); logf("lobby: rejected a player: %s", why); return true; }
+        sim_settings_apply(extra, extra_n, true);
+        lobby_send(LP_WELCOME); lobby_connected(1);
+        return true;
+    }
+    if (from && !(from->sin_addr.s_addr == g_peer.sin_addr.s_addr && from->sin_port == g_peer.sin_port)) return true;
+    g_lobby_last_rx = GetTickCount64();
+    switch (p.type) {
+    case LP_HELLO: if (g_lobby_state == 3 && g_ls_role == 1) lobby_send(LP_WELCOME); break;   // our WELCOME was lost
+    case LP_WELCOME: if (g_lobby_state == 2) { sim_settings_apply(extra, extra_n, false); lobby_connected(2); } break;
+    case LP_REJECT: if (g_lobby_state == 2) { g_lobby_state = 0; g_lobby_msg = std::string("REJECTED: ") + p.text; logf("lobby: rejected: %s", p.text); } break;
+    case LP_PING: lobby_send(LP_PONG); break;
+    case LP_BYE: if (g_lobby_state >= 1 && g_lobby_state <= 3) lobby_leave(g_ls_role == 1 ? "PLAYER 2 LEFT" : "THE HOST LEFT"); break;
+    case LP_NEWGAME:
+        if (g_ls_role == 2 && (g_lobby_state == 3 || g_lobby_state == 4)) {
+            if (g_lobby_state == 4) { if (p.seq == g_lobby_newgame.seq) lobby_send(LP_ACK); break; }   // our ACK was lost
+            g_lobby_newgame = p; g_lobby_pending_newgame = true;
+        }
+        break;
+    case LP_ACK: if (g_ls_role == 1 && p.seq == g_lobby_newgame.seq) g_lobby_acked = p.seq; break;
+    }
+    return true;
+}
+void lobby_pump() {
+    if (g_sock == INVALID_SOCKET || g_lobby_state == 0 || g_ls_work) return;
+    char buf[2048]; sockaddr_in from{}; int fl = sizeof from;
+    for (int i = 0; i < 64; ++i) {
+        // once a game is starting the lockstep / pad-follow packets are not ours: only peek at them
+        int n = recvfrom(g_sock, buf, sizeof buf, g_lobby_state == 4 ? MSG_PEEK : 0, reinterpret_cast<sockaddr*>(&from), &fl);
+        if (n <= 0) break;
+        bool mine = n >= static_cast<int>(sizeof(LobbyPacket)) && std::memcmp(buf, &kLobbyMagic, 4) == 0;
+        if (g_lobby_state == 4) {
+            if (!mine) break;
+            recvfrom(g_sock, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+        }
+        lobby_handle(buf, n, &from);
+        fl = sizeof from;
+    }
+    uint64_t now = GetTickCount64();
+    if (g_lobby_state == 2 && now - g_lobby_last_tx > 500) lobby_send(LP_HELLO);
+    if (g_lobby_state == 2 && now - g_lobby_last_rx > 10000) { g_lobby_state = 0; g_lobby_msg = "NO ANSWER FROM THE HOST"; }
+    if (g_lobby_state == 3 && now - g_lobby_last_tx > 1000) lobby_send(LP_PING);
+    if (g_lobby_state == 3 && now - g_lobby_last_rx > 6000) lobby_leave("CONNECTION LOST");
+    if (g_lobby_state == 4 && g_ls_role == 1 && g_lobby_acked != g_lobby_newgame.seq && now - g_lobby_last_tx > 100) lobby_send(LP_NEWGAME);
+}
+// Host: the NEW GAME submenu's die (0xDE1D0) with result 1 starts the game through the menu's
+// script proc; its choices are captured and sent to the guest.
+void hooked_ngdie(unsigned char* sm) {
+    int result = *reinterpret_cast<int*>(sm + 0x8C);
+    int proc = *reinterpret_cast<int*>(sm + 0x70);
+    int16_t args[4]; std::memcpy(args, sm + 0x90, 8);
+    g_ngdie_hook.call<void>(sm);
+    if (g_lobby_state == 3 && g_ls_role == 1 && result == 1 && proc > 1) {
+        auto* blk = state_block();
+        g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.seq = ++g_lobby_seq; g_lobby_newgame.proc = proc;
+        std::memcpy(g_lobby_newgame.arg, args, 8);
+        g_lobby_newgame.blk6 = blk ? *reinterpret_cast<uint16_t*>(blk + 6) & 0x0824u : 0;
+        g_lobby_newgame.blk158a = blk ? *reinterpret_cast<uint16_t*>(blk + 0x158A) & 3u : 0;
+        g_lobby_state = 4; g_ls_epoch = 0;
+        g_lobby_msg = "STARTING";
+        logf("lobby: NEW GAME (proc %X, %d %d %d %d) sent to the guest", proc, args[0], args[1], args[2], args[3]);
+        lobby_send(LP_NEWGAME);
+    }
+}
+// Guest: start the same game as the host (on the idle main menu).
+void lobby_apply_newgame() {
+    if (!g_lobby_pending_newgame || !main_menu_idle()) return;
+    g_lobby_pending_newgame = false;
+    auto& n = g_lobby_newgame;
+    if (auto* blk = state_block()) {
+        auto& w6 = *reinterpret_cast<uint16_t*>(blk + 6); w6 = static_cast<uint16_t>((w6 & ~0x0824u) | n.blk6);
+        auto& w = *reinterpret_cast<uint16_t*>(blk + 0x158A); w = static_cast<uint16_t>((w & ~3u) | n.blk158a);
+    }
+    at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000;
+    alignas(16) int64_t vals[5] = {1, n.arg[0], n.arg[1], n.arg[2], n.arg[3]};
+    alignas(16) struct { uint16_t count; uint8_t pad_[6]; int64_t* p; } argv{6, {}, vals};
+    logf("lobby: starting the host's NEW GAME (proc %X, %d %d %d %d)", n.proc, n.arg[0], n.arg[1], n.arg[2], n.arg[3]);
+    reinterpret_cast<int64_t (*)(int, void*)>(g_base + 0x0A7920)(n.proc, &argv);
+    reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(g_menu_drv);
+    g_lobby_state = 4; g_ls_epoch = 0; g_lobby_open = false; g_lobby_suppress = true;
+    g_lobby_msg = "STARTING";
+    lobby_send(LP_ACK);
+}
+// Panel input (in the pad post hook, before the game's own use of the pads).
+void lobby_input() {
+    auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
+    auto edge = [&](int vk) { return keys[vk] && !g_lobby_prevkey[vk]; };
+    unsigned char* dp = g_base + 0x167D7B0;
+    uint32_t press = *reinterpret_cast<uint32_t*>(dp + 8);
+    bool toggle = edge(0x77) || ((press & 0x100) && !g_lobby_open && main_menu_idle());
+    if (g_lobby_open && ((press & 0x100) || edge(0x77))) toggle = true;
+    if (toggle && (g_lobby_open || main_menu_idle()) && !g_ls_active) { g_lobby_open = !g_lobby_open; g_lobby_suppress = true; press = 0; }
+    if (g_lobby_open) {
+        uint32_t confirm = reinterpret_cast<uint32_t (*)()>(g_base + 0xCCB0)(), cancel = reinterpret_cast<uint32_t (*)()>(g_base + 0xCC90)();
+        int rows = 4;
+        if (press & 0x1000) g_lobby_row = (g_lobby_row + rows - 1) % rows;
+        if (press & 0x4000) g_lobby_row = (g_lobby_row + 1) % rows;
+        bool editable = g_lobby_state == 0;
+        if (editable && g_lobby_row == 0 && (press & 0xA000)) g_lobby_mode ^= 1;
+        std::string* field = g_lobby_row == 1 ? &g_lobby_ip : g_lobby_row == 2 ? &g_lobby_port : nullptr;
+        if (editable && field) {
+            for (int vk = 0x30; vk <= 0x39; ++vk) if (edge(vk) && field->size() < 15) *field += static_cast<char>(vk);
+            for (int vk = 0x60; vk <= 0x69; ++vk) if (edge(vk) && field->size() < 15) *field += static_cast<char>('0' + vk - 0x60);
+            if (field == &g_lobby_ip && (edge(0xBE) || edge(0x6E)) && field->size() < 15) *field += '.';
+            if (edge(0x08) && !field->empty()) field->pop_back();
+        }
+        bool go = (press & confirm) || edge(0x0D);
+        bool back = (press & cancel) || edge(0x1B);
+        if (go && g_lobby_row == 3) {
+            if (g_lobby_state == 0) lobby_start(g_lobby_mode == 0);
+            else if (g_lobby_state <= 3) lobby_leave("LEFT THE SESSION");
+        }
+        if (back) { if (g_lobby_state == 0 || g_lobby_state == 3) g_lobby_open = false; else lobby_leave("CANCELLED"); }
+    }
+    for (int vk = 0; vk < 0x200; ++vk) g_lobby_prevkey[vk] = keys[vk];
+    // the menu must not see the panel's input (nor the press that closed it, until released)
+    if (g_lobby_open || g_lobby_suppress) {
+        for (unsigned char* pd : {dp, g_base + 0x167D710}) std::memset(pd + 4, 0, 12);
+        if (!g_lobby_open && *reinterpret_cast<uint32_t*>(dp + 4) == 0) g_lobby_suppress = false;
+    }
+    if (!g_lobby_open && (*reinterpret_cast<uint32_t*>(dp + 4) == 0)) g_lobby_suppress = false;
+}
+void lobby_tick() {   // pad post hook, every frame
+    if (g_ls_active) { if (g_lobby_state) { g_lobby_state = 0; g_lobby_msg = ""; } g_lobby_open = false; return; }
+    lobby_pump();
+    lobby_apply_newgame();
+    lobby_input();
+}
+void lobby_text(int x, int y, int r, int g, int b, const char* s) {
+    reinterpret_cast<void (*)(int, int, int, int)>(g_base + 0x77970)(1, x, y, 0);   // flags & 3: 0 left, 1 right, 2 centred
+    reinterpret_cast<void (*)(int, int, int, int, int)>(g_base + 0x77940)(1, r, g, b, 0x80);
+    reinterpret_cast<void (*)(const char*, ...)>(g_base + 0x777A0)("%s", s);
+}
+uint64_t g_lobby_draws = 0;
+void lobby_draw() {
+    bool hint = !g_lobby_open && main_menu_idle() && !g_ls_active;
+    bool status = !g_lobby_open && g_lobby_state != 0 && !g_ls_work && main_menu_idle();
+    if (!g_lobby_open && !hint && !status) return;
+    if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8)) return;
+    // text buffer: starts at 0x15411B0, [0x15410C8] is its end, [0x15410D8] the write cursor
+    auto cur = at<uint64_t>(0x15410D8), lo = reinterpret_cast<uint64_t>(g_base + 0x15411B0), hi = at<uint64_t>(0x15410C8);
+    if (cur < lo || cur + 0x1000 > hi) return;
+    float inset = at<float>(0x15410EC); unsigned char slots[0x30]; std::memcpy(slots, g_base + 0x15410F0, sizeof slots);
+    reinterpret_cast<void (*)(float)>(g_base + 0x77840)(0.0f);
+    ++g_lobby_draws;
+    if (g_lobby_open) {
+        int x = 300, y = 70;   // the empty right half of the main menu (screen x ~ 2.15 * x + 47 at 1280 wide)
+        lobby_text(x, y, 0x80, 0x80, 0x80, "CO-OP"); y += 24;
+        static const char* states[] = {"OFF", "HOSTING", "JOINING", "CONNECTED", "STARTING"};
+        char line[96];
+        auto row = [&](int i, const char* text) {
+            bool sel = g_lobby_row == i;
+            lobby_text(x, y, sel ? 0x80 : 0x50, sel ? 0x80 : 0x60, sel ? 0x40 : 0x50, text); y += 16;
+        };
+        std::snprintf(line, sizeof line, "%s MODE: %s", g_lobby_row == 0 ? ">" : " ", g_lobby_mode == 0 ? "HOST" : "JOIN"); row(0, line);
+        std::snprintf(line, sizeof line, "%s IP:   %s%s", g_lobby_row == 1 ? ">" : " ", g_lobby_mode == 0 ? "(any)" : g_lobby_ip.c_str(), g_lobby_row == 1 && g_lobby_state == 0 ? "_" : ""); row(1, line);
+        std::snprintf(line, sizeof line, "%s PORT: %s%s", g_lobby_row == 2 ? ">" : " ", g_lobby_port.c_str(), g_lobby_row == 2 && g_lobby_state == 0 ? "_" : ""); row(2, line);
+        std::snprintf(line, sizeof line, "%s %s", g_lobby_row == 3 ? ">" : " ", g_lobby_state == 0 ? (g_lobby_mode == 0 ? "HOST GAME" : "JOIN GAME") : "LEAVE"); row(3, line);
+        y += 8;
+        std::snprintf(line, sizeof line, "STATUS: %s", states[g_lobby_state]); lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
+        if (!g_lobby_msg.empty()) { lobby_text(x, y, 0x80, 0x70, 0x40, g_lobby_msg.c_str()); y += 16; }
+        lobby_text(x, y + 8, 0x50, 0x50, 0x50, "UP/DOWN: ROW   LEFT/RIGHT: MODE");
+        lobby_text(x, y + 24, 0x50, 0x50, 0x50, "KEYBOARD: DIGITS . BACKSPACE");
+        lobby_text(x, y + 40, 0x50, 0x50, 0x50, "F8 / SELECT: CLOSE");
+    } else if (status) {
+        lobby_text(300, 330, 0x60, 0x80, 0x60, (std::string("CO-OP: ") + g_lobby_msg).c_str());
+    } else {
+        lobby_text(300, 330, 0x50, 0x50, 0x50, "F8 / SELECT: CO-OP");
+    }
+    at<float>(0x15410EC) = inset; std::memcpy(g_base + 0x15410F0, slots, sizeof slots);
+}
+
 void hooked_padpost(void* a, void* b) {   // 0x0AB020, called by the pad actor right after the pad update
     if (g_ls_role && g_ls_active && g_sock != INVALID_SOCKET) { g_idle_was = false; ls_pads(); }
     else if (g_ls_role && !g_ls_active && g_sock != INVALID_SOCKET) idle_follow();
+    lobby_tick();
     g_padpost_hook.call<void>(a, b);
 }
 
@@ -3621,7 +3958,24 @@ void ls_post_tick() {
     ++g_ls_T;
 }
 
+extern unsigned char* g_menu_drv; extern uint64_t g_menu_drv_frame; extern int g_lobby_state, g_lobby_row, g_lobby_mode; extern bool g_lobby_open, g_lobby_suppress;
+extern std::string g_lobby_ip, g_lobby_port, g_lobby_msg; bool main_menu_idle(); extern uint64_t g_lobby_draws;
 void register_ls_methods(coopbridge::Server& s) {
+    s.Register("lobby.state", [](const Value&) {
+        Value v = Value::object();
+        char b[32];
+        std::snprintf(b, sizeof b, "%p", static_cast<void*>(g_menu_drv)); v.set("drv", std::string(b));
+        v.set("drvAge", static_cast<double>(g_frames - g_menu_drv_frame));
+        if (g_menu_drv) { v.set("drv78", static_cast<double>(*reinterpret_cast<int*>(g_menu_drv + 0x78))); v.set("drv7C", static_cast<double>(*reinterpret_cast<int*>(g_menu_drv + 0x7C))); }
+        v.set("idle", main_menu_idle()); v.set("open", g_lobby_open); v.set("suppress", g_lobby_suppress);
+        v.set("state", static_cast<double>(g_lobby_state)); v.set("row", static_cast<double>(g_lobby_row)); v.set("mode", static_cast<double>(g_lobby_mode));
+        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg);
+        v.set("role", static_cast<double>(g_ls_role)); v.set("active", g_ls_active); v.set("draws", static_cast<double>(g_lobby_draws));
+        std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(at<uint64_t>(0x1541068) - reinterpret_cast<uint64_t>(g_base))); v.set("fontUpd", std::string(b));
+        std::snprintf(b, sizeof b, "%llX/%llX", static_cast<unsigned long long>(at<uint64_t>(0x15410C8)), static_cast<unsigned long long>(at<uint64_t>(0x15410D8))); v.set("fontBuf", std::string(b));
+        v.set("keyF8", static_cast<double>(reinterpret_cast<int*>(g_base + 0x167D8D0)[0x77]));
+        return v;
+    });
     s.Register("dual.ranges", [](const Value&) {   // the .data qwords the view pass changes, as rva ranges
         Value v = Value::array();
         uint32_t start = 0, prev = 0; bool open = false;
@@ -3981,6 +4335,12 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char director_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C, 0x24, 0x20, 0x56};
     logf("camera: director hook (0x074F60) %s", hook(g_director_hook, 0x074F60, director_bytes, sizeof director_bytes, &hooked_director));
     install_should_pause_hook();
+    {
+        static const unsigned char md_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9};
+        logf("lobby: main menu driver hook (0x0DBD20) %s", hook(g_menudrv_hook, 0x0DBD20, md_bytes, sizeof md_bytes, &hooked_menudrv));
+        static const unsigned char ng_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57};
+        logf("lobby: NEW GAME submenu die hook (0x0DE1D0) %s", hook(g_ngdie_hook, 0x0DE1D0, ng_bytes, sizeof ng_bytes, &hooked_ngdie));
+    }
     static const unsigned char zonecheck_bytes[] = {0x40, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50};
     logf("camera: zone check hook (0x0B2C10) %s", hook(g_zonecheck_hook, 0x0B2C10, zonecheck_bytes, sizeof zonecheck_bytes, &hooked_zonecheck));
     static const unsigned char traprun_bytes[] = {0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00};
