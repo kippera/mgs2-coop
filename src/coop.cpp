@@ -314,6 +314,195 @@ std::string p2_cv2_load() {
     return "READY";
 }
 
+// ---- runtime model loading (any area) ------------------------------------------------------------
+// A player model is a kms ('k'), its cv2 ('c'), a texture bank (tri, key type 0x13) and the HD
+// assets the PC port draws (.cmdl model, .ctxr textures, registered by name in the map 0xAAA470 by
+// 0x17F90 and bound when the kms / tri are registered). The stage loader does: HD assets (0x17F90,
+// name = folder + bank/_win/tex.ctxr or _win/key.cmdl, data read from the path the override
+// resolver 0x25610 picks), then folder 0x25530(0, folder), tri / kms / cv2 via 0x0AEB40, folder
+// cleared 0x25550. The mod repeats that for a model taken from another stage's manifest.txt /
+// bp_assets.txt, under its own 24-bit key S = h("coop_" label) so it never collides with the
+// area's models, at a fixed tick of each epoch on both copies, only while no stage load runs.
+void current_area(char* out);
+struct ModelSrc { const char* label; const char* stage; uint32_t key; };
+const ModelSrc kModelCatalogue[] = {
+    {"sna", "r_tnk0", 0x413AA8},   // Snake, Tanker outfit (sna_def_stage_r_plt10_r + sna_def.cv2)
+    {"iro", "r_vr_p", 0x413AA8},   // Pliskin (iro_def_mt + sna_def_stage_r_vr_p_r.cv2)
+    {"gbs", "r_plt4", 0xC13A4E},   // Raiden in the guard disguise (rai_gbs_mt + rai_def_stage_r_plt4_r.cv2)
+};
+struct HdFile { std::string name_tail, src; std::vector<unsigned char> data; };   // name_tail: after the folder
+struct PreparedModel {
+    std::string label, error;
+    bool ok = false;
+    uint32_t S = 0, bank = 0;
+    std::vector<unsigned char> kms, cv2, tri;
+    std::vector<HdFile> hd;   // ctxr..., then the cmdl
+};
+std::map<std::string, PreparedModel> g_models;
+uint32_t h24(const std::string& str) { uint32_t h = 0; for (unsigned char c : str) h = (((h >> 19) | (h << 5)) + c) & 0xFFFFFF; return h; }
+const char* region_dir() { return reinterpret_cast<const char**>(g_base + 0x949310)[at<int>(0x1659B40)]; }
+std::wstring game_path(const std::string& rel) {
+    std::wstring w = g_plugin_dir + L"\\..\\";
+    for (char c : rel) w += static_cast<wchar_t>(c == '/' ? '\\' : c);
+    return w;
+}
+bool read_whole(const std::string& rel, std::vector<unsigned char>& out) {
+    out.clear();
+    FILE* f = _wfopen(game_path(rel).c_str(), L"rb");
+    if (!f) return false;
+    unsigned char buf[65536]; size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    std::fclose(f);
+    return !out.empty();
+}
+std::string insert_win(const std::string& p) { size_t k = p.rfind('/'); return k == std::string::npos ? "_win/" + p : p.substr(0, k + 1) + "_win/" + p.substr(k + 1); }
+std::string resolve_path(const std::string& p) {   // the game's override resolver (ovr_stm / region overrides)
+    char io[0x200] = {}, scratch[0x200] = {};
+    std::snprintf(io, sizeof io, "%s", p.c_str());
+    reinterpret_cast<void (*)(char*, char*)>(g_base + 0x025610)(io, scratch);
+    return io;
+}
+std::vector<std::vector<std::string>> read_csv(const std::string& rel) {
+    std::vector<std::vector<std::string>> rows; std::vector<unsigned char> b;
+    if (!read_whole(rel, b)) return rows;
+    std::string line;
+    auto flush = [&] {
+        if (line.empty()) return;
+        std::vector<std::string> cols; size_t a = 0, k;
+        while ((k = line.find(',', a)) != std::string::npos) { cols.push_back(line.substr(a, k - a)); a = k + 1; }
+        cols.push_back(line.substr(a)); rows.push_back(cols); line.clear();
+    };
+    for (unsigned char c : b) { if (c == '\n') flush(); else if (c != '\r') line += static_cast<char>(c); }
+    flush();
+    return rows;
+}
+bool ends_with(const std::string& a, const std::string& b) { return a.size() >= b.size() && a.compare(a.size() - b.size(), b.size(), b) == 0; }
+PreparedModel& model_prepare(const std::string& label) {
+    auto& P = g_models[label];
+    if (P.ok || !P.error.empty()) return P;
+    P.label = label;
+    const ModelSrc* m = nullptr;
+    for (auto& c : kModelCatalogue) if (label == c.label) m = &c;
+    if (!m) { P.error = "unknown model"; return P; }
+    ULONGLONG t0 = GetTickCount64();
+    std::string base = std::string(region_dir()) + "/stage/" + m->stage + "/";
+    auto man = read_csv(base + "manifest.txt"), bp = read_csv(base + "bp_assets.txt");
+    if (man.empty() || bp.empty()) { P.error = "no manifest / bp_assets for " + base; return P; }
+    char k8[16]; std::snprintf(k8, sizeof k8, "%08x", m->key);
+    auto col1_for = [&](const std::vector<std::vector<std::string>>& rows, const std::string& suffix) -> std::string {
+        for (auto& r : rows) if (r.size() >= 2 && ends_with(r[1], suffix)) return r[0];
+        return "";
+    };
+    std::string kms_p = col1_for(man, std::string("/") + k8 + ".kms"), cv2_p = col1_for(man, std::string("/") + k8 + ".cv2");
+    if (kms_p.empty() || cv2_p.empty()) { P.error = "kms / cv2 not in the manifest"; return P; }
+    if (!read_whole(resolve_path(kms_p), P.kms) || !read_whole(resolve_path(cv2_p), P.cv2)) { P.error = "cannot read kms / cv2"; return P; }
+    uint32_t km = *reinterpret_cast<uint32_t*>(P.kms.data());
+    if (P.kms.size() < 0x40 || !(km == 0xC81371 || km == 0xB253A3 || km == 0x4DD2C1 || km == 0x4E9AE2) || *reinterpret_cast<uint32_t*>(P.kms.data() + 8) < 21) { P.error = "kms check failed"; return P; }
+    if (P.cv2.size() < 8 || *reinterpret_cast<uint32_t*>(P.cv2.data()) != 0x11B65D || *reinterpret_cast<uint32_t*>(P.cv2.data() + 4) < 21) { P.error = "cv2 check failed"; return P; }
+    P.bank = *reinterpret_cast<uint32_t*>(P.kms.data() + 0x10) & 0xFFFFFF;
+    char b8[16]; std::snprintf(b8, sizeof b8, "%08x", P.bank);
+    std::string tri_p = col1_for(man, std::string("/") + b8 + ".tri");
+    if (tri_p.empty() || !read_whole(resolve_path(tri_p), P.tri)) { P.error = "tri for bank " + std::string(b8) + " not found"; return P; }
+    uint32_t tn = P.tri.size() >= 0x20 ? *reinterpret_cast<uint32_t*>(P.tri.data() + 0x10) : 0;
+    if (!tn || P.tri.size() < 0x20 + tn * 0xC0ull) { P.error = "tri check failed"; return P; }
+    // HD textures of the bank and the HD model
+    for (auto& r : bp) {
+        if (r.size() < 3) continue;
+        if (r[2].find(std::string("/") + b8 + "/") != std::string::npos && ends_with(r[2], ".ctxr")) {
+            HdFile h; h.src = insert_win(r[0]);
+            h.name_tail = std::string(b8) + "/_win/" + r[2].substr(r[2].rfind('/') + 1);
+            if (!read_whole(resolve_path(h.src), h.data) || h.data.size() < 4 || std::memcmp(h.data.data(), "TXTR", 4) != 0) { P.error = "ctxr " + h.src; return P; }
+            P.hd.push_back(std::move(h));
+        }
+    }
+    P.S = h24("coop_" + label);
+    char s8[16]; std::snprintf(s8, sizeof s8, "%08x", P.S);
+    for (auto& r : bp)
+        if (r.size() >= 3 && ends_with(r[2], std::string("/") + k8 + ".cmdl")) {
+            HdFile h; h.src = insert_win(r[0]); h.name_tail = std::string("_win/") + s8 + ".cmdl";
+            if (!read_whole(resolve_path(h.src), h.data) || h.data.size() < 4 || std::memcmp(h.data.data(), "MODL", 4) != 0) { P.error = "cmdl " + h.src; return P; }
+            P.hd.push_back(std::move(h));
+            break;
+        }
+    if (P.hd.empty() || !ends_with(P.hd.back().name_tail, ".cmdl")) { P.error = "no cmdl in bp_assets"; return P; }
+    size_t bytes = P.kms.size() + P.cv2.size() + P.tri.size(); for (auto& h : P.hd) bytes += h.data.size();
+    P.ok = true;
+    logf("model %s: prepared from %s (key %06X -> slot %06X, bank %06X, %zu HD files, %zu bytes, %llu ms)", label.c_str(), m->stage, m->key, P.S, P.bank,
+         P.hd.size(), bytes, static_cast<unsigned long long>(GetTickCount64() - t0));
+    return P;
+}
+bool tri_bank_present(uint32_t bank) {
+    int n = at<int>(0x15520E4);
+    auto** recs = reinterpret_cast<unsigned char**>(g_base + 0x17D4DC0);
+    for (int i = 0; i < n && i < 256; ++i) if (recs[i] && (*reinterpret_cast<uint32_t*>(recs[i] + 0x408) & 0xFFFFFF) == bank) return true;
+    return false;
+}
+bool stage_loader_idle() {
+    return at<uint32_t>(0x15400F8) == 1 && static_cast<int32_t>(at<uint32_t>(0x15400FC)) <= 0 && at<uint32_t>(0x1659BB0) == 0 &&
+           static_cast<int32_t>(at<uint32_t>(0x17B49F8)) == -1 && at<int64_t>(0x853038) == -1 && at<uint64_t>(0xAAA478) == 0;
+}
+// Loads a catalogue model into the current area. Returns "READY" (also when already loaded) or why not.
+std::string model_load(const std::string& label) {
+    auto& P = model_prepare(label);
+    if (!P.ok) return "prepare failed: " + P.error;
+    using Find = void* (*)(uint32_t);
+    auto find = reinterpret_cast<Find>(g_base + 0x0AEAE0);
+    uint32_t kk = 0x0A000000u | P.S, kc = 0x02000000u | P.S, kt = 0x13000000u | P.bank;
+    bool hk = find(kk) != nullptr, hc = find(kc) != nullptr;
+    if (hk && hc) return "READY";
+    if (hk != hc) return "half loaded: refusing";
+    if (!stage_loader_idle()) return "stage loader busy";
+    if (at<int>(0x15520E4) >= 127) return "tri table full";
+    bool need_tri = !tri_bank_present(P.bank);
+    size_t heap_need = P.kms.size() + P.cv2.size() + (need_tri ? P.tri.size() + 0x460 : 0) + 0x200000;
+    if (static_cast<uint64_t>(at<uint32_t>(0x17DBC54)) < heap_need) return "heap 2 too full";
+    using Alloc = void* (*)(int, void**, uint64_t, int);
+    auto alloc = reinterpret_cast<Alloc>(g_base + 0x0AAEA0);
+    auto* kb = static_cast<unsigned char*>(alloc(2, nullptr, P.kms.size(), 0x80));
+    auto* cb = static_cast<unsigned char*>(alloc(2, nullptr, P.cv2.size(), 0x80));
+    unsigned char* tb = need_tri ? static_cast<unsigned char*>(alloc(2, nullptr, P.tri.size(), 0x80)) : nullptr;
+    if (!kb || !cb || (need_tri && !tb)) return "heap 2 allocation failed";
+    std::memcpy(kb, P.kms.data(), P.kms.size()); std::memcpy(cb, P.cv2.data(), P.cv2.size());
+    if (tb) std::memcpy(tb, P.tri.data(), P.tri.size());
+    char area[16]; current_area(area);
+    std::string folder = std::string(region_dir()) + "/stage/" + area + "/cache/";
+    uint64_t pend0 = at<uint64_t>(0xAAA478);
+    using HdReg = void* (*)(intptr_t, const char*, const char*, void*, int);
+    auto hdreg = reinterpret_cast<HdReg>(g_base + 0x017F90);
+    int hd = 0;
+    for (auto& h : P.hd) {
+        if (!need_tri && ends_with(h.name_tail, ".ctxr")) continue;   // the bank's textures are already bound
+        std::string name = folder + h.name_tail;
+        std::vector<unsigned char> copy(h.data);
+        hdreg(0, name.c_str(), h.src.c_str(), copy.data(), static_cast<int>(copy.size()));
+        ++hd;
+    }
+    using Reg = int (*)(void*, uint32_t, int);
+    auto reg = reinterpret_cast<Reg>(g_base + 0x0AEB40);
+    reinterpret_cast<void (*)(intptr_t, const char*)>(g_base + 0x025530)(0, folder.c_str());
+    int rt = tb ? reg(tb, kt, 1) : 1;
+    int rk = reg(kb, kk, 1);
+    int rc = reg(cb, kc, 1);
+    reinterpret_cast<void (*)()>(g_base + 0x025550)();
+    uint64_t pend = at<uint64_t>(0xAAA478);
+    char msg[200];
+    std::snprintf(msg, sizeof msg, "tri %d kms %d cv2 %d, %d HD files, HD pending %llu -> %llu", rt, rk, rc, hd,
+                  static_cast<unsigned long long>(pend0), static_cast<unsigned long long>(pend));
+    if (rt != 1 || rk != 1 || rc != 1 || !find(kk) || !find(kc)) return std::string("registration failed: ") + msg;
+    logf("model %s: loaded into %s as %06X (%s)", label.c_str(), area, P.S, msg);
+    return "READY";
+}
+// The model P2 should use: a catalogue label (loaded at the load tick) or P1's model ("").
+std::string g_p2_model_label;
+bool g_model_switch = true;   // controller 2: Select + R1 / L1 changes P2's model
+std::string p2_model_arg() {   // the "model" argument for p2_spawn
+    if (g_p2_model_label.empty()) return "";
+    auto it = g_models.find(g_p2_model_label);
+    if (it == g_models.end() || !it->second.ok) return "";
+    char s6[16]; std::snprintf(s6, sizeof s6, "%06x", it->second.S);
+    return s6;
+}
+
 // P2's saved copy of a per-player global (nullptr if rva is not in kPlayerGlobals).
 unsigned char* p2_saved_global(uint32_t rva) {
     size_t o = 0;
@@ -499,7 +688,8 @@ bool g_cam_twin = false;         // config "camtwin 1": slot-1 copies of the zon
 bool g_p2_updating = false;     // true while P2's update runs (globals swapped to P2)
 void trap_relay_run(unsigned char* p1w);   // runs trap entries P2 set off, as P1 (see hooked_traprun)
 unsigned char* g_p1w_cache = nullptr;   // P1's work while P2's update runs ([0x17DF780] is swapped then)
-uint32_t g_p2_own_name = 0x4E6010;         // P2's own trap/control name (P1's is lent during P2's update)
+uint32_t g_p2_own_name = 0x4E6010;
+bool g_p2_hair_shadow = true;              // P2's hair-shadow actor (see p2_spawn)         // P2's own trap/control name (P1's is lent during P2's update)
 void p2_adopt_equipment(unsigned char* p2);   // P2's weapon / item actors run with P2's globals
 
 // ---- P2's drawables -------------------------------------------------------------------------
@@ -1240,6 +1430,15 @@ Value p2_spawn(const Value& p) {
         VirtualProtect(g_base + 0x532F48, 2, op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + 0x532F48, 2);
         snake_patched = true;
     }
+    // "p2hairshadow 0": P2 gets no hair-shadow actor (0x57C2C0, rai_hair_shadow_mt): the je at
+    // 0x52FE2A that skips it when that model is missing is made a jmp while P2 is built.
+    bool hs_patched = false;
+    if (!g_p2_hair_shadow && g_base[0x52FE2A] == 0x74) {
+        DWORD op = 0; VirtualProtect(g_base + 0x52FE2A, 1, PAGE_EXECUTE_READWRITE, &op);
+        g_base[0x52FE2A] = 0xEB;
+        VirtualProtect(g_base + 0x52FE2A, 1, op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + 0x52FE2A, 1);
+        hs_patched = true;
+    }
     unsigned char* actor = nullptr;
     {
         GclStateGuard gcl;
@@ -1247,6 +1446,11 @@ Value p2_spawn(const Value& p) {
         g_spawning = true;
         actor = ctor(name, 0);
         g_spawning = false;
+    }
+    if (hs_patched) {
+        DWORD op = 0; VirtualProtect(g_base + 0x52FE2A, 1, PAGE_EXECUTE_READWRITE, &op);
+        g_base[0x52FE2A] = 0x74;
+        VirtualProtect(g_base + 0x52FE2A, 1, op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + 0x52FE2A, 1);
     }
     if (snake_patched) {
         DWORD op = 0; VirtualProtect(g_base + 0x532F48, 2, PAGE_EXECUTE_READWRITE, &op);
@@ -2539,7 +2743,13 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "p2bit37 %d", &v) == 1) g_p2_bit37 = v != 0;
         else if (std::sscanf(line, "p2hair %d", &v) == 1) g_p2_hair = v != 0;
         else if (std::sscanf(line, "p2shadow %d", &v) == 1) g_p2_shadow = v != 0;
-        else if (std::sscanf(line, "p2model %63s", a) == 1) g_p2_model = a;
+        else if (std::sscanf(line, "p2model %63s", a) == 1) {
+            bool cat = false;
+            for (auto& c : kModelCatalogue) if (std::strcmp(a, c.label) == 0) cat = true;
+            if (cat) g_p2_model_label = a; else g_p2_model = a;
+        }
+        else if (std::sscanf(line, "modelswitch %d", &v) == 1) g_model_switch = v != 0;
+        else if (std::sscanf(line, "p2hairshadow %d", &v) == 1) g_p2_hair_shadow = v != 0;
         else if (char pth[200] = {}; std::sscanf(line, "p2cv2 %x %199s", &g_p2cv2_hash, pth) == 2) g_p2cv2_path = pth;
         else if (std::sscanf(line, "p2cv2tick %d", &v) == 1) g_p2cv2_tick = v;
         else if (std::sscanf(line, "soundsync %d", &v) == 1) g_snd_sync = v != 0;
@@ -3162,6 +3372,114 @@ void hooked_padpost(void* a, void* b) {   // 0x0AB020, called by the pad actor r
     g_padpost_hook.call<void>(a, b);
 }
 
+void lockstep_spawn_p2(const char* why) {
+    try {
+        Value args = Value::object(); args.set("diagUpdates", 0.0);
+        std::string m = p2_model_arg();
+        if (!m.empty()) args.set("model", m);
+        else if (!g_p2_model.empty()) args.set("model", g_p2_model);   // must be the same on both copies
+        p2_spawn(args);
+        logf("lockstep: P2 spawned at tick %u (%s, model %s)", g_ls_T, why, g_p2_model_label.empty() ? "P1's" : g_p2_model_label.c_str());
+        // P2's camera twins must exist before P2's first update: P2 is built inside zones, and the
+        // zone's camera request on P2's first check found no twin (lost until P2 left and re-entered).
+        if (g_cam_twin) cam_twin_tick();
+    } catch (const std::exception& e) { logf("lockstep: P2 spawn failed at tick %u: %s", g_ls_T, e.what()); }
+}
+// Changing P2's model in play: on controller 2, hold Select and press R1 (next) or L1 (previous).
+// Pad 1 is lockstep input, so both copies see the press on the same tick. The target model is loaded
+// (model_load), P2 and its helpers are destroyed as at an area change (0x0A8CB0; the die hook saves
+// P2's life / equipment / inventory), and P2 is built again with the new model 32 ticks later (after
+// the drawable purge window) at the position it had.
+const char* const kModelCycle[] = {"", "sna", "iro", "gbs"};
+int g_switch_wait = 0, g_switch_select = 0;
+float g_switch_pos[3];
+// diagnostic: who destroys actors immediately (0x0A8D40) around a model switch
+SafetyHookInline g_destroy_hook;
+int g_destroy_logs = 0;
+void hooked_destroy_now(unsigned char* a) {
+    if (g_switch_wait > 0 && g_destroy_logs < 60) {
+        ++g_destroy_logs;
+        uint64_t u = a ? *reinterpret_cast<uint64_t*>(a + 8) : 0;
+        logf("destroy-now %p (update %llX) from %06llX", static_cast<void*>(a), static_cast<unsigned long long>(u - reinterpret_cast<uint64_t>(g_base)),
+             static_cast<unsigned long long>(reinterpret_cast<uint64_t>(__builtin_return_address(0)) - reinterpret_cast<uint64_t>(g_base)));
+    }
+    g_destroy_hook.call<void>(a);
+}
+void inert_update(unsigned char*) {}
+void p2_model_switch_tick() {
+    if (g_switch_wait > 0) {
+        if (--g_switch_wait == 0) {
+            if (!g_p2) {
+                lockstep_spawn_p2("model switch");
+                if (g_p2) std::memcpy(g_p2 + 0x60, g_switch_pos, 12);
+            }
+        }
+        return;
+    }
+    if (!g_model_switch || !g_p2) { g_switch_select = 0; return; }
+    uint32_t held = at<uint32_t>(kPad1Rva + 4), press = at<uint32_t>(kPad1Rva + 8);
+    g_switch_select = (held & 0x100) ? g_switch_select + 1 : 0;
+    if (g_p2_updates < 120 || g_switch_select < 1 || !(press & 0x0C)) return;   // Select held, P2 settled
+    int n = static_cast<int>(sizeof kModelCycle / sizeof kModelCycle[0]), cur = 0;
+    for (int i = 0; i < n; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
+    int next = (cur + ((press & 0x08) ? 1 : n - 1)) % n;
+    std::string target = kModelCycle[next];
+    std::string r = target.empty() ? "READY" : model_load(target);
+    if (r != "READY") { logf("model switch to %s refused at tick %u: %s", target.empty() ? "P1's" : target.c_str(), g_ls_T, r.c_str()); return; }
+    std::memcpy(g_switch_pos, g_p2 + 0x60, 12);
+    g_p2_model_label = target;
+    logf("model switch: P2 -> %s at tick %u", target.empty() ? "P1's model" : target.c_str(), g_ls_T);
+    // Remove P2 and its helpers exactly the way an area change removes actors (0x0A8BC0): mark each
+    // one (flag +0x10 |= 0x200 "being removed", 0x1C83A0, 0x0A8850, clear the skip bits 0xF0000,
+    // update = 0x0A8800) and let the next actor pass unlink them, run their die and free them. Every
+    // direct destroy tried before left a helper half-unlinked (crash at 0x0A8810).
+    std::vector<unsigned char*> owners{g_p2};
+    for (auto& kv : g_p2h_orig) owners.push_back(kv.first);
+    for (auto* t : g_p2_twins) owners.push_back(t);
+    // P2's own cameras (registered in slot 1 with layer 2 or 4: first person, aim, ...; camera
+    // actors are not adopted helpers): left in place, P2's new constructor could not create its
+    // cameras again (0x06BAF0 returned null; crash at 0x081220).
+    {
+        int nc = at<int>(0x1540CD8);
+        for (int i = 0; i < nc && i < 256; ++i) {
+            auto* cam = reinterpret_cast<unsigned char**>(g_base + 0x1540CE0)[i];
+            if (!cam) continue;
+            int slot = *reinterpret_cast<int*>(cam + 0xA4), layer = *reinterpret_cast<int*>(cam + 0xA8);
+            if (slot == 1 && (layer == 2 || layer == 4)) owners.push_back(cam - 0x40);
+        }
+    }
+    auto live = all_actors();
+    int nh = 0;
+    // P2's die removes its gun / item actors immediately (0x52B3B0 / 0x52B3C1: 0x0A8D40) while the
+    // actor pass has them queued (they are marked below too): let the pass remove them instead.
+    for (uint32_t off : {0xB98u, 0xBC0u}) {
+        auto* e = *reinterpret_cast<unsigned char**>(g_p2 + off);
+        if (e && std::find(owners.begin(), owners.end(), e) == owners.end()) owners.push_back(e);
+        *reinterpret_cast<unsigned char**>(g_p2 + off) = nullptr;
+    }
+    for (auto* a : owners) {
+        if (std::find(live.begin(), live.end(), a) == live.end()) continue;
+        // P2's first-person hands actor (update 0x57C440, die 0x57D3B0): removing it mid-area always
+        // ended with it half-unlinked (crash at 0x0A8810). It is left in place, inert (no update, no
+        // die) until the next area change removes it with everything else.
+        auto od = g_p2h_die.find(a);
+        if (od != g_p2h_die.end() && od->second == reinterpret_cast<uint64_t>(g_base + 0x57D3B0)) {
+            *reinterpret_cast<uint64_t*>(a + 8) = reinterpret_cast<uint64_t>(&inert_update);
+            *reinterpret_cast<uint64_t*>(a + 0x20) = 0;
+            g_p2h_die.erase(od); g_p2h_orig.erase(a);
+            continue;
+        }
+        *reinterpret_cast<uint32_t*>(a + 0x10) |= 0x200;
+        reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x1C83A0)(a);
+        reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8850)(a);
+        *reinterpret_cast<uint32_t*>(a + 0x10) &= 0xFFF0FFFFu;
+        *reinterpret_cast<uint64_t*>(a + 8) = reinterpret_cast<uint64_t>(g_base + 0x0A8800);
+        if (a != g_p2) ++nh;
+    }
+    logf("model switch: P2 and %d helpers marked for removal", nh);
+    g_switch_wait = 32;
+}
+
 void ls_pre_tick() {
     auto* work = at<unsigned char*>(kPlayerWorkRva);
     if (work != g_ls_work) {
@@ -3198,17 +3516,12 @@ void ls_pre_tick() {
         std::string r = p2_cv2_load();
         logf("p2cv2: %06X %s at tick %u: %s", g_p2cv2_hash, g_p2cv2_path.c_str(), g_ls_T, r.c_str());
     }
-    if (g_ls_active && g_ls_T == static_cast<uint32_t>(g_ls_spawn_tick) && !g_p2) {
-        try {
-            Value args = Value::object(); args.set("diagUpdates", 0.0);
-            if (!g_p2_model.empty()) args.set("model", g_p2_model);   // must be the same on both copies
-            p2_spawn(args);
-            logf("lockstep: P2 spawned at tick %u", g_ls_T);
-            // P2's camera twins must exist before P2's first update: P2 is built inside zones, and the
-            // zone's camera request on P2's first check found no twin (lost until P2 left and re-entered).
-            if (g_cam_twin) cam_twin_tick();
-        } catch (const std::exception& e) { logf("lockstep: P2 spawn failed at tick %u: %s", g_ls_T, e.what()); }
+    if (g_ls_active && !g_p2_model_label.empty() && g_ls_T == static_cast<uint32_t>(g_p2cv2_tick)) {
+        std::string r = model_load(g_p2_model_label);
+        logf("model %s at tick %u: %s", g_p2_model_label.c_str(), g_ls_T, r.c_str());
     }
+    if (g_ls_active && g_ls_T == static_cast<uint32_t>(g_ls_spawn_tick) && !g_p2) lockstep_spawn_p2("epoch");
+    if (g_ls_active) p2_model_switch_tick();
 }
 
 void l8_thunk(unsigned char* actor);
@@ -3698,6 +4011,8 @@ DWORD WINAPI worker(LPVOID) {
             if (std::memcmp(g_base + 0x4AFE6C, bul_bytes, sizeof bul_bytes) == 0) g_ff_bullet_mid = safetyhook::create_mid(g_base + 0x4AFE6C, ff_bullet_mid);
             logf("p2: bullet owner mid hook (0x4AFE6C) %s", g_ff_bullet_mid ? "ok" : "failed");
         }
+        static const unsigned char dn_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9};
+        logf("diag: destroy-now hook (0x0A8D40) %s", hook(g_destroy_hook, 0x0A8D40, dn_bytes, sizeof dn_bytes, &hooked_destroy_now));
         static const unsigned char hit0[] = {0x40, 0x53, 0x56, 0x57, 0x41, 0x54, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00};
         static const unsigned char hit1[] = {0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x40};
         logf("p2: hit callback 0x53FB60 %s", hook(g_hit_hooks[0], 0x53FB60, hit0, sizeof hit0, &hit_cb0));
