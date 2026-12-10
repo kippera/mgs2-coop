@@ -561,22 +561,28 @@ uint32_t h24(const std::string& str);
 // Models a weapon / item builds (names from the ctors, strcode with GV_StrCode 0xAE990's per-step
 // 24-bit mask; kms key 0x0A000000|hash). Items 6 BDU (0x4B5600: rai_gbs_mt), 12 NVG / 13 thermal
 // (0x717BCF..0x717BED); weapons 4 / 19 PSG-1 (0x713A72), 6 Nikita (0x4B9502, [0x97B2A0]), 7 Stinger
-// (0x7158E8), 12 / 20 D.MIC (0x715F85, table 0x98DD70[3]), 13 HF blade (0x4C3530).
-struct GearModels { int kind, id; const char* names[2]; };
+// (0x7158E8), 12 / 20 D.MIC (0x715F85, table 0x98DD70[3]), 13 HF blade (0x4C3530: all four, see the
+// gear loader; it also needs the blade plugin's ctor in the weapon table, gear_missing_model).
+struct GearModels { int kind, id; const char* names[4]; };
 constexpr GearModels kGearModels[] = {
-    {1, 6, {"rai_gbs_mt", nullptr}}, {1, 12, {"ngl", nullptr}}, {1, 13, {"tgl", nullptr}},
-    {0, 4, {"psg", nullptr}}, {0, 19, {"psg", nullptr}}, {0, 6, {"nkt", nullptr}}, {0, 7, {"stg_sub", nullptr}},
-    {0, 12, {"dmp_sub", "dmp_headphones"}}, {0, 20, {"dmp_sub", "dmp_headphones"}}, {0, 13, {"hfb_mt", nullptr}},
+    {1, 6, {"rai_gbs_mt"}}, {1, 12, {"ngl"}}, {1, 13, {"tgl"}},
+    {0, 4, {"psg"}}, {0, 19, {"psg"}}, {0, 6, {"nkt"}}, {0, 7, {"stg_sub"}},
+    {0, 12, {"dmp_sub", "dmp_headphones"}}, {0, 20, {"dmp_sub", "dmp_headphones"}},
+    {0, 13, {"hfb_mt", "hfb_sub_mt", "hfb_mineuchi_mt", "hfb_mineuchi_sub_mt"}},
 };
-// The first model of that gear not in the current area's cache ("name key"), or "" (all there, or no
-// model known).
+// Why that gear cannot be built in the current area ("model name key not loaded" for the first model
+// not in the cache), or "" (all there, or no model known). Weapon 13 also needs its ctor in the weapon
+// table entry [0x97E798]: only the stage's blade plugin 0x519D30 writes it (0x519D8A) and its die
+// 0x518ED0 clears it (0x518EF4); with 0 the builder commits work+0xB90 = 13 with no actor
+// (0x53B5A5 -> 0x53B608, then 0x53B726 / 0x53B72C), so the gear is refused like a missing model.
 std::string gear_missing_model(int kind, int id) {
+    if (kind == 0 && id == 13 && !at<uint64_t>(0x97E798)) return "blade plugin (0x519D30) not run in this stage (ctor [0x97E798] 0)";
     for (auto& g : kGearModels) {
         if (g.kind != kind || g.id != id) continue;
         for (const char* n : g.names) {
             if (!n) continue;
             uint32_t key = 0x0A000000u | h24(n);
-            if (!cache_find(key)) { char b[64]; std::snprintf(b, sizeof b, "%s %08X", n, key); return b; }
+            if (!cache_find(key)) { char b[80]; std::snprintf(b, sizeof b, "model %s %08X not loaded", n, key); return b; }
         }
     }
     return "";
@@ -922,6 +928,179 @@ std::string model_load(const std::string& label) {
     logf("model %s: loaded into %s as %06X (%s)", label.c_str(), area, P.S, msg);
     return "READY";
 }
+// ---- gear loader (test only: gear models the area's resident lacks) ------------------------------
+// The HF blade (weapon 13; ctor 0x4C3AC0 -> 0x4C39C0 -> 0x4C3530) builds four models through 0x67DF70 (0x4C3559..0x4C3687): hfb_mt 0x928AEA
+// (+0x60 and +0x160), hfb_sub_mt 0xEBB2CE, hfb_mineuchi_mt 0x19A17D (+0xA0 / +0x1A0) and
+// hfb_mineuchi_sub_mt 0x142438. A missing one makes 0x4C3530 return -1 (0x4C3971), 0x4C39C0 frees
+// the actor (0x4C3A65), and the weapon builder 0x53B510 then leaves work+0xB90 and the change flag
+// [0x16E9940] as they were (0x53B600 -> 0x53B7AA), so the player's handler 0x526D10 builds again in
+// each update (0x526E68..0x526EDE, +0x104 != work+0xB90; a new work has +0xB90 = 0). That retry needs
+// a non-null ctor in the table entry 13 [0x97E798], which only the stage's blade plugin NewPluginBlade
+// 0x519D30 (run by a blade stage's script, never from code) writes (0x519D7C / 0x519D8A, with
+// [0x97E7B8] = 0x51A670, BladeMngAlive [0x16E8F9C] = 1 at 0x519D61 and the attack hook [0x17DF6D8]
+// at 0x519E46); its die 0x518ED0 clears them (0x518EEE..0x518EFB). With ctor 0 the builder commits
+// work+0xB90 = 13 and work+0xB98 = 0 (0x53B5A5 -> 0x53B608, 0x53B726 / 0x53B72C): no actor, no
+// model in hand, no blade attack. On the Plant (w14a) the plugin has not run, so loading the models
+// alone does not make the blade usable: gear_missing_model refuses weapon 13 while [0x97E798] is 0,
+// and diag.gear reports the plugin's state. Enabling it would also need the rai_blade motions, the
+// plugin's table entries and hook, and its shared globals (0x16E8F9C, 0x16E8CF0..CF8, 0x16E8550,
+// 0x17DF6D8) made per player; not done. hfb_syutsugen_mt
+// 0xEA6EF5 is looked up only when [0x1540048] & 0x800000, and tested (0x4C36C0..0x4C36E9). The
+// Plant's resident r_plt0 has none of the four (only the holster helper's hfb_sht / hfb_grip_mount);
+// r_vr_b and 17 stages (w43a, a43a, ...) have them, all four with texture bank 0x928AEA (hfb_mt.tri,
+// 8 textures). A set is loaded as model_load does, except that each kms goes under the game's own
+// key 0x0A000000|hash (0x67DF70 finds it, and ls.give / ls.equip's model check passes) with
+// its cmdl as _win/<key>.cmdl, and the bank under a private id (kms+0x10 patched), so a smaller bank
+// of the same id in another area is never mixed in. A key the area already has is left alone.
+// The area's cache entries are wiped at every area change (0x69FCC -> 0xAAAD0 -> 0xAEAC0): while a
+// set is switched on (test command ls.gearload, applied at a lockstep tick on both copies), it is
+// loaded again at each epoch's model tick (g_p2cv2_tick, the tick of P2's look), on both copies at
+// the same point of the same tick. Until then a player holding the gear has no weapon (the model
+// guard skips the build, the handler retries every update while the ctor is set), and it is built on
+// the model tick's update on both copies. Real play never switches a set on; lobby starts clear the
+// switches.
+struct GearSrc { const char* label; const char* stage; uint32_t bank; uint32_t keys[4]; };
+const GearSrc kGearCatalogue[] = {
+    {"hfb", "w43a", 0x928AEA, {0x928AEA, 0xEBB2CE, 0x19A17D, 0x142438}},   // HF blade (weapon 13)
+};
+struct PreparedGear {
+    std::string error;
+    bool ok = false;
+    uint32_t bank = 0, newbank = 0;   // the kms' bank in the source stage; the private id it is registered under
+    std::vector<std::pair<uint32_t, std::vector<unsigned char>>> kms;   // (hash, kms with kms+0x10 = newbank)
+    std::vector<unsigned char> tri;
+    std::vector<HdFile> ctxr;         // the bank's HD textures (newbank/_win/...)
+    std::map<uint32_t, HdFile> cmdl;  // each kms' HD model (_win/<hash>.cmdl)
+};
+std::map<std::string, PreparedGear> g_gear;
+std::vector<std::string> g_gear_on;            // sets switched on (ls.gearload)
+std::map<std::string, std::string> g_gear_last;   // each set's last load result (diag.gear)
+struct GearReq { std::string set; bool on; uint32_t epoch, tick; };
+std::vector<GearReq> g_gear_reqs;                 // ls.gearload requests waiting for their tick
+std::map<std::string, uint32_t> g_gear_retry;     // set -> epoch of a pending retry (gear_epoch_tick)
+std::map<std::string, int> g_gear_retry_n;
+const GearSrc* gear_src(const std::string& label) {
+    for (auto& c : kGearCatalogue) if (label == c.label) return &c;
+    return nullptr;
+}
+bool gear_is_on(const std::string& label) { return std::find(g_gear_on.begin(), g_gear_on.end(), label) != g_gear_on.end(); }
+// Reads the set's files (no game state is changed: only the region index is read).
+PreparedGear& gear_prepare(const std::string& label) {
+    auto& P = g_gear[label];
+    if (P.ok || !P.error.empty()) return P;
+    const GearSrc* g = gear_src(label);
+    if (!g) { P.error = "unknown gear set"; return P; }
+    ULONGLONG t0 = GetTickCount64();
+    std::string base = std::string(region_dir()) + "/stage/" + g->stage + "/";
+    auto man = read_csv(base + "manifest.txt"), bp = read_csv(base + "bp_assets.txt");
+    if (man.empty() || bp.empty()) { P.error = "no manifest / bp_assets for " + base; return P; }
+    auto col1_for = [&](const std::string& suffix) -> std::string {
+        for (auto& r : man) if (r.size() >= 2 && ends_with(r[1], suffix)) return r[0];
+        return "";
+    };
+    P.bank = g->bank;
+    P.newbank = h24("coop_tex_gear_" + label);
+    if (!P.newbank || P.newbank == P.bank) P.newbank = h24("coop_tex_gear2_" + label);
+    char b8[16], n8[16];
+    std::snprintf(b8, sizeof b8, "%08x", P.bank); std::snprintf(n8, sizeof n8, "%08x", P.newbank);
+    for (uint32_t key : g->keys) {
+        if (!key) continue;
+        char k8[16]; std::snprintf(k8, sizeof k8, "%08x", key);
+        std::string kp = col1_for(std::string("/") + k8 + ".kms");
+        std::vector<unsigned char> d;
+        if (kp.empty() || !read_whole(resolve_path(kp), d)) { P.error = std::string("kms ") + k8 + " not found"; return P; }
+        uint32_t km = d.size() >= 0x40 ? *reinterpret_cast<uint32_t*>(d.data()) : 0;
+        if (!(km == 0xC81371 || km == 0xB253A3 || km == 0x4DD2C1 || km == 0x4E9AE2)) { P.error = std::string("kms ") + k8 + " check failed"; return P; }
+        if ((*reinterpret_cast<uint32_t*>(d.data() + 0x10) & 0xFFFFFF) != P.bank) { P.error = std::string("kms ") + k8 + " uses another bank"; return P; }
+        *reinterpret_cast<uint32_t*>(d.data() + 0x10) = P.newbank;
+        for (auto& r : bp)
+            if (r.size() >= 3 && ends_with(r[2], std::string("/") + k8 + ".cmdl")) {
+                HdFile h; h.src = insert_win(r[0]); h.name_tail = std::string("_win/") + k8 + ".cmdl";
+                if (!read_whole(resolve_path(h.src), h.data) || h.data.size() < 4 || std::memcmp(h.data.data(), "MODL", 4) != 0) { P.error = "cmdl " + h.src; return P; }
+                P.cmdl[key] = std::move(h);
+                break;
+            }
+        if (!P.cmdl.count(key)) { P.error = std::string("no cmdl for ") + k8 + " in bp_assets"; return P; }
+        P.kms.emplace_back(key, std::move(d));
+    }
+    std::string tri_p = col1_for(std::string("/") + b8 + ".tri");
+    if (tri_p.empty() || !read_whole(resolve_path(tri_p), P.tri)) { P.error = "tri for bank " + std::string(b8) + " not found"; return P; }
+    uint32_t tn = P.tri.size() >= 0x20 ? *reinterpret_cast<uint32_t*>(P.tri.data() + 0x10) : 0;
+    if (!tn || P.tri.size() < 0x20 + tn * 0xC0ull) { P.error = "tri check failed"; return P; }
+    for (auto& r : bp) {
+        if (r.size() < 3 || r[2].find(std::string("/") + b8 + "/") == std::string::npos || !ends_with(r[2], ".ctxr")) continue;
+        HdFile h; h.src = insert_win(r[0]);
+        h.name_tail = std::string(n8) + "/_win/" + r[2].substr(r[2].rfind('/') + 1);
+        if (!read_whole(resolve_path(h.src), h.data) || h.data.size() < 4 || std::memcmp(h.data.data(), "TXTR", 4) != 0) { P.error = "ctxr " + h.src; return P; }
+        P.ctxr.push_back(std::move(h));
+    }
+    if (P.ctxr.empty()) { P.error = "no HD textures for bank " + std::string(b8); return P; }
+    size_t bytes = P.tri.size(); for (auto& k : P.kms) bytes += k.second.size(); for (auto& h : P.ctxr) bytes += h.data.size(); for (auto& c : P.cmdl) bytes += c.second.data.size();
+    P.ok = true;
+    logf("gear %s: prepared from %s (%zu kms, bank %06X -> %06X with %u textures, %zu HD textures, %zu bytes, %llu ms)", label.c_str(), g->stage, P.kms.size(), P.bank, P.newbank, tn,
+         P.ctxr.size(), bytes, static_cast<unsigned long long>(GetTickCount64() - t0));
+    return P;
+}
+// Registers the set's kms the current area's cache lacks. Returns "READY" (also when nothing was
+// missing) or why not.
+std::string gear_load(const std::string& label) {
+    auto& P = gear_prepare(label);
+    if (!P.ok) return "prepare failed: " + P.error;
+    std::vector<size_t> need;
+    for (size_t i = 0; i < P.kms.size(); ++i) if (!cache_find(0x0A000000u | P.kms[i].first)) need.push_back(i);
+    if (need.empty()) return "READY";
+    if (!stage_loader_idle()) return "stage loader busy";
+    if (at<int>(0x15520E4) >= 127) return "tri table full";
+    bool need_tri = !tri_bank_present(P.newbank);
+    size_t heap_need = (need_tri ? P.tri.size() + 0x460 : 0) + 0x200000;
+    for (size_t i : need) heap_need += P.kms[i].second.size();
+    if (static_cast<uint64_t>(at<uint32_t>(0x17DBC54)) < heap_need) return "heap 2 too full";
+    using Alloc = void* (*)(int, void**, uint64_t, int);
+    auto alloc = reinterpret_cast<Alloc>(g_base + 0x0AAEA0);
+    unsigned char* tb = need_tri ? static_cast<unsigned char*>(alloc(2, nullptr, P.tri.size(), 0x80)) : nullptr;
+    if (need_tri && !tb) return "heap 2 allocation failed";
+    if (tb) std::memcpy(tb, P.tri.data(), P.tri.size());
+    std::vector<unsigned char*> kb;
+    for (size_t i : need) {
+        auto* b = static_cast<unsigned char*>(alloc(2, nullptr, P.kms[i].second.size(), 0x80));
+        if (!b) return "heap 2 allocation failed";
+        std::memcpy(b, P.kms[i].second.data(), P.kms[i].second.size());
+        kb.push_back(b);
+    }
+    char area[16]; current_area(area);
+    std::string folder = std::string(region_dir()) + "/stage/" + area + "/cache/";
+    using HdReg = void* (*)(intptr_t, const char*, const char*, void*, int);
+    auto hdreg = reinterpret_cast<HdReg>(g_base + 0x017F90);
+    int hd = 0;
+    auto hd_add = [&](const HdFile& h) {
+        std::string name = folder + h.name_tail;
+        std::vector<unsigned char> copy(h.data);
+        hdreg(0, name.c_str(), h.src.c_str(), copy.data(), static_cast<int>(copy.size()));
+        ++hd;
+    };
+    if (need_tri) for (auto& h : P.ctxr) hd_add(h);   // else the bank's textures are already bound
+    for (size_t i : need) hd_add(P.cmdl[P.kms[i].first]);
+    using Reg = int (*)(void*, uint32_t, int);
+    auto reg = reinterpret_cast<Reg>(g_base + 0x0AEB40);
+    reinterpret_cast<void (*)(intptr_t, const char*)>(g_base + 0x025530)(0, folder.c_str());
+    int rt = tb ? reg(tb, 0x13000000u | P.newbank, 1) : 1;
+    std::string ks;
+    bool all = rt == 1;
+    for (size_t j = 0; j < need.size(); ++j) {
+        uint32_t key = P.kms[need[j]].first;
+        int rk = reg(kb[j], 0x0A000000u | key, 1);
+        char b[32]; std::snprintf(b, sizeof b, " %06X %d", key, rk); ks += b;
+        all = all && rk == 1;
+    }
+    reinterpret_cast<void (*)()>(g_base + 0x025550)();
+    for (auto& k : P.kms) if (!cache_find(0x0A000000u | k.first)) all = false;
+    char msg[96];
+    std::snprintf(msg, sizeof msg, "tri %d (%s), %d HD files, kms", rt, need_tri ? "new" : "kept", hd);
+    if (!all) return std::string("registration failed: ") + msg + ks;
+    logf("gear %s: loaded into %s (%s%s)", label.c_str(), area, msg, ks.c_str());
+    return "READY";
+}
+
 // The model P2 should use: a catalogue label (loaded at the load tick) or P1's model ("").
 std::string g_p2_model_label;
 bool g_model_switch = true;   // controller 2: Select + R1 / L1 changes P2's model
@@ -1549,6 +1728,27 @@ void nik_stickx_mid(SafetyHookContext& c) { if (nik_p2()) c.r8 = g_base[kPad1Rva
 void nik_sticky_mid(SafetyHookContext& c) { if (nik_p2()) c.r8 = g_base[kPad1Rva + 0x15]; }   // 0x4EAF37
 void nik_action_mid(SafetyHookContext& c) { if (nik_p2()) c.rax = 0; }   // after 0xAB850(2) / (3)
 void nik_wheel_mid(SafetyHookContext& c) { if (nik_p2()) { c.rax = 0; c.rbx = 0; } }   // 0x4EBF84
+// The fire test is the player's, not the launcher's. The weapon table entry 6 (0x97E590 + 6*0x28:
+// ctor 0x4B9760, action 0x51D160) gets the player's event word work+0xB94 as the launcher's +0x178
+// (0x53B5EA); the launcher switches on it (0x4B8D5C, table 0x4B9188): 2 = fire (0x4B8DE3: ammo
+// 0x74AC0, then 0x4B8ED9). The Nikita action 0x51D160 writes it at 0x51DA20: 1 while the fire button
+// ([0x97FEF0] in the held bits [work+0xD00]+4) is held, 2 on its release (0x51D6B4) only if the
+// player's missile state is 0: cmp [0x17DF7E4 + i*4], 0 at 0x51D646 with i = the pad index
+// work+0x1428, plus [0x1540048] & 0x90 clear and 0x576680 (pad i's flags [0x167D734 + i*0x28] & 0x103
+// clear). For P2 (pad 1) that slot is [0x17DF7E8], the player index, which the player update sets to
+// work+0x1428 = 1 (0x52102B): P2's press always took 0x51D700 (no fire). The steering state (+0xCA0 6)
+// waits on the same slot (0x51D97D: ends when & ~4 is 0), and the life-zero path (0x541394: state 1
+// flying -> 3) wrote 3 into P2's player index. P2 uses its own swapped slot 0 at the three (as the
+// knock-down's p2_index_mid): rax (the loaded pad index) is 0 for P2's work, on both copies alike.
+SafetyHookMid g_nik_slot_mid[3];
+void nik_slot_rdi_mid(SafetyHookContext& c) { if (g_p2 && c.rdi == reinterpret_cast<uintptr_t>(g_p2)) c.rax = 0; }   // 0x51D63F, 0x51D976
+void nik_slot_rbx_mid(SafetyHookContext& c) { if (g_p2 && c.rbx == reinterpret_cast<uintptr_t>(g_p2)) c.rax = 0; }   // 0x54138A
+// A missile hitting a player: its hit entries are +0x390 (side 2, the player attacks' side) and
+// +0x480 (side 3, 0x4EB3D8: includes the player bodies' side 1), with the callback 0x4EB820 that
+// only sets the missile's hit bit +0x5AC & 8 (no globals). So either player's missile meets both
+// bodies as the game's own missile meets its own player, without the friendly-fire filter; the hit
+// player's callbacks run as that player (hit_call), and a knock-down or death stops that player's
+// own flying missile (state 3) in that player's slot (p2_index_mid, nik_slot_rbx_mid).
 // Index -> view 1 for P2 (rcx holds the index at each site; see above).
 constexpr uint32_t kNikView1[] = {0x4EA220, 0x4EB4FB, 0x4EBD75, 0x4EBDBD, 0x4EBE8F, 0x4EAD36, 0x4EBD9C, 0x4EBDDC, 0x4EADA5};
 SafetyHookMid g_nik_view_mid[sizeof kNikView1 / sizeof kNikView1[0]];
@@ -3163,6 +3363,14 @@ std::vector<std::pair<uint32_t*, uint32_t>> vf_hide_other() {
 // draw 0x99087, 0x992D3, 0x9BFDB, 0x9C42D, 0x9DFD8; zeroed by the renderer init 0x85744), so either
 // player's goggles turned every screen's models into heat silhouettes. Around the draw the bit is set
 // only when this screen's player has a thermal filter.
+// The draw only builds commands (0x268A0): the port runs them a frame later in the level-0 actor
+// 0x84C30 (0x84C79 -> 0x86090 -> 0x89570 / 0x89E60 -> 0xFA80 -> the command loop 0xDB30), outside
+// 0x85400. MGSHDFix's thermal heat shading reads the bit there, at each indexed draw (with the
+// object group's IR flag [objs+0x58] & 0x100 and the packet's +0x1B8), so with the game's own bit
+// back in place the other screen still drew every IR-reacting model as a white heat silhouette.
+// The bit this screen's draw was built with (g_ir_bit_built) is also put in place around 0x86090
+// (hooked_cmdexec; render state only, put back after it).
+int g_ir_bit_built = -1;   // -1: the game's own value (no per-screen choice made)
 uint64_t real_update(unsigned char* a) {
     auto it = g_p2h_orig.find(a);
     return it != g_p2h_orig.end() ? it->second : *reinterpret_cast<uint64_t*>(a + 8);
@@ -3206,6 +3414,7 @@ std::vector<std::pair<uint32_t*, uint32_t>> item_screen_fix(int draw_view, int l
     std::vector<std::pair<uint32_t*, uint32_t>> out;
     static bool p2_seen = false;
     if (g_p2) p2_seen = true;
+    g_ir_bit_built = -1;
     if (!g_item_screens) return out;
     if (!g_p2) {   // P2 gone: its filter's die (0x71D184) may have cleared the shared bit while P1's filter lives
         if (!p2_seen) return out;   // never had a P2: the game's own drawing
@@ -3214,6 +3423,7 @@ std::vector<std::pair<uint32_t*, uint32_t>> item_screen_fix(int draw_view, int l
         auto* tf = reinterpret_cast<uint32_t*>(g_base + 0x15521CC);
         uint32_t want = th ? (*tf | 1u) : (*tf & ~1u);
         if (want != *tf) { out.emplace_back(tf, *tf); *tf = want; }
+        g_ir_bit_built = static_cast<int>(want & 1u);
         return out;
     }
     if (!g_ls_role) return out;
@@ -3234,7 +3444,18 @@ std::vector<std::pair<uint32_t*, uint32_t>> item_screen_fix(int draw_view, int l
     auto* tf = reinterpret_cast<uint32_t*>(g_base + 0x15521CC);
     uint32_t want = therm_local ? (*tf | 1u) : (*tf & ~1u);
     if (want != *tf) { out.emplace_back(tf, *tf); *tf = want; }
+    g_ir_bit_built = static_cast<int>(want & 1u);
     return out;
+}
+SafetyHookInline g_cmdexec_hook;
+uint64_t hooked_cmdexec(uint64_t a, uint64_t b) {
+    if (g_ir_bit_built < 0) return g_cmdexec_hook.call<uint64_t>(a, b);
+    auto* tf = reinterpret_cast<uint32_t*>(g_base + 0x15521CC);
+    uint32_t keep = *tf & 1u;
+    *tf = (*tf & ~1u) | static_cast<uint32_t>(g_ir_bit_built);
+    uint64_t r = g_cmdexec_hook.call<uint64_t>(a, b);
+    *tf = (*tf & ~1u) | keep;
+    return r;
 }
 uint64_t render_inner(void* a);
 uint64_t hooked_render(void* a) {
@@ -4526,7 +4747,10 @@ void ls_keep_prev() {
 }
 // The epoch counter is reset (a lobby start, a resync's restart): nothing kept from before may be
 // sent as data of the new numbering, and the peer's recorded needs belong to the old numbering.
+// Test gear sets (ls.gearload) are switched off: both copies pass here at the same restart.
 void ls_forget_prev() {
+    if (!g_gear_on.empty()) { logf("gear: test sets switched off (epochs restart)"); g_gear_on.clear(); }
+    g_gear_reqs.clear(); g_gear_retry.clear();
     g_prev[0] = PrevEpoch{}; g_prev[1] = PrevEpoch{};
     std::memset(g_prev_in, 0, sizeof g_prev_in); std::memset(g_prev_snd, 0, sizeof g_prev_snd);
     g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;
@@ -6250,8 +6474,8 @@ void ls_apply_gives() {
         unsigned char* dst = g.who == 2 ? (g_p2 ? g_p2_saved.block : nullptr) : live;
         if (!dst || g.id < 0 || g.id > (g.kind == 0 ? 21 : 40)) { logf("give: refused (who %d, %s %d)", g.who, g.kind == 0 ? "weapon" : "item", g.id); continue; }
         if (std::string miss = gear_missing_model(g.kind, g.id); !miss.empty()) {
-            if (!g.force) { logf("give: refused (who %d, %s %d): model %s not loaded", g.who, g.kind == 0 ? "weapon" : "item", g.id, miss.c_str()); continue; }
-            logf("give: P%d %s %d forced although model %s is not loaded", g.who, g.kind == 0 ? "weapon" : "item", g.id, miss.c_str());
+            if (!g.force) { logf("give: refused (who %d, %s %d): %s", g.who, g.kind == 0 ? "weapon" : "item", g.id, miss.c_str()); continue; }
+            logf("give: P%d %s %d forced although %s", g.who, g.kind == 0 ? "weapon" : "item", g.id, miss.c_str());
         }
         int16_t* mx = reinterpret_cast<int16_t*>(live + max_off) + g.id;
         if (*mx < g.count) *mx = static_cast<int16_t>(g.count);
@@ -6297,7 +6521,7 @@ void ls_apply_equips() {
             const InvSet& s = kInvGear[(q.kind == 0 ? 0 : 1) + (snake ? 0 : 2)];
             int16_t c; std::memcpy(&c, blk + s.off + q.id * 2, 2);
             if (!inv_owned(s, c)) { logf("equip: refused (who %d, %s %d): not owned (count %d)", q.who, kn, q.id, c); continue; }
-            if (std::string miss = gear_missing_model(q.kind, q.id); !miss.empty()) { logf("equip: refused (who %d, %s %d): model %s not loaded", q.who, kn, q.id, miss.c_str()); continue; }
+            if (std::string miss = gear_missing_model(q.kind, q.id); !miss.empty()) { logf("equip: refused (who %d, %s %d): %s", q.who, kn, q.id, miss.c_str()); continue; }
         }
         uint32_t cur = q.kind == 0 ? 0x104 : 0x106, prev = q.kind == 0 ? 0x116 : 0x118, flag = q.kind == 0 ? 0x16E9940 : 0x16E9944;
         int16_t old; std::memcpy(&old, blk + cur, 2);
@@ -6307,6 +6531,49 @@ void ls_apply_equips() {
         if (q.who == 1) at<uint32_t>(flag) = 1;
         else if (auto* f = p2_saved_global(flag)) std::memcpy(f, &one, 4);
         logf("equip: P%d %s %d -> %d%s, at epoch %u tick %u", q.who, kn, old, q.id, q.force ? " (forced)" : "", g_ls_epoch, g_ls_T);
+    }
+}
+// Test: switch a gear set on or off (bridge ls.gearload {set, on, tick}; see the gear loader) at that
+// lockstep tick on both copies. On: the set is loaded at once (gear_load, the same point of the tick
+// on both copies, before the gives and equips of that tick) and again at every later epoch's model
+// tick (gear_epoch_tick). Off: no more reloads; what the area holds stays until the area changes.
+// A load refused only because a stage load is still running is tried again on each later tick (up
+// to 300). stage_loader_idle is taken to read the same on both copies at the same tick, as for P2's
+// look (INFERENCE: the HD pending count [0xAAA478] is not traced); a copy loading on another tick
+// would show as mismatching ticks once a player builds the gear.
+void gear_load_logged(const std::string& set, const char* why) {
+    std::string r = gear_load(set);
+    g_gear_last[set] = r;
+    logf("gear %s (%s) at epoch %u tick %u: %s", set.c_str(), why, g_ls_epoch, g_ls_T, r.c_str());
+    if (r == "stage loader busy") { g_gear_retry[set] = g_ls_epoch; g_gear_retry_n[set] = 0; }
+}
+void ls_apply_gearloads() {
+    for (size_t i = 0; i < g_gear_reqs.size();) {
+        GearReq q = g_gear_reqs[i];
+        if (q.epoch != g_ls_epoch) { g_gear_reqs.erase(g_gear_reqs.begin() + i); continue; }
+        if (q.tick != g_ls_T) { ++i; continue; }
+        g_gear_reqs.erase(g_gear_reqs.begin() + i);
+        auto it = std::find(g_gear_on.begin(), g_gear_on.end(), q.set);
+        if (!q.on) {
+            if (it != g_gear_on.end()) g_gear_on.erase(it);
+            logf("gear %s: switched off at epoch %u tick %u", q.set.c_str(), g_ls_epoch, g_ls_T);
+            continue;
+        }
+        if (it == g_gear_on.end()) g_gear_on.push_back(q.set);
+        gear_load_logged(q.set, "switched on");
+    }
+}
+void gear_epoch_tick() {
+    bool model_tick = g_ls_T == static_cast<uint32_t>(g_p2cv2_tick);
+    for (auto& set : g_gear_on) {
+        bool retry = g_gear_retry.count(set) && g_gear_retry[set] == g_ls_epoch;
+        if (!model_tick && !retry) continue;
+        if (model_tick) { gear_load_logged(set, "model tick"); continue; }
+        std::string r = gear_load(set);
+        if (r != "stage loader busy") {
+            g_gear_retry.erase(set); g_gear_last[set] = r;
+            logf("gear %s (retry) at epoch %u tick %u: %s", set.c_str(), g_ls_epoch, g_ls_T, r.c_str());
+        } else if (++g_gear_retry_n[set] >= 300) { g_gear_retry.erase(set); logf("gear %s: still refused after 300 retries (%s)", set.c_str(), r.c_str()); }
     }
 }
 // ---- holds -----------------------------------------------------------------------------------------
@@ -6413,6 +6680,7 @@ void ls_pre_tick() {
         logf("test: lethal damage to P%d at tick %u", g_kill_who, g_ls_T);
         g_kill_who = 0;
     }
+    if (g_ls_active && !g_gear_reqs.empty()) ls_apply_gearloads();
     if (g_ls_active && !g_gives.empty()) ls_apply_gives();
     if (g_ls_active && !g_equips.empty()) ls_apply_equips();
     if (g_ls_active && g_ls_T == kRng2Tick) {
@@ -6445,6 +6713,7 @@ void ls_pre_tick() {
         if (r == "READY" && tanker_now() && wig_look(g_p2_model_label)) logf("wig at tick %u: %s", g_ls_T, wig_load().c_str());
         logf("model %s at tick %u: %s", g_p2_model_label.c_str(), g_ls_T, r.c_str());
     }
+    if (g_ls_active && !g_gear_on.empty()) gear_epoch_tick();   // after P2's look (the same order on both copies)
     if (g_ls_active && g_ls_T == static_cast<uint32_t>(g_ls_spawn_tick) && !g_p2) {
         if (scene_active()) { g_scene_held = true; logf("scene: scripted input on pad 0: P2's spawn held back at tick %u", g_ls_T); }
         else lockstep_spawn_p2("epoch");
@@ -6998,7 +7267,7 @@ void register_ls_methods(coopbridge::Server& s) {
         if (!why.empty()) logf("give: refused (who %d, %s %d): %s", g.who, g.kind == 0 ? "weapon" : "item", g.id, why.c_str());
         else g_gives.push_back(g);
         v.set("queued", why.empty()); v.set("refused", !why.empty()); v.set("reason", why);
-        v.set("model", miss.empty() ? std::string("ok") : "missing " + miss + (g.force ? " (forced)" : " (now; decided at the tick)"));
+        v.set("model", miss.empty() ? std::string("ok") : "missing: " + miss + (g.force ? " (forced)" : " (now; decided at the tick)"));
         v.set("epoch", static_cast<double>(g.epoch)); v.set("tick", static_cast<double>(g.tick)); v.set("now", static_cast<double>(g_ls_T)); return v;
     });
     // test: {who 1|2, kind "weapon"|"item", id, tick, force}: equip (id 0: unequip) at that tick of this
@@ -7015,6 +7284,57 @@ void register_ls_methods(coopbridge::Server& s) {
         Value v = Value::object();
         v.set("queued", why.empty()); v.set("refused", !why.empty()); v.set("reason", why);
         v.set("epoch", static_cast<double>(q.epoch)); v.set("tick", static_cast<double>(q.tick)); v.set("now", static_cast<double>(g_ls_T)); return v;
+    });
+    // test: {set "hfb", on 1|0, tick, dry}: switch a gear set on (loaded at that tick and again after
+    // every area change) or off, at that lockstep tick of this epoch on both copies (ls_apply_gearloads).
+    // Reply: queued, or refused for an unknown set (the same on both copies); 'prepared' says whether
+    // this copy could read the set's files (read now: no game state changes). dry:1 only reads the
+    // files and queues nothing: a copy that cannot read them would load nothing at the tick, so the
+    // test asks both copies first and switches the set on only when both have them.
+    s.Register("ls.gearload", [](const Value& p) {
+        GearReq q{p.get("set").asString("hfb"), p.get("on").asNumber(1) != 0, g_ls_epoch, static_cast<uint32_t>(p.get("tick").asNumber(0))};
+        bool dry = p.get("dry").asNumber(0) != 0;
+        Value v = Value::object();
+        std::string why;
+        if (!gear_src(q.set)) why = "unknown set";
+        if (!why.empty()) logf("gear: ls.gearload refused (set %s): %s", q.set.c_str(), why.c_str());
+        else {
+            auto& P = gear_prepare(q.set);
+            v.set("prepared", P.ok); v.set("prepareError", P.error);
+            if (!dry) g_gear_reqs.push_back(q);
+        }
+        v.set("queued", why.empty() && !dry); v.set("refused", !why.empty()); v.set("reason", why);
+        v.set("epoch", static_cast<double>(q.epoch)); v.set("tick", static_cast<double>(q.tick)); v.set("now", static_cast<double>(g_ls_T)); return v;
+    });
+    // diagnostic (read-only): each gear set: switched on, its last load result, whether its files were
+    // read, and which of its models (kms key 0x0A000000|hash) this copy's cache holds now.
+    s.Register("diag.gear", [](const Value&) {
+        Value v = Value::object();
+        for (auto& c : kGearCatalogue) {
+            Value o = Value::object(), pres = Value::object();
+            o.set("on", gear_is_on(c.label));
+            auto lt = g_gear_last.find(c.label); o.set("last", lt == g_gear_last.end() ? std::string("") : lt->second);
+            auto gt = g_gear.find(c.label); o.set("prepared", gt != g_gear.end() && gt->second.ok);
+            int n = 0, have = 0;
+            for (uint32_t k : c.keys) {
+                if (!k) continue;
+                char b[16]; std::snprintf(b, sizeof b, "%06X", k);
+                bool h = cache_find(0x0A000000u | k) != nullptr;
+                pres.set(b, h); ++n; have += h ? 1 : 0;
+            }
+            o.set("present", pres); o.set("all", have == n);
+            v.set(c.label, o);
+        }
+        // the blade plugin's state (gear loader comment): weapon table entry 13's ctor [0x97E798]
+        // (0 until NewPluginBlade 0x519D30 runs), BladeMngAlive [0x16E8F9C] and the attack hook
+        // [0x17DF6D8] of the player context live now (rva, 0 when unset)
+        auto rva = [](uint64_t a) { return a ? static_cast<double>(a - reinterpret_cast<uintptr_t>(g_base)) : 0.0; };
+        Value b = Value::object();
+        b.set("ctor", rva(at<uint64_t>(0x97E798)));
+        b.set("mngAlive", static_cast<double>(at<uint32_t>(0x16E8F9C)));
+        b.set("attackHook", rva(at<uint64_t>(0x17DF6D8)));
+        v.set("blade", b);
+        return v;
     });
     // diagnostic (read-only): each player's item screen prims (item_prims: goggle filter, goggle / Stinger
     // HUD line buffers, PSG-1 scope overlay) with their flags, whether a thermal filter exists, the
@@ -7056,6 +7376,15 @@ void register_ls_methods(coopbridge::Server& s) {
             std::snprintf(b, sizeof b, "%p", static_cast<void*>(m)); o.set("missile", std::string(b));
             o.set("state7E4", static_cast<double>(slot7e4)); o.set("fuelMax", static_cast<double>(fuel[0])); o.set("fuelLeft", static_cast<double>(fuel[1]));
             std::snprintf(b, sizeof b, "%X", wbits); o.set("bits7D0", std::string(b));
+            // the player index [0x17DF7E8] (P2's must stay 1), the Nikita action state work+0xCA0
+            // (6 steering) and the launcher event word work+0xB94 (1 hold, 2 fire)
+            int32_t pidx = at<int32_t>(0x17DF7E8);
+            if (who == 2) if (auto* q = p2_saved_global(0x17DF7E8)) std::memcpy(&pidx, q, 4);
+            o.set("playerIndex", static_cast<double>(pidx));
+            if (unsigned char* w = who == 1 ? at<unsigned char*>(kPlayerWorkRva) : g_p2) {
+                o.set("nikState", static_cast<double>(*reinterpret_cast<int32_t*>(w + 0xCA0)));
+                o.set("event", static_cast<double>(*reinterpret_cast<int32_t*>(w + 0xB94)));
+            }
             if (m && is_upd(m, 0x4EA050)) {
                 o.set("adopted", g_p2h_orig.count(m) != 0);
                 o.set("index", static_cast<double>(*reinterpret_cast<int32_t*>(m + 0x5A0)));
@@ -7688,6 +8017,11 @@ DWORD WINAPI worker(LPVOID) {
             need(call_ok(rva, 0xE8, 0x71B50) || call_ok(rva, 0xE8, 0x71BD0) || call_ok(rva, 0xE8, 0x71C40) || call_ok(rva, 0xE8, 0x71C10), "room set call");
         need(call_ok(0x4EBC17, 0xE9, 0x71B50) && g_base[0x4EB198] == 0xC3, "4EBC17");
         need(call_ok(0x4EBEAD, 0xE8, 0xAB850) && call_ok(0x4EBEC3, 0xE8, 0xAB850) && call_ok(0x4EBF7F, 0xE8, 0xAB850), "AB850 calls");
+        const std::initializer_list<unsigned char> pad_idx_rdi = {0x48, 0x63, 0x87, 0x28, 0x14, 0x00, 0x00};   // movsxd rax,[rdi+0x1428]
+        need(bytes_ok(0x51D638, pad_idx_rdi) && rel_ok(0x51D63F, {0x48, 0x8D, 0x1D}, 0) && bytes_ok(0x51D646, {0x44, 0x39, 0xA4, 0x83, 0xE4, 0xF7, 0x7D, 0x01}), "51D63F");
+        need(bytes_ok(0x51D96F, pad_idx_rdi) && rel_ok(0x51D976, {0x48, 0x8D, 0x1D}, 0) && bytes_ok(0x51D97D, {0xF7, 0x84, 0x83, 0xE4, 0xF7, 0x7D, 0x01}), "51D976");
+        need(bytes_ok(0x541383, {0x48, 0x63, 0x83, 0x28, 0x14, 0x00, 0x00}) && bytes_ok(0x54138A, {0xC7, 0x83, 0x94, 0x0B, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00}) &&
+             bytes_ok(0x541394, {0x45, 0x39, 0xA4, 0x85, 0xE4, 0xF7, 0x7D, 0x01}), "54138A");
         if (bad.empty()) {
             int n = 0, want = 0;
             auto mk = [&](SafetyHookMid& h, uint32_t rva, safetyhook::MidHookFn fn) { ++want; if ((h = safetyhook::create_mid(g_base + rva, fn))) ++n; };
@@ -7705,6 +8039,9 @@ DWORD WINAPI worker(LPVOID) {
             mk(g_nik_input_mid[0], 0x4EBEB2, nik_action_mid);
             mk(g_nik_input_mid[1], 0x4EBEC8, nik_action_mid);
             mk(g_nik_input_mid[2], 0x4EBF84, nik_wheel_mid);
+            mk(g_nik_slot_mid[0], 0x51D63F, nik_slot_rdi_mid);
+            mk(g_nik_slot_mid[1], 0x51D976, nik_slot_rdi_mid);
+            mk(g_nik_slot_mid[2], 0x54138A, nik_slot_rbx_mid);
             logf("nikita: P2 launcher / missile hooks %d/%d", n, want);
         } else {
             std::string b; for (auto& x : bad) b += " " + x;
@@ -7787,6 +8124,9 @@ DWORD WINAPI worker(LPVOID) {
     if (std::memcmp(g_base + 0x085400, render_bytes, sizeof render_bytes) == 0)
         g_render_hook = safetyhook::create_inline(g_base + 0x085400, reinterpret_cast<void*>(&hooked_render));
     logf("camera: render hook (0x085400) %s", g_render_hook ? "ok" : "failed");
+    // the draw commands' run (see item_screen_fix): only its first instruction (5 bytes) is replaced
+    static const unsigned char cmdexec_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20};
+    logf("camera: draw command run hook (0x086090) %s", hook(g_cmdexec_hook, 0x086090, cmdexec_bytes, sizeof cmdexec_bytes, &hooked_cmdexec));
     if (g_r2_probe) { g_r2_mid = safetyhook::create_mid(g_base + 0x0A8E30, r2_mid); logf("rng2probe: actor pass head hook %s", g_r2_mid ? "ok" : "failed"); }
     static const unsigned char guard_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9};
     logf("guards: update hook (0x138AF0) %s, nearer player %s", hook(g_guard_hook, 0x138AF0, guard_bytes, sizeof guard_bytes, &hooked_guard), g_guard_near ? "on" : "off");
