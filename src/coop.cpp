@@ -2596,8 +2596,17 @@ void dir_thunk(unsigned char* actor) {
 // with the calling code, to find what switches cameras between zones.
 SafetyHookInline g_setcam_hook;
 unsigned char* g_setcam_last = nullptr;
+// At most 10 logged changes a second: the guest's two views switch the camera twice a frame (about
+// 4000 lines a minute, hundreds of MB over a long session); the rest are counted and summarised.
+uint64_t g_setcam_sec = 0; int g_setcam_in_sec = 0; uint64_t g_setcam_quiet = 0;
 void hooked_setcam(unsigned char* cam) {
     if (cam != g_setcam_last) {
+        uint64_t sec = GetTickCount64() / 1000;
+        if (sec != g_setcam_sec) {
+            if (g_setcam_quiet) logf("setcam: %llu more changes not logged", static_cast<unsigned long long>(g_setcam_quiet));
+            g_setcam_sec = sec; g_setcam_in_sec = 0; g_setcam_quiet = 0;
+        }
+        if (++g_setcam_in_sec > 10) { ++g_setcam_quiet; g_setcam_last = cam; return g_setcam_hook.call<void>(cam); }
         uint64_t ret = reinterpret_cast<uint64_t>(__builtin_return_address(0)) - reinterpret_cast<uint64_t>(g_base);
         auto* w = at<unsigned char*>(kPlayerWorkRva);
         float p[3] = {0, 0, 0}; if (w) std::memcpy(p, w + 0x60, 12);
@@ -4058,6 +4067,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "holdspin %d", &v) == 1) g_holdspin_ms = std::clamp(v, 0, 15);
         else if (std::sscanf(line, "holdbanner %d", &v) == 1) { extern bool g_banner_on; g_banner_on = v != 0; }   // notice v2 (lobby sessions; default on)
         else if (std::sscanf(line, "udpconnect %d", &v) == 1) { extern bool g_udp_connect; g_udp_connect = v != 0; }
+        else if (std::sscanf(line, "rejoin %d", &v) == 1) { extern bool g_rejoin_on; g_rejoin_on = v != 0; }   // the guest's rejoin after a drop (lobby sessions; default on)
         else if (std::sscanf(line, "simloss %d", &v) == 1) { g_netsim.loss_pct = std::clamp(v, 0, 100); sim_init(); }
         else if (std::sscanf(line, "simdelay %d", &v) == 1) { g_netsim.delay_ms = std::max(0, v); sim_init(); }
         else if (std::sscanf(line, "simjitter %d", &v) == 1) { g_netsim.jitter_ms = std::max(0, v); sim_init(); }
@@ -4149,8 +4159,8 @@ uint64_t g_status_tx = 0, g_status_rx = 0, g_bye_tx = 0, g_bye_rx = 0, g_session
 bool g_udp_connect = true;       // config "udpconnect 0": keep the socket unconnected in sessions
 bool g_sock_connected = false;
 // How a session ends (session_end); the names go to the log, ls.state endReason and the panel.
-enum : int { SE_NONE = 0, SE_LEFT, SE_NOSIGNAL, SE_NOPROGRESS, SE_CLOSED, SE_TITLE, SE_QUIT, SE_LOCAL, SE_CRASH };
-const char* const kEndName[] = {"", "PEER LEFT", "NO SIGNAL", "NO PROGRESS", "CLOSED", "BACK ON THE TITLE", "GAME CLOSING", "LEFT (TEST)", "CRASH (TEST)"};
+enum : int { SE_NONE = 0, SE_LEFT, SE_NOSIGNAL, SE_NOPROGRESS, SE_CLOSED, SE_TITLE, SE_QUIT, SE_LOCAL, SE_CRASH, SE_REJOIN };
+const char* const kEndName[] = {"", "PEER LEFT", "NO SIGNAL", "NO PROGRESS", "CLOSED", "BACK ON THE TITLE", "GAME CLOSING", "LEFT (TEST)", "CRASH (TEST)", "REJOIN FAILED"};
 int g_to_silence = 20000, g_to_stuck = 120000, g_to_refused = 3000, g_to_lobby = 10000, g_notice_ms = 750;   // bridge session.timeouts (tests)
 int g_end_pending = SE_NONE; bool g_end_pending_bye = false;   // asked by a packet or the bridge; done at the next frame start
 bool g_session_played = false;   // an epoch ran in this session: back on the idle title means this player left
@@ -5059,8 +5069,11 @@ bool main_menu_idle() {
     return g_menu_drv && g_frames - g_menu_drv_frame <= 2 && *reinterpret_cast<int*>(g_menu_drv + 0x78) == 1 && *reinterpret_cast<int*>(g_menu_drv + 0x7C) == 0;
 }
 constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
-constexpr uint32_t kLobbyProto = 4;   // 2: session flag, automatic delay in pad_[0]; 3: session nonce, STATUS, BYE in game; 4: CHAT / CHATACK
-enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK };
+// 2: session flag, automatic delay in pad_[0]; 3: session nonce, STATUS, BYE in game; 4: CHAT / CHATACK;
+// 5: rejoin RJPROBE / RJSTATE / RJGO, a resync's LOADGO carries the epoch base (blk6) and the delay (pad_[0])
+constexpr uint32_t kLobbyProto = 5;
+enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK,
+                 LP_RJPROBE, LP_RJSTATE, LP_RJGO };   // 18..20: rejoin after a drop (rejoin_handle)
 #pragma pack(push, 1)
 struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
 #pragma pack(pop)
@@ -5089,6 +5102,15 @@ int auto_delay() {
     int r = rtt_pct(90);
     if (r < 0 || g_delay_explicit) return g_ls_delay;
     return std::clamp(static_cast<int>(std::ceil(r / (1000.0 / 60.0))) + 1, 3, 15);
+}
+// A PONG to one of our PINGs: one round-trip sample (the lobby's PONG case, and rejoin_handle while a
+// rejoin request waits on the host).
+void rtt_take_pong(int seq) {
+    if (seq > 0 && g_ping_sent_seq[seq & 7] == seq) {
+        g_rtt.push_back(static_cast<int>(GetTickCount64() - g_ping_sent[seq & 7]));
+        if (g_rtt.size() > 16) g_rtt.erase(g_rtt.begin());
+        g_ping_sent_seq[seq & 7] = 0;
+    }
 }
 void host_pick_delay(LobbyPacket& ng) {
     if (!g_delay_explicit && !g_rtt.empty()) {
@@ -5196,6 +5218,10 @@ void lobby_send(uint8_t type, const char* text = "") {
 constexpr size_t kSaveBody = 0x72A6, kBlobChunk = 1200;
 std::vector<unsigned char> g_last_save;   // the last save body this copy decoded (scrambled form), for sync_*
 int g_last_save_mode = 0; uint32_t g_last_save_ver = 0;
+// Where g_last_save came from: 0 none (a new game cleared it), 1 a decode (a load, also of the host's
+// body). Saves do not refresh it (no save encoder is known; NOTES "Saving in a session"), so a resync
+// or rejoin restarts from the save that was LOADED; g_saved_since_load says that a newer save exists.
+int g_last_save_src = 0; bool g_saved_since_load = false;
 std::vector<unsigned char> g_lobby_blob;   // host: the save body being sent; guest: being received
 uint32_t g_lobby_blob_have = 0, g_lobby_blob_hash = 0, g_lobby_blob_ver = 0; int g_lobby_blob_mode = 0, g_lobby_blob_id = 0;
 bool g_lobby_blob_sending = false, g_lobby_pending_load = false;
@@ -5237,7 +5263,9 @@ void lobby_leave(const char* why) {
     if (!g_ls_work) { g_ls_role = 0; }
     { extern bool g_ft_restore; if (g_fixed_time != g_fixed_time_cfg) g_ft_restore = true; }   // lobby_connected forced fixedtime on
 }
+void rejoin_off(const char* why);
 void lobby_start(bool host) {
+    rejoin_off("a new lobby");   // the panel owns the socket from here
     session_disconnect();   // an earlier session's peer must not filter this one's HELLO
     g_refused_since = 0; g_bye_left = 0;   // nor may its last BYEs reach the new peer
     int port = std::atoi(g_lobby_port.c_str());
@@ -5261,8 +5289,11 @@ void lobby_start(bool host) {
         session_connect();   // a host that is not there is then reported in about 3 s (lobby_pump)
     }
 }
+extern int g_sync_go_seq;
 void lobby_connected(int role) {
+    rejoin_off("a new session");
     sync_reset("lobby connected");
+    g_sync_go_seq = -1;   // the host's start seqs count from its own boot: an earlier session's must not be re-ACKed
     g_lobby_state = 3; g_ls_role = role; g_fixed_time = true; g_lobby_last_rx = GetTickCount64();
     g_session = true; g_peer_last_rx = g_lobby_last_rx; g_refused_since = 0;
     g_peer_progress_ms = g_self_progress_ms = g_lobby_last_rx; g_peer_status = PeerStatus{}; g_peer_ls_epoch = g_peer_ls_T = 0;
@@ -5281,6 +5312,7 @@ bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n);
 bool session_handle(const LobbyPacket& p, bool from_peer);
 bool chat_handle(const LobbyPacket& p, bool from_peer);
 uint32_t session_new_nonce();
+bool rejoin_handle(const LobbyPacket& p, const char* extra, size_t extra_n, const sockaddr_in* from);
 bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     if (n < static_cast<int>(sizeof(LobbyPacket))) return false;
     LobbyPacket p; std::memcpy(&p, data, sizeof p);
@@ -5288,6 +5320,8 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     const char* extra = data + sizeof p; size_t extra_n = static_cast<size_t>(n) - sizeof p;
     if (p.arg[3] != 0x5359) lobby_trace("rx", p.type, p.seq);
     bool from_peer = !from || (from->sin_addr.s_addr == g_peer.sin_addr.s_addr && from->sin_port == g_peer.sin_port);
+    // first: a rejoin probe must never count as the liveness of a session its sender has ended
+    if (rejoin_handle(p, extra, extra_n, from)) return true;
     if (from_peer && (g_session || g_lobby_state >= 2)) peer_alive();
     if (sync_handle(p, extra, extra_n)) return true;
     if (session_handle(p, from_peer)) return true;   // STATUS, BYE (in game too), PING in game
@@ -5314,13 +5348,7 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     case LP_WELCOME: if (g_lobby_state == 2) { sim_settings_apply(extra, extra_n, false); g_session_nonce = static_cast<uint32_t>(p.proc); lobby_connected(2); } break;
     case LP_REJECT: if (g_lobby_state == 2) { g_lobby_state = 0; g_lobby_msg = std::string("REJECTED: ") + p.text; logf("lobby: rejected: %s", p.text); } break;
     case LP_PING: g_pong_echo = p.seq; lobby_send(LP_PONG); break;
-    case LP_PONG:
-        if (p.seq > 0 && g_ping_sent_seq[p.seq & 7] == p.seq) {
-            g_rtt.push_back(static_cast<int>(GetTickCount64() - g_ping_sent[p.seq & 7]));
-            if (g_rtt.size() > 16) g_rtt.erase(g_rtt.begin());
-            g_ping_sent_seq[p.seq & 7] = 0;
-        }
-        break;
+    case LP_PONG: rtt_take_pong(p.seq); break;
     case LP_BYE: if (g_lobby_state >= 1 && g_lobby_state <= 3) lobby_leave(g_ls_role == 1 ? "PLAYER 2 LEFT" : "THE HOST LEFT"); break;
     case LP_NEWGAME:
         if (g_ls_role == 2 && (g_lobby_state == 3 || g_lobby_state == 4)) {
@@ -5397,7 +5425,7 @@ void hooked_ngdie(unsigned char* sm) {
     int proc = *reinterpret_cast<int*>(sm + 0x70);
     int16_t args[4]; std::memcpy(args, sm + 0x90, 8);
     g_ngdie_hook.call<void>(sm);
-    if (result == 1 && proc > 1) { g_last_save.clear(); sync_reset("new game"); if (g_nosave) { g_nosave = false; logf("save: saving is on again (a new game)"); } }
+    if (result == 1 && proc > 1) { g_last_save.clear(); g_last_save_src = 0; g_saved_since_load = false; sync_reset("new game"); if (g_nosave) { g_nosave = false; logf("save: saving is on again (a new game)"); } }
     if (g_lobby_state == 3 && g_ls_role == 1 && result == 1 && proc > 1) {
         auto* blk = state_block();
         g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.seq = ++g_lobby_seq; g_lobby_newgame.proc = proc;
@@ -5415,7 +5443,7 @@ void hooked_ngdie(unsigned char* sm) {
 void lobby_apply_newgame() {
     if (!g_lobby_pending_newgame || !main_menu_idle()) return;
     g_lobby_pending_newgame = false;
-    g_last_save.clear(); sync_reset("new game");
+    g_last_save.clear(); g_last_save_src = 0; g_saved_since_load = false; sync_reset("new game");
     auto& n = g_lobby_newgame;
     if (auto* blk = state_block()) {
         auto& w6 = *reinterpret_cast<uint16_t*>(blk + 6); w6 = static_cast<uint16_t>((w6 & ~0x0824u) | n.blk6);
@@ -5439,7 +5467,7 @@ int hooked_savedec(unsigned char* body, int mode) {   // 0xDA8B0
     uint32_t ver = at<uint32_t>(0x17D51CC);
     std::vector<unsigned char> keep(body, body + kSaveBody);
     int r = g_savedec_hook.call<int>(body, mode);
-    if (r == 1) { g_last_save = std::move(keep); g_last_save_mode = mode; g_last_save_ver = ver; }
+    if (r == 1) { g_last_save = std::move(keep); g_last_save_mode = mode; g_last_save_ver = ver; g_last_save_src = 1; g_saved_since_load = false; }
     logf("lobby: save decode 0xDA8B0 (mode %d, version %08X) -> %d, from %p", mode, ver, r, __builtin_return_address(0));
     if (cap && r == 1) {
         g_lobby_blob = std::move(copy); g_lobby_blob_mode = mode; g_lobby_blob_ver = ver; g_lobby_blob_id = ++g_lobby_seq;
@@ -5472,7 +5500,16 @@ int hooked_loadstart() {   // 0xDB1F0
     return g_loadstart_hook.call<int>();
 }
 SafetyHookInline g_sv8_hook, g_sv4_hook, g_sv6_hook, g_sv10_hook;
+// For rejoin_safe ("SAVING"): the last frame the card manager polled any save op on this copy, and
+// whether the last real handler call was still busy (0) and on which frame. Read out of ticks only.
+uint64_t g_sv_poll_frame = 0, g_sv_busy_frame = 0; bool g_sv_busy = false;
+int save_handler_real(SafetyHookInline& h, unsigned char* mgr) {
+    int r = h.call<int>(mgr);
+    g_sv_busy = r == 0; if (g_sv_busy) g_sv_busy_frame = g_frames;
+    return r;
+}
 int save_handler(uint32_t op, SafetyHookInline& h, unsigned char* mgr) {
+    g_sv_poll_frame = g_frames;
     if (g_nosave) {   // the guest after its session ended: this is the host's world (session_end)
         if (g_saves_blocked++ < 20) logf("save: op %u refused (the session ended; saving is off until a load or a new game)", op);
         toast("SAVING IS OFF: THE CO-OP SESSION ENDED");
@@ -5485,7 +5522,7 @@ int save_handler(uint32_t op, SafetyHookInline& h, unsigned char* mgr) {
     }
     if (!g_ls_role) {   // no co-op role; after a lobby session ended (session_end), "savedry 1" still applies on the host
         if (g_save_dry && g_session_ends) { logf("save: op %u result 1 (dry run, nothing written; the session ended)", op); return 1; }
-        return h.call<int>(mgr);
+        return save_handler_real(h, mgr);
     }
     if (g_ls_role == 2) {
         if (!g_ls_active) {   // paused / between epochs: the guest never writes
@@ -5502,21 +5539,26 @@ int save_handler(uint32_t op, SafetyHookInline& h, unsigned char* mgr) {
         }
         return 0;
     }
-    if (!g_ls_active) return g_save_dry ? 1 : h.call<int>(mgr);
+    if (!g_ls_active) return g_save_dry ? 1 : save_handler_real(h, mgr);
     if (g_sv_host.have) {
         if (g_ls_T < g_sv_host.tick) return 0;
         g_sv_host.have = false;
         logf("save: host op %u hands its result %d to the game at tick %u", op, g_sv_host.res, g_ls_T);
         return g_sv_host.res;
     }
-    int r = g_save_dry ? 1 : h.call<int>(mgr);
+    int r = g_save_dry ? 1 : save_handler_real(h, mgr);
     if (r == 0) return 0;
     g_sv_host = SaveRes{++g_sv_seq, g_ls_epoch, g_ls_T + static_cast<uint32_t>(g_ls_delay) + 3, op, r, true};
     logf("save: host op %u result %d at tick %u%s (index %d), applied at tick %u on both copies", op, r, g_ls_T, g_save_dry ? " (dry run, nothing written)" : "",
          *reinterpret_cast<int*>(mgr + 0x13C), g_sv_host.tick);
     return 0;
 }
-int hooked_sv8(unsigned char* m) { return save_handler(8, g_sv8_hook, m); }
+int hooked_sv8(unsigned char* m) {
+    int r = save_handler(8, g_sv8_hook, m);
+    // a save this copy made (real or dry run; a guest's result is the host's save, not its own)
+    if (r == 1 && g_ls_role != 2 && !g_nosave && !g_saved_since_load) { g_saved_since_load = true; logf("save: saved since the last load (a resync or rejoin still restarts from the loaded save)"); }
+    return r;
+}
 int hooked_sv4(unsigned char* m) { return save_handler(4, g_sv4_hook, m); }
 int hooked_sv6(unsigned char* m) { return save_handler(6, g_sv6_hook, m); }
 int hooked_sv10(unsigned char* m) { return save_handler(10, g_sv10_hook, m); }
@@ -5550,18 +5592,63 @@ void lobby_apply_load() {
 // (g_last_save, kept from its own load: no file is read) in the LP_BLOB chunks of LOAD GAME, then
 // LP_LOADGO with its live head fields. The guest decodes it in memory, writes the fields and runs
 // the start routine 0xDB1F0 (restore the checkpoint, request the stage), then LP_ACK; on the ACK
-// the host restarts from the same save the same way. Both count epochs from 0 again, so the next
-// player that appears is epoch 1 on both, and the world check runs again there.
+// the host restarts from the body it sent (g_lobby_blob) the same way. Both then count epochs from
+// the base the host chose (a multiple of 1000 above every epoch either copy has used, in LOADGO.blk6),
+// so the next player that appears is epoch base + 1 on both, and the world check runs again there.
+// The guest re-ACKs a repeated LOADGO by its seq even after its first epoch (all ACKs lost).
+// A rejoin after a drop (rejoin_begin_session) starts from the same paused state and runs this flow.
 constexpr int16_t kSyncTag = 0x5359;   // arg[3] of BLOB / BLOBACK / LOADGO / ACK that belong to a resync
 uint64_t g_sync_tx = 0;
 int g_sync_go_seq = -1;   // guest: the resync start it acknowledged
 int g_sync_prevkey = 0;
+uint32_t g_sync_base = 1000;     // host: the epoch base of the restart it sent (LOADGO.blk6)
+uint32_t g_sync_restarts = 0;    // successful sync_restart calls on this copy (ls.state syncRestarts)
+
+// ---- rejoin after a dropped session (state; the functions are before session_end) ----------------
+// After a lobby session ends the guest plays on in the host's world (g_nosave) and probes the host's
+// port with the old session nonce; the host listens for it. Once the host answers "ready" the guest
+// can ask (F8 / L1+R1+Select), the host accepts (the same keys), and both start a new session in the
+// "co-op paused" state of a refused world check, from which the resync above loads the host's save
+// on both copies and lockstep resumes. Protocol and rules: "rejoin after a dropped session", before session_end.
+enum : int { RJ_READY = 0, RJ_NOSAVE, RJ_BUSY, RJ_TITLE };
+struct Rejoin {
+    int role = 0;                 // 1 host / 2 guest of the ended session; 0 = rejoin off
+    uint32_t nonce = 0;           // the ended session's nonce (the credential)
+    uint32_t nonce_prev = 0;      // host: also accepted (an accepted rejoin whose guest never answered)
+    uint64_t armed_ms = 0;
+    bool want = false;            // F8 / L1+R1+Select (rejoin_input, mid-pass): acted on at the next frame start
+    int prevkey = 0;
+    // guest
+    int host_status = -1, shown_status = -2; std::string host_why;
+    uint64_t state_rx_ms = 0, probe_tx_ms = 0; int32_t probe_seq = 0;
+    int16_t req_id = 0; bool asking = false; uint64_t ask_ms = 0; int ask_left_s = 0;
+    // host
+    int16_t host_req = 0; int req_state = 0; uint64_t req_ms = 0, req_last_ms = 0, ping_tx_ms = 0;   // req_state: 0 none, 1 waiting, 2 expired, 3 accepted
+    uint32_t req_nonce = 0;       // host: the nonce the request arrived with (nonce or nonce_prev): RJGO carries it,
+                                  // resends match it, and a failed flight keeps it accepted (session_end's prev)
+    std::string guest_settings; uint32_t peer_epoch = 0; char guest_area[16] = {};
+    LobbyPacket go{}; std::string go_extra; uint64_t go_tx_ms = 0;
+    // a session started by a rejoin, until lockstep resumes
+    bool flight = false; uint64_t flight_ms = 0, defer_ms = 0;
+    // the on-screen lines out of a session (lobby_draw)
+    std::string msg1, msg2; uint64_t msg_until = 0;
+};
+Rejoin g_rj;
+struct RejoinStats { uint64_t probes_tx = 0, probes_rx = 0, states_tx = 0, states_rx = 0, foreign_rx = 0, asks = 0,
+                     accepts = 0, rejoins = 0, fails = 0, expired = 0; std::string last_fail; };
+RejoinStats g_rjs;               // never reset (tests read deltas)
+bool g_rejoin_on = true;         // config "rejoin 0" turns the feature off
+int g_rj_ask_ms = 30000, g_rj_probe_ms = 2000;   // bridge session.timeouts {rejoinAsk, probe}
+// For rejoin_safe; kept across arm / off so a fresh arm does not look like a player work change.
+unsigned char* g_rj_work = nullptr; uint64_t g_rj_work_frame = 0, g_rj_inject_frame = 0;
+bool rejoin_safe(bool host, const char** why);
+void rejoin_fail(const std::string& why);
 // After this restart the host usually reloads an area it already has loaded (faster) and the guest
 // comes from another one, so actors that run while the area loads can start a tick apart (seen:
 // w14a's emitters 0x1A7770, the effect RNG a tick behind on the guest). A second restart at tick 10
 // or 300 did not line them up either (area loading is not frame-exact). Actors, the main RNG, the
 // state block and the players matched; the effect RNG is therefore only logged, not hashed.
-bool sync_restart(const std::vector<unsigned char>& saved, int mode, uint32_t ver, const LoadKeep& k, bool guest) {
+bool sync_restart(const std::vector<unsigned char>& saved, int mode, uint32_t ver, const LoadKeep& k, bool guest, uint32_t base = 1000) {
     auto* blk = state_block();
     if (!blk || !at<uint64_t>(0x1675340)) { g_sync_msg = "GAME NOT READY"; return false; }
     if (ver != at<uint32_t>(0x17D51CC)) { g_sync_msg = "THE SAVE IS FROM ANOTHER GAME DATA VERSION"; return false; }
@@ -5572,12 +5659,14 @@ bool sync_restart(const std::vector<unsigned char>& saved, int mode, uint32_t ve
     std::memcpy(blk + 6, k.head, sizeof k.head); *reinterpret_cast<uint16_t*>(blk + 0x158A) = k.w158a;
     reinterpret_cast<int (*)()>(g_base + 0x0DB1F0)();
     if (guest) { at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000; }   // no save slot of this PC is in use
-    // Restarted epochs are numbered from 1000, so packets of the
-    // epochs before (the peer resends while it waits) are never taken for the new ones.
-    g_ls_off = false; g_ls_epoch = 1000; ls_forget_prev(); g_sync = 4;
+    // Restarted epochs are numbered from the base (>= 1000, above every epoch used before), so packets
+    // of the epochs before (the peer resends while it waits; LsPacket has no nonce) are never taken
+    // for the new ones. g_ls_dead is cleared too: a world-check refusal (ls_refuse) set it, and with
+    // g_ls_off now false session_tick would read it as a lockstep that gave up and end the session.
+    g_ls_off = false; g_ls_dead = false; g_ls_epoch = base; ls_forget_prev(); g_sync = 4; ++g_sync_restarts;
     g_ls_active = false;   // the rest of this epoch (until the area unloads) runs without lockstep
     g_sync_msg = "RESTARTING FROM THE HOST'S SAVE"; g_sync_hint = "";
-    logf("sync: restarted from the host's save (area %s)", reinterpret_cast<const char*>(blk + 0x2C));
+    logf("sync: restarted from the host's save (area %s, epochs from %u)", reinterpret_cast<const char*>(blk + 0x2C), base);
     return true;
 }
 void sync_send(uint8_t type, const char* text = "", int seq = 0, uint32_t world = 0) {
@@ -5599,6 +5688,7 @@ bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n) {
         if (g_last_save.size() != kSaveBody) {
             sync_send(LP_SYNCNO, "THE HOST HAS NO LOADED SAVE");
             logf("sync: the guest asked for the save, but this copy has none (new game?)");
+            if (g_rj.flight) rejoin_fail("THE HOST HAS NO LOADED SAVE");
             return true;
         }
         g_lobby_blob = g_last_save; g_lobby_blob_mode = g_last_save_mode; g_lobby_blob_ver = g_last_save_ver; g_lobby_blob_id = ++g_lobby_seq;
@@ -5612,6 +5702,7 @@ bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n) {
             g_sync = 0; g_lobby_blob_sending = false; g_sync_msg = std::string("PLAYER 2 COULD NOT LOAD: ") + p.text;
             logf("sync: the guest could not load the save: %s", p.text);
         }
+        if (g_rj.flight) { char t[48]; std::memcpy(t, p.text, 47); t[47] = 0; rejoin_fail(t); }   // a rejoin has no paused co-op to go back to
         return true;
     case LP_BLOB:
         if (g_ls_role != 2 || g_sync != 1) return false;
@@ -5635,24 +5726,41 @@ bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n) {
             g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.type = LP_LOADGO; g_lobby_newgame.seq = ++g_lobby_seq;
             g_lobby_newgame.proc = g_lobby_blob_id; g_lobby_newgame.blk158a = g_lobby_blob_hash; g_lobby_newgame.arg[3] = kSyncTag;
             std::memcpy(g_lobby_newgame.text, &k, sizeof k);
+            // the epoch base: above every epoch either copy has used (ours, the peer's live packets and
+            // STATUS, the epoch a rejoining guest reported), and the input delay as a check
+            g_sync_base = (std::max({g_ls_epoch, g_peer_ls_epoch, g_peer_status.epoch, g_rj.peer_epoch}) / 1000 + 1) * 1000;
+            g_lobby_newgame.blk6 = g_sync_base; g_lobby_newgame.pad_[0] = static_cast<uint8_t>(g_ls_delay);
             g_lobby_blob_sending = false; g_sync = 3; g_sync_tx = 0;
-            logf("sync: the guest has the save; start sent");
+            logf("sync: the guest has the save; start sent (epochs from %u, delay %d)", g_sync_base, g_ls_delay);
         }
         return true;
     case LP_LOADGO:
-        if (g_ls_role != 2 || (g_sync != 1 && g_sync != 4)) return false;
-        if (g_sync == 4) { if (p.seq == g_sync_go_seq) sync_send(LP_ACK, "", p.seq); return true; }   // our ACK was lost
+        // our ACK was lost: answer again, also after our first epoch began (g_sync back to 0), or the
+        // host would wait in g_sync 3 for good
+        if (g_ls_role == 2 && p.seq == g_sync_go_seq) { sync_send(LP_ACK, "", p.seq); return true; }
+        if (g_ls_role != 2 || g_sync != 1) return false;
         if (g_lobby_blob_id != p.proc || g_lobby_blob_have != lobby_blob_full()) return true;   // still receiving
         if (fnv(g_lobby_blob.data(), g_lobby_blob.size()) != p.blk158a) {
             g_sync = 0; g_sync_msg = "SAVE DATA DAMAGED IN TRANSFER"; g_lobby_blob_have = 0; g_lobby_blob_id = 0;
-            sync_send(LP_SYNCNO, g_sync_msg.c_str()); return true;
+            sync_send(LP_SYNCNO, g_sync_msg.c_str());
+            if (g_rj.flight) rejoin_fail(g_sync_msg);
+            return true;
+        }
+        if (const char* why = ""; g_rj.flight && !rejoin_safe(false, &why)) {   // a rejoin: not in a game over, a scene, a load; the host resends LOADGO every 100 ms
+            if (!g_rj.defer_ms) { g_rj.defer_ms = GetTickCount64(); logf("sync: restart deferred (%s)", why); }
+            g_sync_msg = std::string("WAITING TO RESTART: ") + why;
+            return true;
         }
         {
+            if (p.pad_[0] >= 1 && p.pad_[0] <= 30 && g_ls_delay != p.pad_[0]) { logf("sync: input delay %d from the host (was %d)", p.pad_[0], g_ls_delay); g_ls_delay = p.pad_[0]; }
             LoadKeep k; std::memcpy(&k, p.text, sizeof k);
-            if (!sync_restart(g_lobby_blob, g_lobby_blob_mode, g_lobby_blob_ver, k, true)) {
+            if (!sync_restart(g_lobby_blob, g_lobby_blob_mode, g_lobby_blob_ver, k, true, p.blk6 >= 1000 ? p.blk6 : 1000)) {
                 sync_send(LP_SYNCNO, g_sync_msg.c_str());
-                g_sync = 0; return true;
+                g_sync = 0;
+                if (g_rj.flight) rejoin_fail(g_sync_msg);
+                return true;
             }
+            g_rj.defer_ms = 0;
             g_sync_go_seq = p.seq;
             sync_send(LP_ACK, "", p.seq);
         }
@@ -5660,9 +5768,18 @@ bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n) {
     case LP_ACK:
         if (g_ls_role != 1 || g_sync != 3) return false;
         if (p.seq != g_lobby_newgame.seq) return true;
+        if (const char* why = ""; g_rj.flight && !rejoin_safe(true, &why)) {   // dropped: LOADGO goes on every 100 ms and the guest re-ACKs it by seq
+            if (!g_rj.defer_ms) { g_rj.defer_ms = GetTickCount64(); logf("sync: restart deferred (%s)", why); }
+            g_sync_msg = std::string("WAITING TO RESTART: ") + why;
+            return true;
+        }
         {
+            // the body that was sent, not g_last_save: a load in between must not split the copies
             LoadKeep k; std::memcpy(&k, g_lobby_newgame.text, sizeof k);
-            if (!sync_restart(g_last_save, g_last_save_mode, g_last_save_ver, k, false)) logf("sync: the host could not restart: %s", g_sync_msg.c_str());
+            if (!sync_restart(g_lobby_blob, g_lobby_blob_mode, g_lobby_blob_ver, k, false, g_sync_base)) {
+                logf("sync: the host could not restart: %s", g_sync_msg.c_str());
+                if (g_rj.flight) rejoin_fail(g_sync_msg);
+            } else g_rj.defer_ms = 0;
         }
         return true;
     }
@@ -5781,6 +5898,7 @@ const char* menu_notice_text() {
 }
 extern std::string g_end_msg, g_end_msg2; extern uint64_t g_end_until, g_session_ends;
 bool chat_draw_wanted(uint64_t now); void chat_draw(uint64_t now);
+bool rejoin_text(uint64_t now, const char** l1, const char** l2);
 void lobby_draw() {
     uint64_t now = GetTickCount64();
     bool ingame = !main_menu_idle() && (g_ls_work || at<unsigned char*>(kPlayerWorkRva));
@@ -5792,7 +5910,9 @@ void lobby_draw() {
     bool hint = !g_lobby_open && main_menu_idle() && !g_ls_active;
     bool status = !g_lobby_open && g_lobby_state != 0 && !g_ls_work && main_menu_idle();
     bool chatmsg = ingame && !g_lobby_open && chat_draw_wanted(now);   // chat lines / the chat box (sessions)
-    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg && !endmsg && !menumsg && !chatmsg) return;
+    const char *rj1 = nullptr, *rj2 = nullptr;   // rejoin after a drop: "host is back", the request / prompt lines (out of a session)
+    bool rjmsg = ingame && !g_lobby_open && !g_session && rejoin_text(now, &rj1, &rj2);
+    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg && !endmsg && !menumsg && !chatmsg && !rjmsg) return;
     if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8)) return;
     // text buffer: 0x15411B0..0x15491B0 (0x8000 bytes), [0x1541140] is its end (set at 0x76FB0),
     // [0x15410D8] the write cursor ([0x15410C8] is the font-descriptor table, 0x77B77)
@@ -5802,7 +5922,11 @@ void lobby_draw() {
     reinterpret_cast<void (*)(float)>(g_base + 0x77840)(0.0f);
     ++g_lobby_draws;
     if (chatmsg) chat_draw(now);
-    if (endmsg || menumsg || toastmsg || syncmsg) {   // in game: each kind on its own line
+    if (endmsg || menumsg || toastmsg || syncmsg || rjmsg) {   // in game: each kind on its own line
+        if (rjmsg) {   // above the end message, so both can show
+            if (rj1) lobby_text(20, 170, 0x60, 0x80, 0x60, rj1);
+            if (rj2) lobby_text(20, 186, 0x70, 0x80, 0x70, rj2);
+        }
         if (endmsg) {
             lobby_text(20, 202, 0x80, 0x60, 0x40, g_end_msg.c_str());
             if (!g_end_msg2.empty()) lobby_text(20, 218, 0x80, 0x70, 0x50, g_end_msg2.c_str());
@@ -6222,8 +6346,10 @@ void chat_draw(uint64_t now) {
     }
 }
 
+void rejoin_input();
 void hooked_padpost(void* a, void* b) {   // 0x0AB020, called by the pad actor right after the pad update
     chat_input();   // before ls_pads captures this tick's input (the frame that opens the box is already neutral)
+    rejoin_input();   // solo after a drop: F8 / L1+R1+Select only set a flag (rejoin_tick acts at the next frame start)
     if (g_ls_role && (g_ls_off || g_sync)) sync_pump();   // drains the socket itself only while co-op is paused in game
     if (g_ls_role && g_ls_active && g_sock != INVALID_SOCKET) { g_idle_was = false; ls_pads(); }
     else if (g_ls_role && !g_ls_active && !g_ls_off && (g_sync == 0 || g_sync == 4) && g_sock != INVALID_SOCKET) idle_follow();
@@ -6344,8 +6470,17 @@ int p2_remove() {
         // P2's first-person hands actor (update 0x57C440, die 0x57D3B0): removing it mid-area always
         // ended with it half-unlinked (crash at 0x0A8810). It is left in place, inert (no update, no
         // die) until the next area change removes it with everything else.
+        // Its die is also what takes its model out of the model list (0x17B4C40: {+0 capacity, +4 count,
+        // +8 array}, walked by the draw command 0x099EB0): 0x057D3B0 calls 0x67DF10 on its model holder
+        // at +0x60 (unregister and free the model at +0x60 / +0x68 / +0x90), then clears [0x17DF698].
+        // Without it the entry outlived the actor: the next area change freed the actor but kept the
+        // entry (it ended up first in the list), and once new objects took that memory the draw read
+        // garbage (crash 0x09A05B / 0x09AFF7 on both copies at P2's first frame after a rejoin restart,
+        // 2026-12-10). So release the model here the way the die does, leaving [0x17DF698] alone (live: it did not point at P2's hands).
         auto od = g_p2h_die.find(a);
         if (od != g_p2h_die.end() && od->second == reinterpret_cast<uint64_t>(g_base + 0x57D3B0)) {
+            reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x67DF10)(a + 0x60);
+            logf("session: P2's hands %p made inert, its model released", static_cast<void*>(a));
             *reinterpret_cast<uint64_t*>(a + 8) = reinterpret_cast<uint64_t>(&inert_update);
             *reinterpret_cast<uint64_t*>(a + 0x20) = 0;
             g_p2h_die.erase(od); g_p2h_orig.erase(a);
@@ -6864,12 +6999,16 @@ bool session_handle(const LobbyPacket& p, bool from_peer) {
     }
     ++g_bye_rx;
     if (g_lobby_state >= 1 && g_lobby_state <= 3) return false;   // on the title: lobby_leave (lobby_handle's LP_BYE)
+    if (!g_end_pending && g_rj.flight && g_ls_role == 2) {   // the host ended a rejoin before lockstep resumed (its flight failed)
+        g_rjs.last_fail = "THE HOST ENDED THE REJOIN"; ++g_rjs.fails;
+        g_end_pending = SE_REJOIN; g_end_pending_bye = false; logf("rejoin: failed (BYE from the host while loading)");
+    }
     if (!g_end_pending) { g_end_pending = SE_LEFT; g_end_pending_bye = false; logf("session: BYE from the peer (epoch %u tick %u)", g_ls_epoch, g_ls_T); }
     return true;
 }
 // Time without progress (see above).
 uint64_t session_stuck_ms(uint64_t now) {
-    uint64_t peer = now - g_peer_progress_ms, self = now - g_self_progress_ms;
+    uint64_t peer = now > g_peer_progress_ms ? now - g_peer_progress_ms : 0, self = now > g_self_progress_ms ? now - g_self_progress_ms : 0;   // stamps can be a little later than now (set from another clock read this frame)
     bool peer_waits = g_peer_status.have && now - g_peer_status.ms < 1500 && (g_peer_status.flags & 2);
     return peer_waits ? std::min(peer, self) : peer;
 }
@@ -6921,7 +7060,7 @@ void title_push(uint64_t now) {
     g_title_tx = now; g_title_dirty = false; g_title_changed = true;
 }
 const char* notice_reason(uint64_t now) {
-    if (now - g_peer_last_rx >= 750) return "NO SIGNAL";
+    if (now > g_peer_last_rx && now - g_peer_last_rx >= 750) return "NO SIGNAL";
     const PeerStatus& st = g_peer_status;
     if (st.have && now - st.ms <= 1000 && (!(st.flags & 1) || st.epoch < g_ls_epoch)) return "PEER LOADING";
     return "PEER STUCK";
@@ -7243,6 +7382,422 @@ void banner_release() {
     banner_free();
 }
 
+// ---- rejoin after a dropped session -----------------------------------------------------------------
+// The owner's decision: after a session times out the guest keeps playing solo in the host's world
+// (saving off) and can rejoin once the host is reachable again; the rejoin reloads the host's save
+// through the in-game resync and lockstep resumes. Nothing here runs inside a tick: rejoin_tick is
+// called by session_tick (frame start), the keys only set a flag (rejoin_input, pad post hook), and
+// the bridge methods run from the Pump at the top of hooked_frame.
+// - session_end arms both copies with the ended session's nonce (the credential: the guest's address
+//   may change). Nothing else reads the socket out of a session, so rejoin_pump does (every frame
+//   while armed; also drains the old session's late packets).
+// - Guest: RJPROBE every 2 s (1 s while the host answers, 250 ms while asking), with nothing on screen
+//   until the host answers READY ("HOST IS BACK", 10 s). The keys then ask (RJPROBE request id > 0,
+//   carrying the guest-owned settings); the request expires after 30 s.
+// - Host: answers only probes with the old nonce (or nonce_prev, below), once its BYE burst is over
+//   and the socket is no longer connected to the old address (a reply would go there). A request
+//   shows a prompt; meanwhile the host PINGs the guest for fresh round-trip samples. The keys accept:
+//   input delay, new nonce, RJGO (resent until the guest's first STATUS) and rejoin_begin_session.
+// - rejoin_begin_session puts both copies in the state a refused world check leaves (co-op paused,
+//   g_ls_off) with a new session around it; the guest asks for the save at once (g_sync 1) and the
+//   verified resync runs: BLOB, LOADGO (epoch base and delay), the guest restarts, ACK, the host
+//   restarts from the same body. P2 spawns at the next epoch on both, and the world check runs there.
+// - Any failure before lockstep resumes ends the new session (SE_REJOIN, "REJOIN FAILED") and both
+//   are armed again (the host also with the old nonce if the guest never answered the accept).
+// Config-mode lockstep never sets g_session, so it is never armed; every path also checks !g_net.
+bool rj_seen(uint64_t now) { return g_rj.state_rx_ms && (now <= g_rj.state_rx_ms || now - g_rj.state_rx_ms < 5000); }
+void rj_msg(const char* a, const char* b, uint64_t ms) { g_rj.msg1 = a; g_rj.msg2 = b ? b : ""; g_rj.msg_until = GetTickCount64() + ms; }
+bool rj_from_peer(const sockaddr_in* from) { return from && from->sin_addr.s_addr == g_peer.sin_addr.s_addr && from->sin_port == g_peer.sin_port; }
+// "Is it OK to start or restart from a save on this copy now?" (reads memory only)
+bool rejoin_safe(bool host, const char** why) {
+    const char* w = nullptr;
+    if (main_menu_idle()) w = "ON THE TITLE";
+    else if (!at<unsigned char*>(kPlayerWorkRva) || !state_block() || !at<uint64_t>(0x1675340)) w = "LOADING";
+    else if (g_frames - g_rj_work_frame < 60) w = "LOADING";             // the player work changed less than 1 s ago (a load, a cut)
+    else if (gameover_running()) w = "GAME OVER";
+    else if (g_p2 || g_p2_remove_pending) w = "PLAYER 2 IS STILL LEAVING";   // a role set before P2 is gone stops session_p2_tick / fill_p2_pad
+    else if (g_frames - g_rj_inject_frame < 40) w = "SCRIPTED SCENE";     // pad 0 took injected input (g_pad0_injected)
+    else if (g_frames - g_sv_poll_frame < 30 || (g_sv_busy && g_frames - g_sv_busy_frame < 600)) w = "SAVING";   // the card manager polls a save op (save_handler)
+    else if (host && g_sv_host.have) w = "SAVING";                        // a held save result: save_handler hands it over first
+    else if (at<uint32_t>(0x17DBC7C) & ~0x20u) w = "PAUSED OR IN A MENU";  // the game's pause mask (NOTES: WarpWorld pack "pause"); bit 0x20 is left out (NOTES: actor-system pause mask, 0x20 adds bit 1)
+    else if (at<uint32_t>(0x167D734) & 0x103) w = "CODEC OR MENU";        // pad 0 input locked (a codec call is flags 2, "mission failed" 0x100)
+    // pause level and pad 0 flags in normal play are expected 0 (net_auto_spawn relies on the flags);
+    // ls.state rejoin.pauseLevel / pad0Flags show both
+    if (why) *why = w ? w : "";
+    return !w;
+}
+int rejoin_host_status(const char** why) {
+    if (main_menu_idle()) { *why = "THE HOST IS ON THE TITLE SCREEN"; return RJ_TITLE; }
+    if (g_last_save.size() != kSaveBody) { *why = "THE HOST MUST LOAD A SAVE"; return RJ_NOSAVE; }   // a NEW GAME session has no body to send (saves do not refresh it)
+    if (!rejoin_safe(true, why)) return RJ_BUSY;
+    *why = ""; return RJ_READY;
+}
+void rejoin_arm(bool host, uint32_t nonce, uint32_t prev, uint64_t now) {
+    g_rj = Rejoin{};
+    g_rj.role = host ? 1 : 2; g_rj.nonce = nonce; g_rj.nonce_prev = prev; g_rj.armed_ms = now;
+    if (host) logf("rejoin: listening for the guest of session %08X%s", nonce, prev ? " (and of the one before)" : "");
+    else logf("rejoin: probing the host of session %08X", nonce);
+}
+void rejoin_off(const char* why) {
+    if (g_rj.role || g_rj.flight) logf("rejoin: off (%s)", why);
+    g_rj = Rejoin{};
+}
+LobbyPacket rj_packet(uint8_t type) {
+    LobbyPacket p{}; p.magic = kLobbyMagic; p.type = type; p.proto = kLobbyProto; p.build = lobby_build(); p.region = lobby_region(); p.swap = lobby_swap();
+    return p;   // arg[3] stays 0 (never kSyncTag)
+}
+void rj_tx(const LobbyPacket& p, const std::string& extra = std::string()) {
+    if (g_sock == INVALID_SOCKET) return;
+    std::string out(reinterpret_cast<const char*>(&p), sizeof p);
+    out += extra;
+    net_tx(out.data(), static_cast<int>(out.size()));
+}
+void rj_send_go() { rj_tx(g_rj.go, g_rj.go_extra); g_rj.go_tx_ms = GetTickCount64(); }
+// One BYE with an explicit nonce (as session.testbye): the guest turns down an accept it cannot take,
+// which ends the host's new session at once (PEER LEFT) instead of after its 15 s wait.
+void rj_send_bye(uint32_t nonce) { uint32_t keep = g_session_nonce; g_session_nonce = nonce; session_send_bye(); g_session_nonce = keep; }
+void rj_send_probe(uint64_t now) {
+    LobbyPacket p = rj_packet(LP_RJPROBE);
+    p.proc = static_cast<int32_t>(g_rj.nonce); p.seq = ++g_rj.probe_seq;
+    p.arg[0] = g_rj.asking ? g_rj.req_id : 0;
+    p.arg[1] = static_cast<int16_t>((rejoin_safe(false, nullptr) ? 1 : 0) | (g_nosave ? 2 : 0));
+    p.blk6 = g_ls_epoch;   // the host's epoch base goes above it
+    if (auto* blk = state_block()) std::memcpy(p.text, blk + 0x2C, 15);
+    rj_tx(p, g_rj.asking ? sim_settings_text(true) : std::string());   // asking: the guest-owned settings, as in HELLO
+    g_rj.probe_tx_ms = now; ++g_rjs.probes_tx;
+}
+// A session that a rejoin starts, at a frame start only (rejoin_pump / bridge Pump), never in a pass.
+// The result is the "co-op paused" state the verified resync runs from (ls_refuse), except that
+// g_ls_dead stays false; the role is set last.
+void rejoin_begin_session(int role, uint32_t nonce, uint64_t now) {
+    g_session_nonce = nonce;
+    g_bye_left = 0; g_end_pending = SE_NONE; g_refused_since = 0;
+    session_connect();   // the socket is disconnected here (host: it answers only then; guest: after its BYE burst)
+    g_peer_last_rx = g_peer_progress_ms = g_self_progress_ms = g_lobby_last_rx = now;
+    g_peer_status = PeerStatus{}; g_peer_ls_epoch = g_peer_ls_T = 0; g_status_last = 0;
+    chat_reset(); g_end_until = 0;
+    // fixedtime on for both, rebased at the next player work (the restart's): the same logical point
+    // on both copies. Without g_ft_work = nullptr a stale work pointer would skip the rebase.
+    g_fixed_time = true; g_ft_restore = false; g_ft_work = nullptr;
+    if (role == 1) g_sv_host = SaveRes{};
+    else { g_sv_guest = SaveRes{}; g_nosave = false; }   // a role-2 guest refuses saves while !g_ls_active; by the first epoch both must return the same
+    g_p2_ckpt_pending = false;
+    g_ls_active = false; g_snd_active = false; g_ls_dead = false; g_ls_flags = 0; g_hold_since = 0; g_reason_since = 0; g_idle_was = false;
+    g_ls_work = at<unsigned char*>(kPlayerWorkRva);   // non-null (rejoin_safe): ls_epoch_begin starts no epoch this frame
+    g_ls_epoch = std::max(g_ls_epoch, 1u);              // hooked_frame's ls_receive keeps reading while the area loads
+    g_ls_off = true; g_sync = role == 2 ? 1 : 0; g_sync_tx = 0; g_sync_go_seq = -1; g_sync_base = 1000; g_sync_prevkey = 3;
+    g_lobby_blob_id = 0; g_lobby_blob_have = 0; g_lobby_blob_sending = false;   // no stale chunk bitmap when the host's seq repeats
+    g_ls_peer_world = 0; g_ls_peer_area[0] = 0;
+    if (role == 2) { g_sync_msg = "LOADING THE HOST'S SAVE"; g_sync_hint = "YOUR SOLO PROGRESS IS REPLACED"; }
+    g_lobby_state = 0; g_lobby_open = false; g_lobby_pending_newgame = g_lobby_pending_load = false;
+    g_session = true; g_session_played = true;   // back on the title ends it (no LOADGO may run there)
+    g_rj.flight = true; g_rj.flight_ms = now; g_rj.defer_ms = 0; g_rj.asking = false;
+    g_ls_role = role;   // last
+    logf("rejoin: session %08X begins as %s (delay %d); co-op paused until the host's save is loaded", nonce, role == 1 ? "host" : "guest", g_ls_delay);
+}
+void rejoin_fail(const std::string& why) {
+    if (!g_session || !g_rj.flight || g_end_pending) return;
+    g_rjs.last_fail = why; ++g_rjs.fails;
+    g_end_pending = SE_REJOIN; g_end_pending_bye = true;   // at the next frame start; session_end arms again
+    logf("rejoin: failed (%s)", why.c_str());
+}
+// Guest: ask the host (key at the next frame start, or the bridge). nullptr on success, else why.
+const char* rejoin_guest_ask(uint64_t now) {
+    static std::string why;
+    const char* w = "";
+    if (g_rj.role != 2 || g_session) why = "NO ENDED SESSION";
+    else if (g_rj.asking) why = "ALREADY ASKING";
+    else if (!rj_seen(now)) why = "THE HOST IS NOT REACHABLE";
+    else if (g_rj.host_status != RJ_READY) why = g_rj.host_why.empty() ? "THE HOST CANNOT TAKE YOU NOW" : g_rj.host_why;
+    else if (!rejoin_safe(false, &w)) why = std::string("CANNOT REJOIN NOW: ") + w;
+    else {
+        g_rj.asking = true; g_rj.req_id = static_cast<int16_t>(g_rj.req_id % 32767 + 1); g_rj.ask_ms = now; g_rj.ask_left_s = 0;
+        g_rj.probe_tx_ms = 0; g_rj.msg_until = 0; ++g_rjs.asks;
+        logf("rejoin: asking the host (request %d)", g_rj.req_id);
+        return nullptr;
+    }
+    if (g_rj.role == 2) toast(why.c_str());
+    logf("rejoin: cannot ask: %s", why.c_str());
+    return why.c_str();
+}
+// Host: accept the waiting request (key at the next frame start, or the bridge). nullptr on success.
+const char* rejoin_host_accept(uint64_t now) {
+    static std::string why;
+    if (g_rj.role != 1 || g_session || g_rj.req_state != 1) { why = "NO REQUEST"; return why.c_str(); }   // quiet: a stray F8
+    const char* w = "";
+    if (rejoin_host_status(&w) != RJ_READY) { why = std::string("CANNOT ACCEPT NOW: ") + w; toast(why.c_str()); logf("rejoin: %s", why.c_str()); return why.c_str(); }
+    if (!g_rj.guest_settings.empty()) sim_settings_apply(g_rj.guest_settings.data(), g_rj.guest_settings.size(), true);
+    LobbyPacket go = rj_packet(LP_RJGO);
+    go.proc = static_cast<int32_t>(g_rj.req_nonce); go.arg[2] = g_rj.host_req;   // the guest's own nonce (it may be nonce_prev)
+    size_t samples = g_rtt.size();
+    if (samples >= 4) host_pick_delay(go); else go.pad_[0] = static_cast<uint8_t>(g_ls_delay);   // too few fresh samples: the last session's delay
+    uint32_t n = session_new_nonce(); go.blk6 = n;
+    g_rj.go = go; g_rj.go_extra = sim_settings_text(false);   // after the delay: the text carries it
+    rejoin_begin_session(1, n, now);
+    rj_send_go(); g_rj.req_state = 3; ++g_rjs.accepts;
+    g_sync_msg = "PLAYER 2 IS REJOINING"; g_sync_hint = "YOU RESTART FROM THE SAVE YOU LOADED";
+    logf("rejoin: accepted request %d: session %08X, delay %d (%zu RTT samples)", g_rj.host_req, n, g_ls_delay, samples);
+    return nullptr;
+}
+bool g_rj_in_pump = false;   // rejoin_pump is reading (a frame start): only then may an RJGO begin a session
+// RJPROBE / RJSTATE / RJGO, and PING / PONG while armed out of a session (lobby_handle, before
+// peer_alive). True when consumed.
+bool rejoin_handle(const LobbyPacket& p, const char* extra, size_t extra_n, const sockaddr_in* from) {
+    bool rj = p.type == LP_RJPROBE || p.type == LP_RJSTATE || p.type == LP_RJGO;
+    if (p.type == LP_PING || p.type == LP_PONG) {
+        if (g_session || !g_rj.role || !rj_from_peer(from)) return false;
+        if (g_rj.role == 2 && p.type == LP_PING) { g_pong_echo = p.seq; lobby_send(LP_PONG); return true; }
+        if (g_rj.role == 1 && p.type == LP_PONG && g_rj.req_state == 1) { rtt_take_pong(p.seq); return true; }
+        return false;
+    }
+    if (!rj) return false;
+    if (p.proto != kLobbyProto || p.build != lobby_build() || g_net) return true;
+    uint64_t now = GetTickCount64();
+    uint32_t pn = static_cast<uint32_t>(p.proc);
+    switch (p.type) {
+    case LP_RJPROBE:
+        if (g_session) {
+            if (pn == g_session_nonce && !g_end_pending) {   // the guest has ended this very session and we have not: end it now (a half-open link)
+                g_end_pending = SE_NOSIGNAL; g_end_pending_bye = true;
+                logf("rejoin: player 2 probes for this session (%08X): it has ended on its side", pn);
+            } else if (g_rj.flight && g_ls_role == 1 && pn == g_rj.req_nonce && p.arg[0] == g_rj.host_req) rj_send_go();   // our RJGO was lost
+            return true;
+        }
+        if (g_rj.role != 1 || !(pn == g_rj.nonce || (g_rj.nonce_prev && pn == g_rj.nonce_prev))) { ++g_rjs.foreign_rx; return true; }
+        if (g_sock_connected || g_bye_left > 0 || !from) return true;   // still in the old BYE burst: a reply would go to the old address
+        g_peer = *from;   // by nonce, not by address (a NAT port may have changed)
+        ++g_rjs.probes_rx; g_rj.peer_epoch = p.blk6;
+        std::memcpy(g_rj.guest_area, p.text, 15); g_rj.guest_area[15] = 0;
+        if (p.arg[0] > 0 && p.arg[0] != g_rj.host_req) {
+            g_rj.host_req = p.arg[0]; g_rj.req_state = 1; g_rj.req_ms = g_rj.req_last_ms = now; g_rj.req_nonce = pn;
+            g_rj.guest_settings.assign(extra, extra_n); g_rtt.clear(); g_rj.ping_tx_ms = 0;
+            logf("rejoin: player 2 asks to rejoin (request %d, area %s)", g_rj.host_req, g_rj.guest_area);
+        } else if (p.arg[0] > 0 && p.arg[0] == g_rj.host_req && g_rj.req_state == 1) g_rj.req_last_ms = now;
+        {
+            const char* why = "";
+            LobbyPacket r = rj_packet(LP_RJSTATE);
+            r.proc = p.proc; r.seq = p.seq;
+            r.arg[0] = static_cast<int16_t>(rejoin_host_status(&why));
+            int rs = p.arg[0] > 0 && p.arg[0] == g_rj.host_req ? g_rj.req_state : 0;
+            r.arg[1] = static_cast<int16_t>(rs); r.arg[2] = p.arg[0];
+            int64_t left = static_cast<int64_t>(g_rj_ask_ms) - static_cast<int64_t>(now - g_rj.req_ms);
+            r.blk6 = rs == 1 && left > 0 ? static_cast<uint32_t>((left + 999) / 1000) : 0;
+            std::snprintf(r.text, sizeof r.text, "%s", why);
+            rj_tx(r); ++g_rjs.states_tx;
+        }
+        return true;
+    case LP_RJSTATE: {
+        if (g_rj.role != 2 || g_session || pn != g_rj.nonce || !rj_from_peer(from)) return true;
+        ++g_rjs.states_rx; g_rj.state_rx_ms = now;
+        int st = p.arg[0];
+        char t[48]; std::memcpy(t, p.text, 47); t[47] = 0;
+        g_rj.host_status = st; g_rj.host_why = t;
+        if (st != g_rj.shown_status) {
+            logf("rejoin: the host answers: %s%s%s", st == RJ_READY ? "ready" : st == RJ_NOSAVE ? "no save" : st == RJ_BUSY ? "busy" : st == RJ_TITLE ? "on the title" : "?", t[0] ? " - " : "", t);
+            if (!g_rj.asking) {
+                if (st == RJ_READY) rj_msg("HOST IS BACK - PRESS F8 (OR L1+R1+SELECT) TO REJOIN", nullptr, 10000);
+                else if (st == RJ_NOSAVE) rj_msg("THE HOST IS BACK BUT HAS NO SAVE TO SHARE", "THE HOST MUST LOAD A SAVE", 8000);
+                else if (st == RJ_TITLE) rj_msg("THE HOST IS ON THE TITLE SCREEN", nullptr, 8000);
+            }
+            g_rj.shown_status = st;
+        }
+        if (g_rj.asking && p.arg[2] == g_rj.req_id) {
+            if (p.arg[1] == 2) {
+                g_rj.asking = false; ++g_rjs.expired;
+                rj_msg("THE HOST DID NOT ACCEPT", "PRESS F8 (OR L1+R1+SELECT) TO ASK AGAIN", 6000);
+                logf("rejoin: request %d expired on the host", g_rj.req_id);
+            } else g_rj.ask_left_s = static_cast<int>(p.blk6);
+        }
+        return true;
+    }
+    case LP_RJGO: {
+        if (g_rj.role != 2 || pn != g_rj.nonce || g_session) return true;   // in a session: a resend
+        if (!g_rj_in_pump) return true;   // only at a frame start (rejoin_pump); the host resends
+        static uint64_t last_log = 0;
+        if (!g_rj.asking || p.arg[2] != g_rj.req_id || !g_nosave) {   // not ours to take (our request expired, or we left the host's world)
+            rj_send_bye(p.blk6);   // the host's new session ends at once (PEER LEFT) and it listens again (nonce_prev)
+            if (now - last_log > 2000) { last_log = now; logf("rejoin: turned down the host's accept of request %d (%s)", p.arg[2], g_nosave ? "not asking" : "not in the host's world"); }
+            return true;
+        }
+        if (const char* why = ""; !rejoin_safe(false, &why)) {   // a moment that passes (a load, a scene): the host resends RJGO (200 ms for 10 s, and on each asking probe)
+            if (now - last_log > 2000) { last_log = now; logf("rejoin: the host accepted, waiting to begin (%s)", why); }
+            return true;
+        }
+        sim_settings_apply(extra, extra_n, false);
+        if (p.pad_[0] >= 1 && p.pad_[0] <= 30) g_ls_delay = p.pad_[0];
+        logf("rejoin: the host accepted (session %08X, delay %d)", p.blk6, g_ls_delay);
+        rejoin_begin_session(2, p.blk6, now);
+        return true;
+    }
+    }
+    return true;
+}
+// The one reader out of a session while armed (ls_receive, sync_pump and lobby_pump all need a role
+// or a lobby state). Lobby packets go through lobby_handle (RJ* / PING / PONG to rejoin_handle, the
+// old session's late STATUS / BYE / CHAT dropped by its gates); lockstep and pad-follow are dropped.
+// It stops once an RJGO has begun a session: ls_receive and sync_pump read from then on.
+void rejoin_pump() {
+    char buf[2048];
+    g_rj_in_pump = true;
+    for (int i = 0; i < 64 && !g_session; ++i) {
+        sockaddr_in from{}; int fl = sizeof from;
+        int n = recvfrom(g_sock, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+        if (n <= 0) { if (n < 0) net_note_err("rejoin recv"); break; }
+        lobby_handle(buf, n, &from);
+    }
+    g_rj_in_pump = false;
+}
+void rejoin_flight_tick(uint64_t now) {
+    if (g_ls_role == 1 && !g_peer_status.have) {   // no STATUS from the guest with the new nonce yet
+        if (now - g_rj.flight_ms < 10000 && now - g_rj.go_tx_ms >= 200) rj_send_go();
+        if (now - g_rj.flight_ms > 15000) { rejoin_fail("PLAYER 2 DID NOT ANSWER"); return; }
+    }
+    // Rejoined once both copies run this epoch: ours has begun and the peer's lockstep packets say it is
+    // in it too; the guest also has the host's clock0 for it. The guest's own epoch begins as soon as
+    // its restart's area is loaded, which can be long before the host restarts (the host defers the
+    // ACK while it is not safe, up to 60 s, or its restart fails): until then this stays a flight, so
+    // a failure there still ends as REJOIN FAILED on both and is counted.
+    if (g_ls_active && !g_ls_off && g_sync == 0 && g_peer_ls_epoch >= g_ls_epoch && (g_ls_role == 1 || g_ls_have_clock0)) {
+        ++g_rjs.rejoins;
+        toast(g_ls_role == 1 ? "PLAYER 2 REJOINED" : "REJOINED THE HOST");
+        logf("rejoin: lockstep resumed at epoch %u", g_ls_epoch);
+        rejoin_off("rejoined");   // a normal session from here; a later drop arms again (session_end)
+        return;
+    }
+    if (g_rj.defer_ms && now - g_rj.defer_ms > 60000) { rejoin_fail("THE RESTART WAS NOT POSSIBLE"); return; }
+    if (now - g_rj.flight_ms > 180000) rejoin_fail("REJOIN TOOK TOO LONG");
+}
+void rejoin_guest_tick(uint64_t now) {
+    if (!g_nosave) { rejoin_off("the guest left the host's world"); return; }   // the title (lobby_tick) or a new game (hooked_ngdie)
+    if (main_menu_idle()) return;
+    if (!rj_seen(now)) g_rj.shown_status = -2;   // the next answer shows its message again
+    if (g_rj.asking && now - g_rj.ask_ms > static_cast<uint64_t>(g_rj_ask_ms)) {
+        g_rj.asking = false; ++g_rjs.expired;
+        rj_msg("THE HOST DID NOT ACCEPT", "PRESS F8 (OR L1+R1+SELECT) TO ASK AGAIN", 6000);
+        logf("rejoin: request %d expired", g_rj.req_id);
+    }
+    if (g_rj.want) { g_rj.want = false; rejoin_guest_ask(now); }
+    uint64_t interval = g_rj.asking ? 250 : rj_seen(now) ? 1000 : static_cast<uint64_t>(g_rj_probe_ms);
+    if (now - g_rj.probe_tx_ms >= interval) rj_send_probe(now);
+}
+void rejoin_host_tick(uint64_t now) {
+    if (g_rj.req_state == 1 && (now - g_rj.req_ms > static_cast<uint64_t>(g_rj_ask_ms) || now - g_rj.req_last_ms > 3000)) {
+        g_rj.req_state = 2; toast("PLAYER 2'S REJOIN REQUEST EXPIRED");
+        logf("rejoin: request %d expired", g_rj.host_req);
+    }
+    if (g_rj.req_state == 1 && !g_sock_connected && now - g_rj.ping_tx_ms >= 250) { g_rj.ping_tx_ms = now; lobby_send(LP_PING); }   // fresh round-trip samples for the delay
+    if (g_rj.want) { g_rj.want = false; rejoin_host_accept(now); }
+}
+// Start of every frame (session_tick, after a pending end ran: a just-ended session is armed already).
+void rejoin_tick(uint64_t now) {
+    if (!g_rejoin_on || g_net) return;
+    auto* w = at<unsigned char*>(kPlayerWorkRva);
+    if (w != g_rj_work) { g_rj_work = w; g_rj_work_frame = g_frames; }
+    if (g_pad0_injected) g_rj_inject_frame = g_frames;
+    if (g_session) { if (g_rj.flight) rejoin_flight_tick(now); return; }
+    if (!g_rj.role || g_ls_role || g_lobby_state != 0) return;   // a config role or the title panel owns the socket
+    if (g_sock == INVALID_SOCKET) {   // a disconnect failed at the end and closed it: reopen (the probe carries the nonce, the port may differ)
+        static uint64_t last = 0;
+        if (now - last < 5000) return;
+        last = now;
+        int port = std::atoi(g_lobby_port.c_str());
+        bool loop = g_rj.role == 2 && g_lobby_ip == "127.0.0.1";
+        bool ok = port > 0 && port < 65535 && lobby_open_socket(g_rj.role == 1 ? port : (loop ? port + 1 : 0), g_rj.role == 1 || !loop);
+        logf("rejoin: socket reopened: %s", ok ? "yes" : "no");
+        return;
+    }
+    rejoin_pump();
+    if (g_session) return;
+    now = GetTickCount64();   // the pump stamps what it receives with its own (later) clock reads
+    if (g_rj.role == 2) rejoin_guest_tick(now); else rejoin_host_tick(now);
+}
+// Pad post hook, every frame (mid-pass: only a flag here; rejoin_tick acts at the next frame start).
+// Select stripped for the combination stays stripped until it is released (g_rj_select_held), whatever
+// happens meanwhile (the accept sets g_ls_role at the next frame start): the game's press edge is
+// ~old & new against the stripped +4, so stopping while it is held would hand it a fresh Select (the
+// codec) just before the restart. In lockstep the direct pad is stripped before ls_pads captures it,
+// so both copies see the same input.
+bool g_rj_select_held = false;
+void rejoin_input() {
+    auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
+    uint32_t held = at<uint32_t>(0x167D7B0 + 4);
+    int k = (keys[0x77] ? 1 : 0) | ((held & 0x10C) == 0x10C ? 2 : 0);
+    if (!(held & 0x100)) g_rj_select_held = false;
+    if (!g_ls_role && g_rj.role && !g_session && g_rejoin_on && !g_net) {
+        uint64_t now = GetTickCount64();
+        bool offer = (g_rj.role == 2 && (rj_seen(now) || g_rj.asking)) || (g_rj.role == 1 && g_rj.req_state == 1);
+        if (offer && (held & 0x10C) == 0x10C) g_rj_select_held = true;   // L1+R1 held: Select is ours, not the game's (as lobby_input clears the pads for the panel)
+        // F8 always (a toast says why it cannot work); the pad combination only while it is offered
+        if (((k & ~g_rj.prevkey) & (offer ? 3 : 1)) && !main_menu_idle()) {
+            g_rj.want = true;
+            logf("rejoin: key (pad 0 flags %08X, pause level %X)", at<uint32_t>(0x167D734), at<uint32_t>(0x17DBC7C));   // for the codec / pause guard
+        }
+    }
+    if (g_rj_select_held)
+        for (unsigned char* pd : {g_base + 0x167D7B0, g_base + 0x167D710})
+            for (int o : {4, 8, 12}) *reinterpret_cast<uint32_t*>(pd + o) &= ~0x100u;
+    g_rj.prevkey = k;
+}
+// The lines lobby_draw shows out of a session (y 170 / 186).
+bool rejoin_text(uint64_t now, const char** l1, const char** l2) {
+    if (g_session || !g_rj.role || !g_rejoin_on) return false;
+    static char b1[96], b2[96];
+    if (g_rj.role == 2 && g_rj.asking) {
+        int64_t left = static_cast<int64_t>(g_rj_ask_ms) - static_cast<int64_t>(now - g_rj.ask_ms);
+        std::snprintf(b1, sizeof b1, "WAITING FOR THE HOST TO ACCEPT - %d S", static_cast<int>(std::max<int64_t>(0, (left + 999) / 1000)));
+        *l1 = b1; *l2 = "YOU RESTART FROM THE HOST'S SAVE";
+        return true;
+    }
+    if (g_rj.role == 1 && g_rj.req_state == 1) {
+        int64_t left = static_cast<int64_t>(g_rj_ask_ms) - static_cast<int64_t>(now - g_rj.req_ms);
+        int s = static_cast<int>(std::max<int64_t>(0, (left + 999) / 1000));
+        const char* why = "";
+        std::snprintf(b1, sizeof b1, "PLAYER 2 WANTS TO REJOIN - F8 OR L1+R1+SELECT: ACCEPT");
+        if (rejoin_host_status(&why) != RJ_READY) std::snprintf(b2, sizeof b2, "(NOT NOW: %s) - %d S", why, s);
+        else std::snprintf(b2, sizeof b2, g_saved_since_load ? "(FROM YOUR LOADED SAVE, NOT YOUR LATEST) - %d S" : "(YOU RESTART FROM THE SAVE YOU LOADED) - %d S", s);
+        *l1 = b1; *l2 = b2;
+        return true;
+    }
+    if (now < g_rj.msg_until && !g_rj.msg1.empty()) { *l1 = g_rj.msg1.c_str(); *l2 = g_rj.msg2.empty() ? nullptr : g_rj.msg2.c_str(); return true; }
+    return false;
+}
+const char* rejoin_phase(uint64_t now) {
+    if (g_rj.role == 0) return "off";
+    if (g_session && g_rj.flight) return "loading";
+    if (g_rj.role == 1) return g_rj.req_state == 1 ? "prompt" : "listening";
+    if (g_rj.asking) return "asking";
+    if (!rj_seen(now)) return "probing";
+    switch (g_rj.host_status) { case RJ_READY: return "available"; case RJ_NOSAVE: return "nosave"; case RJ_TITLE: return "title"; default: return "hostbusy"; }
+}
+// ls.state rejoin (tests)
+Value rejoin_state() {
+    uint64_t now = GetTickCount64();
+    Value r = Value::object();
+    char b[16];
+    r.set("phase", rejoin_phase(now)); r.set("role", g_rj.role == 1 ? "host" : g_rj.role == 2 ? "guest" : "off"); r.set("on", g_rejoin_on);
+    std::snprintf(b, sizeof b, "%08X", g_rj.nonce); r.set("nonce", b);
+    std::snprintf(b, sizeof b, "%08X", g_rj.nonce_prev); r.set("noncePrev", b);
+    r.set("armedAgoMs", static_cast<double>(g_rj.role ? now - g_rj.armed_ms : 0));
+    r.set("hostStatus", static_cast<double>(g_rj.host_status)); r.set("hostWhy", g_rj.host_why);
+    r.set("seenAgoMs", static_cast<double>(g_rj.state_rx_ms ? now - g_rj.state_rx_ms : -1.0));
+    r.set("asking", g_rj.asking); r.set("reqId", static_cast<double>(g_rj.req_id));
+    r.set("reqLeftMs", static_cast<double>(g_rj.asking ? std::max<int64_t>(0, static_cast<int64_t>(g_rj_ask_ms) - static_cast<int64_t>(now - g_rj.ask_ms)) : 0));
+    r.set("hostReq", static_cast<double>(g_rj.host_req)); r.set("reqState", static_cast<double>(g_rj.req_state)); r.set("rttSamples", static_cast<double>(g_rtt.size()));
+    r.set("flight", g_rj.flight); r.set("flightMs", static_cast<double>(g_rj.flight ? now - g_rj.flight_ms : 0)); r.set("deferMs", static_cast<double>(g_rj.defer_ms ? now - g_rj.defer_ms : 0));
+    const char* why = ""; r.set("safe", rejoin_safe(g_rj.role == 1, &why)); r.set("safeWhy", std::string(why));
+    const char *l1 = nullptr, *l2 = nullptr;
+    r.set("msg", std::string(rejoin_text(now, &l1, &l2) && l1 ? l1 : "")); r.set("msg2", std::string(l2 ? l2 : ""));
+    r.set("probesTx", static_cast<double>(g_rjs.probes_tx)); r.set("probesRx", static_cast<double>(g_rjs.probes_rx));
+    r.set("statesTx", static_cast<double>(g_rjs.states_tx)); r.set("statesRx", static_cast<double>(g_rjs.states_rx));
+    r.set("foreignRx", static_cast<double>(g_rjs.foreign_rx)); r.set("asks", static_cast<double>(g_rjs.asks)); r.set("accepts", static_cast<double>(g_rjs.accepts));
+    r.set("rejoins", static_cast<double>(g_rjs.rejoins)); r.set("fails", static_cast<double>(g_rjs.fails)); r.set("expired", static_cast<double>(g_rjs.expired)); r.set("lastFail", g_rjs.last_fail);
+    r.set("saveSource", g_last_save.size() != kSaveBody ? "none" : g_last_save_src == 1 ? "loaded" : "other"); r.set("savedSinceLoad", g_saved_since_load);
+    r.set("pad0Flags", static_cast<double>(at<uint32_t>(0x167D734))); r.set("pauseLevel", static_cast<double>(at<uint32_t>(0x17DBC7C)));
+    r.set("savePollAgo", static_cast<double>(g_frames - g_sv_poll_frame)); r.set("saveBusy", g_sv_busy);
+    std::snprintf(b, sizeof b, "%08X", g_rj.req_nonce); r.set("reqNonce", b);
+    return r;
+}
+
 // The clean end of a session on this copy (the peer ends on our BYE, or on its own timeout).
 // - BYE (send_bye): one now, then one every 100 ms (10 in all), tagged with the nonce; then the socket
 //   is disconnected from the peer (the host keeps its port and can take a new HELLO later).
@@ -7260,11 +7815,17 @@ void banner_release() {
 //   it loads or starts a game of its own. A save result the host was holding back is delivered by
 //   save_handler without calling the real handler again.
 // - A message on screen for 8 s (lobby_draw) and the reason on the co-op panel (g_lobby_msg).
+// - Rejoin: both copies are armed with this session's nonce (rejoin_arm), except when the game is
+//   closing or crashed (test), or the guest is back on its title (its own game from here).
 // The copies no longer agree from here, by design; nothing here runs inside a tick.
 void session_end(int why, bool send_bye) {
     if (!g_session) return;
     uint64_t now = GetTickCount64();
-    bool was_guest = g_ls_role == 2;
+    bool was_guest = g_ls_role == 2, was_host = g_ls_role == 1;
+    uint32_t old_nonce = g_session_nonce;
+    // the guest of an accepted rejoin never answered: it still probes with the nonce its request came
+    // with (g_rj.nonce, or nonce_prev after an earlier failed flight), so that one stays accepted
+    uint32_t prev_nonce = g_rj.flight && was_host && !g_peer_status.have ? g_rj.req_nonce : 0;
     logf("session: ended (%s) at epoch %u tick %u, lobby state %d%s; this copy continues solo%s", kEndName[why], g_ls_epoch, g_ls_T, g_lobby_state,
          send_bye ? ", sending BYE" : "", was_guest ? " in the host's world, saving off" : "");
     if (send_bye) { session_send_bye(); g_bye_left = 9; g_bye_last = now; }
@@ -7283,6 +7844,9 @@ void session_end(int why, bool send_bye) {
     g_switch_wait = 0; g_scene_held = false;
     g_p2_remove_pending = g_p2 != nullptr;
     g_nosave = was_guest;
+    g_rj.flight = false;
+    if (g_rejoin_on && !g_net && why != SE_QUIT && why != SE_CRASH && (was_host || (was_guest && why != SE_TITLE))) rejoin_arm(was_host, old_nonce, prev_nonce, now);
+    else rejoin_off("the session ended for good");
     const char* who = was_guest ? "THE HOST" : "PLAYER 2";
     char a[96], m[64];
     switch (why) {
@@ -7290,6 +7854,7 @@ void session_end(int why, bool send_bye) {
     case SE_NOSIGNAL: std::snprintf(a, sizeof a, "LOST %s (NO SIGNAL) - CONTINUING SOLO", who); std::snprintf(m, sizeof m, "CONNECTION LOST (NO SIGNAL)"); break;
     case SE_NOPROGRESS: std::snprintf(a, sizeof a, "%s STOPPED RESPONDING - CONTINUING SOLO", who); std::snprintf(m, sizeof m, "%s STOPPED RESPONDING", who); break;
     case SE_CLOSED: std::snprintf(a, sizeof a, "%s CLOSED THE GAME - CONTINUING SOLO", who); std::snprintf(m, sizeof m, "%s CLOSED THE GAME", who); break;
+    case SE_REJOIN: std::snprintf(a, sizeof a, "REJOIN FAILED: %.36s - CONTINUING SOLO", g_rjs.last_fail.c_str()); std::snprintf(m, sizeof m, "REJOIN FAILED"); break;
     default: std::snprintf(a, sizeof a, "YOU LEFT THE CO-OP SESSION - CONTINUING SOLO"); std::snprintf(m, sizeof m, "LEFT THE SESSION"); break;
     }
     g_end_msg = a; g_end_msg2 = was_guest ? "SAVING IS OFF IN THE HOST'S WORLD" : "";
@@ -7345,6 +7910,8 @@ void session_tick() {
         if (w == SE_CRASH && g_sock != INVALID_SOCKET) { closesocket(g_sock); g_sock = INVALID_SOCKET; logf("test: socket closed (as if this game had crashed)"); }
     }
     session_quit_check();
+    rejoin_tick(now);   // after the pending end (a just-ended session is armed already), in and out of a session
+    now = GetTickCount64();   // a session the rejoin began just now set g_peer_last_rx from a later clock read: the checks below must not see it in the future
     notice_update(now);
     if (!g_session) return;
     { void chat_pump(uint64_t); void chat_type(uint64_t); chat_pump(now); chat_type(now); }   // resends until acknowledged; typing into the box (held frames too)
@@ -7356,7 +7923,7 @@ void session_tick() {
     if (!(g_lobby_state == 0 || g_lobby_state == 4)) { g_peer_progress_ms = now; return; }   // the title has its own rules; progress counts from the start
     if (g_session_played && main_menu_idle()) { session_end(SE_TITLE, true); return; }
     if (g_ls_dead && !g_ls_off) { session_end(SE_NOSIGNAL, true); return; }   // "hold 0": an in-pass wait gave up (ls_pads) on this copy only; the copies no longer agree, so end the session (its BYE ends the peer). ls_refuse's co-op pause (g_ls_off) is not an end
-    if (now - g_peer_last_rx >= static_cast<uint64_t>(g_to_silence)) { session_end(SE_NOSIGNAL, true); return; }
+    if (now > g_peer_last_rx && now - g_peer_last_rx >= static_cast<uint64_t>(g_to_silence)) { session_end(SE_NOSIGNAL, true); return; }   // unsigned: a stamp later than now is no silence
     if (session_stuck_ms(now) >= static_cast<uint64_t>(g_to_stuck)) { session_end(SE_NOPROGRESS, true); return; }
     if (g_refused_since && now - g_refused_since >= static_cast<uint64_t>(g_to_refused)) { session_end(SE_CLOSED, true); return; }
 }
@@ -7388,6 +7955,7 @@ void session_state(Value& v) {
     v.set("stallLeftMs", static_cast<double>(g_stall_until > now ? g_stall_until - now : 0)); v.set("stallFrames", static_cast<double>(g_stall_frames));
     Value to = Value::object();
     to.set("silence", static_cast<double>(g_to_silence)); to.set("stuck", static_cast<double>(g_to_stuck)); to.set("refused", static_cast<double>(g_to_refused)); to.set("lobby", static_cast<double>(g_to_lobby)); to.set("notice", static_cast<double>(g_notice_ms));
+    to.set("rejoinAsk", static_cast<double>(g_rj_ask_ms)); to.set("probe", static_cast<double>(g_rj_probe_ms));
     v.set("timeouts", to);
 }
 void l8_thunk(unsigned char* actor);
@@ -7756,6 +8324,8 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("dualDataQwords", static_cast<double>(g_dual_p2data.size()));
         v.set("savesBlocked", static_cast<double>(g_saves_blocked)); v.set("saveSeq", static_cast<double>(g_sv_seq));
         v.set("off", g_ls_off); v.set("sync", static_cast<double>(g_sync)); v.set("syncMsg", g_sync_msg);
+        v.set("syncRestarts", static_cast<double>(g_sync_restarts)); v.set("syncBase", static_cast<double>(g_sync_base)); v.set("frames", static_cast<double>(g_frames));
+        v.set("rejoin", rejoin_state());
         { char b[16]; std::snprintf(b, sizeof b, "%08X", g_ls_world); v.set("world", b); std::snprintf(b, sizeof b, "%08X", g_ls_peer_world); v.set("peerWorld", b); }
         v.set("area", g_ls_area); v.set("peerArea", g_ls_peer_area); v.set("lobbyDraws", static_cast<double>(g_lobby_draws));
         v.set("renderRng2", static_cast<double>(g_render_rng2_changed)); v.set("rng2", static_cast<double>(at<uint32_t>(0x98AE08)));
@@ -7793,10 +8363,24 @@ void register_ls_methods(coopbridge::Server& s) {
         if (!p.get("on").isNull()) g_banner_on = p.get("on").asBool(g_banner_on);
         Value v = Value::object(); session_state(v); return v.get("banner");
     });
-    s.Register("session.timeouts", [](const Value& p) {   // {silence, stuck, refused, lobby, notice} in ms (tests; set both copies)
+    s.Register("session.timeouts", [](const Value& p) {   // {silence, stuck, refused, lobby, notice, rejoinAsk, probe} in ms (tests; set both copies)
         auto take = [&](const char* k, int& dst, int lo) { if (!p.get(k).isNull()) dst = std::max(lo, static_cast<int>(p.get(k).asNumber(dst))); };
         take("silence", g_to_silence, 1000); take("stuck", g_to_stuck, 1000); take("refused", g_to_refused, 100); take("lobby", g_to_lobby, 1000); take("notice", g_notice_ms, 0);
+        take("rejoinAsk", g_rj_ask_ms, 1000); take("probe", g_rj_probe_ms, 100);
         Value v = Value::object(); session_state(v); return v.get("timeouts");
+    });
+    // Rejoin after a drop (see "rejoin after a dropped session"). The Pump runs at the top of
+    // hooked_frame, outside a tick, so these may begin a session directly (as the keys do at a frame start).
+    s.Register("session.rejoin", [](const Value&) {   // guest: ask the host (as F8 / L1+R1+Select)
+        const char* why = rejoin_guest_ask(GetTickCount64());
+        Value v = Value::object(); v.set("started", why == nullptr); v.set("why", std::string(why ? why : "")); v.set("phase", rejoin_phase(GetTickCount64()));
+        return v;
+    });
+    s.Register("session.accept", [](const Value&) {   // host: accept the waiting request (as F8 / L1+R1+Select)
+        const char* why = rejoin_host_accept(GetTickCount64());
+        char b[16]; std::snprintf(b, sizeof b, "%08X", g_session_nonce);
+        Value v = Value::object(); v.set("accepted", why == nullptr); v.set("why", std::string(why ? why : "")); v.set("nonce", b);
+        return v;
     });
     // Chat (see "chat"). chat.send {text} or {preset 0..3}: this player sends as if typed / quick
     // chat (sessions only). chat.state: read-only.
