@@ -3012,8 +3012,13 @@ void cw_pre_tick() {   // (re)wrap matching actors; forget actors whose pointer 
     }
 }
 
-struct NetSim { int loss_pct = 0, delay_ms = 0, jitter_ms = 0; ULONGLONG outage_until = 0; };
+struct NetSim { int loss_pct = 0, delay_ms = 0, jitter_ms = 0; ULONGLONG outage_until = 0; int lstail = 0; };
 extern NetSim g_netsim;
+// Lobby session (set when the lobby connects, cleared when it ends): the session rules (heartbeat,
+// timeouts, BYE in game, clean end) apply only then, never to config-mode lockstep tests.
+extern bool g_session;
+extern uint64_t g_peer_last_rx, g_refused_since, g_refused_count;
+extern int g_last_net_err;
 extern std::atomic<uint64_t> g_sim_sent, g_sim_dropped, g_sim_delayed, g_net_errors;
 void sim_init();
 void register_methods(coopbridge::Server& s) {
@@ -3035,9 +3040,10 @@ void register_methods(coopbridge::Server& s) {
         if (!p.get("loss").isNull()) g_netsim.loss_pct = std::clamp(static_cast<int>(p.get("loss").asNumber(0)), 0, 100);
         if (!p.get("delay").isNull()) g_netsim.delay_ms = std::max(0, static_cast<int>(p.get("delay").asNumber(0)));
         if (!p.get("jitter").isNull()) g_netsim.jitter_ms = std::max(0, static_cast<int>(p.get("jitter").asNumber(0)));
+        if (!p.get("lstail").isNull()) g_netsim.lstail = std::clamp(static_cast<int>(p.get("lstail").asNumber(0)), 0, 64);
         if (!p.get("outage").isNull()) { int ms = static_cast<int>(p.get("outage").asNumber(0)); g_netsim.outage_until = ms > 0 ? GetTickCount64() + ms : 0; }
         Value v = Value::object();
-        v.set("loss", static_cast<double>(g_netsim.loss_pct)); v.set("delay", static_cast<double>(g_netsim.delay_ms)); v.set("jitter", static_cast<double>(g_netsim.jitter_ms));
+        v.set("loss", static_cast<double>(g_netsim.loss_pct)); v.set("lstail", static_cast<double>(g_netsim.lstail)); v.set("delay", static_cast<double>(g_netsim.delay_ms)); v.set("jitter", static_cast<double>(g_netsim.jitter_ms));
         ULONGLONG now = GetTickCount64();
         v.set("outageLeft", static_cast<double>(g_netsim.outage_until > now ? g_netsim.outage_until - now : 0));
         v.set("delayedSent", static_cast<double>(g_sim_sent.load())); v.set("dropped", static_cast<double>(g_sim_dropped.load()));
@@ -3194,6 +3200,7 @@ int g_autostart = 0;
 bool g_follow_host = true;       // outside lockstep (cinematics, area loads) the guest's pad follows the host's
 int g_ls_role = 0;               // lockstep: 0 off, 1 host (P1 local), 2 guest (P2 local); see "lockstep" below
 int g_ls_delay = 3, g_ls_spawn_tick = 60;
+bool g_fixed_time_cfg = false;   // the config's fixedtime (lobby sessions force it on; restored when one ends)
 bool g_delay_explicit = false;   // config "delay N": no automatic choice in lobby sessions
 std::wstring g_plugin_dir;
 float g_snap_dist = 300.0f;
@@ -3223,7 +3230,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "view %d", &v) == 1) g_view = v;
         else if (std::sscanf(line, "autospawn %d", &v) == 1) g_auto_spawn = v != 0;
         else if (std::sscanf(line, "trace %d", &v) == 1) g_trace_frames = v;
-        else if (std::sscanf(line, "fixedtime %d", &v) == 1) g_fixed_time = v != 0;
+        else if (std::sscanf(line, "fixedtime %d", &v) == 1) { g_fixed_time = v != 0; g_fixed_time_cfg = g_fixed_time; }
         else if (std::sscanf(line, "autostart %d", &v) == 1) g_autostart = v;
         else if (std::sscanf(line, "lockstep %63s", a) == 1) g_ls_role = std::strcmp(a, "host") == 0 ? 1 : std::strcmp(a, "guest") == 0 ? 2 : 0;
         else if (std::sscanf(line, "delay %d", &v) == 1) { g_ls_delay = v; g_delay_explicit = true; }
@@ -3341,13 +3348,19 @@ void sim_init() {
     InitializeCriticalSection(&g_sim_cs);
     CreateThread(nullptr, 0, sim_thread, nullptr, 0, nullptr);
 }
-// Socket errors other than "nothing to read": counted, and logged once per error code.
-void net_note_err(const char* where) {
+bool g_session = false;
+uint64_t g_peer_last_rx = 0, g_refused_since = 0, g_refused_count = 0;
+int g_last_net_err = 0;
+// Socket errors other than "nothing to read": counted, and logged once per error code. "Connection
+// reset / refused" (ICMP port unreachable: the peer's game is gone) is timed for the session rules.
+int net_note_err(const char* where) {
     int e = WSAGetLastError();
-    if (e == 0 || e == WSAEWOULDBLOCK) return;
-    ++g_net_errors;
+    if (e == 0 || e == WSAEWOULDBLOCK) return 0;
+    ++g_net_errors; g_last_net_err = e;
+    if (e == WSAECONNRESET || e == WSAECONNREFUSED) { ++g_refused_count; if (!g_refused_since) g_refused_since = GetTickCount64(); }
     static std::map<int, int> seen;
     if (seen[e]++ == 0) logf("net: %s error %d (logged once per code)", where, e);
+    return e;
 }
 int net_tx(const void* data, int len) {
     const NetSim& S = g_netsim;
@@ -3584,7 +3597,7 @@ void autostart_pre_tick() {
 // own pad flags at +0x24 are kept). If the peer's input for T has not arrived, the game thread
 // waits for it. P2 is spawned on the same tick in both copies. After each tick both copies hash
 // all actors (minus the two clock actors) and compare hashes: the first mismatch is a desync.
-constexpr uint32_t kLsMagic = 0x314C324D;   // 'M2L1'
+constexpr uint32_t kLsMagic = 0x324C324D;   // 'M2L2' (2: need fields)
 constexpr int kRing = 512;
 constexpr size_t kIn = 0x24;                // pad entry input fields
 #pragma pack(push, 1)
@@ -3605,6 +3618,10 @@ struct LsPacket {
     uint32_t snd_first;       // host: agreed sound state for ticks snd_first .. snd_first + snd_count - 1
     uint8_t snd_count, spad_[3];
     struct { uint32_t block[16]; uint32_t ch[8]; uint32_t stream; } snd[8];
+    uint32_t my_T;            // the sender's current tick
+    uint32_t need_in;         // the sender's first tick (>= max(T, delay)) without this copy's input
+    uint32_t need_snd;        // guest: its first tick without the host's sound sample, + 1 (0: none / host)
+    uint8_t flags, npad_[3];  // kFlHeld | kFlWantClock0 | kFlWantRng2k | kFlInEpoch
 };
 #pragma pack(pop)
 struct InSlot { uint32_t epoch, tick; bool have; unsigned char e[kIn]; };
@@ -3753,15 +3770,181 @@ void ls_check_fp(uint32_t tick) {
 }
 
 bool lobby_handle(const char* data, int n, const sockaddr_in* from);
+bool idle_take(const char* data, int n);
+// ---- need-based retransmission ---------------------------------------------------------------------
+// Every lockstep packet says what its sender still needs (need_in: its first tick without the
+// peer's input; need_snd: the guest's first tick without the host's sound sample; flags: held /
+// wants clock0 / wants the tick-20 effect RNG / in an epoch). Every send builds a fresh packet whose
+// 8 inputs (and the host's 8 samples) start at the peer's need when that is older than the newest 8,
+// so a wait ends once the link works, at any delay (with only the newest 8 resent, delay >= 5 could
+// leave a needed tick outside every packet). A held or asking peer is answered at once (at most every
+// 10 ms). The previous epoch's rings and header are kept, so a peer still finishing an epoch this copy
+// has left is answered too (its tail was never resent before).
+constexpr uint8_t kFlHeld = 1, kFlWantClock0 = 2, kFlWantRng2k = 4, kFlInEpoch = 8;
+uint32_t g_ls_newest_in = 0;
+uint32_t g_peer_need_epoch = 0, g_peer_need_in = 0, g_peer_need_snd = 0;
+uint8_t g_ls_flags = 0;
+uint64_t g_need_replies = 0, g_prev_replies = 0;
+ULONGLONG g_last_reply = 0;
+struct PrevEpoch {
+    uint32_t epoch = 0, clock0 = 0, frame0 = 0, rng2 = 0, world = 0, rng2k = 0, newest_in = 0, newest_snd = 0;
+    bool rng2k_have = false; char area[16] = {};
+};
+PrevEpoch g_prev[2];          // [0] the epoch just left, [1] the one before (a very short epoch must not
+InSlot g_prev_in[2][kRing];   //  push out the one the peer is still finishing)
+SndSlot g_prev_snd[2][kRing];
+std::vector<LsPacket> g_tail_q;   // net.sim lstail: the newest K lockstep packets, sent K packets late
+void ls_tx(const LsPacket& pk) {
+    if (g_netsim.lstail > 0) {
+        g_tail_q.push_back(pk);
+        if (static_cast<int>(g_tail_q.size()) <= g_netsim.lstail) return;
+        LsPacket old = g_tail_q.front(); g_tail_q.erase(g_tail_q.begin());
+        net_tx(&old, sizeof old);
+        return;
+    }
+    net_tx(&pk, sizeof pk);
+}
+// Build a packet from the live rings (src -1) or a kept previous epoch's (src 0 / 1); peer_in /
+// peer_snd: what the peer needs in that epoch (0 = not known; need_snd is sent as tick + 1).
+// fill: start the 8 inputs / samples at the peer's need when that is older than the newest 8 (only
+// for replies to a held or asking peer: under steady lag the peer's need trails the newest ticks,
+// which are merely in flight, and starting ordinary sends there kept the newest ticks out of every
+// packet: 60+-60 ms at delay 15 ran at 48 ticks/s instead of 60).
+void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fill) {
+    pk = LsPacket{};
+    pk.magic = kLsMagic;
+    bool live = src < 0;
+    const PrevEpoch& pv = g_prev[live ? 0 : src];
+    const InSlot* in = live ? g_ls_local : g_prev_in[src];
+    const SndSlot* snd = live ? g_snd_local : g_prev_snd[src];
+    uint32_t epoch = live ? g_ls_epoch : pv.epoch;
+    uint32_t newest = live ? g_ls_newest_in : pv.newest_in;
+    uint32_t newest_snd = live ? g_ls_T : pv.newest_snd;
+    pk.epoch = epoch;
+    if (live) {
+        pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0; pk.rng2 = g_ls_rng2; pk.world = g_ls_world; std::memcpy(pk.area, g_ls_area, 16);
+        pk.rng2k = g_ls_rng2k; pk.rng2k_have = g_ls_rng2k_have && g_ls_role == 1;
+        if (g_ls_role == 1 && g_sv_seq) { pk.sv_seq = g_sv_host.seq ? g_sv_host.seq : g_sv_seq; pk.sv_epoch = g_sv_host.epoch; pk.sv_tick = g_sv_host.tick; pk.sv_op = g_sv_host.op; pk.sv_res = g_sv_host.res; }
+    } else {
+        pk.clock0 = pv.clock0; pk.frame0 = pv.frame0; pk.rng2 = pv.rng2; pk.world = pv.world; std::memcpy(pk.area, pv.area, 16);
+        pk.rng2k = pv.rng2k; pk.rng2k_have = pv.rng2k_have && g_ls_role == 1;
+    }
+    uint32_t first = newest >= 7 ? newest - 7 : 0;
+    if (fill && peer_in && peer_in < first) first = peer_in;
+    while (first <= newest) {   // only ticks we actually have
+        const InSlot& x = in[first % kRing];
+        if (x.have && x.epoch == epoch && x.tick == first) break;
+        ++first;
+    }
+    pk.first_tick = first;
+    for (uint32_t t = first; t <= newest && pk.count < 8; ++t) {
+        const InSlot& x = in[t % kRing];
+        if (!(x.have && x.epoch == epoch && x.tick == t)) break;
+        std::memcpy(pk.e[pk.count++], x.e, kIn);
+    }
+    if (g_ls_role == 1 && g_snd_sync) {   // the host's sound samples
+        uint32_t sf = newest_snd >= 7 ? newest_snd - 7 : 0;
+        if (fill && peer_snd && peer_snd - 1 < sf) sf = peer_snd - 1;
+        while (sf <= newest_snd) { const SndSlot& x = snd[sf % kRing]; if (x.have && x.epoch == epoch && x.tick == sf) break; ++sf; }
+        pk.snd_first = sf;
+        for (uint32_t t = sf; t <= newest_snd && pk.snd_count < 8; ++t) {
+            const SndSlot& x = snd[t % kRing];
+            if (!(x.have && x.epoch == epoch && x.tick == t)) break;
+            std::memcpy(&pk.snd[pk.snd_count++], &x.s, sizeof x.s);
+        }
+    }
+    if (!live) return;
+    if (g_ls_T > 0) {
+        const FpSlot& f = g_fp_local[(g_ls_T - 1) % kRing];
+        if (f.have && f.epoch == g_ls_epoch) { pk.fp_have = 1; pk.fp_tick = f.tick; pk.fp = f.fp; }
+    }
+    pk.my_T = g_ls_T;
+    pk.flags = g_ls_flags | (g_ls_active ? kFlInEpoch : 0);
+    if (g_ls_active) {
+        uint32_t lo = std::max(g_ls_T, static_cast<uint32_t>(g_ls_delay));
+        pk.need_in = lo + static_cast<uint32_t>(g_ls_delay) + 1;
+        for (uint32_t t = lo; t <= lo + static_cast<uint32_t>(g_ls_delay); ++t) {
+            const InSlot& r = g_ls_remote[t % kRing];
+            if (!(r.have && r.epoch == g_ls_epoch && r.tick == t)) { pk.need_in = t; break; }
+        }
+        if (g_ls_role == 2 && g_snd_sync) {
+            pk.need_snd = g_ls_T + 9 + 1;   // tick + 1: 0 means "none / not the guest"
+            for (uint32_t t = g_ls_T; t < g_ls_T + 9; ++t) {
+                const SndSlot& x = g_snd_remote[t % kRing];
+                if (!(x.have && x.epoch == g_ls_epoch && x.tick == t)) { pk.need_snd = t + 1; break; }
+            }
+        }
+    }
+}
+void ls_send() {
+    bool known = g_peer_need_epoch == g_ls_epoch;
+    ls_fill(g_ls_last, -1, known ? g_peer_need_in : 0, known ? g_peer_need_snd : 0, false);
+    ls_tx(g_ls_last);
+    ++g_ls_tx;
+}
+// Kept for the call sites: the newest local input tick the next packets carry.
+void ls_build_packet(uint32_t newest_tick) { g_ls_newest_in = newest_tick; }
+void ls_reply(int src, const LsPacket& req) {
+    ULONGLONG now = GetTickCount64();
+    if (now - g_last_reply < 10) return;
+    g_last_reply = now;
+    LsPacket r;
+    if (src < 0) { bool known = g_peer_need_epoch == g_ls_epoch; ls_fill(r, -1, known ? g_peer_need_in : 0, known ? g_peer_need_snd : 0, true); ++g_need_replies; }
+    else { ls_fill(r, src, req.need_in, req.need_snd, true); ++g_prev_replies; }
+    ls_tx(r);
+}
+// The current epoch ends (a new one starts): keep its rings for a peer still finishing it.
+void ls_forget_prev();
+void ls_keep_prev() {
+    if (!g_ls_epoch) { ls_forget_prev(); return; }
+    g_prev[1] = g_prev[0];
+    std::memcpy(g_prev_in[1], g_prev_in[0], sizeof g_prev_in[0]);
+    std::memcpy(g_prev_snd[1], g_prev_snd[0], sizeof g_prev_snd[0]);
+    PrevEpoch& v = g_prev[0];
+    v.epoch = g_ls_epoch; v.clock0 = g_ls_clock0; v.frame0 = g_ls_frame0; v.rng2 = g_ls_rng2;
+    v.world = g_ls_world; std::memcpy(v.area, g_ls_area, 16); v.rng2k = g_ls_rng2k; v.rng2k_have = g_ls_rng2k_have;
+    v.newest_in = g_ls_newest_in; v.newest_snd = g_ls_T;
+    std::memcpy(g_prev_in[0], g_ls_local, sizeof g_prev_in[0]);
+    std::memcpy(g_prev_snd[0], g_snd_local, sizeof g_prev_snd[0]);
+    g_tail_q.clear();
+}
+// The epoch counter is reset (a lobby start, a resync's restart): nothing kept from before may be
+// sent as data of the new numbering, and the peer's recorded needs belong to the old numbering.
+void ls_forget_prev() {
+    g_prev[0] = PrevEpoch{}; g_prev[1] = PrevEpoch{};
+    std::memset(g_prev_in, 0, sizeof g_prev_in); std::memset(g_prev_snd, 0, sizeof g_prev_snd);
+    g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;
+    g_tail_q.clear();
+}
 void ls_receive() {
+    // A datagram-sized buffer (save chunks are larger than a lockstep packet) and the sender's
+    // address for the lobby (a new player's HELLO while hosting needs it).
+    alignas(8) char buf[2048];
     LsPacket pk;
     for (int i = 0; i < 256; ++i) {
-        int n = recv(g_sock, reinterpret_cast<char*>(&pk), sizeof pk, 0);
+        sockaddr_in from{}; int fl = sizeof from;
+        int n = recvfrom(g_sock, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
         if (n <= 0) { if (n < 0) net_note_err("recv"); break; }
-        if (lobby_handle(reinterpret_cast<const char*>(&pk), n, nullptr)) continue;
-        if (n != sizeof pk || pk.magic != kLsMagic || pk.count > 8) continue;
+        if (lobby_handle(buf, n, &from)) continue;
+        if (idle_take(buf, n)) continue;
+        if (n != static_cast<int>(sizeof pk)) continue;
+        std::memcpy(&pk, buf, sizeof pk);
+        if (pk.magic != kLsMagic || pk.count > 8) continue;
         ++g_ls_rx;
-        if (pk.epoch != g_ls_epoch || !g_ls_active) continue;   // the peer resends while it waits
+        g_peer_last_rx = GetTickCount64();
+        if (pk.epoch != g_ls_epoch) {   // the peer is still in an epoch we have left
+            for (int k = 0; k < 2; ++k)
+                if (g_prev[k].epoch && pk.epoch == g_prev[k].epoch) { if (pk.flags & (kFlHeld | kFlInEpoch)) ls_reply(k, pk); break; }
+            if (pk.epoch != g_ls_epoch) continue;
+        }
+        if (pk.epoch == g_ls_epoch) {
+            if (g_peer_need_epoch != pk.epoch) { g_peer_need_epoch = pk.epoch; g_peer_need_in = pk.need_in; g_peer_need_snd = pk.need_snd; }
+            else { g_peer_need_in = std::max(g_peer_need_in, pk.need_in); g_peer_need_snd = std::max(g_peer_need_snd, pk.need_snd); }
+            // a held or asking peer is answered at once (ordinary sends already start at its need)
+            bool asks = pk.flags & (kFlHeld | kFlWantClock0 | kFlWantRng2k);   // ls_reply fills from the recorded (max) need
+            if (asks || (!g_ls_active && (pk.flags & kFlInEpoch))) ls_reply(-1, pk);
+        }
+        if (pk.epoch != g_ls_epoch || !g_ls_active) continue;
         if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_peer_world = pk.world; std::memcpy(g_ls_peer_area, pk.area, 16); g_ls_peer_area[15] = 0; g_ls_have_clock0 = true; }
         if (g_ls_role == 2 && pk.rng2k_have && !g_ls_rng2k_have) { g_ls_rng2k = pk.rng2k; g_ls_rng2k_have = true; }
         if (g_ls_role == 2 && pk.sv_seq && pk.sv_seq != g_sv_guest.seq && pk.sv_seq != g_sv_guest_done && pk.sv_tick) {
@@ -3771,8 +3954,8 @@ void ls_receive() {
         if (g_ls_role == 1 && pk.world && g_ls_world && pk.world != g_ls_world) { char a[16]; std::memcpy(a, pk.area, 16); a[15] = 0; ls_refuse(a, pk.world); return; }
         for (int k = 0; k < pk.count; ++k) {
             uint32_t t = pk.first_tick + k;
-            InSlot& s = g_ls_remote[t % kRing];
-            s.epoch = pk.epoch; s.tick = t; s.have = true; std::memcpy(s.e, pk.e[k], kIn);
+            InSlot& x = g_ls_remote[t % kRing];
+            x.epoch = pk.epoch; x.tick = t; x.have = true; std::memcpy(x.e, pk.e[k], kIn);
             if (t > g_ls_remote_max) g_ls_remote_max = t;
         }
         for (int k = 0; k < pk.snd_count && k < 8; ++k) {
@@ -3785,40 +3968,6 @@ void ls_receive() {
             f.epoch = pk.epoch; f.tick = pk.fp_tick; f.have = true; f.fp = pk.fp;
             ls_check_fp(pk.fp_tick);
         }
-    }
-}
-
-void ls_send() {
-    net_tx(reinterpret_cast<const char*>(&g_ls_last), sizeof g_ls_last);
-    ++g_ls_tx;
-}
-
-void ls_build_packet(uint32_t newest_tick) {
-    LsPacket& pk = g_ls_last;
-    pk = LsPacket{};
-    pk.magic = kLsMagic; pk.epoch = g_ls_epoch; pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0; pk.rng2 = g_ls_rng2; pk.world = g_ls_world; std::memcpy(pk.area, g_ls_area, 16); pk.rng2k = g_ls_rng2k; pk.rng2k_have = g_ls_rng2k_have && g_ls_role == 1;
-    if (g_ls_role == 1 && g_sv_seq) { pk.sv_seq = g_sv_host.seq ? g_sv_host.seq : g_sv_seq; pk.sv_epoch = g_sv_host.epoch; pk.sv_tick = g_sv_host.tick; pk.sv_op = g_sv_host.op; pk.sv_res = g_sv_host.res; }
-    uint32_t first = newest_tick >= 7 ? newest_tick - 7 : 0;
-    while (first <= newest_tick) {   // only ticks we actually have
-        const InSlot& s = g_ls_local[first % kRing];
-        if (s.have && s.epoch == g_ls_epoch && s.tick == first) break;
-        ++first;
-    }
-    pk.first_tick = first;
-    for (uint32_t t = first; t <= newest_tick && pk.count < 8; ++t) std::memcpy(pk.e[pk.count++], g_ls_local[t % kRing].e, kIn);
-    if (g_ls_role == 1 && g_snd_sync) {   // the host's sound samples up to the current tick
-        uint32_t sf = g_ls_T >= 7 ? g_ls_T - 7 : 0;
-        while (sf <= g_ls_T) { const SndSlot& x = g_snd_local[sf % kRing]; if (x.have && x.epoch == g_ls_epoch && x.tick == sf) break; ++sf; }
-        pk.snd_first = sf;
-        for (uint32_t t = sf; t <= g_ls_T && pk.snd_count < 8; ++t) {
-            const SndSlot& x = g_snd_local[t % kRing];
-            if (!(x.have && x.epoch == g_ls_epoch && x.tick == t)) break;
-            std::memcpy(&pk.snd[pk.snd_count++], &x.s, sizeof x.s);
-        }
-    }
-    if (g_ls_T > 0) {
-        const FpSlot& f = g_fp_local[(g_ls_T - 1) % kRing];
-        if (f.have && f.epoch == g_ls_epoch) { pk.fp_have = 1; pk.fp_tick = f.tick; pk.fp = f.fp; }
     }
 }
 
@@ -3947,6 +4096,7 @@ void ls_pads() {
     if (T >= static_cast<uint32_t>(g_ls_delay) && !g_ls_dead) {
         ULONGLONG t0 = GetTickCount64(), last_send = t0;
         bool waited = false;
+        g_ls_flags |= kFlHeld;
         for (;;) {
             ls_receive();
             const InSlot& r = g_ls_remote[T % kRing];
@@ -3961,6 +4111,7 @@ void ls_pads() {
             waited = true;
             Sleep(1);
         }
+        g_ls_flags &= static_cast<uint8_t>(~kFlHeld);
         if (waited) { ++g_ls_stalls; g_ls_stall_ms += GetTickCount64() - t0; }
     }
     // 2b. the agreed sound state for T: the host's own sample; the guest waits for the host's
@@ -3968,6 +4119,7 @@ void ls_pads() {
         const SndSample* agreed = &g_snd_local[T % kRing].s;
         if (g_ls_role == 2 && !g_ls_dead) {
             ULONGLONG t0 = GetTickCount64(), last_send = t0;
+            g_ls_flags |= kFlHeld;
             for (;;) {
                 ls_receive();
                 const SndSlot& x = g_snd_remote[T % kRing];
@@ -3977,6 +4129,7 @@ void ls_pads() {
                 if (now - last_send >= 15) { ls_send(); last_send = now; }
                 Sleep(1);
             }
+            g_ls_flags &= static_cast<uint8_t>(~kFlHeld);
         }
         g_snd_cur = *agreed;
         std::memcpy(g_snd_shadow, g_base + 0x153F620, sizeof g_snd_shadow);
@@ -4005,32 +4158,31 @@ unsigned char g_idle_e[kIn];
 ULONGLONG g_idle_time = 0;
 uint64_t g_idle_rx = 0, g_idle_applied = 0;
 bool g_idle_was = false;
+bool idle_take(const char* data, int n) {
+    if (n != static_cast<int>(sizeof(IdlePacket))) return false;
+    IdlePacket p; std::memcpy(&p, data, sizeof p);
+    if (p.magic != kIdleMagic) return false;
+    if (g_ls_role != 2 || g_ls_active) return true;   // in lockstep: taken off the socket, not latched
+    ++g_idle_rx;
+    if (p.seq < g_idle_last_seq && g_idle_last_seq - p.seq < 100000) return true;   // old (host restarts reset seq)
+    g_idle_last_seq = p.seq;
+    std::memcpy(g_idle_e, p.e, kIn);
+    uint32_t b; std::memcpy(&b, p.e + 4, 4); g_idle_latched |= b;
+    g_idle_time = GetTickCount64();
+    return true;
+}
 void idle_follow() {
     extern int g_lobby_state;
     // not before the first epoch (save loading by the bots), except in a lobby session that is starting
     if (!g_follow_host || (g_ls_epoch == 0 && g_lobby_state != 4 && g_sync != 4)) return;
-    if (!g_idle_was) { g_idle_was = true; g_idle_last_seq = 0; std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons); logf("followhost: lockstep off, %s", g_ls_role == 1 ? "sending the host's pad" : "guest pad follows the host"); }
+    if (!g_idle_was) { g_idle_was = true; g_idle_last_seq = 0; g_idle_latched = 0; g_idle_time = 0; std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons); logf("followhost: lockstep off, %s", g_ls_role == 1 ? "sending the host's pad" : "guest pad follows the host"); }
     if (g_ls_role == 1) {
         IdlePacket p{kIdleMagic, ++g_idle_seq, {}};
         std::memcpy(p.e, g_base + 0x167D7B0, kIn);
         net_tx(reinterpret_cast<const char*>(&p), sizeof p);
         return;
     }
-    LsPacket buf;
-    for (int i = 0; i < 256; ++i) {
-        int n = recv(g_sock, reinterpret_cast<char*>(&buf), sizeof buf, 0);
-        if (n <= 0) { if (n < 0) net_note_err("recv"); break; }
-        if (lobby_handle(reinterpret_cast<const char*>(&buf), n, nullptr)) continue;
-        if (n != static_cast<int>(sizeof(IdlePacket))) continue;
-        IdlePacket p; std::memcpy(&p, &buf, sizeof p);
-        if (p.magic != kIdleMagic) continue;
-        ++g_idle_rx;
-        if (p.seq < g_idle_last_seq && g_idle_last_seq - p.seq < 100000) continue;   // old (host restarts reset seq)
-        g_idle_last_seq = p.seq;
-        std::memcpy(g_idle_e, p.e, kIn);
-        uint32_t b; std::memcpy(&b, p.e + 4, 4); g_idle_latched |= b;
-        g_idle_time = GetTickCount64();
-    }
+    ls_receive();   // idle packets are taken by idle_take
     if (!g_idle_time || GetTickCount64() - g_idle_time > 500) return;   // host silent: keep the guest's own input
     unsigned char e[kIn]; std::memcpy(e, g_idle_e, kIn);
     uint32_t b, own; std::memcpy(&b, e + 4, 4); std::memcpy(&own, g_base + 0x167D7B0 + 4, 4);
@@ -4060,7 +4212,7 @@ bool main_menu_idle() {
     return g_menu_drv && g_frames - g_menu_drv_frame <= 2 && *reinterpret_cast<int*>(g_menu_drv + 0x78) == 1 && *reinterpret_cast<int*>(g_menu_drv + 0x7C) == 0;
 }
 constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
-constexpr uint32_t kLobbyProto = 1;
+constexpr uint32_t kLobbyProto = 2;   // 2: session flag, automatic delay in pad_[0]
 enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED };
 #pragma pack(push, 1)
 struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
@@ -4231,6 +4383,7 @@ void lobby_leave(const char* why) {
     g_lobby_state = 0;
     g_lobby_pending_load = g_lobby_pending_newgame = false;   // a start that arrived before leaving must not run later
     sync_reset("lobby left");
+    g_session = false;
     if (!g_ls_work) { g_ls_role = 0; }
 }
 void lobby_start(bool host) {
@@ -4256,6 +4409,7 @@ void lobby_start(bool host) {
 void lobby_connected(int role) {
     sync_reset("lobby connected");
     g_lobby_state = 3; g_ls_role = role; g_fixed_time = true; g_lobby_last_rx = GetTickCount64();
+    g_session = true; g_peer_last_rx = g_lobby_last_rx; g_refused_since = 0;
     g_lobby_msg = role == 1 ? "PLAYER 2 JOINED" : "WAITING FOR THE HOST";
     logf("lobby: connected as %s", role == 1 ? "host (P1)" : "guest (P2)");
 }
@@ -4378,7 +4532,7 @@ void hooked_ngdie(unsigned char* sm) {
         host_pick_delay(g_lobby_newgame);
         g_lobby_newgame.blk6 = blk ? *reinterpret_cast<uint16_t*>(blk + 6) & 0x0824u : 0;
         g_lobby_newgame.blk158a = blk ? *reinterpret_cast<uint16_t*>(blk + 0x158A) & 3u : 0;
-        g_lobby_state = 4; g_ls_epoch = 0;
+        g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev();
         g_lobby_msg = "STARTING";
         logf("lobby: NEW GAME (proc %X, %d %d %d %d) sent to the guest", proc, args[0], args[1], args[2], args[3]);
         lobby_send(LP_NEWGAME);
@@ -4400,7 +4554,7 @@ void lobby_apply_newgame() {
     logf("lobby: starting the host's NEW GAME (proc %X, %d %d %d %d)", n.proc, n.arg[0], n.arg[1], n.arg[2], n.arg[3]);
     reinterpret_cast<int64_t (*)(int, void*)>(g_base + 0x0A7920)(n.proc, &argv);
     reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(g_menu_drv);
-    g_lobby_state = 4; g_ls_epoch = 0; g_lobby_open = false; g_lobby_suppress = true;
+    g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev(); g_lobby_open = false; g_lobby_suppress = true;
     g_lobby_msg = "STARTING";
     lobby_send(LP_ACK);
 }
@@ -4438,7 +4592,7 @@ int hooked_loadstart() {   // 0xDB1F0
         host_pick_delay(g_lobby_newgame);
         static_assert(sizeof(LoadKeep) <= sizeof(LobbyPacket::text));
         std::memcpy(g_lobby_newgame.text, &k, sizeof k);
-        g_lobby_state = 4; g_ls_epoch = 0; g_lobby_msg = "STARTING";
+        g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev(); g_lobby_msg = "STARTING";
         logf("lobby: LOAD GAME start sent to the guest");
         lobby_send(LP_LOADGO);
     }
@@ -4500,7 +4654,7 @@ void lobby_apply_load() {
     reinterpret_cast<int (*)()>(g_base + 0x0DB1F0)();
     at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000;   // no save slot of this PC is in use
     reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(g_menu_drv);
-    g_lobby_state = 4; g_ls_epoch = 0; g_lobby_open = false; g_lobby_suppress = true; g_lobby_msg = "STARTING";
+    g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev(); g_lobby_open = false; g_lobby_suppress = true; g_lobby_msg = "STARTING";
     logf("lobby: started the host's save (area %s)", reinterpret_cast<const char*>(blk + 0x2C));
     lobby_send(LP_ACK);
 }
@@ -4534,7 +4688,7 @@ bool sync_restart(const std::vector<unsigned char>& saved, int mode, uint32_t ve
     if (guest) { at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000; }   // no save slot of this PC is in use
     // Restarted epochs are numbered from 1000, so packets of the
     // epochs before (the peer resends while it waits) are never taken for the new ones.
-    g_ls_off = false; g_ls_epoch = 1000; g_sync = 4;
+    g_ls_off = false; g_ls_epoch = 1000; ls_forget_prev(); g_sync = 4;
     g_ls_active = false;   // the rest of this epoch (until the area unloads) runs without lockstep
     g_sync_msg = "RESTARTING FROM THE HOST'S SAVE"; g_sync_hint = "";
     logf("sync: restarted from the host's save (area %s)", reinterpret_cast<const char*>(blk + 0x2C));
@@ -5005,6 +5159,9 @@ void ls_pre_tick() {
     if (work != g_ls_work) {
         g_ls_work = work;
         if (work) {
+            ls_keep_prev();
+            g_ls_newest_in = 0; g_ls_flags = 0;
+            g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;   // anything stored for the new number is stale
             ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0;
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0;
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
@@ -5027,8 +5184,15 @@ void ls_pre_tick() {
                 g_ls_have_clock0 = true;
                 ls_build_packet(0); ls_send();
             } else {
-                ULONGLONG t0 = GetTickCount64();
-                while (!g_ls_have_clock0 && GetTickCount64() - t0 < 300000) { ls_receive(); Sleep(1); }
+                ULONGLONG t0 = GetTickCount64(), last_send = 0;
+                g_ls_flags |= kFlWantClock0;
+                while (!g_ls_have_clock0 && GetTickCount64() - t0 < 300000) {
+                    ls_receive();
+                    ULONGLONG nw = GetTickCount64();
+                    if (nw - last_send >= 15) { ls_send(); last_send = nw; }   // ask: the host answers with its epoch header
+                    Sleep(1);
+                }
+                g_ls_flags &= static_cast<uint8_t>(~kFlWantClock0);
                 if (g_ls_have_clock0) {
                     *reinterpret_cast<uint32_t*>(state_block() + 0x138) = g_ls_clock0;
                     logf("lockstep: guest frame counter %u -> host's %u", at<uint32_t>(0x17DBC78), g_ls_frame0);
@@ -5059,8 +5223,15 @@ void ls_pre_tick() {
     if (g_ls_active && g_ls_T == kRng2Tick) {
         if (g_ls_role == 1) { g_ls_rng2k = at<uint32_t>(0x98AE08); g_ls_rng2k_have = true; }
         else {
-            ULONGLONG t0 = GetTickCount64();
-            while (!g_ls_rng2k_have && !g_ls_off && GetTickCount64() - t0 < 5000) { ls_receive(); Sleep(1); }
+            ULONGLONG t0 = GetTickCount64(), last_send = 0;
+            g_ls_flags |= kFlWantRng2k;
+            while (!g_ls_rng2k_have && !g_ls_off && GetTickCount64() - t0 < 5000) {
+                ls_receive();
+                ULONGLONG nw = GetTickCount64();
+                if (nw - last_send >= 15) { ls_send(); last_send = nw; }
+                Sleep(1);
+            }
+            g_ls_flags &= static_cast<uint8_t>(~kFlWantRng2k);
             if (g_ls_rng2k_have) {
                 if (at<uint32_t>(0x98AE08) != g_ls_rng2k) logf("lockstep: effect RNG at tick %u: %08X -> host's %08X", kRng2Tick, at<uint32_t>(0x98AE08), g_ls_rng2k);
                 at<uint32_t>(0x98AE08) = g_ls_rng2k;
@@ -5216,7 +5387,7 @@ void register_ls_methods(coopbridge::Server& s) {
         if (g_menu_drv) { v.set("drv78", static_cast<double>(*reinterpret_cast<int*>(g_menu_drv + 0x78))); v.set("drv7C", static_cast<double>(*reinterpret_cast<int*>(g_menu_drv + 0x7C))); }
         v.set("idle", main_menu_idle()); v.set("open", g_lobby_open); v.set("suppress", g_lobby_suppress);
         v.set("state", static_cast<double>(g_lobby_state)); v.set("row", static_cast<double>(g_lobby_row)); v.set("mode", static_cast<double>(g_lobby_mode));
-        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_model_label); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay));
+        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_model_label); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay)); v.set("session", g_session);
         v.set("role", static_cast<double>(g_ls_role)); v.set("active", g_ls_active); v.set("draws", static_cast<double>(g_lobby_draws));
         std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(at<uint64_t>(0x1541068) - reinterpret_cast<uint64_t>(g_base))); v.set("fontUpd", std::string(b));
         std::snprintf(b, sizeof b, "%llX/%llX", static_cast<unsigned long long>(at<uint64_t>(0x15410C8)), static_cast<unsigned long long>(at<uint64_t>(0x15410D8))); v.set("fontBuf", std::string(b));
@@ -5266,7 +5437,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("epoch", static_cast<double>(g_ls_epoch)); v.set("tick", static_cast<double>(g_ls_T));
         v.set("remoteMaxTick", static_cast<double>(g_ls_remote_max));
         v.set("stalls", static_cast<double>(g_ls_stalls)); v.set("stallMs", static_cast<double>(g_ls_stall_ms));
-        v.set("fpChecked", static_cast<double>(g_ls_fp_checked)); v.set("desyncTick", static_cast<double>(g_ls_desync)); v.set("mismatches", static_cast<double>(g_ls_mismatches));
+        v.set("fpChecked", static_cast<double>(g_ls_fp_checked)); v.set("desyncTick", static_cast<double>(g_ls_desync)); v.set("mismatches", static_cast<double>(g_ls_mismatches)); { ULONGLONG nw = GetTickCount64(); v.set("session", g_session); v.set("peerSilenceMs", static_cast<double>(g_peer_last_rx ? nw - g_peer_last_rx : 0)); v.set("refusedMs", static_cast<double>(g_refused_since ? nw - g_refused_since : 0)); v.set("refusedCount", static_cast<double>(g_refused_count)); v.set("lastNetErr", static_cast<double>(g_last_net_err)); v.set("needReplies", static_cast<double>(g_need_replies)); v.set("prevReplies", static_cast<double>(g_prev_replies)); }
         v.set("rx", static_cast<double>(g_ls_rx)); v.set("tx", static_cast<double>(g_ls_tx));
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva))); v.set("p2", pos_value(g_p2));
         v.set("dualPasses", static_cast<double>(g_dual_passes)); v.set("dualKilled", static_cast<double>(g_dual_killed));
@@ -5492,6 +5663,9 @@ void hooked_frame() {
     if (g_cam_follow_mode != 4) dual_restore();
     if (g_cam_follow_mode == 4) { g_l8_done = false; if (g_p2) l8_wrap(); }
     if (g_server) g_server->Pump();
+    // One reader every frame once lockstep has run (between epochs too): answers a peer still
+    // finishing an epoch and takes the host's pad-follow packets.
+    if (g_sock != INVALID_SOCKET && g_ls_role && g_ls_epoch) ls_receive();
     if (g_bginput) {   // same-PC testing: menus and movies also check [[0x13D5280]+0x94C] (window active)
         if (auto* app = at<unsigned char*>(0x13D5280)) app[0x94C] = 1;
     }
