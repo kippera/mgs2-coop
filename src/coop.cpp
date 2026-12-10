@@ -20,6 +20,8 @@
 #include <windows.h>
 
 #include <ws2tcpip.h>
+#include <d3d11.h>   // the hold banner (notice v2): COM calls only, no import from d3d11.dll
+#include <dxgi.h>
 
 #include <algorithm>
 #include <array>
@@ -4054,6 +4056,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "soundsync %d", &v) == 1) g_snd_sync = v != 0;
         else if (std::sscanf(line, "hold %d", &v) == 1) g_hold_on = v != 0;
         else if (std::sscanf(line, "holdspin %d", &v) == 1) g_holdspin_ms = std::clamp(v, 0, 15);
+        else if (std::sscanf(line, "holdbanner %d", &v) == 1) { extern bool g_banner_on; g_banner_on = v != 0; }   // notice v2 (lobby sessions; default on)
         else if (std::sscanf(line, "udpconnect %d", &v) == 1) { extern bool g_udp_connect; g_udp_connect = v != 0; }
         else if (std::sscanf(line, "simloss %d", &v) == 1) { g_netsim.loss_pct = std::clamp(v, 0, 100); sim_init(); }
         else if (std::sscanf(line, "simdelay %d", &v) == 1) { g_netsim.delay_ms = std::max(0, v); sim_init(); }
@@ -6959,6 +6962,287 @@ void hold_notice_end(uint64_t now, uint64_t held) {
     notice_off(now);
 }
 
+// ---- notice v2: the hold banner (render only, this copy's screen) ----------------------------------
+// On held frames nothing is drawn or presented (hooked_frame returns before the pass), so the screen
+// keeps its last image. While the notice is on (g_notice_on: held for g_notice_ms, 750 ms by default)
+// in a lobby session, the notice text goes on a dark band across the middle of the back buffer and
+// is presented about 4 times a second, from the hold point in hooked_frame (MGS2MAIN, the thread
+// that presents, between passes). Each copy draws its own; the peer is not told.
+// - The swap chain is the game's own: renderer [0x13D5280] (the object 0xE6E2 passes to the Present
+//   wrapper 0x42A40), +0x2B0 (loaded at 0x42A83). With [+0x6A8] set the wrapper skips Present
+//   (0x42A64): no banner then. No hook: MGSHDFix's mid hook sits on the Present call 0x42A98 (its
+//   pattern overlaps 0x42A98..0x42A9D: chk.py), so the banner's Presents do not run its effects; the
+//   RE bridge's Present hook (bot_io.cpp hooked_present) does see them, so game.screenshot works
+//   during a hold and shows the banner.
+// - The first time in a hold the back buffer is copied into g_bn.keep: the last frame the game
+//   finished (whether that is the one on screen or the one its next Present would show is
+//   UNVERIFIED; under DXVK buffer 0 is one image that keeps its content across Presents, also
+//   UNVERIFIED here, and nothing below relies on it). Each refresh copies keep back into the back
+//   buffer, copies the band texture over the middle and calls Present(1, 0) like the game (a changed
+//   sync interval can make DXVK rebuild its swap chain). On the first frame that is not held, before
+//   the pass, keep goes back into the back buffer, so the game's next Present shows its own frame, and
+//   every resource is released (nothing is kept across holds, so ResizeBuffers or a new device never
+//   meets a reference of ours).
+// - Only copies (CopyResource, CopySubresourceRegion, UpdateSubresource) and Present: no render
+//   target, viewport, shader, sampler or blend state is set, so the pipeline the game left is
+//   untouched.
+// - The text is drawn on the CPU with the mod's own 5x7 glyphs, over the frame under the band
+//   darkened to 30% (one staging read per hold; a flat dark band if that read fails).
+// - Anything unexpected (no swap chain, a multisampled or other-format back buffer, a size or format
+//   change, a failed call) stops the banner for the rest of the hold; a removed / reset device stops
+//   it for the run. Notice v1 (ls.state, window title, log, the toast after) is the same either way.
+// No game memory is written (reads: 0x13D5280, +0x2B0, +0x6A8). "holdbanner 0" in mgs2coop_net.txt
+// (or the bridge's session.banner {on: false}) turns it off.
+bool g_banner_on = true, g_banner_dead = false;
+struct Banner {
+    bool active = false, failed = false, shown = false, warned = false;   // warned: a passing failure this hold (logged once)
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
+    ID3D11Texture2D* keep = nullptr; ID3D11Texture2D* band = nullptr;
+    UINT w = 0, h = 0, y0 = 0, bh = 0, scale = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    std::vector<uint32_t> under, px;   // the darkened frame under the band; the band with the text
+    std::string text; uint64_t last = 0, retry = 0, presents = 0;   // retry: after a passing failure, not before this tick count
+};
+Banner g_bn;
+uint64_t g_banner_presents = 0, g_banner_holds = 0, g_banner_fails = 0; double g_banner_us = 0; std::string g_banner_state = "idle";
+// The mod's own glyphs: 7 rows of 5 ('#' lit). Letters, digits and the punctuation the notices,
+// toasts and chat use; anything else is a blank.
+struct Glyph { char c; const char* rows; };
+const Glyph kGlyphs[] = {
+    {'A', ".###." "#...#" "#...#" "#####" "#...#" "#...#" "#...#"}, {'B', "####." "#...#" "#...#" "####." "#...#" "#...#" "####."},
+    {'C', ".###." "#...#" "#...." "#...." "#...." "#...#" ".###."}, {'D', "####." "#...#" "#...#" "#...#" "#...#" "#...#" "####."},
+    {'E', "#####" "#...." "#...." "####." "#...." "#...." "#####"}, {'F', "#####" "#...." "#...." "####." "#...." "#...." "#...."},
+    {'G', ".###." "#...#" "#...." "#.###" "#...#" "#...#" ".####"}, {'H', "#...#" "#...#" "#...#" "#####" "#...#" "#...#" "#...#"},
+    {'I', ".###." "..#.." "..#.." "..#.." "..#.." "..#.." ".###."}, {'J', "..###" "...#." "...#." "...#." "...#." "#..#." ".##.."},
+    {'K', "#...#" "#..#." "#.#.." "##..." "#.#.." "#..#." "#...#"}, {'L', "#...." "#...." "#...." "#...." "#...." "#...." "#####"},
+    {'M', "#...#" "##.##" "#.#.#" "#.#.#" "#...#" "#...#" "#...#"}, {'N', "#...#" "#...#" "##..#" "#.#.#" "#..##" "#...#" "#...#"},
+    {'O', ".###." "#...#" "#...#" "#...#" "#...#" "#...#" ".###."}, {'P', "####." "#...#" "#...#" "####." "#...." "#...." "#...."},
+    {'Q', ".###." "#...#" "#...#" "#...#" "#.#.#" "#..#." ".##.#"}, {'R', "####." "#...#" "#...#" "####." "#.#.." "#..#." "#...#"},
+    {'S', ".####" "#...." "#...." ".###." "....#" "....#" "####."}, {'T', "#####" "..#.." "..#.." "..#.." "..#.." "..#.." "..#.."},
+    {'U', "#...#" "#...#" "#...#" "#...#" "#...#" "#...#" ".###."}, {'V', "#...#" "#...#" "#...#" "#...#" "#...#" ".#.#." "..#.."},
+    {'W', "#...#" "#...#" "#...#" "#.#.#" "#.#.#" "#.#.#" ".#.#."}, {'X', "#...#" "#...#" ".#.#." "..#.." ".#.#." "#...#" "#...#"},
+    {'Y', "#...#" "#...#" ".#.#." "..#.." "..#.." "..#.." "..#.."}, {'Z', "#####" "....#" "...#." "..#.." ".#..." "#...." "#####"},
+    {'0', ".###." "#...#" "#..##" "#.#.#" "##..#" "#...#" ".###."}, {'1', "..#.." ".##.." "..#.." "..#.." "..#.." "..#.." ".###."},
+    {'2', ".###." "#...#" "....#" "...#." "..#.." ".#..." "#####"}, {'3', "#####" "...#." "..#.." "...#." "....#" "#...#" ".###."},
+    {'4', "...#." "..##." ".#.#." "#..#." "#####" "...#." "...#."}, {'5', "#####" "#...." "####." "....#" "....#" "#...#" ".###."},
+    {'6', "..##." ".#..." "#...." "####." "#...#" "#...#" ".###."}, {'7', "#####" "....#" "...#." "..#.." ".#..." ".#..." ".#..."},
+    {'8', ".###." "#...#" "#...#" ".###." "#...#" "#...#" ".###."}, {'9', ".###." "#...#" "#...#" ".####" "....#" "...#." ".##.."},
+    {'-', "....." "....." "....." ".###." "....." "....." "....."}, {'.', "....." "....." "....." "....." "....." ".##.." ".##.."},
+    {':', "....." ".##.." ".##.." "....." ".##.." ".##.." "....."}, {',', "....." "....." "....." "....." ".##.." "..#.." ".#..."},
+    {'!', "..#.." "..#.." "..#.." "..#.." "..#.." "....." "..#.."}, {'?', ".###." "#...#" "....#" "...#." "..#.." "....." "..#.."},
+    {'\'', "..#.." "..#.." ".#..." "....." "....." "....." "....."}, {'/', "....#" "....#" "...#." "..#.." ".#..." "#...." "#...."},
+    {'(', "...#." "..#.." ".#..." ".#..." ".#..." "..#.." "...#."}, {')', ".#..." "..#.." "...#." "...#." "...#." "..#.." ".#..."},
+    {'+', "....." "..#.." "..#.." "#####" "..#.." "..#.." "....."},
+};
+const char* glyph_rows(char c) {
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    for (const Glyph& g : kGlyphs) if (g.c == c) return g.rows;
+    return nullptr;
+}
+// Back-buffer formats the band is made in (the bot_io.cpp screenshot set, without the 64-bit ones).
+bool banner_format_ok(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_UNORM ||
+           f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8X8_UNORM || f == DXGI_FORMAT_R10G10B10A2_UNORM;
+}
+uint32_t banner_pack(DXGI_FORMAT f, uint32_t r, uint32_t g, uint32_t b) {
+    if (f == DXGI_FORMAT_R10G10B10A2_UNORM) return (r * 1023 / 255) | (g * 1023 / 255) << 10 | (b * 1023 / 255) << 20 | 3u << 30;
+    if (f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) return r | g << 8 | b << 16 | 0xFFu << 24;
+    return b | g << 8 | r << 16 | 0xFFu << 24;
+}
+uint32_t banner_dim(DXGI_FORMAT f, uint32_t v) {   // 30% of each colour channel, alpha opaque (channel order does not matter)
+    if (f == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        uint32_t o = 3u << 30;
+        for (int s = 0; s < 30; s += 10) o |= (((v >> s) & 0x3FF) * 3 / 10) << s;
+        return o;
+    }
+    uint32_t o = 0xFFu << 24;
+    for (int s = 0; s < 24; s += 8) o |= (((v >> s) & 0xFF) * 3 / 10) << s;
+    return o;
+}
+// The game's swap chain, or null (no renderer yet, or the wrapper would skip Present). No reference.
+IDXGISwapChain* banner_swapchain() {
+    auto* r = at<unsigned char*>(0x13D5280);
+    if (!r || r[0x6A8]) return nullptr;
+    return *reinterpret_cast<IDXGISwapChain**>(r + 0x2B0);
+}
+ID3D11Texture2D* banner_backbuffer(IDXGISwapChain* sc) {   // one reference: release it in the same frame
+    ID3D11Texture2D* bb = nullptr;
+    if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb)))) return nullptr;
+    return bb;
+}
+void banner_free() {
+    if (g_bn.band) g_bn.band->Release();
+    if (g_bn.keep) g_bn.keep->Release();
+    if (g_bn.ctx) g_bn.ctx->Release();
+    if (g_bn.dev) g_bn.dev->Release();
+    g_bn = Banner{};
+}
+// First refresh of a hold: keep the frame, size the band (scale: 4 at 720p, 6 at 1080p), make its
+// texture and read the frame under it once.
+bool banner_begin(IDXGISwapChain* sc, const char*& why) {
+    ID3D11Texture2D* bb = banner_backbuffer(sc);
+    if (!bb) { why = "no back buffer"; return false; }
+    D3D11_TEXTURE2D_DESC d; bb->GetDesc(&d);
+    bool ok = false;
+    if (d.SampleDesc.Count > 1) why = "multisampled back buffer";
+    else if (!banner_format_ok(d.Format)) why = "back buffer format";
+    else if (d.Width < 64 || d.Height < 64) why = "back buffer too small";
+    else {
+        Banner& b = g_bn;
+        bb->GetDevice(&b.dev);
+        b.dev->GetImmediateContext(&b.ctx);
+        b.w = d.Width; b.h = d.Height; b.fmt = d.Format;
+        b.scale = std::max<UINT>(2, d.Height / 180);
+        b.bh = 23 * b.scale;   // 2s margin, two 10s lines (7 rows + 3 gap), 1s margin
+        b.y0 = (d.Height - b.bh) / 2;
+        D3D11_TEXTURE2D_DESC k = d;
+        k.MipLevels = 1; k.ArraySize = 1; k.Usage = D3D11_USAGE_DEFAULT; k.BindFlags = 0; k.CPUAccessFlags = 0; k.MiscFlags = 0;
+        D3D11_TEXTURE2D_DESC n = k; n.Height = b.bh;
+        if (FAILED(b.dev->CreateTexture2D(&k, nullptr, &b.keep)) || FAILED(b.dev->CreateTexture2D(&n, nullptr, &b.band))) why = "texture";
+        else {
+            b.ctx->CopyResource(b.keep, bb);
+            b.under.assign(static_cast<size_t>(b.w) * b.bh, banner_pack(b.fmt, 10, 10, 12));
+            D3D11_TEXTURE2D_DESC sd = n; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ID3D11Texture2D* st = nullptr;
+            if (SUCCEEDED(b.dev->CreateTexture2D(&sd, nullptr, &st))) {
+                D3D11_BOX box{0, b.y0, 0, b.w, b.y0 + b.bh, 1};
+                b.ctx->CopySubresourceRegion(st, 0, 0, 0, 0, b.keep, 0, &box);
+                D3D11_MAPPED_SUBRESOURCE m;
+                if (SUCCEEDED(b.ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
+                    for (UINT y = 0; y < b.bh; ++y) {
+                        const auto* row = reinterpret_cast<const uint32_t*>(static_cast<const unsigned char*>(m.pData) + static_cast<size_t>(y) * m.RowPitch);
+                        for (UINT x = 0; x < b.w; ++x) b.under[static_cast<size_t>(y) * b.w + x] = banner_dim(b.fmt, row[x]);
+                    }
+                    b.ctx->Unmap(st, 0);
+                }
+                st->Release();
+            }
+            ok = true;
+        }
+    }
+    bb->Release();
+    return ok;
+}
+// One line, centred, at band row y; a long line gets a smaller scale (centred in its row).
+void banner_line(const std::string& t, UINT y, uint32_t c) {
+    Banner& b = g_bn;
+    UINT n = static_cast<UINT>(t.size());
+    if (!n) return;
+    UINT s = std::min<UINT>(b.scale, (b.w - 16) / (6 * n));
+    if (!s) return;
+    UINT x0 = (b.w - (6 * n - 1) * s) / 2, yy = y + (b.scale - s) * 7 / 2;
+    for (UINT i = 0; i < n; ++i) {
+        const char* rows = glyph_rows(t[i]);
+        if (!rows) continue;
+        for (UINT ry = 0; ry < 7; ++ry)
+            for (UINT rx = 0; rx < 5; ++rx) {
+                if (rows[ry * 5 + rx] != '#') continue;
+                UINT px = x0 + (i * 6 + rx) * s, py = yy + ry * s;
+                for (UINT dy = 0; dy < s; ++dy)
+                    for (UINT dx = 0; dx < s; ++dx) b.px[static_cast<size_t>(py + dy) * b.w + px + dx] = c;
+            }
+    }
+}
+// The band for a notice: "WAITING FOR PLAYER 2 - NO SIGNAL - 17 S" -> "WAITING FOR PLAYER 2" over
+// "NO SIGNAL - 17 S" (split at the first " - "), a thin amber edge above and below.
+void banner_draw(const std::string& text) {
+    Banner& b = g_bn;
+    b.px = b.under;
+    UINT edge = std::max<UINT>(1, b.scale / 2);
+    uint32_t ec = banner_pack(b.fmt, 150, 115, 40);
+    for (UINT y = 0; y < edge; ++y)
+        for (UINT x = 0; x < b.w; ++x) { b.px[static_cast<size_t>(y) * b.w + x] = ec; b.px[static_cast<size_t>(b.bh - 1 - y) * b.w + x] = ec; }
+    size_t k = text.find(" - ");
+    std::string l1 = k == std::string::npos ? text : text.substr(0, k), l2 = k == std::string::npos ? "" : text.substr(k + 3);
+    banner_line(l1, 2 * b.scale, banner_pack(b.fmt, 235, 235, 225));
+    banner_line(l2, 12 * b.scale, banner_pack(b.fmt, 255, 190, 60));
+}
+void banner_release();   // below
+// Held frames (hooked_frame, after ls_hold_frame said held): refresh every 250 ms or when the text changes.
+// - Switched off mid-hold (session.banner {on:false}) or device lost: the clean frame back on screen once, free all.
+// - A passing failure (no swap chain / back buffer, back buffer changed, Present failed): retry after 250 ms, so
+//   a band already on screen gets its countdown back (or the clean frame at the hold end); logged once per hold.
+// - A lasting one (format, multisampled, too small, texture, device lost): skip the rest of the hold.
+void banner_held() {
+    if (!g_banner_on || g_banner_dead) {
+        if (g_bn.active || g_bn.failed || g_bn.warned) {
+            bool show = g_bn.shown && !g_banner_dead;
+            banner_release();   // copies the kept frame back (size / format checked), frees
+            if (show) if (IDXGISwapChain* sc = banner_swapchain()) { sc->Present(1, 0); ++g_banner_presents; }
+        }
+        return;
+    }
+    if (!g_session || !g_notice_on || g_notice.empty() || g_bn.failed) return;
+    uint64_t now = GetTickCount64();
+    if (now < g_bn.retry) return;
+    if (g_bn.active && g_notice == g_bn.text && now - g_bn.last < 250) return;
+    LARGE_INTEGER q0, q1, qf; QueryPerformanceCounter(&q0);
+    Banner& b = g_bn;
+    const char* why = nullptr;
+    bool lasting = false;
+    IDXGISwapChain* sc = banner_swapchain();
+    if (!sc) why = "no swap chain";
+    else if (!b.active) {
+        if (banner_begin(sc, why)) {
+            b.active = true; ++g_banner_holds;
+            logf("banner: on (%ux%u format %d, scale %u, band y %u..%u)", b.w, b.h, static_cast<int>(b.fmt), b.scale, b.y0, b.y0 + b.bh);
+        } else lasting = std::strcmp(why, "no back buffer") != 0;
+    }
+    if (!why) {
+        ID3D11Texture2D* bb = banner_backbuffer(sc);
+        D3D11_TEXTURE2D_DESC d{};
+        if (bb) bb->GetDesc(&d);
+        if (!bb) why = "no back buffer";
+        else if (d.Width != b.w || d.Height != b.h || d.Format != b.fmt || d.SampleDesc.Count > 1) why = "back buffer changed";
+        else {
+            if (g_notice != b.text) {
+                banner_draw(g_notice);
+                b.ctx->UpdateSubresource(b.band, 0, nullptr, b.px.data(), b.w * 4, 0);
+                b.text = g_notice;
+            }
+            b.ctx->CopyResource(bb, b.keep);
+            b.ctx->CopySubresourceRegion(bb, 0, 0, b.y0, 0, b.band, 0, nullptr);
+            b.shown = true;
+        }
+        if (bb) bb->Release();
+        if (!why) {
+            HRESULT hr = sc->Present(1, 0);
+            ++b.presents; ++g_banner_presents;
+            if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) { g_banner_dead = true; lasting = true; why = "device lost"; }
+            else if (FAILED(hr)) why = "present failed";
+        }
+    }
+    b.last = now;
+    QueryPerformanceCounter(&q1); QueryPerformanceFrequency(&qf);
+    g_banner_us = static_cast<double>(q1.QuadPart - q0.QuadPart) * 1e6 / static_cast<double>(qf.QuadPart);
+    if (why) {
+        ++g_banner_fails; g_banner_state = why;
+        if (lasting) {
+            b.failed = true;
+            logf("banner: skipped for this hold (%s)%s", why, g_banner_dead ? "; off for the run" : "");
+        } else {
+            b.retry = now + 250;
+            if (!b.warned) logf("banner: %s, retrying every 250 ms this hold", why);
+            b.warned = true;
+        }
+    } else g_banner_state = "shown";
+}
+// Every frame that is not held (hooked_frame, before the pass): give the game its frame back, free all.
+void banner_release() {
+    if (!g_bn.active && !g_bn.failed && !g_bn.warned) return;
+    Banner& b = g_bn;
+    if (b.shown && !g_banner_dead) {
+        IDXGISwapChain* sc = banner_swapchain();
+        if (ID3D11Texture2D* bb = sc ? banner_backbuffer(sc) : nullptr) {
+            D3D11_TEXTURE2D_DESC d; bb->GetDesc(&d);
+            if (d.Width == b.w && d.Height == b.h && d.Format == b.fmt) b.ctx->CopyResource(bb, b.keep);   // else the game redraws a resized buffer anyway
+            bb->Release();
+        }
+    }
+    if (b.active) logf("banner: off after %llu presents", static_cast<unsigned long long>(b.presents));
+    if (g_banner_state == "shown") g_banner_state = "idle";   // a failure reason stays readable after the hold
+    banner_free();
+}
+
 // The clean end of a session on this copy (the peer ends on our BYE, or on its own timeout).
 // - BYE (send_bye): one now, then one every 100 ms (10 in all), tagged with the nonce; then the socket
 //   is disconnected from the peer (the host keeps its port and can take a new HELLO later).
@@ -7083,6 +7367,10 @@ void session_state(Value& v) {
     v.set("nonce", static_cast<double>(g_session_nonce));
     v.set("endReason", g_end_reason); v.set("endAgoMs", static_cast<double>(g_end_ms ? now - g_end_ms : 0)); v.set("ends", static_cast<double>(g_session_ends));
     v.set("notice", g_notice); v.set("noticeReason", std::string(g_notice_reason)); v.set("countdownS", static_cast<double>(g_notice_countdown)); v.set("notices", static_cast<double>(g_notices));
+    Value bn = Value::object();   // notice v2: state "idle" / "shown" / why the last one was skipped
+    bn.set("on", g_banner_on); bn.set("dead", g_banner_dead); bn.set("active", g_bn.active); bn.set("state", g_banner_state);
+    bn.set("presents", static_cast<double>(g_banner_presents)); bn.set("holds", static_cast<double>(g_banner_holds)); bn.set("fails", static_cast<double>(g_banner_fails)); bn.set("lastUs", g_banner_us);
+    v.set("banner", bn);
     v.set("peerProgressMs", static_cast<double>(g_peer_progress_ms ? now - g_peer_progress_ms : 0));
     v.set("selfProgressMs", static_cast<double>(g_self_progress_ms ? now - g_self_progress_ms : 0));
     v.set("stuckMs", static_cast<double>(g_session ? session_stuck_ms(now) : 0));
@@ -7501,6 +7789,10 @@ void register_ls_methods(coopbridge::Server& s) {
         logf("test: ls.stall %llu ms%s", static_cast<unsigned long long>(ms), g_stall_arm ? " at the next epoch start" : "");
         Value v = Value::object(); v.set("ms", static_cast<double>(ms)); v.set("armed", g_stall_arm != 0); return v;
     });
+    s.Register("session.banner", [](const Value& p) {   // {on?}: the hold banner on / off on this copy (tests); returns its state
+        if (!p.get("on").isNull()) g_banner_on = p.get("on").asBool(g_banner_on);
+        Value v = Value::object(); session_state(v); return v.get("banner");
+    });
     s.Register("session.timeouts", [](const Value& p) {   // {silence, stuck, refused, lobby, notice} in ms (tests; set both copies)
         auto take = [&](const char* k, int& dst, int lo) { if (!p.get(k).isNull()) dst = std::max(lo, static_cast<int>(p.get(k).asNumber(dst))); };
         take("silence", g_to_silence, 1000); take("stuck", g_to_stuck, 1000); take("refused", g_to_refused, 100); take("lobby", g_to_lobby, 1000); take("notice", g_notice_ms, 0);
@@ -7773,8 +8065,9 @@ void hooked_frame() {
     if (g_ls_role) {
         if (stall_frame()) { session_quit_check(); return; }   // test knob ls.stall
         ls_epoch_begin();
-        if (ls_hold_frame()) { session_quit_check(); return; }   // this tick cannot run yet: nothing below runs this frame; the loop's quit check 0xF970 runs right after, so look at the quit flag again (BYE)
+        if (ls_hold_frame()) { banner_held(); session_quit_check(); return; }   // this tick cannot run yet: nothing below runs this frame; the hold banner (render only; its Present can block a vblank) first, then the quit flag again (BYE) last, as the loop's quit check 0xF970 runs right after
     }
+    banner_release();   // not held (or the session just ended): the game's own frame back in the back buffer before the pass presents it
     cw_pre_tick();
     if (g_p2_prim_purge > 0) { p2_prims_purge(); if (--g_p2_prim_purge == 0) g_p2_prims.clear(); }
     cam_twin_tick();
