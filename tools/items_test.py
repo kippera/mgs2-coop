@@ -2,14 +2,20 @@
 """Per-player item checks on two copies in a lobby session (lockstep running). For each test: give the
 weapon/item on the same tick on both copies (ls.give; the reply must say queued; a model the area
 lacks makes the give refused at the tick, a FAIL on the count), check the counts on both copies
-(ls.inv), equip it through that player's menu (bot pad on its copy), check the equipped ids, then record both copies' camera slots, P1/P2 equipped
-ids and life, mismatches, and a screenshot of each copy (local/shots/items_<test>_<copy>.png).
+(ls.inv), equip it (ls.equip on the same tick on both copies; --menu: through that player's menu with
+the bot pad on its copy, which cannot reach gear in a sub-menu such as the NVG, Stinger or Nikita),
+check the equipped ids, then record both copies' camera slots, P1/P2 equipped ids and life,
+mismatches, and a screenshot of each copy (local/shots/items_<test>_<copy>.png).
 Gear is given to P1 (who 1): the inventory rule (inv_mirror) gives it to P2 on the same tick; then P2
 equips / checks / unequips it, then P1. The ration (a consumable) is given to one player only and must
 not reach the other.
-Usage: python3 -I items_test.py [--force] TEST [TEST ...]   (nvg therm bdu ration stinger psg1 dmic nikita)
---force: give gear even when its model is not loaded (ls.give force:1; the model guard then skips the
-build: check the log for 'modelguard:')."""
+nikita: each player fires (Square) and steers alone, then both at once; diag.nikita must show each
+missile with its own player's pad (P2: pad 1) and camera slot (P2: slot 1, adopted as P2's helper),
+the other player's sticks must not turn it, and its own player's stick must.
+Usage: python3 -I items_test.py [--force] [--menu] TEST [TEST ...]   (nvg therm bdu ration stinger psg1 dmic nikita)
+--force: give and equip gear even when its model is not loaded (ls.give / ls.equip force:1; the model
+guard then skips the build: check the log for 'modelguard:').
+--menu: equip through the player's menu (bot pad) instead of ls.equip."""
 import os, re, struct, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bot
@@ -19,6 +25,7 @@ H, G = Copy("game"), Copy("game2")
 ROOT = bot.ROOT
 L2, R2, R1, L1, SQUARE, UP = 0x1, 0x2, 0x8, 0x4, 0x80, 0x1000
 FORCE = False
+MENU = False
 RESULTS = []
 
 def check(what, ok, detail=""):
@@ -85,10 +92,26 @@ def give(who, kind, idn, count):
     return check(f"give {kind} {idn}: applied to P{who} at the tick", after.get(f"p{who}") == count,
                  f"(P{who} {before.get(f'p{who}')} -> {after.get(f'p{who}')}; a model missing at the tick refuses it, see the log)")
 
-def pad(c, buttons, frames, lx=128, ly=128, wait=True, after=6):
-    c.re.call("pad.raw", {"buttons": "%X" % buttons, "frames": frames, "lx": lx, "ly": ly, "wait": wait, "after": after})
+def pad(c, buttons, frames, lx=128, ly=128, wait=True, after=6, rx=128, ry=128):
+    c.re.call("pad.raw", {"buttons": "%X" % buttons, "frames": frames, "lx": lx, "ly": ly, "rx": rx, "ry": ry, "wait": wait, "after": after})
 
 def equip(who, kind, idn):
+    return equip_menu(who, kind, idn) if MENU else equip_cmd(who, kind, idn)
+
+def equip_cmd(who, kind, idn):
+    """ls.equip on the same tick on both copies (what the menus' setters do; id 0 unequips). Ownership
+    and the model are checked at the tick (unless --force): a refusal shows as an unchanged id."""
+    t = tick_both() + 45
+    rep = [c.mod.call("ls.equip", {"who": who, "kind": kind, "id": idn, "tick": t, "force": 1 if FORCE else 0}) for c in (H, G)]
+    print(f"equip P{who} {kind} {idn} at tick {t}: host {rep[0]} | guest {rep[1]}", flush=True)
+    if rep[0].get("queued") != rep[1].get("queued") or not rep[0].get("queued"):
+        check(f"equip P{who} {kind} {idn} queued on both copies", False, f"(host {rep[0]}, guest {rep[1]})")
+        return equipped(H if who == 1 else G, who)
+    if not wait_tick(t): check(f"equip {kind} {idn}: tick {t} reached", False)
+    time.sleep(0.5)   # the player's handler (0x526B00 / 0x526D10) rebuilds the actor in the next update
+    return equipped(H if who == 1 else G, who)
+
+def equip_menu(who, kind, idn):
     # One step per open/close: P2's choice is applied only after its menu closes (the menu stays
     # lent to P2 until it is idle), so the equipped id can only be checked with the menu closed.
     c = H if who == 1 else G
@@ -126,6 +149,14 @@ def report(tag, extra=""):
     print(f"{tag}: P1 {equipped(H, 1)} P2(host) {equipped(H, 2)} P2(guest) {equipped(G, 2)} | slots host {slots(H)} guest {slots(G)} | "
           f"mismatches host {st['mismatches']} guest {sg['mismatches']} session {st.get('session')} {extra}", flush=True)
 
+def item_prims(tag):
+    """diag.itemprims on both copies: each player's item screen prims (flags), thermal filters and the
+    thermal render word; P2's relabelled HUD layouts. The flags are what the game left (the per-screen
+    changes are made only around each draw)."""
+    for c in (H, G):
+        try: print(f"{tag}: {c.game} item prims {c.mod.call('diag.itemprims')}", flush=True)
+        except Exception as ex: print(f"{tag}: {c.game} diag.itemprims failed: {ex}", flush=True)
+
 def mismatches(): return H.mod.call("ls.state")["mismatches"] + G.mod.call("ls.state")["mismatches"]
 
 def unequip(who, kind):
@@ -147,6 +178,7 @@ def gear(name, kind, idn, count, action=None, raiden_only=False):
         e = equip(who, kind, idn)
         if check_equipped(who, kind, idn, name):
             report(f"{name} P{who} equipped")
+            item_prims(f"{name} P{who} equipped")
             if action: action(who)
             shot(f"{name}_p{who}")
         time.sleep(1.0)
@@ -158,17 +190,92 @@ def first_person(name):
     def act(who):
         c = H if who == 1 else G
         pad(c, R1, 120, wait=False); time.sleep(1.2)   # first person held (should be forced anyway)
-        report(f"{name} P{who} R1"); shot(f"{name}_p{who}_fp")
+        report(f"{name} P{who} R1"); item_prims(f"{name} P{who} R1"); shot(f"{name}_p{who}_fp")
         time.sleep(1.5)
     return act
 
+def nik(c):
+    """diag.nikita on one copy: {'p1': {...}, 'p2': {...}}; a player without a missile has missile 0000..."""
+    return c.mod.call("diag.nikita")
+
+def has_missile(d): return bool(d) and d.get("index") is not None
+
+def nik_both(tag):
+    dh, dg = nik(H), nik(G)
+    print(f"{tag}: diag.nikita host {dh}", flush=True)
+    print(f"{tag}: diag.nikita guest {dg}", flush=True)
+    return dh, dg
+
+def angles(d): return (d.get("yaw"), d.get("pitch"))
+
+def nikita_checks(who, dh, dg, tag):
+    """The missile of player `who`: on both copies, with that player's pad and camera slot (P2: pad 1
+    0x167D738, slot 1, adopted as P2's helper, index 0 for P2's swapped state slot)."""
+    ok = True
+    for c, d in (("host", dh), ("guest", dg)):
+        m = d.get(f"p{who}", {})
+        ok &= check(f"{tag}: P{who}'s missile exists on the {c}", has_missile(m), f"({m})")
+        if not has_missile(m): continue
+        want_pad, want_slot = ("167D710", 0) if who == 1 else ("167D738", 1)
+        check(f"{tag}: P{who}'s missile reads pad {want_pad} on the {c}", m.get("pad") == want_pad, f"(pad {m.get('pad')})")
+        check(f"{tag}: P{who}'s missile camera in slot {want_slot} on the {c}", m.get("camSlot") == want_slot, f"(slot {m.get('camSlot')})")
+        check(f"{tag}: P{who}'s missile index 0 on the {c}", m.get("index") == 0, f"(index {m.get('index')})")
+        check(f"{tag}: P{who}'s state slot says flying on the {c}", m.get("state7E4") in (1, 2), f"(state {m.get('state7E4')})")
+        if who == 2:
+            check(f"{tag}: P2's missile adopted (runs with P2's globals) on the {c}", m.get("adopted") is True)
+            check(f"{tag}: P2's missile camera not chosen by P1's slot 0 on the {c}", m.get("chosenBySlot0") is not True)
+    return ok
+
 def nikita_fire(who):
-    c = H if who == 1 else G
-    pad(c, SQUARE, 8); time.sleep(1.0)   # fire
+    c, other = (H, G) if who == 1 else (G, H)
+    before = nik_both(f"nikita P{who} before")
+    pad(c, SQUARE, 8); time.sleep(1.0)   # fire (Square)
+    dh, dg = nik_both(f"nikita P{who} fired")
     report(f"nikita P{who} fired"); shot(f"nikita_p{who}_fired")
-    pad(c, 0, 60, lx=255, wait=False); time.sleep(1.2)   # steer with that player's stick
-    report(f"nikita P{who} steering"); shot(f"nikita_p{who}_steer")
-    time.sleep(4); report(f"nikita P{who} after missile")
+    if not nikita_checks(who, dh, dg, f"nikita P{who}"): return
+    o = 3 - who
+    check(f"nikita P{who}: no missile appeared for P{o}", has_missile(before[0].get(f"p{o}", {})) or not has_missile(dh.get(f"p{o}", {})))
+    # The other player's sticks must not steer this missile (both sticks, both directions held).
+    a0 = angles(nik(c)[f"p{who}"])
+    pad(other, 0, 40, lx=255, ly=0, rx=255, ry=0); time.sleep(0.3)
+    a1 = angles(nik(c)[f"p{who}"])
+    check(f"nikita P{who}: P{o}'s sticks do not steer P{who}'s missile", a0 == a1, f"({a0} -> {a1})")
+    # Its own player's left stick, then right stick (the steering reads pad +0x14/+0x15; which stick
+    # those bytes are is not verified): one of them must turn the missile.
+    pad(c, 0, 40, lx=255, ly=0); time.sleep(0.3)
+    a2 = angles(nik(c)[f"p{who}"])
+    report(f"nikita P{who} steering left stick", f"angles {a1} -> {a2}"); shot(f"nikita_p{who}_steer")
+    pad(c, 0, 40, rx=255, ry=0); time.sleep(0.3)
+    a3 = angles(nik(c)[f"p{who}"])
+    report(f"nikita P{who} steering right stick", f"angles {a2} -> {a3}")
+    check(f"nikita P{who}: P{who}'s stick steers the missile", a1 != a2 or a2 != a3, f"(left {a1} -> {a2}, right {a2} -> {a3})")
+    time.sleep(4); nik_both(f"nikita P{who} after missile"); report(f"nikita P{who} after missile")
+
+def log_has(copy, pattern):
+    txt = open(os.path.join(ROOT, copy, "plugins", "mgs2coop.log"), errors="replace").read()
+    return re.findall(pattern, txt)
+
+def nikita():
+    """P2 then P1 fire and steer alone (gear), then both at once: two missiles, each with its own
+    player's camera slot and pad."""
+    for c in (H, G):
+        m = log_has(c.game, r"nikita: P2 launcher / missile hooks (\d+)/(\d+)")
+        check(f"nikita hooks installed on {c.game}", bool(m) and m[-1][0] == m[-1][1], f"({m[-1] if m else 'no log line'})")
+    gear("nikita", "weapon", 6, 10, nikita_fire)
+    for c in (H, G):
+        check(f"nikita: P2's missile adopted on {c.game} (log)", bool(log_has(c.game, r"P2 equip adopt: \+3000 actor \S+ update 4EA050")))
+    m0 = mismatches()
+    for who in (1, 2): equip(who, "weapon", 6)
+    if not all([check_equipped(who, "weapon", 6, "nikita both") for who in (1, 2)]): return
+    pad(H, SQUARE, 8, wait=False); pad(G, SQUARE, 8); time.sleep(1.0)
+    dh, dg = nik_both("nikita both fired")
+    report("nikita both fired"); shot("nikita_both")
+    nikita_checks(1, dh, dg, "nikita both"); nikita_checks(2, dh, dg, "nikita both")
+    pad(H, 0, 40, lx=0, rx=0, wait=False); pad(G, 0, 40, lx=255, rx=255); time.sleep(0.3)
+    nik_both("nikita both steering"); report("nikita both steering"); shot("nikita_both_steer")
+    time.sleep(4); nik_both("nikita both after")
+    for who in (2, 1): unequip(who, "weapon")
+    check("nikita both: no mismatching ticks", mismatches() == m0, f"({m0} -> {mismatches()})")
 
 def ration():
     """A consumable: given to one player, it must not reach the other."""
@@ -195,19 +302,22 @@ def ration():
     check("ration: no mismatching ticks", mismatches() == m0, f"({m0} -> {mismatches()})")
 
 TESTS = {
-    "nvg":     lambda: gear("nvg", "item", 12, 1),
-    "therm":   lambda: gear("therm", "item", 13, 1),
+    # goggles: equipped with ls.equip (the NVG sits in a sub-menu); the shots show the overlay and the
+    # screen filter, which belong on the wearer's screen only (P2's: the guest, right)
+    "nvg":     lambda: gear("nvg", "item", 12, 1, first_person("nvg")),
+    "therm":   lambda: gear("therm", "item", 13, 1, first_person("therm")),
     "bdu":     lambda: gear("bdu", "item", 6, 1, raiden_only=True),
     "ration":  ration,
     "stinger": lambda: gear("stinger", "weapon", 7, 20, first_person("stinger")),
     "psg1":    lambda: gear("psg1", "weapon", 4, 20, first_person("psg1")),
     "dmic":    lambda: gear("dmic", "weapon", 12, 1, first_person("dmic")),
-    "nikita":  lambda: gear("nikita", "weapon", 6, 10, nikita_fire),
+    "nikita":  nikita,
 }
 
 if __name__ == "__main__":
     args = sys.argv[1:]
     if "--force" in args: FORCE = True; args.remove("--force")
+    if "--menu" in args: MENU = True; args.remove("--menu")
     for name in args:
         print(f"===== {name}", flush=True)
         try: TESTS[name]()
