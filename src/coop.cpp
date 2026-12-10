@@ -1358,9 +1358,18 @@ void draw_local_icon(int k, int L, uint32_t f) {
     }
     if (L == 1) swap_out();
 }
+// For the other player's menu notice (lobby_draw): whether menu k is open (+0x44 != 0) and for how
+// many updates in a row, whose it is, and the frame it last ran (read only, after the update).
+int g_menu_open_n[2] = {}, g_menu_open_owner[2] = {};
+uint64_t g_menu_seen_frame[2] = {};
+void menu_note(int k, unsigned char* m) {
+    g_menu_open_n[k] = *reinterpret_cast<int*>(m + 0x44) != 0 ? g_menu_open_n[k] + 1 : 0;
+    g_menu_open_owner[k] = g_menu_owner[k];
+    g_menu_seen_frame[k] = g_frames;
+}
 void menu_update(int hk, int k, unsigned char* m) {
     auto& h = g_menu_hooks[hk];
-    if (!g_p2 || g_p2_updating || g_p2h_active) { g_menu_owner[k] = 0; h.call<void>(m); return; }
+    if (!g_p2 || g_p2_updating || g_p2h_active) { g_menu_owner[k] = 0; h.call<void>(m); if (!g_p2_updating && !g_p2h_active) menu_note(k, m); return; }
     if (g_menu_lend) {
         const uint32_t btn = k == 0 ? 0x2 : 0x1;
         uint32_t b0 = at<uint32_t>(0x167D710 + 4), b1 = at<uint32_t>(kPad1Rva + 4);
@@ -1389,6 +1398,7 @@ void menu_update(int hk, int k, unsigned char* m) {
         g_p2h_active = false; swap_out();
         std::memcpy(m + 0x38, &pad, 8);
     }
+    menu_note(k, m);
     if (!screens) return;
     int L = g_ls_role == 2 ? 1 : 0;
     bool open = *reinterpret_cast<int*>(m + 0x44) != 0;
@@ -2229,8 +2239,10 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
 using ShouldPauseFn = uint64_t (*)(uint64_t, uint64_t);
 ShouldPauseFn g_should_pause_orig = nullptr;
 extern int g_ls_role;
+extern bool g_bginput; extern uint64_t g_session_ends;
 uint64_t hooked_should_pause(uint64_t a, uint64_t b) {
     if (g_ls_role) return 0;
+    if (g_bginput && g_session_ends) return 0;   // a same-PC test after its session ended: the unfocused copy must not pause
     return g_should_pause_orig ? g_should_pause_orig(a, b) : 0;
 }
 void install_should_pause_hook() {
@@ -3284,6 +3296,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "soundsync %d", &v) == 1) g_snd_sync = v != 0;
         else if (std::sscanf(line, "hold %d", &v) == 1) g_hold_on = v != 0;
         else if (std::sscanf(line, "holdspin %d", &v) == 1) g_holdspin_ms = std::clamp(v, 0, 15);
+        else if (std::sscanf(line, "udpconnect %d", &v) == 1) { extern bool g_udp_connect; g_udp_connect = v != 0; }
         else if (std::sscanf(line, "simloss %d", &v) == 1) { g_netsim.loss_pct = std::clamp(v, 0, 100); sim_init(); }
         else if (std::sscanf(line, "simdelay %d", &v) == 1) { g_netsim.delay_ms = std::max(0, v); sim_init(); }
         else if (std::sscanf(line, "simjitter %d", &v) == 1) { g_netsim.jitter_ms = std::max(0, v); sim_init(); }
@@ -3361,6 +3374,33 @@ void sim_init() {
 bool g_session = false;
 uint64_t g_peer_last_rx = 0, g_refused_since = 0, g_refused_count = 0;
 int g_last_net_err = 0;
+// Session liveness (see "lobby sessions" after the holds): the host draws a nonce for each session
+// (sent in WELCOME.proc); STATUS and BYE carry it, so packets of an earlier session are ignored.
+// Progress is the peer's frame counter (g_frames: every frame that is not held, also between
+// epochs, in cutscenes, loads, menus and codec calls), from its STATUS, and its lockstep tick.
+uint32_t g_session_nonce = 0;
+uint64_t g_peer_progress_ms = 0, g_self_progress_ms = 0;
+struct PeerStatus { uint32_t epoch = 0, tick = 0, frames = 0; uint16_t flags = 0, reason = 0, lobby = 0; char area[16] = {}; uint64_t ms = 0; bool have = false; };
+PeerStatus g_peer_status;
+uint32_t g_peer_ls_epoch = 0, g_peer_ls_T = 0;   // the newest (epoch, tick) seen in the peer's live lockstep packets
+uint64_t g_status_tx = 0, g_status_rx = 0, g_bye_tx = 0, g_bye_rx = 0, g_session_stale_rx = 0;
+bool g_udp_connect = true;       // config "udpconnect 0": keep the socket unconnected in sessions
+bool g_sock_connected = false;
+// How a session ends (session_end); the names go to the log, ls.state endReason and the panel.
+enum : int { SE_NONE = 0, SE_LEFT, SE_NOSIGNAL, SE_NOPROGRESS, SE_CLOSED, SE_TITLE, SE_QUIT, SE_LOCAL, SE_CRASH };
+const char* const kEndName[] = {"", "PEER LEFT", "NO SIGNAL", "NO PROGRESS", "CLOSED", "BACK ON THE TITLE", "GAME CLOSING", "LEFT (TEST)", "CRASH (TEST)"};
+int g_to_silence = 20000, g_to_stuck = 120000, g_to_refused = 3000, g_to_lobby = 10000, g_notice_ms = 750;   // bridge session.timeouts (tests)
+int g_end_pending = SE_NONE; bool g_end_pending_bye = false;   // asked by a packet or the bridge; done at the next frame start
+bool g_session_played = false;   // an epoch ran in this session: back on the idle title means this player left
+bool g_nosave = false;           // the guest after its session ended plays on in the host's world: saving is off
+int g_bye_left = 0;              // BYEs still to send (one every 100 ms after the first)
+// Any valid packet from the peer: it is alive, and a "connection refused" seen before was stale.
+void peer_alive() { g_peer_last_rx = GetTickCount64(); g_refused_since = 0; }
+// A packet from the peer's live lockstep: (epoch, tick) only grows, so reordered packets and the
+// answers from a kept previous epoch (flag kFlInEpoch clear) never count as progress.
+void peer_ls_progress(uint32_t epoch, uint32_t tick) {
+    if (epoch > g_peer_ls_epoch || (epoch == g_peer_ls_epoch && tick > g_peer_ls_T)) { g_peer_ls_epoch = epoch; g_peer_ls_T = tick; g_peer_progress_ms = GetTickCount64(); }
+}
 // Socket errors other than "nothing to read": counted, and logged once per error code. "Connection
 // reset / refused" (ICMP port unreachable: the peer's game is gone) is timed for the session rules.
 int net_note_err(const char* where) {
@@ -3389,6 +3429,29 @@ int net_tx(const void* data, int len) {
     int r = sendto(g_sock, static_cast<const char*>(data), len, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
     if (r < 0) net_note_err("send");
     return r;
+}
+
+// Lobby sessions: the socket is connect()ed to the peer (host: when it accepts the HELLO; guest: when it
+// starts joining), because Wine/Proton reports ICMP port unreachable (WSAECONNRESET / WSAECONNREFUSED,
+// "the peer's game is gone") only on a connected UDP socket (measured: never on the unconnected one).
+// The kernel then delivers only the peer's datagrams, which are the only ones a session takes anyway
+// (lobby_handle drops other senders); sendto to g_peer is unchanged. Undone with AF_UNSPEC when the
+// session ends (after the BYEs), when the lobby is left and before every HOST / JOIN, so a host can
+// take a new player's HELLO again; if that fails the socket is closed (the next HOST / JOIN opens a
+// new one). Config-mode lockstep never connects.
+void session_connect() {
+    if (!g_udp_connect || g_sock == INVALID_SOCKET || g_sock_connected) return;
+    if (connect(g_sock, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer) == 0) { g_sock_connected = true; logf("session: socket connected to the peer"); }
+    else logf("session: connect to the peer failed (error %d); refusals may not be reported", WSAGetLastError());
+}
+void session_disconnect() {
+    if (!g_sock_connected) return;
+    g_sock_connected = false;
+    if (g_sock == INVALID_SOCKET) return;
+    sockaddr_in none{}; none.sin_family = AF_UNSPEC;
+    if (connect(g_sock, reinterpret_cast<const sockaddr*>(&none), sizeof none) == 0) { logf("session: socket disconnected from the peer"); return; }
+    logf("session: disconnect failed (error %d): socket closed instead", WSAGetLastError());
+    closesocket(g_sock); g_sock = INVALID_SOCKET;
 }
 
 void net_receive() {
@@ -3564,6 +3627,11 @@ unsigned char* g_as_work = nullptr; int g_as_ticks = 0; bool g_as_done = false;
 
 unsigned char* g_ft_work = nullptr;
 void fixed_time_pre_tick() {
+    extern bool g_ft_restore;
+    if (g_ft_restore && at<unsigned char*>(kPlayerWorkRva) != g_ft_work) {   // a session ended: the config's fixedtime from the next player work on
+        g_ft_restore = false; g_fixed_time = g_fixed_time_cfg;
+        logf("fixedtime: back to the config's %s", g_fixed_time ? "on" : "off");
+    }
     if (!g_fixed_time) return;
     // Restart from the same value whenever a new player actor appears (stage start or restart):
     // loading takes a different number of ticks in each copy, the player's arrival does not.
@@ -3941,7 +4009,8 @@ void ls_receive() {
         std::memcpy(&pk, buf, sizeof pk);
         if (pk.magic != kLsMagic || pk.count > 8) continue;
         ++g_ls_rx;
-        g_peer_last_rx = GetTickCount64();
+        peer_alive();
+        if (pk.flags & kFlInEpoch) peer_ls_progress(pk.epoch, pk.my_T);
         if (pk.epoch != g_ls_epoch) {   // the peer is still in an epoch we have left
             for (int k = 0; k < 2; ++k)
                 if (g_prev[k].epoch && pk.epoch == g_prev[k].epoch) { if (pk.flags & (kFlHeld | kFlInEpoch)) ls_reply(k, pk); break; }
@@ -4172,6 +4241,7 @@ bool idle_take(const char* data, int n) {
     if (n != static_cast<int>(sizeof(IdlePacket))) return false;
     IdlePacket p; std::memcpy(&p, data, sizeof p);
     if (p.magic != kIdleMagic) return false;
+    peer_alive();
     if (g_ls_role != 2 || g_ls_active) return true;   // in lockstep: taken off the socket, not latched
     ++g_idle_rx;
     if (p.seq < g_idle_last_seq && g_idle_last_seq - p.seq < 100000) return true;   // old (host restarts reset seq)
@@ -4222,8 +4292,8 @@ bool main_menu_idle() {
     return g_menu_drv && g_frames - g_menu_drv_frame <= 2 && *reinterpret_cast<int*>(g_menu_drv + 0x78) == 1 && *reinterpret_cast<int*>(g_menu_drv + 0x7C) == 0;
 }
 constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
-constexpr uint32_t kLobbyProto = 2;   // 2: session flag, automatic delay in pad_[0]
-enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED };
+constexpr uint32_t kLobbyProto = 3;   // 2: session flag, automatic delay in pad_[0]; 3: session nonce, STATUS, BYE in game
+enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS };
 #pragma pack(push, 1)
 struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
 #pragma pack(pop)
@@ -4339,6 +4409,7 @@ void lobby_send(uint8_t type, const char* text = "") {
     if (type == LP_ACK) p.seq = g_lobby_newgame.seq;
     if (type == LP_PING) { p.seq = ++g_ping_seq; g_ping_sent[g_ping_seq & 7] = GetTickCount64(); g_ping_sent_seq[g_ping_seq & 7] = g_ping_seq; }
     if (type == LP_PONG) p.seq = g_pong_echo;
+    if (type == LP_WELCOME || type == LP_BYE) p.proc = static_cast<int32_t>(g_session_nonce);   // the session's nonce
     std::string out(reinterpret_cast<const char*>(&p), sizeof p);
     if (type == LP_HELLO || type == LP_WELCOME) out += sim_settings_text(type == LP_HELLO);   // extra payload: settings
     net_tx(out.data(), static_cast<int>(out.size()));
@@ -4387,7 +4458,8 @@ bool lobby_open_socket(int port, bool any) {
     return true;
 }
 void lobby_leave(const char* why) {
-    if (g_lobby_state >= 2 && g_lobby_state <= 3) lobby_send(LP_BYE);
+    if (g_lobby_state >= 2 && g_lobby_state <= 3) { lobby_send(LP_BYE); ++g_bye_tx; }
+    session_disconnect();
     logf("lobby: %s", why);
     g_lobby_msg = why;
     g_lobby_state = 0;
@@ -4395,8 +4467,11 @@ void lobby_leave(const char* why) {
     sync_reset("lobby left");
     g_session = false;
     if (!g_ls_work) { g_ls_role = 0; }
+    { extern bool g_ft_restore; if (g_fixed_time != g_fixed_time_cfg) g_ft_restore = true; }   // lobby_connected forced fixedtime on
 }
 void lobby_start(bool host) {
+    session_disconnect();   // an earlier session's peer must not filter this one's HELLO
+    g_refused_since = 0; g_bye_left = 0;   // nor may its last BYEs reach the new peer
     int port = std::atoi(g_lobby_port.c_str());
     if (port <= 0 || port > 65535) { g_lobby_msg = "BAD PORT"; return; }
     bool loop = !host && g_lobby_ip == "127.0.0.1";
@@ -4412,14 +4487,20 @@ void lobby_start(bool host) {
     else {
         g_peer = sockaddr_in{}; g_peer.sin_family = AF_INET; g_peer.sin_port = htons(static_cast<u_short>(port));
         if (inet_pton(AF_INET, g_lobby_ip.c_str(), &g_peer.sin_addr) != 1) { g_lobby_msg = "BAD IP ADDRESS"; return; }
+        g_session_nonce = 0;   // a BYE sent before WELCOME (lobby_leave) carries 0, not an earlier session's nonce
         g_lobby_state = 2; g_lobby_msg = "CONNECTING..."; g_lobby_last_rx = GetTickCount64();
         logf("lobby: joining %s:%d", g_lobby_ip.c_str(), port);
+        session_connect();   // a host that is not there is then reported in about 3 s (lobby_pump)
     }
 }
 void lobby_connected(int role) {
     sync_reset("lobby connected");
     g_lobby_state = 3; g_ls_role = role; g_fixed_time = true; g_lobby_last_rx = GetTickCount64();
     g_session = true; g_peer_last_rx = g_lobby_last_rx; g_refused_since = 0;
+    g_peer_progress_ms = g_self_progress_ms = g_lobby_last_rx; g_peer_status = PeerStatus{}; g_peer_ls_epoch = g_peer_ls_T = 0;
+    g_session_played = false; g_end_pending = SE_NONE; g_nosave = false; g_bye_left = 0;
+    { extern bool g_ft_restore; g_ft_restore = false; }   // an earlier session's pending fixedtime restore must not turn it off in this one
+    if (role == 1) session_connect();
     g_lobby_msg = role == 1 ? "PLAYER 2 JOINED" : "WAITING FOR THE HOST";
     logf("lobby: connected as %s", role == 1 ? "host (P1)" : "guest (P2)");
 }
@@ -4428,14 +4509,19 @@ void lobby_connected(int role) {
 // arrives while they own the socket (NEWGAME resends, ACKs) is not lost, and the lobby's own drain
 // leaves their packets alone once a game is starting.
 bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n);
+bool session_handle(const LobbyPacket& p, bool from_peer);
+uint32_t session_new_nonce();
 bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     if (n < static_cast<int>(sizeof(LobbyPacket))) return false;
     LobbyPacket p; std::memcpy(&p, data, sizeof p);
     if (p.magic != kLobbyMagic) return false;
     const char* extra = data + sizeof p; size_t extra_n = static_cast<size_t>(n) - sizeof p;
     if (p.arg[3] != 0x5359) lobby_trace("rx", p.type, p.seq);
+    bool from_peer = !from || (from->sin_addr.s_addr == g_peer.sin_addr.s_addr && from->sin_port == g_peer.sin_port);
+    if (from_peer && (g_session || g_lobby_state >= 2)) peer_alive();
     if (sync_handle(p, extra, extra_n)) return true;
-    if (g_lobby_state == 0) return true;
+    if (session_handle(p, from_peer)) return true;   // STATUS, BYE (in game too), PING in game
+    if (g_lobby_state == 0 && !(g_session && (p.type == LP_PING || p.type == LP_PONG))) return true;
     if (p.arg[3] == 0x5359 && (p.type == LP_BLOB || p.type == LP_BLOBACK || p.type == LP_LOADGO || p.type == LP_ACK)) return true;   // a resync's, not ours
     if (g_lobby_state == 1 && p.type == LP_HELLO && from) {
         g_peer = *from;
@@ -4446,6 +4532,7 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
         else if (p.swap != lobby_swap()) std::snprintf(why, sizeof why, "DIFFERENT CONFIRM BUTTON SETTING");
         if (why[0]) { lobby_send(LP_REJECT, why); logf("lobby: rejected a player: %s", why); return true; }
         sim_settings_apply(extra, extra_n, true);
+        g_session_nonce = session_new_nonce();
         lobby_send(LP_WELCOME); lobby_connected(1);
         return true;
     }
@@ -4453,7 +4540,7 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     g_lobby_last_rx = GetTickCount64();
     switch (p.type) {
     case LP_HELLO: if (g_lobby_state == 3 && g_ls_role == 1) lobby_send(LP_WELCOME); break;   // our WELCOME was lost
-    case LP_WELCOME: if (g_lobby_state == 2) { sim_settings_apply(extra, extra_n, false); lobby_connected(2); } break;
+    case LP_WELCOME: if (g_lobby_state == 2) { sim_settings_apply(extra, extra_n, false); g_session_nonce = static_cast<uint32_t>(p.proc); lobby_connected(2); } break;
     case LP_REJECT: if (g_lobby_state == 2) { g_lobby_state = 0; g_lobby_msg = std::string("REJECTED: ") + p.text; logf("lobby: rejected: %s", p.text); } break;
     case LP_PING: g_pong_echo = p.seq; lobby_send(LP_PONG); break;
     case LP_PONG:
@@ -4518,9 +4605,14 @@ void lobby_pump() {
     }
     uint64_t now = GetTickCount64();
     if (g_lobby_state == 2 && now - g_lobby_last_tx > 500) lobby_send(LP_HELLO);
-    if (g_lobby_state == 2 && now - g_lobby_last_rx > 10000) { g_lobby_state = 0; g_lobby_msg = "NO ANSWER FROM THE HOST"; }
+    // On the title: 10 s without a packet, or 3 s of "connection refused" with nothing valid since
+    // (the peer's port is closed: no game there, or it was closed; reported on the connected socket).
+    bool refused = g_refused_since && now - g_refused_since >= static_cast<uint64_t>(g_to_refused);
+    if (g_lobby_state == 2 && refused) { g_lobby_state = 0; g_lobby_msg = "NO HOST AT THAT ADDRESS"; logf("lobby: connection refused while joining"); }
+    if (g_lobby_state == 2 && now - g_lobby_last_rx > static_cast<uint64_t>(g_to_lobby)) { g_lobby_state = 0; g_lobby_msg = "NO ANSWER FROM THE HOST"; }
     if (g_lobby_state == 3 && now - g_lobby_last_tx > 250) lobby_send(LP_PING);
-    if (g_lobby_state == 3 && now - g_lobby_last_rx > 6000) lobby_leave("CONNECTION LOST");
+    if (g_lobby_state == 3 && refused) lobby_leave(g_ls_role == 1 ? "PLAYER 2 CLOSED THE GAME" : "THE HOST CLOSED THE GAME");
+    else if (g_lobby_state == 3 && now - g_lobby_last_rx > static_cast<uint64_t>(g_to_lobby)) lobby_leave("CONNECTION LOST");
     if (g_lobby_state == 4 && g_ls_role == 1 && g_lobby_acked != g_lobby_newgame.seq && now - g_lobby_last_tx > 100) lobby_send(g_lobby_newgame.type == LP_LOADGO ? LP_LOADGO : LP_NEWGAME);
     if (g_ls_role == 1 && g_lobby_blob_sending && now - g_lobby_blob_tx > 100) {
         g_lobby_blob_tx = now;
@@ -4534,7 +4626,7 @@ void hooked_ngdie(unsigned char* sm) {
     int proc = *reinterpret_cast<int*>(sm + 0x70);
     int16_t args[4]; std::memcpy(args, sm + 0x90, 8);
     g_ngdie_hook.call<void>(sm);
-    if (result == 1 && proc > 1) { g_last_save.clear(); sync_reset("new game"); }
+    if (result == 1 && proc > 1) { g_last_save.clear(); sync_reset("new game"); if (g_nosave) { g_nosave = false; logf("save: saving is on again (a new game)"); } }
     if (g_lobby_state == 3 && g_ls_role == 1 && result == 1 && proc > 1) {
         auto* blk = state_block();
         g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.seq = ++g_lobby_seq; g_lobby_newgame.proc = proc;
@@ -4610,7 +4702,20 @@ int hooked_loadstart() {   // 0xDB1F0
 }
 SafetyHookInline g_sv8_hook, g_sv4_hook, g_sv6_hook, g_sv10_hook;
 int save_handler(uint32_t op, SafetyHookInline& h, unsigned char* mgr) {
-    if (!g_ls_role) return h.call<int>(mgr);
+    if (g_nosave) {   // the guest after its session ended: this is the host's world (session_end)
+        if (g_saves_blocked++ < 20) logf("save: op %u refused (the session ended; saving is off until a load or a new game)", op);
+        toast("SAVING IS OFF: THE CO-OP SESSION ENDED");
+        return -1;
+    }
+    if (!g_ls_role && g_sv_host.have) {   // the session ended while the host held a result back: hand it over, do not write again
+        g_sv_host.have = false;
+        logf("save: host op %u hands its held result %d to the game (the session ended)", op, g_sv_host.res);
+        return g_sv_host.res;
+    }
+    if (!g_ls_role) {   // no co-op role; after a lobby session ended (session_end), "savedry 1" still applies on the host
+        if (g_save_dry && g_session_ends) { logf("save: op %u result 1 (dry run, nothing written; the session ended)", op); return 1; }
+        return h.call<int>(mgr);
+    }
     if (g_ls_role == 2) {
         if (!g_ls_active) {   // paused / between epochs: the guest never writes
             if (g_saves_blocked++ < 20) logf("save: guest op %u refused (no lockstep)", op);
@@ -4872,6 +4977,9 @@ void lobby_input() {
     if (!g_lobby_open && (*reinterpret_cast<uint32_t*>(dp + 4) == 0)) g_lobby_suppress = false;
 }
 void lobby_tick() {   // pad post hook, every frame
+    // Saving comes back on the title (every load and new game starts there; a game over's CONTINUE
+    // does not, and stays in the host's world).
+    if (g_nosave && main_menu_idle()) { g_nosave = false; logf("save: saving is on again (the title)"); }
     if (g_ls_active) { if (g_lobby_state) { g_lobby_state = 0; g_lobby_msg = ""; } g_lobby_open = false; return; }
     lobby_pump();
     lobby_apply_newgame();
@@ -4884,12 +4992,34 @@ void lobby_text(int x, int y, int r, int g, int b, const char* s) {
     reinterpret_cast<void (*)(const char*, ...)>(g_base + 0x777A0)("%s", s);
 }
 uint64_t g_lobby_draws = 0;
+// In a session, while the other player's weapon or item menu is open (the game pauses the world for
+// both, the menu is drawn only on its owner's screen: menuscreens), this screen says so. The menu
+// must have been open for 10 updates (a quick tap of R2 / L2 to switch does not flash the notice).
+// Owner 0 is P1 (the host), 1 is P2 (the guest); this copy's own player is P1 on the host.
+extern int g_menu_open_n[2], g_menu_open_owner[2]; extern uint64_t g_menu_seen_frame[2];
+const char* menu_notice_text() {
+    if (!g_session || !g_ls_active) return nullptr;
+    int L = g_ls_role == 2 ? 1 : 0;
+    static char b[48];
+    for (int k = 0; k < 2; ++k) {
+        if (g_frames - g_menu_seen_frame[k] > 2 || g_menu_open_n[k] < 10 || g_menu_open_owner[k] == L) continue;
+        std::snprintf(b, sizeof b, k == 0 ? "PLAYER %d IS CHOOSING A WEAPON" : "PLAYER %d IS IN THE ITEM MENU", g_menu_open_owner[k] + 1);
+        return b;
+    }
+    return nullptr;
+}
+extern std::string g_end_msg, g_end_msg2; extern uint64_t g_end_until, g_session_ends;
 void lobby_draw() {
+    uint64_t now = GetTickCount64();
+    bool ingame = !main_menu_idle() && (g_ls_work || at<unsigned char*>(kPlayerWorkRva));
     bool syncmsg = (g_ls_off || g_sync) && !g_sync_msg.empty() && g_ls_work;
-    bool toastmsg = !syncmsg && g_ls_work && GetTickCount64() < g_toast_until;
+    // (after a session ended g_ls_work is no longer kept: the player work counts then)
+    bool toastmsg = !syncmsg && (g_ls_work || (g_session_ends && ingame)) && now < g_toast_until;
+    bool endmsg = ingame && now < g_end_until && !g_end_msg.empty();   // the session-end message (session_end), 8 s
+    const char* menumsg = menu_notice_text();
     bool hint = !g_lobby_open && main_menu_idle() && !g_ls_active;
     bool status = !g_lobby_open && g_lobby_state != 0 && !g_ls_work && main_menu_idle();
-    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg) return;
+    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg && !endmsg && !menumsg) return;
     if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8)) return;
     // text buffer: starts at 0x15411B0, [0x15410C8] is its end, [0x15410D8] the write cursor
     auto cur = at<uint64_t>(0x15410D8), lo = reinterpret_cast<uint64_t>(g_base + 0x15411B0), hi = at<uint64_t>(0x15410C8);
@@ -4897,11 +5027,18 @@ void lobby_draw() {
     float inset = at<float>(0x15410EC); unsigned char slots[0x30]; std::memcpy(slots, g_base + 0x15410F0, sizeof slots);
     reinterpret_cast<void (*)(float)>(g_base + 0x77840)(0.0f);
     ++g_lobby_draws;
-    if (toastmsg) {
-        lobby_text(20, 250, 0x80, 0x80, 0x60, g_toast.c_str());
-    } else if (syncmsg) {
-        lobby_text(20, 250, 0x80, 0x70, 0x40, g_sync_msg.c_str());
-        if (!g_sync_hint.empty()) lobby_text(20, 266, 0x70, 0x80, 0x70, g_sync_hint.c_str());
+    if (endmsg || menumsg || toastmsg || syncmsg) {   // in game: each kind on its own line
+        if (endmsg) {
+            lobby_text(20, 202, 0x80, 0x60, 0x40, g_end_msg.c_str());
+            if (!g_end_msg2.empty()) lobby_text(20, 218, 0x80, 0x70, 0x50, g_end_msg2.c_str());
+        }
+        if (menumsg) lobby_text(20, 234, 0x70, 0x80, 0x80, menumsg);
+        if (toastmsg) {
+            lobby_text(20, 250, 0x80, 0x80, 0x60, g_toast.c_str());
+        } else if (syncmsg) {
+            lobby_text(20, 250, 0x80, 0x70, 0x40, g_sync_msg.c_str());
+            if (!g_sync_hint.empty()) lobby_text(20, 266, 0x70, 0x80, 0x70, g_sync_hint.c_str());
+        }
     } else if (g_lobby_open) {
         int x = 300, y = 70;   // the empty right half of the main menu (screen x ~ 2.15 * x + 47 at 1280 wide)
         lobby_text(x, y, 0x80, 0x80, 0x80, "CO-OP"); y += 24;
@@ -5201,6 +5338,7 @@ void ls_epoch_begin() {
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
             logf("lockstep: epoch %u starts (%s, delay %d)", g_ls_epoch, g_ls_role == 1 ? "host" : "guest", g_ls_delay);
+            if (g_session) g_session_played = true;
             // The state block clock drifted while loading (a different number of ticks in each
             // copy); the guest takes the host's value before running tick 0.
             g_ls_have_clock0 = false;
@@ -5282,7 +5420,10 @@ void ls_pre_tick() {
             if (g_ls_rng2k_have) {
                 if (at<uint32_t>(0x98AE08) != g_ls_rng2k) logf("lockstep: effect RNG at tick %u: %08X -> host's %08X", kRng2Tick, at<uint32_t>(0x98AE08), g_ls_rng2k);
                 at<uint32_t>(0x98AE08) = g_ls_rng2k;
-            } else logf("lockstep: no effect RNG from the host at tick %u", kRng2Tick);
+            } else {
+                logf("lockstep: no effect RNG from the host at tick %u", kRng2Tick);
+                if (g_session && !g_hold_on) { g_end_pending = SE_NOSIGNAL; g_end_pending_bye = true; }   // "hold 0": this copy keeps its own 0x98AE08, so the copies no longer agree; end the session at the next frame start (session_tick)
+            }
         }
     }
     if (g_ls_active && g_p2cv2_hash && g_ls_T == static_cast<uint32_t>(g_p2cv2_tick)) {
@@ -5318,6 +5459,15 @@ bool ls_ready(const char** why) {
     }
     return true;
 }
+// A hold ends: count it; after the notice threshold, a toast in sessions and the notice goes off.
+void hold_notice_end(uint64_t now, uint64_t held);
+void hold_end() {
+    if (!g_hold_since) return;
+    uint64_t now = GetTickCount64(), held = now - g_hold_since;
+    ++g_ls_stalls; g_ls_stall_ms += held; g_hold_since = 0; g_reason_since = 0;
+    g_ls_flags &= static_cast<uint8_t>(~(kFlHeld | kFlWantClock0 | kFlWantRng2k));
+    hold_notice_end(now, held);
+}
 // The hold decision for this frame: true = held (return before anything else runs).
 bool ls_hold_frame() {
     if (!g_hold_on) return false;
@@ -5327,12 +5477,12 @@ bool ls_hold_frame() {
         if (static_cast<int>(holdtest_rand() % 100) < g_holdtest_pct) g_holdtest_left = 1 + static_cast<int>(holdtest_rand() % static_cast<uint32_t>(std::max(1, g_holdtest_max)));
     }
     const char* why = "";
-    if (ls_ready(&why)) { if (g_hold_since) { ++g_ls_stalls; g_ls_stall_ms += GetTickCount64() - g_hold_since; g_hold_since = 0; g_reason_since = 0; g_ls_flags &= static_cast<uint8_t>(~(kFlHeld | kFlWantClock0 | kFlWantRng2k)); } return false; }
+    if (ls_ready(&why)) { hold_end(); return false; }
     if (std::strcmp(why, "TEST") != 0) {   // a short spin first: the data is often a millisecond away
         ULONGLONG t0 = GetTickCount64();
         while (GetTickCount64() - t0 < static_cast<ULONGLONG>(g_holdspin_ms)) {
             ls_receive();
-            if (ls_ready(&why)) { if (g_hold_since) { ++g_ls_stalls; g_ls_stall_ms += GetTickCount64() - g_hold_since; g_hold_since = 0; g_reason_since = 0; g_ls_flags &= static_cast<uint8_t>(~(kFlHeld | kFlWantClock0 | kFlWantRng2k)); } return false; }
+            if (ls_ready(&why)) { hold_end(); return false; }
             Sleep(1);
         }
     }
@@ -5346,9 +5496,11 @@ bool ls_hold_frame() {
     if (std::strcmp(why, "CLOCK0") == 0) g_ls_flags |= kFlWantClock0;
     if (std::strcmp(why, "RNG2K") == 0) g_ls_flags |= kFlWantRng2k;
     if (now - g_hold_tx >= 15) { ls_send(); g_hold_tx = now; }
-    // limits as before (the lobby-session rules come later)
+    // Config-mode limits as before. Lobby sessions have none of them: a hold lasts until the data
+    // arrives or the session ends (session_tick: 20 s without a packet, 120 s without progress).
     ULONGLONG held = now - g_reason_since;
-    if (std::strcmp(why, "CLOCK0") == 0 && held > 300000) { g_clock0_gaveup = true; logf("lockstep: no clock from the host after 300 s"); }
+    if (g_session) {}
+    else if (std::strcmp(why, "CLOCK0") == 0 && held > 300000) { g_clock0_gaveup = true; logf("lockstep: no clock from the host after 300 s"); }
     else if (std::strcmp(why, "RNG2K") == 0 && held > 5000) { g_rng2k_gaveup = true; logf("lockstep: no effect RNG from the host at tick %u", kRng2Tick); }
     else if ((std::strcmp(why, "INPUT") == 0 || std::strcmp(why, "SOUND") == 0) && held > (g_ls_remote_max == 0 ? 300000u : 10000u)) {
         g_ls_dead = true;
@@ -5356,6 +5508,319 @@ bool ls_hold_frame() {
     }
     if (at<uint32_t>(0x8526DC) == 0) Sleep(1);   // the frame limiter is off: do not spin
     return true;
+}
+// ---- lobby sessions: heartbeat, timeouts, the clean end, the hold notice ----------------------------
+// Everything here acts only while g_session (a lobby session). Config-mode lockstep ("lockstep
+// host|guest" in mgs2coop_net.txt) never sets it and keeps the limits in ls_hold_frame; it only gets
+// the notice data (ls.state, log lines).
+// Heartbeat: in game (lobby state 0 or 4, in an epoch or between epochs, held frames included) each
+// copy sends LP_STATUS every 250 ms from hooked_frame: seq = epoch, proc = session nonce, arg[0] =
+// flags (1 in an epoch, 2 held), arg[1] = hold reason, arg[2] = lobby state, blk6 = tick, blk158a =
+// frame counter (g_frames), text = area. In game, lobby packets reach lobby_handle through the one
+// reader (ls_receive), and while a game is starting through lobby_pump (host) and idle_follow (guest).
+// Timeouts, checked at the start of every frame in game (held frames too):
+// - no valid packet from the peer for 20 s: NO SIGNAL;
+// - no progress for 120 s: NO PROGRESS. Progress is the peer's frame counter (STATUS) or its live
+//   lockstep tick moving. A peer that reports itself held is waiting for this copy, so then this
+//   copy's own frames count as well: a long cutscene, load or codec call on one copy between epochs
+//   keeps the session (the waiting copy sees the other's frames move, the other sees a peer that
+//   waits for it while its own frames move); two copies waiting for each other, or a peer that runs
+//   frames but never gets past a held tick, do not. Idle players, the pause / item / weapon menus
+//   and codec calls run ticks, so they are progress (this is not an idle timer);
+// - "connection refused" with no valid packet for 3 s: CLOSED.
+// On the title the lobby keeps its own rules (lobby_pump: 10 s silence, 3 s refused).
+// Every end goes through session_end at a frame start (a BYE that arrives inside the pass, e.g. read
+// by ls_pads, is only noted), so lockstep never stops in the middle of a tick on this copy.
+uint64_t g_status_last = 0, g_bye_last = 0;
+bool g_quit_seen = false;
+bool g_p2_remove_pending = false, g_ft_restore = false;
+std::string g_end_msg, g_end_msg2, g_end_reason; uint64_t g_end_until = 0, g_end_ms = 0, g_session_ends = 0;
+uint64_t g_stall_until = 0, g_stall_arm = 0, g_stall_frames = 0;   // test knob ls.stall
+uint32_t session_new_nonce() {
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    uint32_t n = fnv(&q, sizeof q) ^ (GetCurrentProcessId() * 0x9E3779B1u) ^ static_cast<uint32_t>(GetTickCount64());
+    return n ? n : 1;
+}
+uint16_t hold_reason_code(const char* r) {
+    static const char* const k[] = {"CLOCK0", "RNG2K", "INPUT", "SOUND", "TEST"};
+    for (int i = 0; i < 5; ++i) if (std::strcmp(r, k[i]) == 0) return static_cast<uint16_t>(i + 1);
+    return 0;
+}
+void session_send_status() {
+    if (g_sock == INVALID_SOCKET) return;
+    LobbyPacket p{}; p.magic = kLobbyMagic; p.type = LP_STATUS; p.proto = kLobbyProto; p.build = lobby_build();
+    p.seq = static_cast<int32_t>(g_ls_epoch); p.proc = static_cast<int32_t>(g_session_nonce);
+    p.arg[0] = static_cast<int16_t>((g_ls_active ? 1 : 0) | (g_hold_since ? 2 : 0));
+    p.arg[1] = static_cast<int16_t>(g_hold_since ? hold_reason_code(g_hold_reason) : 0);
+    p.arg[2] = static_cast<int16_t>(g_lobby_state);
+    p.blk6 = g_ls_T; p.blk158a = static_cast<uint32_t>(g_frames);
+    if (auto* blk = state_block()) std::memcpy(p.text, blk + 0x2C, 15);
+    net_tx(&p, sizeof p);
+    ++g_status_tx;
+}
+void session_send_bye() { lobby_send(LP_BYE); ++g_bye_tx; }
+// STATUS and BYE (lobby_handle, after the sync messages): only the peer's, only with this session's nonce.
+bool session_handle(const LobbyPacket& p, bool from_peer) {
+    if (p.type != LP_STATUS && p.type != LP_BYE) return false;
+    if (!g_session) return p.type == LP_STATUS;   // a BYE outside a session: the lobby's own handling
+    if (!from_peer) return true;
+    // a guest that left before our WELCOME reached it sends nonce 0 (lobby_start); the host still on the title accepts it
+    if (static_cast<uint32_t>(p.proc) != g_session_nonce && !(p.type == LP_BYE && p.proc == 0 && g_lobby_state == 3 && g_ls_role == 1)) {
+        if (g_session_stale_rx++ < 5) logf("session: ignored a %s of another session (nonce %08X, this one %08X)", p.type == LP_BYE ? "BYE" : "STATUS", static_cast<uint32_t>(p.proc), g_session_nonce);
+        return true;
+    }
+    uint64_t now = GetTickCount64();
+    if (p.type == LP_STATUS) {
+        PeerStatus& st = g_peer_status;
+        uint32_t frames = p.blk158a;
+        if (!st.have || static_cast<int32_t>(frames - st.frames) > 0) { g_peer_progress_ms = now; st.frames = frames; }
+        st.epoch = static_cast<uint32_t>(p.seq); st.tick = p.blk6;
+        st.flags = static_cast<uint16_t>(p.arg[0]); st.reason = static_cast<uint16_t>(p.arg[1]); st.lobby = static_cast<uint16_t>(p.arg[2]);
+        std::memcpy(st.area, p.text, 15); st.area[15] = 0;
+        st.ms = now; st.have = true; ++g_status_rx;
+        return true;
+    }
+    ++g_bye_rx;
+    if (g_lobby_state >= 1 && g_lobby_state <= 3) return false;   // on the title: lobby_leave (lobby_handle's LP_BYE)
+    if (!g_end_pending) { g_end_pending = SE_LEFT; g_end_pending_bye = false; logf("session: BYE from the peer (epoch %u tick %u)", g_ls_epoch, g_ls_T); }
+    return true;
+}
+// Time without progress (see above).
+uint64_t session_stuck_ms(uint64_t now) {
+    uint64_t peer = now - g_peer_progress_ms, self = now - g_self_progress_ms;
+    bool peer_waits = g_peer_status.have && now - g_peer_status.ms < 1500 && (g_peer_status.flags & 2);
+    return peer_waits ? std::min(peer, self) : peer;
+}
+// The game is closing: the quit flag byte [[[0x722118]]+0xC] that 0x00F970 returns (0xF970-0xF97E);
+// the main loop exits right after it (0xC4D6-0xC4DD), so there is no time for a BYE burst.
+bool quit_requested() {
+    auto* ctx = at<unsigned char*>(0x722118);
+    auto* os = ctx ? *reinterpret_cast<unsigned char**>(ctx) : nullptr;
+    return os && os[0xC] != 0;
+}
+// The game window: HWND at [[[0x722118]]+0x50] (stored at 0x41CB1-0x41CBB after CreateWindowExA 0x41CAB).
+HWND game_hwnd() {
+    auto* ctx = at<unsigned char*>(0x722118);
+    auto* os = ctx ? *reinterpret_cast<unsigned char**>(ctx) : nullptr;
+    return os ? *reinterpret_cast<HWND*>(os + 0x50) : nullptr;
+}
+
+// Notice v1 (nothing drawn on held frames; see the stage 2 plan): from 750 ms of hold, the reason
+// and (in sessions) the seconds left go to ls.state and the log (a line when it starts, when the
+// reason changes and when it ends) and, in sessions, to the window title. The window belongs to the
+// WinMain thread, which keeps pumping messages (0xC570-0xC5C0); SendMessageTimeout with
+// SMTO_ABORTIFHUNG keeps this thread from waiting more than 50 ms in any case, and its strings are
+// static (a message that times out may still be read later). After the hold a toast says how long it was.
+bool g_notice_on = false; std::string g_notice; const char* g_notice_reason = ""; int g_notice_countdown = -1;
+uint64_t g_notice_since = 0, g_title_tx = 0, g_notices = 0; bool g_title_saved = false, g_title_dirty = false, g_title_changed = false;
+wchar_t g_title_orig[256], g_title_buf[256];
+void title_send(const wchar_t* t) {
+    HWND h = game_hwnd();
+    if (!h) return;
+    DWORD_PTR r = 0;
+    SendMessageTimeoutW(h, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(t), SMTO_ABORTIFHUNG, 50, &r);
+}
+void title_restore() {
+    if (!g_title_changed) return;
+    g_title_changed = false; g_title_dirty = false;
+    title_send(g_title_orig);
+}
+void title_push(uint64_t now) {
+    if (!g_title_dirty || now - g_title_tx < 250) return;
+    HWND h = game_hwnd();
+    if (!h) { g_title_dirty = false; return; }
+    if (!g_title_saved) {
+        DWORD_PTR r = 0;
+        if (!SendMessageTimeoutW(h, WM_GETTEXT, 256, reinterpret_cast<LPARAM>(g_title_orig), SMTO_ABORTIFHUNG, 50, &r) || r == 0) { g_title_dirty = false; return; }   // no title to put back: leave it alone
+        g_title_orig[255] = 0; g_title_saved = true;
+    }
+    std::swprintf(g_title_buf, 256, L"%ls - %hs", g_title_orig, g_notice.c_str());
+    title_send(g_title_buf);
+    g_title_tx = now; g_title_dirty = false; g_title_changed = true;
+}
+const char* notice_reason(uint64_t now) {
+    if (now - g_peer_last_rx >= 750) return "NO SIGNAL";
+    const PeerStatus& st = g_peer_status;
+    if (st.have && now - st.ms <= 1000 && (!(st.flags & 1) || st.epoch < g_ls_epoch)) return "PEER LOADING";
+    return "PEER STUCK";
+}
+void notice_off(uint64_t now) {
+    if (!g_notice_on) return;
+    logf("notice: off after %llu ms", static_cast<unsigned long long>(now - g_notice_since));
+    g_notice_on = false; g_notice.clear(); g_notice_reason = ""; g_notice_countdown = -1;
+    title_restore();
+}
+void notice_update(uint64_t now) {
+    if (!(g_hold_since && now - g_hold_since >= static_cast<uint64_t>(g_notice_ms))) { notice_off(now); return; }
+    const char* why = notice_reason(now);
+    int cd = -1;
+    if (g_session) {   // the countdown of the rule that matches the reason (loading is not timed)
+        int64_t left = -1;
+        if (std::strcmp(why, "NO SIGNAL") == 0) left = static_cast<int64_t>(g_to_silence) - static_cast<int64_t>(now - g_peer_last_rx);
+        else if (std::strcmp(why, "PEER STUCK") == 0) left = static_cast<int64_t>(g_to_stuck) - static_cast<int64_t>(session_stuck_ms(now));
+        if (left >= 0) cd = static_cast<int>((left + 999) / 1000);
+    }
+    char b[96];
+    int n = std::snprintf(b, sizeof b, "%s - %s", g_ls_role == 2 ? "WAITING FOR THE HOST" : "WAITING FOR PLAYER 2", why);
+    if (cd >= 0 && n > 0) std::snprintf(b + n, sizeof b - n, " - %d S", cd);
+    if (!g_notice_on) {
+        g_notice_on = true; g_notice_since = g_hold_since; ++g_notices;
+        logf("notice: %s (held for %s, %llu ms, epoch %u tick %u)", b, g_hold_reason, static_cast<unsigned long long>(now - g_hold_since), g_ls_epoch, g_ls_T);
+    } else if (std::strcmp(why, g_notice_reason) != 0) logf("notice: reason now %s (held %llu ms)", why, static_cast<unsigned long long>(now - g_hold_since));
+    g_notice_reason = why; g_notice_countdown = cd;
+    if (g_notice != b) { g_notice = b; g_title_dirty = g_session; }
+    title_push(now);
+}
+void hold_notice_end(uint64_t now, uint64_t held) {
+    if (held < static_cast<uint64_t>(g_notice_ms)) return;
+    if (g_session) {
+        char b[64]; std::snprintf(b, sizeof b, "WAITED %.1f S FOR %s", held / 1000.0, g_ls_role == 2 ? "THE HOST" : "PLAYER 2");
+        toast(b);
+    }
+    notice_off(now);
+}
+
+// The clean end of a session on this copy (the peer ends on our BYE, or on its own timeout).
+// - BYE (send_bye): one now, then one every 100 ms (10 in all), tagged with the nonce; then the socket
+//   is disconnected from the peer (the host keeps its port and can take a new HELLO later).
+// - Lockstep stops: g_ls_active / g_snd_active off (the sound hooks give the real state again, 3868 /
+//   3872 area), the epoch is kept in g_prev, role 0, lobby state 0, pending starts and the save blob
+//   dropped, co-op pause / resync cleared (sync_reset). With role 0 nothing of lockstep runs again
+//   (ls_epoch_begin, the holds, ls_pre_tick, ls_pads, idle_follow, sync_pump, ls_post_tick), so the
+//   rest of this game and a later solo game have no lockstep; fixedtime goes back to the config's
+//   value at the next player work change.
+// - Pads: with role 0 and no g_net (the lobby never sets it), hooked_frame's solo branch fills pad 1
+//   with a neutral report (fill_p2_pad) while P2 exists, and pad 0 is this copy's own controller:
+//   the host keeps P1, the guest takes over P1 in the host's world.
+// - P2 is removed the way scenes and model switches remove it (session_p2_tick), with their guards.
+// - Saving: the guest's game is the host's world, so it does not save (g_nosave, save_handler) until
+//   it loads or starts a game of its own. A save result the host was holding back is delivered by
+//   save_handler without calling the real handler again.
+// - A message on screen for 8 s (lobby_draw) and the reason on the co-op panel (g_lobby_msg).
+// The copies no longer agree from here, by design; nothing here runs inside a tick.
+void session_end(int why, bool send_bye) {
+    if (!g_session) return;
+    uint64_t now = GetTickCount64();
+    bool was_guest = g_ls_role == 2;
+    logf("session: ended (%s) at epoch %u tick %u, lobby state %d%s; this copy continues solo%s", kEndName[why], g_ls_epoch, g_ls_T, g_lobby_state,
+         send_bye ? ", sending BYE" : "", was_guest ? " in the host's world, saving off" : "");
+    if (send_bye) { session_send_bye(); g_bye_left = 9; g_bye_last = now; }
+    if (g_ls_active) ls_keep_prev();
+    g_ls_active = false; g_snd_active = false; g_ls_dead = false; g_idle_was = false; g_ls_flags = 0;
+    if (g_hold_since) { ++g_ls_stalls; g_ls_stall_ms += now - g_hold_since; }
+    g_hold_since = 0; g_reason_since = 0; g_holdtest_left = 0; g_stall_until = 0; g_stall_arm = 0;
+    notice_off(now);
+    g_ls_role = 0; g_session = false; g_session_played = false; g_end_pending = SE_NONE;
+    g_lobby_state = 0; g_lobby_open = false;
+    g_lobby_pending_newgame = g_lobby_pending_load = g_lobby_blob_sending = false;
+    sync_reset("session ended");
+    g_ls_work = nullptr;
+    g_sv_guest.have = false;
+    g_ft_restore = g_fixed_time != g_fixed_time_cfg;
+    g_switch_wait = 0; g_scene_held = false;
+    g_p2_remove_pending = g_p2 != nullptr;
+    g_nosave = was_guest;
+    const char* who = was_guest ? "THE HOST" : "PLAYER 2";
+    char a[96], m[64];
+    switch (why) {
+    case SE_LEFT: std::snprintf(a, sizeof a, "%s LEFT - CONTINUING SOLO", who); std::snprintf(m, sizeof m, "%s LEFT", who); break;
+    case SE_NOSIGNAL: std::snprintf(a, sizeof a, "LOST %s (NO SIGNAL) - CONTINUING SOLO", who); std::snprintf(m, sizeof m, "CONNECTION LOST (NO SIGNAL)"); break;
+    case SE_NOPROGRESS: std::snprintf(a, sizeof a, "%s STOPPED RESPONDING - CONTINUING SOLO", who); std::snprintf(m, sizeof m, "%s STOPPED RESPONDING", who); break;
+    case SE_CLOSED: std::snprintf(a, sizeof a, "%s CLOSED THE GAME - CONTINUING SOLO", who); std::snprintf(m, sizeof m, "%s CLOSED THE GAME", who); break;
+    default: std::snprintf(a, sizeof a, "YOU LEFT THE CO-OP SESSION - CONTINUING SOLO"); std::snprintf(m, sizeof m, "LEFT THE SESSION"); break;
+    }
+    g_end_msg = a; g_end_msg2 = was_guest ? "SAVING IS OFF IN THE HOST'S WORLD" : "";
+    g_end_until = now + 8000;
+    g_lobby_msg = m; g_end_reason = kEndName[why]; g_end_ms = now; ++g_session_ends;
+    if (!send_bye) session_disconnect();
+}
+// After the end: remove P2 once it is safe, with the guards scene_tick uses (4965 area): not during a
+// game over (removing P2 there hangs it, NOTES.md "Game over"; its teardown removes P2 instead), not
+// while P2 is dying, not right after a spawn, not while P2 holds a menu (with the neutral pad 1 the
+// menu closes and returns to P1). Nothing builds P2 again: every spawn path needs lockstep or g_net.
+void session_p2_tick() {
+    if (!g_p2_remove_pending) return;
+    if (!g_p2) { g_p2_remove_pending = false; logf("session: P2 is gone"); return; }
+    if (*reinterpret_cast<uint64_t*>(g_p2 + 8) == reinterpret_cast<uint64_t>(g_base + 0x0A8800)) return;   // already marked (scene, model switch): the pass removes it
+    if (gameover_running() || p2_dying() || p2_age() < 30 || g_menu_owner[0] || g_menu_owner[1]) return;
+    int nh = p2_remove();
+    logf("session: P2 and %d helpers marked for removal", nh);
+}
+void session_quit_check() {
+    if (!g_session || g_quit_seen || !quit_requested()) return;
+    g_quit_seen = true;
+    session_end(SE_QUIT, true);
+    session_send_bye(); session_send_bye();   // three at once: the loop exits now
+}
+// Test knob ls.stall {ms, atEpoch}: this copy runs no pass for ms (as if its game stopped making
+// progress) while it keeps reading, answering and sending STATUS; with atEpoch the stall starts when
+// the next player work appears, before that epoch begins (as if the copy were still loading). Held
+// frames of this kind report "not held", like a game that hangs.
+bool stall_frame() {
+    uint64_t now = GetTickCount64();
+    if (g_stall_arm) {
+        auto* w = at<unsigned char*>(kPlayerWorkRva);
+        if (w && w != g_ls_work) { g_stall_until = now + g_stall_arm; logf("test: stall for %llu ms before epoch %u begins", static_cast<unsigned long long>(g_stall_arm), g_ls_epoch + 1); g_stall_arm = 0; }
+    }
+    if (!g_stall_until) return false;
+    if (now >= g_stall_until) { g_stall_until = 0; logf("test: stall over"); return false; }
+    ++g_stall_frames;
+    if (at<uint32_t>(0x8526DC) == 0) Sleep(1);
+    return true;
+}
+// Start of every frame (hooked_frame, before the hold point; held frames too).
+void session_tick() {
+    uint64_t now = GetTickCount64();
+    if (g_bye_left > 0 && now - g_bye_last >= 100) {
+        session_send_bye(); g_bye_last = now;
+        if (--g_bye_left == 0 && !g_session) session_disconnect();
+    }
+    if (g_end_pending) {
+        int w = g_end_pending; bool bye = g_end_pending_bye;
+        g_end_pending = SE_NONE;
+        session_end(w, bye);
+        if (w == SE_CRASH && g_sock != INVALID_SOCKET) { closesocket(g_sock); g_sock = INVALID_SOCKET; logf("test: socket closed (as if this game had crashed)"); }
+    }
+    session_quit_check();
+    notice_update(now);
+    if (!g_session) return;
+    if (now - g_status_last >= 250) {   // in every lobby state: a guest still on its title (state 3, until lobby_apply_* finds the main menu idle) shows its running frames to a host that has started
+        g_status_last = now; session_send_status();
+        static uint64_t ping_last = 0;
+        if ((g_lobby_state == 0 || g_lobby_state == 4) && now - ping_last >= 1000) { ping_last = now; lobby_send(LP_PING); }   // the round trip keeps updating in game (PONG: lobby_handle); lobby_pump pings on the title
+    }
+    if (!(g_lobby_state == 0 || g_lobby_state == 4)) { g_peer_progress_ms = now; return; }   // the title has its own rules; progress counts from the start
+    if (g_session_played && main_menu_idle()) { session_end(SE_TITLE, true); return; }
+    if (g_ls_dead && !g_ls_off) { session_end(SE_NOSIGNAL, true); return; }   // "hold 0": an in-pass wait gave up (ls_pads) on this copy only; the copies no longer agree, so end the session (its BYE ends the peer). ls_refuse's co-op pause (g_ls_off) is not an end
+    if (now - g_peer_last_rx >= static_cast<uint64_t>(g_to_silence)) { session_end(SE_NOSIGNAL, true); return; }
+    if (session_stuck_ms(now) >= static_cast<uint64_t>(g_to_stuck)) { session_end(SE_NOPROGRESS, true); return; }
+    if (g_refused_since && now - g_refused_since >= static_cast<uint64_t>(g_to_refused)) { session_end(SE_CLOSED, true); return; }
+}
+// ls.state / lobby.state fields for tests.
+void session_state(Value& v) {
+    uint64_t now = GetTickCount64();
+    v.set("sessionPhase", g_session ? (g_lobby_state == 3 ? "lobby" : g_lobby_state == 4 ? "starting" : "game") : g_session_ends ? "ended" : "off");
+    v.set("nonce", static_cast<double>(g_session_nonce));
+    v.set("endReason", g_end_reason); v.set("endAgoMs", static_cast<double>(g_end_ms ? now - g_end_ms : 0)); v.set("ends", static_cast<double>(g_session_ends));
+    v.set("notice", g_notice); v.set("noticeReason", std::string(g_notice_reason)); v.set("countdownS", static_cast<double>(g_notice_countdown)); v.set("notices", static_cast<double>(g_notices));
+    v.set("peerProgressMs", static_cast<double>(g_peer_progress_ms ? now - g_peer_progress_ms : 0));
+    v.set("selfProgressMs", static_cast<double>(g_self_progress_ms ? now - g_self_progress_ms : 0));
+    v.set("stuckMs", static_cast<double>(g_session ? session_stuck_ms(now) : 0));
+    Value ps = Value::object();
+    const PeerStatus& st = g_peer_status;
+    ps.set("have", st.have); ps.set("ageMs", static_cast<double>(st.have ? now - st.ms : 0));
+    ps.set("epoch", static_cast<double>(st.epoch)); ps.set("tick", static_cast<double>(st.tick)); ps.set("frames", static_cast<double>(st.frames));
+    ps.set("inEpoch", (st.flags & 1) != 0); ps.set("held", (st.flags & 2) != 0); ps.set("reason", static_cast<double>(st.reason)); ps.set("lobby", static_cast<double>(st.lobby)); ps.set("area", std::string(st.area));
+    v.set("peerStatus", ps);
+    v.set("statusTx", static_cast<double>(g_status_tx)); v.set("statusRx", static_cast<double>(g_status_rx));
+    v.set("byeTx", static_cast<double>(g_bye_tx)); v.set("byeRx", static_cast<double>(g_bye_rx)); v.set("staleRx", static_cast<double>(g_session_stale_rx));
+    { const char* mn = menu_notice_text(); v.set("menuNotice", std::string(mn ? mn : "")); }
+    v.set("endMsg", now < g_end_until ? g_end_msg : std::string());
+    v.set("noSave", g_nosave); v.set("p2RemovePending", g_p2_remove_pending); v.set("sockConnected", g_sock_connected); v.set("sockOpen", g_sock != INVALID_SOCKET);
+    v.set("stallLeftMs", static_cast<double>(g_stall_until > now ? g_stall_until - now : 0)); v.set("stallFrames", static_cast<double>(g_stall_frames));
+    Value to = Value::object();
+    to.set("silence", static_cast<double>(g_to_silence)); to.set("stuck", static_cast<double>(g_to_stuck)); to.set("refused", static_cast<double>(g_to_refused)); to.set("lobby", static_cast<double>(g_to_lobby)); to.set("notice", static_cast<double>(g_notice_ms));
+    v.set("timeouts", to);
 }
 void l8_thunk(unsigned char* actor);
 extern std::map<unsigned char*, uint64_t> g_l8_orig;
@@ -5492,6 +5957,8 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("state", static_cast<double>(g_lobby_state)); v.set("row", static_cast<double>(g_lobby_row)); v.set("mode", static_cast<double>(g_lobby_mode));
         v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_model_label); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay)); v.set("session", g_session);
         v.set("role", static_cast<double>(g_ls_role)); v.set("active", g_ls_active); v.set("draws", static_cast<double>(g_lobby_draws));
+        v.set("nonce", static_cast<double>(g_session_nonce)); v.set("sockConnected", g_sock_connected); v.set("sockOpen", g_sock != INVALID_SOCKET);
+        { extern std::string g_end_reason; v.set("endReason", g_end_reason); }
         std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(at<uint64_t>(0x1541068) - reinterpret_cast<uint64_t>(g_base))); v.set("fontUpd", std::string(b));
         std::snprintf(b, sizeof b, "%llX/%llX", static_cast<unsigned long long>(at<uint64_t>(0x15410C8)), static_cast<unsigned long long>(at<uint64_t>(0x15410D8))); v.set("fontBuf", std::string(b));
         v.set("keyF8", static_cast<double>(reinterpret_cast<int*>(g_base + 0x167D8D0)[0x77]));
@@ -5552,7 +6019,38 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("renderRng2", static_cast<double>(g_render_rng2_changed)); v.set("rng2", static_cast<double>(at<uint32_t>(0x98AE08)));
         v.set("sceneQuiet", static_cast<double>(g_scene_quiet)); v.set("sceneHeld", g_scene_held); v.set("scenes", static_cast<double>(g_scene_count));
         v.set("cam6Shown", static_cast<double>(g_c6_shown)); v.set("cam6Changed", static_cast<double>(g_c6_changed.size()));
+        session_state(v);
         return v;
+    });
+    // Session test knobs (lobby sessions; see "lobby sessions"). Ends asked here run at the next frame start.
+    s.Register("session.leave", [](const Value& p) {   // {bye: true}: this player leaves the session in game (BYE unless bye false)
+        Value v = Value::object(); v.set("session", g_session);
+        if (g_session) { g_end_pending = SE_LOCAL; g_end_pending_bye = p.get("bye").asBool(true); }
+        return v;
+    });
+    s.Register("session.crash", [](const Value&) {   // end without a BYE and close the socket, as if this game had crashed
+        Value v = Value::object(); v.set("session", g_session);
+        if (g_session) { g_end_pending = SE_CRASH; g_end_pending_bye = false; }
+        return v;
+    });
+    s.Register("session.testbye", [](const Value& p) {   // {nonce}: send one BYE with this nonce (the peer must ignore a wrong one); this copy's session goes on
+        uint32_t keep = g_session_nonce;
+        g_session_nonce = static_cast<uint32_t>(p.get("nonce").asNumber(0));
+        session_send_bye();
+        g_session_nonce = keep;
+        Value v = Value::object(); v.set("sent", g_sock != INVALID_SOCKET); return v;
+    });
+    s.Register("ls.stall", [](const Value& p) {   // {ms, atEpoch}: run no pass for ms while still sending (no progress)
+        uint64_t ms = static_cast<uint64_t>(std::max(0.0, p.get("ms").asNumber(0)));
+        if (p.get("atEpoch").asBool(false)) { g_stall_arm = ms; g_stall_until = 0; }
+        else { g_stall_arm = 0; g_stall_until = ms ? GetTickCount64() + ms : 0; }
+        logf("test: ls.stall %llu ms%s", static_cast<unsigned long long>(ms), g_stall_arm ? " at the next epoch start" : "");
+        Value v = Value::object(); v.set("ms", static_cast<double>(ms)); v.set("armed", g_stall_arm != 0); return v;
+    });
+    s.Register("session.timeouts", [](const Value& p) {   // {silence, stuck, refused, lobby, notice} in ms (tests; set both copies)
+        auto take = [&](const char* k, int& dst, int lo) { if (!p.get(k).isNull()) dst = std::max(lo, static_cast<int>(p.get(k).asNumber(dst))); };
+        take("silence", g_to_silence, 1000); take("stuck", g_to_stuck, 1000); take("refused", g_to_refused, 100); take("lobby", g_to_lobby, 1000); take("notice", g_notice_ms, 0);
+        Value v = Value::object(); session_state(v); return v.get("timeouts");
     });
 }
 
@@ -5767,14 +6265,19 @@ void hooked_frame() {
     if (g_cam_follow_mode == 4) { g_l8_done = false; if (g_p2) l8_wrap(); }
     if (g_server) g_server->Pump();
     // One reader every frame once lockstep has run (between epochs too): answers a peer still
-    // finishing an epoch and takes the host's pad-follow packets.
-    if (g_sock != INVALID_SOCKET && g_ls_role && g_ls_epoch) ls_receive();
+    // finishing an epoch and takes the host's pad-follow packets. Also while a lobby game is
+    // starting (lobby state 4, epoch 0): lobby_pump only peeks there and stops at the first packet
+    // that is not a lobby one, so with followhost 0 the guest's STATUS / BYE from the host could
+    // wait behind the host's lockstep packets until its own first epoch.
+    if (g_sock != INVALID_SOCKET && g_ls_role && (g_ls_epoch || g_lobby_state == 4)) ls_receive();
+    session_tick();   // lobby sessions: heartbeat, timeouts, BYE; may end the session (role 0 from here)
     if (g_bginput) {   // same-PC testing: menus and movies also check [[0x13D5280]+0x94C] (window active)
         if (auto* app = at<unsigned char*>(0x13D5280)) app[0x94C] = 1;
     }
     if (g_ls_role) {
+        if (stall_frame()) { session_quit_check(); return; }   // test knob ls.stall
         ls_epoch_begin();
-        if (ls_hold_frame()) return;   // this tick cannot run yet: nothing below runs this frame
+        if (ls_hold_frame()) { session_quit_check(); return; }   // this tick cannot run yet: nothing below runs this frame; the loop's quit check 0xF970 runs right after, so look at the quit flag again (BYE)
     }
     cw_pre_tick();
     if (g_p2_prim_purge > 0) { p2_prims_purge(); if (--g_p2_prim_purge == 0) g_p2_prims.clear(); }
@@ -5784,6 +6287,7 @@ void hooked_frame() {
     if (g_ls_role) {
         ls_pre_tick();
     } else {
+        session_p2_tick();   // after a session ended: P2 is removed once it is safe
         if (g_net) { net_receive(); net_auto_spawn(); }
         if (g_p2) {
             if (g_net) { net_fill_p2_pad(); net_correct_p2(); }
@@ -5809,6 +6313,8 @@ void hooked_frame() {
     if (g_cam_follow_mode == 6) cam6_show();
     ++g_frames;
     ULONGLONG now = GetTickCount64();
+    g_self_progress_ms = now;
+    session_quit_check();   // the loop exits right after its quit check: BYE now
     bool second = now - g_last_ms >= 1000;
     if (second) g_last_ms = now;
     sample(second);
