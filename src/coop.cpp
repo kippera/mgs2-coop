@@ -3012,6 +3012,10 @@ void cw_pre_tick() {   // (re)wrap matching actors; forget actors whose pointer 
     }
 }
 
+struct NetSim { int loss_pct = 0, delay_ms = 0, jitter_ms = 0; ULONGLONG outage_until = 0; };
+extern NetSim g_netsim;
+extern std::atomic<uint64_t> g_sim_sent, g_sim_dropped, g_sim_delayed, g_net_errors;
+void sim_init();
 void register_methods(coopbridge::Server& s) {
     s.Register("cam.wrap", [](const Value& p) {   // level 0..11, 99 = all levels, -1 = off; upd = one RVA (hex) or 0
         cw_unwrap_all();
@@ -3025,6 +3029,20 @@ void register_methods(coopbridge::Server& s) {
         cw_unwrap_all(); g_cw_level = -1;
         g_cam_follow_p2 = p.get("p2").asBool(true);
         Value v = Value::object(); v.set("followP2", g_cam_follow_p2); return v;
+    });
+    s.Register("net.sim", [](const Value& p) {   // {loss %, delay ms, jitter ms, outage ms from now}: this copy's sends
+        sim_init();
+        if (!p.get("loss").isNull()) g_netsim.loss_pct = std::clamp(static_cast<int>(p.get("loss").asNumber(0)), 0, 100);
+        if (!p.get("delay").isNull()) g_netsim.delay_ms = std::max(0, static_cast<int>(p.get("delay").asNumber(0)));
+        if (!p.get("jitter").isNull()) g_netsim.jitter_ms = std::max(0, static_cast<int>(p.get("jitter").asNumber(0)));
+        if (!p.get("outage").isNull()) { int ms = static_cast<int>(p.get("outage").asNumber(0)); g_netsim.outage_until = ms > 0 ? GetTickCount64() + ms : 0; }
+        Value v = Value::object();
+        v.set("loss", static_cast<double>(g_netsim.loss_pct)); v.set("delay", static_cast<double>(g_netsim.delay_ms)); v.set("jitter", static_cast<double>(g_netsim.jitter_ms));
+        ULONGLONG now = GetTickCount64();
+        v.set("outageLeft", static_cast<double>(g_netsim.outage_until > now ? g_netsim.outage_until - now : 0));
+        v.set("delayedSent", static_cast<double>(g_sim_sent.load())); v.set("dropped", static_cast<double>(g_sim_dropped.load()));
+        v.set("delayed", static_cast<double>(g_sim_delayed.load())); v.set("errors", static_cast<double>(g_net_errors.load()));
+        return v;
     });
     s.Register("cam.slots", [](const Value& p) {
         if (!p.get("twin").isNull()) g_cam_twin = p.get("twin").asBool(false);
@@ -3248,6 +3266,9 @@ void net_load_config(const std::wstring& dir) {
         else if (char pth[200] = {}; std::sscanf(line, "p2cv2 %x %199s", &g_p2cv2_hash, pth) == 2) g_p2cv2_path = pth;
         else if (std::sscanf(line, "p2cv2tick %d", &v) == 1) g_p2cv2_tick = v;
         else if (std::sscanf(line, "soundsync %d", &v) == 1) g_snd_sync = v != 0;
+        else if (std::sscanf(line, "simloss %d", &v) == 1) { g_netsim.loss_pct = std::clamp(v, 0, 100); sim_init(); }
+        else if (std::sscanf(line, "simdelay %d", &v) == 1) { g_netsim.delay_ms = std::max(0, v); sim_init(); }
+        else if (std::sscanf(line, "simjitter %d", &v) == 1) { g_netsim.jitter_ms = std::max(0, v); sim_init(); }
         else if (std::sscanf(line, "camfollow %d", &v) == 1) { g_cam_follow_p2 = v != 0; g_cam_follow_mode = v; }
         else if (std::sscanf(line, "bginput %d", &v) == 1 && v) {
             g_bginput = true;   // also: keep the window-active flag set every frame (see hooked_frame)
@@ -3282,11 +3303,75 @@ void net_load_config(const std::wstring& dir) {
     g_net_info = b;
 }
 
+// ---- network: one send path, a loss / latency simulator for local tests, socket error logging ----
+// Every packet goes out through net_tx. With no simulation set it is a plain sendto. The simulator
+// (config simloss / simdelay / simjitter, bridge net.sim) drops a share of the packets this copy
+// sends, delays them (sent later from a worker thread, so jitter can reorder them) or drops all of
+// them during an outage; set it on both copies to affect both directions. Its random numbers are its
+// own (sim_rand) and never touch game state.
+NetSim g_netsim;
+std::atomic<uint64_t> g_sim_sent{0}, g_sim_dropped{0}, g_sim_delayed{0}, g_net_errors{0};
+struct DelayedPkt { ULONGLONG due; std::string data; sockaddr_in to; };
+std::vector<DelayedPkt> g_sim_q;
+CRITICAL_SECTION g_sim_cs;
+std::atomic<bool> g_sim_ready{false};
+uint32_t g_sim_rng = 0x2545F491u;
+uint32_t sim_rand() { g_sim_rng ^= g_sim_rng << 13; g_sim_rng ^= g_sim_rng >> 17; g_sim_rng ^= g_sim_rng << 5; return g_sim_rng; }
+DWORD WINAPI sim_thread(LPVOID) {
+    std::vector<DelayedPkt> due;
+    for (;;) {
+        Sleep(1);
+        ULONGLONG now = GetTickCount64();
+        EnterCriticalSection(&g_sim_cs);
+        for (size_t i = 0; i < g_sim_q.size();) {
+            if (g_sim_q[i].due <= now) { due.push_back(std::move(g_sim_q[i])); g_sim_q[i] = std::move(g_sim_q.back()); g_sim_q.pop_back(); }
+            else ++i;
+        }
+        LeaveCriticalSection(&g_sim_cs);
+        for (auto& d : due) {
+            if (sendto(g_sock, d.data.data(), static_cast<int>(d.data.size()), 0, reinterpret_cast<const sockaddr*>(&d.to), sizeof d.to) < 0) ++g_net_errors;
+            else ++g_sim_sent;
+        }
+        due.clear();
+    }
+}
+void sim_init() {
+    if (g_sim_ready.exchange(true)) return;
+    InitializeCriticalSection(&g_sim_cs);
+    CreateThread(nullptr, 0, sim_thread, nullptr, 0, nullptr);
+}
+// Socket errors other than "nothing to read": counted, and logged once per error code.
+void net_note_err(const char* where) {
+    int e = WSAGetLastError();
+    if (e == 0 || e == WSAEWOULDBLOCK) return;
+    ++g_net_errors;
+    static std::map<int, int> seen;
+    if (seen[e]++ == 0) logf("net: %s error %d (logged once per code)", where, e);
+}
+int net_tx(const void* data, int len) {
+    const NetSim& S = g_netsim;
+    if (S.loss_pct || S.delay_ms || S.jitter_ms || S.outage_until) {
+        ULONGLONG now = GetTickCount64();
+        if ((S.outage_until && now < S.outage_until) || (S.loss_pct && static_cast<int>(sim_rand() % 100) < S.loss_pct)) { ++g_sim_dropped; return len; }
+        if ((S.delay_ms || S.jitter_ms) && g_sim_ready) {
+            ULONGLONG due = now + S.delay_ms + (S.jitter_ms ? sim_rand() % static_cast<uint32_t>(S.jitter_ms + 1) : 0);
+            EnterCriticalSection(&g_sim_cs);
+            g_sim_q.push_back({due, std::string(static_cast<const char*>(data), static_cast<size_t>(len)), g_peer});
+            LeaveCriticalSection(&g_sim_cs);
+            ++g_sim_delayed;
+            return len;
+        }
+    }
+    int r = sendto(g_sock, static_cast<const char*>(data), len, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+    if (r < 0) net_note_err("send");
+    return r;
+}
+
 void net_receive() {
     NetPacket pk;
     for (int i = 0; i < 64; ++i) {
         int n = recv(g_sock, reinterpret_cast<char*>(&pk), sizeof pk, 0);
-        if (n <= 0) break;
+        if (n <= 0) { if (n < 0) net_note_err("recv"); break; }
         if (n != sizeof pk || pk.magic != kNetMagic) { ++g_rx_bad; continue; }
         ++g_rx;
         g_remote = pk;
@@ -3302,7 +3387,7 @@ void net_send() {
     pk.has_player = work ? 1 : 0;
     if (work) std::memcpy(pk.pos, work + 0x60, 12);
     std::memcpy(pk.pad0, g_base + 0x167D710, 0x28);
-    sendto(g_sock, reinterpret_cast<const char*>(&pk), sizeof pk, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+    net_tx(reinterpret_cast<const char*>(&pk), sizeof pk);
     ++g_tx;
 }
 
@@ -3671,7 +3756,7 @@ void ls_receive() {
     LsPacket pk;
     for (int i = 0; i < 256; ++i) {
         int n = recv(g_sock, reinterpret_cast<char*>(&pk), sizeof pk, 0);
-        if (n <= 0) break;
+        if (n <= 0) { if (n < 0) net_note_err("recv"); break; }
         if (lobby_handle(reinterpret_cast<const char*>(&pk), n, nullptr)) continue;
         if (n != sizeof pk || pk.magic != kLsMagic || pk.count > 8) continue;
         ++g_ls_rx;
@@ -3703,7 +3788,7 @@ void ls_receive() {
 }
 
 void ls_send() {
-    sendto(g_sock, reinterpret_cast<const char*>(&g_ls_last), sizeof g_ls_last, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+    net_tx(reinterpret_cast<const char*>(&g_ls_last), sizeof g_ls_last);
     ++g_ls_tx;
 }
 
@@ -3927,13 +4012,13 @@ void idle_follow() {
     if (g_ls_role == 1) {
         IdlePacket p{kIdleMagic, ++g_idle_seq, {}};
         std::memcpy(p.e, g_base + 0x167D7B0, kIn);
-        sendto(g_sock, reinterpret_cast<const char*>(&p), sizeof p, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+        net_tx(reinterpret_cast<const char*>(&p), sizeof p);
         return;
     }
     LsPacket buf;
     for (int i = 0; i < 256; ++i) {
         int n = recv(g_sock, reinterpret_cast<char*>(&buf), sizeof buf, 0);
-        if (n <= 0) break;
+        if (n <= 0) { if (n < 0) net_note_err("recv"); break; }
         if (lobby_handle(reinterpret_cast<const char*>(&buf), n, nullptr)) continue;
         if (n != static_cast<int>(sizeof(IdlePacket))) continue;
         IdlePacket p; std::memcpy(&p, &buf, sizeof p);
@@ -4046,6 +4131,16 @@ void sim_settings_apply(const char* text, size_t n, bool guest_owned) {
     }
     logf("lobby: adopted the %s's settings%s", guest_owned ? "guest" : "host", changed.empty() ? " (all the same)" : (", changed:" + changed).c_str());
 }
+// Handshake trace: NEWGAME / LOADGO / ACK / BYE sent and received, the first of each (type, seq) and
+// every 10th repeat (a lost LOADGO once left the guest on the menu while the host started alone).
+void lobby_trace(const char* dir, uint8_t type, int seq) {
+    if (type != LP_NEWGAME && type != LP_LOADGO && type != LP_ACK && type != LP_BYE) return;
+    static std::map<std::pair<int, int>, int> counts[2];
+    int k = dir[0] == 't' ? 0 : 1;
+    int c = ++counts[k][{type, seq}];
+    if (c == 1 || c % 10 == 0) logf("lobby trace: %s %s seq %d (#%d, lobby state %d)", dir,
+        type == LP_NEWGAME ? "NEWGAME" : type == LP_LOADGO ? "LOADGO" : type == LP_ACK ? "ACK" : "BYE", seq, c, g_lobby_state);
+}
 void lobby_send(uint8_t type, const char* text = "") {
     if (g_sock == INVALID_SOCKET) return;
     LobbyPacket p{}; p.magic = kLobbyMagic; p.type = type; p.proto = kLobbyProto; p.build = lobby_build(); p.region = lobby_region(); p.swap = lobby_swap();
@@ -4054,7 +4149,8 @@ void lobby_send(uint8_t type, const char* text = "") {
     if (type == LP_ACK) p.seq = g_lobby_newgame.seq;
     std::string out(reinterpret_cast<const char*>(&p), sizeof p);
     if (type == LP_HELLO || type == LP_WELCOME) out += sim_settings_text(type == LP_HELLO);   // extra payload: settings
-    sendto(g_sock, out.data(), static_cast<int>(out.size()), 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+    net_tx(out.data(), static_cast<int>(out.size()));
+    lobby_trace("tx", type, p.seq);
     g_lobby_last_tx = GetTickCount64();
 }
 // LOAD GAME: the host's save goes to the guest in memory. On the host the save decoder 0xDA8B0
@@ -4083,7 +4179,7 @@ void lobby_send_blob_chunk(int i) {
     size_t off = static_cast<size_t>(i) * kBlobChunk, n = std::min(kBlobChunk, kSaveBody - off);
     std::string out(reinterpret_cast<const char*>(&p), sizeof p);
     out.append(reinterpret_cast<const char*>(g_lobby_blob.data() + off), n);
-    sendto(g_sock, out.data(), static_cast<int>(out.size()), 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+    net_tx(out.data(), static_cast<int>(out.size()));
 }
 bool lobby_open_socket(int port, bool any) {
     if (g_sock != INVALID_SOCKET) return true;
@@ -4143,6 +4239,7 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     LobbyPacket p; std::memcpy(&p, data, sizeof p);
     if (p.magic != kLobbyMagic) return false;
     const char* extra = data + sizeof p; size_t extra_n = static_cast<size_t>(n) - sizeof p;
+    if (p.arg[3] != 0x5359) lobby_trace("rx", p.type, p.seq);
     if (sync_handle(p, extra, extra_n)) return true;
     if (g_lobby_state == 0) return true;
     if (p.arg[3] == 0x5359 && (p.type == LP_BLOB || p.type == LP_BLOBACK || p.type == LP_LOADGO || p.type == LP_ACK)) return true;   // a resync's, not ours
@@ -4184,7 +4281,7 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
             std::memcpy(g_lobby_blob.data() + off, extra, want);
             g_lobby_blob_have |= 1u << p.proc; g_lobby_blob_hash = p.blk158a; g_lobby_blob_mode = p.arg[1]; std::memcpy(&g_lobby_blob_ver, p.text, 4);
             LobbyPacket a{}; a.magic = kLobbyMagic; a.type = LP_BLOBACK; a.seq = g_lobby_blob_id; a.blk6 = g_lobby_blob_have;
-            sendto(g_sock, reinterpret_cast<const char*>(&a), sizeof a, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+            net_tx(reinterpret_cast<const char*>(&a), sizeof a);
             if (g_lobby_blob_have == lobby_blob_full()) {
                 static int logged = -1;
                 if (logged != g_lobby_blob_id) { logged = g_lobby_blob_id; logf("lobby: received the host's save (%zu bytes, mode %d, version %08X)", kSaveBody, g_lobby_blob_mode, g_lobby_blob_ver); g_lobby_msg = "HOST IS LOADING A SAVE"; }
@@ -4207,7 +4304,7 @@ void lobby_pump() {
     for (int i = 0; i < 64; ++i) {
         // once a game is starting the lockstep / pad-follow packets are not ours: only peek at them
         int n = recvfrom(g_sock, buf, sizeof buf, g_lobby_state == 4 ? MSG_PEEK : 0, reinterpret_cast<sockaddr*>(&from), &fl);
-        if (n <= 0) break;
+        if (n <= 0) { if (n < 0) net_note_err("lobby recv"); break; }
         bool mine = n >= static_cast<int>(sizeof(LobbyPacket)) && std::memcmp(buf, &kLobbyMagic, 4) == 0;
         if (g_lobby_state == 4) {
             if (!mine) break;
@@ -4405,7 +4502,7 @@ bool sync_restart(const std::vector<unsigned char>& saved, int mode, uint32_t ve
 void sync_send(uint8_t type, const char* text = "", int seq = 0, uint32_t world = 0) {
     LobbyPacket n{}; n.magic = kLobbyMagic; n.type = type; n.seq = seq; n.blk6 = world; n.arg[3] = kSyncTag;
     std::snprintf(n.text, sizeof n.text, "%s", text);
-    sendto(g_sock, reinterpret_cast<const char*>(&n), sizeof n, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+    net_tx(reinterpret_cast<const char*>(&n), sizeof n);
 }
 bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n) {
     if (!g_ls_role) return false;
@@ -4445,7 +4542,7 @@ bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n) {
             std::memcpy(g_lobby_blob.data() + off, extra, want);
             g_lobby_blob_have |= 1u << p.proc; g_lobby_blob_hash = p.blk158a; g_lobby_blob_mode = p.arg[1]; std::memcpy(&g_lobby_blob_ver, p.text, 4);
             LobbyPacket a{}; a.magic = kLobbyMagic; a.type = LP_BLOBACK; a.seq = g_lobby_blob_id; a.blk6 = g_lobby_blob_have; a.arg[3] = kSyncTag;
-            sendto(g_sock, reinterpret_cast<const char*>(&a), sizeof a, 0, reinterpret_cast<const sockaddr*>(&g_peer), sizeof g_peer);
+            net_tx(reinterpret_cast<const char*>(&a), sizeof a);
         }
         return true;
     case LP_BLOBACK:
@@ -4497,7 +4594,7 @@ void sync_pump() {
         char buf[2048];
         for (int i = 0; i < 64; ++i) {
             int n = recv(g_sock, buf, sizeof buf, 0);
-            if (n <= 0) break;
+            if (n <= 0) { if (n < 0) net_note_err("recv"); break; }
             lobby_handle(buf, n, nullptr);
         }
     }
