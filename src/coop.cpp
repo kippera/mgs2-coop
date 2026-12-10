@@ -3017,6 +3017,8 @@ extern NetSim g_netsim;
 // Lobby session (set when the lobby connects, cleared when it ends): the session rules (heartbeat,
 // timeouts, BYE in game, clean end) apply only then, never to config-mode lockstep tests.
 extern bool g_session;
+extern bool g_hold_on;   // config "hold 0": the old blocking waits
+extern int g_holdspin_ms;
 extern uint64_t g_peer_last_rx, g_refused_since, g_refused_count;
 extern int g_last_net_err;
 extern std::atomic<uint64_t> g_sim_sent, g_sim_dropped, g_sim_delayed, g_net_errors;
@@ -3034,6 +3036,12 @@ void register_methods(coopbridge::Server& s) {
         cw_unwrap_all(); g_cw_level = -1;
         g_cam_follow_p2 = p.get("p2").asBool(true);
         Value v = Value::object(); v.set("followP2", g_cam_follow_p2); return v;
+    });
+    s.Register("ls.holdtest", [](const Value& p) {   // {pct, max}: hold random ticks for 1..max frames
+        extern int g_holdtest_pct, g_holdtest_max;
+        g_holdtest_pct = std::clamp(static_cast<int>(p.get("pct").asNumber(0)), 0, 100);
+        g_holdtest_max = std::clamp(static_cast<int>(p.get("max").asNumber(10)), 1, 120);   // <= 2 s: well under the peer's limits
+        Value v = Value::object(); v.set("pct", static_cast<double>(g_holdtest_pct)); v.set("max", static_cast<double>(g_holdtest_max)); return v;
     });
     s.Register("net.sim", [](const Value& p) {   // {loss %, delay ms, jitter ms, outage ms from now}: this copy's sends
         sim_init();
@@ -3233,7 +3241,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "fixedtime %d", &v) == 1) { g_fixed_time = v != 0; g_fixed_time_cfg = g_fixed_time; }
         else if (std::sscanf(line, "autostart %d", &v) == 1) g_autostart = v;
         else if (std::sscanf(line, "lockstep %63s", a) == 1) g_ls_role = std::strcmp(a, "host") == 0 ? 1 : std::strcmp(a, "guest") == 0 ? 2 : 0;
-        else if (std::sscanf(line, "delay %d", &v) == 1) { g_ls_delay = v; g_delay_explicit = true; }
+        else if (std::sscanf(line, "delay %d", &v) == 1) { g_ls_delay = std::max(1, v); g_delay_explicit = true; }   // >= 1: a held tick 0 cannot wait for an input made inside its own pass
         else if (std::sscanf(line, "spawntick %d", &v) == 1) g_ls_spawn_tick = v;
         else if (std::sscanf(line, "camtwin %d", &v) == 1) g_cam_twin = v != 0;
         else if (std::sscanf(line, "followhost %d", &v) == 1) g_follow_host = v != 0;
@@ -3274,6 +3282,8 @@ void net_load_config(const std::wstring& dir) {
         else if (char pth[200] = {}; std::sscanf(line, "p2cv2 %x %199s", &g_p2cv2_hash, pth) == 2) g_p2cv2_path = pth;
         else if (std::sscanf(line, "p2cv2tick %d", &v) == 1) g_p2cv2_tick = v;
         else if (std::sscanf(line, "soundsync %d", &v) == 1) g_snd_sync = v != 0;
+        else if (std::sscanf(line, "hold %d", &v) == 1) g_hold_on = v != 0;
+        else if (std::sscanf(line, "holdspin %d", &v) == 1) g_holdspin_ms = std::clamp(v, 0, 15);
         else if (std::sscanf(line, "simloss %d", &v) == 1) { g_netsim.loss_pct = std::clamp(v, 0, 100); sim_init(); }
         else if (std::sscanf(line, "simdelay %d", &v) == 1) { g_netsim.delay_ms = std::max(0, v); sim_init(); }
         else if (std::sscanf(line, "simjitter %d", &v) == 1) { g_netsim.jitter_ms = std::max(0, v); sim_init(); }
@@ -4112,7 +4122,7 @@ void ls_pads() {
             Sleep(1);
         }
         g_ls_flags &= static_cast<uint8_t>(~kFlHeld);
-        if (waited) { ++g_ls_stalls; g_ls_stall_ms += GetTickCount64() - t0; }
+        if (waited) { ++g_ls_stalls; g_ls_stall_ms += GetTickCount64() - t0; static int bugs = 0; if (g_hold_on && bugs++ < 5) logf("hold: BUG: tick %u waited for input inside the pass", T); }
     }
     // 2b. the agreed sound state for T: the host's own sample; the guest waits for the host's
     if (g_snd_sync) {
@@ -5154,7 +5164,30 @@ bool gameover_running() { return ((at<uint32_t>(0x154004C) | at<uint32_t>(0x1540
 bool p2_dying() { auto* st = p2_saved_global(0x1552098); return st && (*reinterpret_cast<uint32_t*>(st) & 0x8000); }
 // Test trigger (bridge ls.kill {who, tick}): lethal damage on the same lockstep tick on both copies.
 int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
-void ls_pre_tick() {
+// ---- holds -----------------------------------------------------------------------------------------
+// A tick that cannot run yet (the guest has no clock0, or no tick-20 effect RNG; the peer's input
+// or, on the guest, the host's sound sample for T is missing) is not waited for inside the pass:
+// hooked_frame returns before anything that writes game memory (camera wraps, prim purge, the
+// fixed-time step, autostart, ls_pre_tick, the pass, ls_post_tick, ++g_frames), so both copies
+// freeze on the same tick boundary while each keeps reading, answering, serving the bridge and
+// timing out. The game's main loop still runs 0x010100 / 0x00F290 / 0x00F970 on held frames:
+// they touch only real-time, OS, Steam and sound state and [0x15520F8], which fixed_time_pre_tick
+// overwrites before every real tick (stage 2 plan, held-frame investigation). "hold 0" in the
+// config keeps the old blocking waits.
+bool g_hold_on = true;
+int g_holdspin_ms = 4;
+ULONGLONG g_hold_since = 0, g_hold_tx = 0, g_reason_since = 0;   // the limits time each reason from its own start
+const char* g_hold_reason = "";
+uint64_t g_hold_frames = 0, g_hold_count = 0;
+bool g_ls_clock0_applied = true, g_clock0_gaveup = false, g_rng2k_gaveup = false;
+int g_holdtest_pct = 0, g_holdtest_max = 0, g_holdtest_left = 0;
+uint32_t g_holdtest_tick = 0xFFFFFFFF, g_holdtest_epoch = 0, g_holdtest_rng = 0x1F123BB5u;
+uint32_t holdtest_rand() { g_holdtest_rng ^= g_holdtest_rng << 13; g_holdtest_rng ^= g_holdtest_rng >> 17; g_holdtest_rng ^= g_holdtest_rng << 5; return g_holdtest_rng; }
+// The epoch starts when the player work changes; runs at the hold point every frame. The host
+// captures clock0 / frame0 / rng2 here (reads only); the guest applies the host's at its old place
+// in ls_pre_tick (ls_guest_apply), once the hold has made sure they are here.
+void ls_epoch_begin() {
+    if (g_ls_delay < 1) g_ls_delay = 1;   // also when it arrived through the shared settings
     auto* work = at<unsigned char*>(kPlayerWorkRva);
     if (work != g_ls_work) {
         g_ls_work = work;
@@ -5173,6 +5206,7 @@ void ls_pre_tick() {
             g_ls_have_clock0 = false;
             g_ls_world = 0; g_ls_area[0] = 0; g_ls_rng2k_have = false;
             if (g_sync == 4) g_sync = 0;   // the restart from the host's save is done
+            g_rng2k_gaveup = false; g_holdtest_left = 0;
             if (g_ls_off) {   // the copies' games differ: no lockstep until the guest loads the host's save
                 g_ls_active = false;
                 logf("lockstep: epoch %u: co-op still paused (different games)", g_ls_epoch);
@@ -5184,35 +5218,48 @@ void ls_pre_tick() {
                 g_ls_have_clock0 = true;
                 ls_build_packet(0); ls_send();
             } else {
-                ULONGLONG t0 = GetTickCount64(), last_send = 0;
-                g_ls_flags |= kFlWantClock0;
-                while (!g_ls_have_clock0 && GetTickCount64() - t0 < 300000) {
-                    ls_receive();
-                    ULONGLONG nw = GetTickCount64();
-                    if (nw - last_send >= 15) { ls_send(); last_send = nw; }   // ask: the host answers with its epoch header
-                    Sleep(1);
-                }
-                g_ls_flags &= static_cast<uint8_t>(~kFlWantClock0);
-                if (g_ls_have_clock0) {
-                    *reinterpret_cast<uint32_t*>(state_block() + 0x138) = g_ls_clock0;
-                    logf("lockstep: guest frame counter %u -> host's %u", at<uint32_t>(0x17DBC78), g_ls_frame0);
-                    at<uint32_t>(0x17DBC78) = g_ls_frame0;
-                    logf("lockstep: guest effect RNG %08X -> host's %08X", at<uint32_t>(0x98AE08), g_ls_rng2);
-                    at<uint32_t>(0x98AE08) = g_ls_rng2;
-                }
-                logf("lockstep: guest clock set to the host's %u after %llu ms", g_ls_clock0, GetTickCount64() - t0);
-                g_ls_world = ls_world(g_ls_area);
-                logf("lockstep: world %08X (%s), the host's %08X (%s)", g_ls_world, g_ls_area, g_ls_peer_world, g_ls_peer_area);
-                if (g_ls_have_clock0 && g_ls_peer_world && g_ls_peer_world != g_ls_world) {
-                    char a[16]; std::memcpy(a, g_ls_peer_area, 16);
-                    ls_build_packet(0); ls_send();   // the host learns it from our world id
-                    ls_refuse(a, g_ls_peer_world);
+                g_ls_clock0_applied = false; g_clock0_gaveup = false;
+                if (!g_hold_on) {   // the old blocking wait
+                    ULONGLONG t0 = GetTickCount64(), last_send = 0;
+                    g_ls_flags |= kFlWantClock0;
+                    while (!g_ls_have_clock0 && GetTickCount64() - t0 < 300000) {
+                        ls_receive();
+                        ULONGLONG nw = GetTickCount64();
+                        if (nw - last_send >= 15) { ls_send(); last_send = nw; }
+                        Sleep(1);
+                    }
+                    g_ls_flags &= static_cast<uint8_t>(~kFlWantClock0);
+                    if (!g_ls_have_clock0) g_clock0_gaveup = true;
                 }
             }
         } else {
             g_ls_active = false;
         }
     }
+}
+// The guest takes the host's clock0 / frame counter / effect RNG before running tick 0 (once per epoch).
+void ls_guest_apply() {
+    if (g_ls_clock0_applied || !g_ls_active || g_ls_role != 2) return;
+    if (!g_ls_have_clock0 && !g_clock0_gaveup) return;   // a hold makes sure this does not happen
+    g_ls_clock0_applied = true;
+    if (g_ls_have_clock0) {
+        *reinterpret_cast<uint32_t*>(state_block() + 0x138) = g_ls_clock0;
+        logf("lockstep: guest frame counter %u -> host's %u", at<uint32_t>(0x17DBC78), g_ls_frame0);
+        at<uint32_t>(0x17DBC78) = g_ls_frame0;
+        logf("lockstep: guest effect RNG %08X -> host's %08X", at<uint32_t>(0x98AE08), g_ls_rng2);
+        at<uint32_t>(0x98AE08) = g_ls_rng2;
+        logf("lockstep: guest clock set to the host's %u", g_ls_clock0);
+    } else logf("lockstep: no clock from the host; this epoch runs on the guest's own clock");
+    g_ls_world = ls_world(g_ls_area);
+    logf("lockstep: world %08X (%s), the host's %08X (%s)", g_ls_world, g_ls_area, g_ls_peer_world, g_ls_peer_area);
+    if (g_ls_have_clock0 && g_ls_peer_world && g_ls_peer_world != g_ls_world) {
+        char a[16]; std::memcpy(a, g_ls_peer_area, 16);
+        ls_build_packet(0); ls_send();   // the host learns it from our world id
+        ls_refuse(a, g_ls_peer_world);
+    }
+}
+void ls_pre_tick() {
+    ls_guest_apply();
     r2_view(false);
     if (g_ls_active && g_kill_who && g_ls_epoch == g_kill_epoch && g_ls_T == g_kill_tick) {
         if (g_kill_who == 1) at<int32_t>(0x16E9950) = -1000;
@@ -5225,7 +5272,7 @@ void ls_pre_tick() {
         else {
             ULONGLONG t0 = GetTickCount64(), last_send = 0;
             g_ls_flags |= kFlWantRng2k;
-            while (!g_ls_rng2k_have && !g_ls_off && GetTickCount64() - t0 < 5000) {
+            while (!g_hold_on && !g_ls_rng2k_have && !g_ls_off && GetTickCount64() - t0 < 5000) {
                 ls_receive();
                 ULONGLONG nw = GetTickCount64();
                 if (nw - last_send >= 15) { ls_send(); last_send = nw; }
@@ -5254,6 +5301,62 @@ void ls_pre_tick() {
     if (g_ls_active) { p2_model_switch_tick(); scene_tick(); }
 }
 
+// Can tick g_ls_T run now? (pure: no side effects)
+bool ls_ready(const char** why) {
+    if (!g_hold_on || !g_ls_active || g_ls_off || g_ls_dead || g_sock == INVALID_SOCKET) return true;
+    uint32_t T = g_ls_T;
+    if (g_holdtest_left > 0) { *why = "TEST"; return false; }
+    if (g_ls_role == 2 && !g_ls_have_clock0 && !g_clock0_gaveup) { *why = "CLOCK0"; return false; }
+    if (g_ls_role == 2 && T == kRng2Tick && !g_ls_rng2k_have && !g_rng2k_gaveup) { *why = "RNG2K"; return false; }
+    if (T >= static_cast<uint32_t>(g_ls_delay)) {
+        const InSlot& r = g_ls_remote[T % kRing];
+        if (!(r.have && r.epoch == g_ls_epoch && r.tick == T)) { *why = "INPUT"; return false; }
+    }
+    if (g_ls_role == 2 && g_snd_sync) {
+        const SndSlot& x = g_snd_remote[T % kRing];
+        if (!(x.have && x.epoch == g_ls_epoch && x.tick == T)) { *why = "SOUND"; return false; }
+    }
+    return true;
+}
+// The hold decision for this frame: true = held (return before anything else runs).
+bool ls_hold_frame() {
+    if (!g_hold_on) return false;
+    // test knob: hold a random tick for 1..max frames (the mod's own random numbers)
+    if (g_holdtest_pct > 0 && g_ls_active && (g_holdtest_tick != g_ls_T || g_holdtest_epoch != g_ls_epoch)) {
+        g_holdtest_tick = g_ls_T; g_holdtest_epoch = g_ls_epoch;
+        if (static_cast<int>(holdtest_rand() % 100) < g_holdtest_pct) g_holdtest_left = 1 + static_cast<int>(holdtest_rand() % static_cast<uint32_t>(std::max(1, g_holdtest_max)));
+    }
+    const char* why = "";
+    if (ls_ready(&why)) { if (g_hold_since) { ++g_ls_stalls; g_ls_stall_ms += GetTickCount64() - g_hold_since; g_hold_since = 0; g_reason_since = 0; g_ls_flags &= static_cast<uint8_t>(~(kFlHeld | kFlWantClock0 | kFlWantRng2k)); } return false; }
+    if (std::strcmp(why, "TEST") != 0) {   // a short spin first: the data is often a millisecond away
+        ULONGLONG t0 = GetTickCount64();
+        while (GetTickCount64() - t0 < static_cast<ULONGLONG>(g_holdspin_ms)) {
+            ls_receive();
+            if (ls_ready(&why)) { if (g_hold_since) { ++g_ls_stalls; g_ls_stall_ms += GetTickCount64() - g_hold_since; g_hold_since = 0; g_reason_since = 0; g_ls_flags &= static_cast<uint8_t>(~(kFlHeld | kFlWantClock0 | kFlWantRng2k)); } return false; }
+            Sleep(1);
+        }
+    }
+    ULONGLONG now = GetTickCount64();
+    if (!g_hold_since) { g_hold_since = now; ++g_hold_count; }
+    if (!g_reason_since || std::strcmp(why, g_hold_reason) != 0) g_reason_since = now;   // a new reason gets its own budget
+    g_hold_reason = why;
+    ++g_hold_frames;
+    if (std::strcmp(why, "TEST") == 0) { if (--g_holdtest_left <= 0) { g_holdtest_left = 0; g_reason_since = 0; } return true; }
+    g_ls_flags |= kFlHeld;
+    if (std::strcmp(why, "CLOCK0") == 0) g_ls_flags |= kFlWantClock0;
+    if (std::strcmp(why, "RNG2K") == 0) g_ls_flags |= kFlWantRng2k;
+    if (now - g_hold_tx >= 15) { ls_send(); g_hold_tx = now; }
+    // limits as before (the lobby-session rules come later)
+    ULONGLONG held = now - g_reason_since;
+    if (std::strcmp(why, "CLOCK0") == 0 && held > 300000) { g_clock0_gaveup = true; logf("lockstep: no clock from the host after 300 s"); }
+    else if (std::strcmp(why, "RNG2K") == 0 && held > 5000) { g_rng2k_gaveup = true; logf("lockstep: no effect RNG from the host at tick %u", kRng2Tick); }
+    else if ((std::strcmp(why, "INPUT") == 0 || std::strcmp(why, "SOUND") == 0) && held > (g_ls_remote_max == 0 ? 300000u : 10000u)) {
+        g_ls_dead = true;
+        logf("lockstep: no %s from the peer for %llu s at tick %u; continuing alone", why[0] == 'I' ? "input" : "sound state", held / 1000, g_ls_T);
+    }
+    if (at<uint32_t>(0x8526DC) == 0) Sleep(1);   // the frame limiter is off: do not spin
+    return true;
+}
 void l8_thunk(unsigned char* actor);
 extern std::map<unsigned char*, uint64_t> g_l8_orig;
 void c7_thunk(unsigned char* actor);
@@ -5437,7 +5540,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("epoch", static_cast<double>(g_ls_epoch)); v.set("tick", static_cast<double>(g_ls_T));
         v.set("remoteMaxTick", static_cast<double>(g_ls_remote_max));
         v.set("stalls", static_cast<double>(g_ls_stalls)); v.set("stallMs", static_cast<double>(g_ls_stall_ms));
-        v.set("fpChecked", static_cast<double>(g_ls_fp_checked)); v.set("desyncTick", static_cast<double>(g_ls_desync)); v.set("mismatches", static_cast<double>(g_ls_mismatches)); { ULONGLONG nw = GetTickCount64(); v.set("session", g_session); v.set("peerSilenceMs", static_cast<double>(g_peer_last_rx ? nw - g_peer_last_rx : 0)); v.set("refusedMs", static_cast<double>(g_refused_since ? nw - g_refused_since : 0)); v.set("refusedCount", static_cast<double>(g_refused_count)); v.set("lastNetErr", static_cast<double>(g_last_net_err)); v.set("needReplies", static_cast<double>(g_need_replies)); v.set("prevReplies", static_cast<double>(g_prev_replies)); }
+        v.set("fpChecked", static_cast<double>(g_ls_fp_checked)); v.set("desyncTick", static_cast<double>(g_ls_desync)); v.set("mismatches", static_cast<double>(g_ls_mismatches)); { ULONGLONG nw = GetTickCount64(); v.set("session", g_session); v.set("peerSilenceMs", static_cast<double>(g_peer_last_rx ? nw - g_peer_last_rx : 0)); v.set("refusedMs", static_cast<double>(g_refused_since ? nw - g_refused_since : 0)); v.set("refusedCount", static_cast<double>(g_refused_count)); v.set("lastNetErr", static_cast<double>(g_last_net_err)); v.set("needReplies", static_cast<double>(g_need_replies)); { extern ULONGLONG g_hold_since; extern const char* g_hold_reason; extern uint64_t g_hold_frames, g_hold_count; v.set("held", g_hold_since != 0); v.set("holdReason", std::string(g_hold_since ? g_hold_reason : "")); v.set("holdMs", static_cast<double>(g_hold_since ? nw - g_hold_since : 0)); v.set("holdFrames", static_cast<double>(g_hold_frames)); v.set("holds", static_cast<double>(g_hold_count)); } v.set("prevReplies", static_cast<double>(g_prev_replies)); }
         v.set("rx", static_cast<double>(g_ls_rx)); v.set("tx", static_cast<double>(g_ls_tx));
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva))); v.set("p2", pos_value(g_p2));
         v.set("dualPasses", static_cast<double>(g_dual_passes)); v.set("dualKilled", static_cast<double>(g_dual_killed));
@@ -5668,6 +5771,10 @@ void hooked_frame() {
     if (g_sock != INVALID_SOCKET && g_ls_role && g_ls_epoch) ls_receive();
     if (g_bginput) {   // same-PC testing: menus and movies also check [[0x13D5280]+0x94C] (window active)
         if (auto* app = at<unsigned char*>(0x13D5280)) app[0x94C] = 1;
+    }
+    if (g_ls_role) {
+        ls_epoch_begin();
+        if (ls_hold_frame()) return;   // this tick cannot run yet: nothing below runs this frame
     }
     cw_pre_tick();
     if (g_p2_prim_purge > 0) { p2_prims_purge(); if (--g_p2_prim_purge == 0) g_p2_prims.clear(); }
