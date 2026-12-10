@@ -3155,6 +3155,7 @@ bool g_cam_view_p2 = false;
 bool g_scene_hold = true;
 extern bool g_r2_probe;
 extern bool g_save_dry;   // config "scenehold 0|1": P2 sits out scripted scenes (scene_tick)
+extern bool g_save_keep;   // config "savekeep 0|1": keep the body of this copy's own saves for a resync or rejoin (hooked_sv8)
 int g_p2_rooms = 1;   // config "p2rooms 0|1|2": the guest draws P2's rooms (2: all loaded rooms, diagnostic)
 uint32_t g_p2_rooms_last = 0;
 bool g_view_fold = true;   // guest: draw the main screen as view 1 (P2's per-view hides), see hooked_render
@@ -4044,6 +4045,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "scenehold %d", &v) == 1) g_scene_hold = v != 0;
         else if (std::sscanf(line, "rng2probe %d", &v) == 1) g_r2_probe = v != 0;
         else if (std::sscanf(line, "savedry %d", &v) == 1) g_save_dry = v != 0;
+        else if (std::sscanf(line, "savekeep %d", &v) == 1) g_save_keep = v != 0;
         else if (std::sscanf(line, "p2rooms %d", &v) == 1) g_p2_rooms = v;
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
         else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
@@ -5219,9 +5221,11 @@ constexpr size_t kSaveBody = 0x72A6, kBlobChunk = 1200;
 std::vector<unsigned char> g_last_save;   // the last save body this copy decoded (scrambled form), for sync_*
 int g_last_save_mode = 0; uint32_t g_last_save_ver = 0;
 // Where g_last_save came from: 0 none (a new game cleared it), 1 a decode (a load, also of the host's
-// body). Saves do not refresh it (no save encoder is known; NOTES "Saving in a session"), so a resync
-// or rejoin restarts from the save that was LOADED; g_saved_since_load says that a newer save exists.
+// body), 2 a save this copy made (hooked_sv8 keeps the body the game wrote; "savekeep 0" turns that
+// off). g_saved_since_load: a newer save exists that could not be kept, so a resync or rejoin would
+// restart from an older one.
 int g_last_save_src = 0; bool g_saved_since_load = false;
+bool g_save_keep = true;   // config "savekeep 0|1"
 std::vector<unsigned char> g_lobby_blob;   // host: the save body being sent; guest: being received
 uint32_t g_lobby_blob_have = 0, g_lobby_blob_hash = 0, g_lobby_blob_ver = 0; int g_lobby_blob_mode = 0, g_lobby_blob_id = 0;
 bool g_lobby_blob_sending = false, g_lobby_pending_load = false;
@@ -5499,12 +5503,15 @@ int hooked_loadstart() {   // 0xDB1F0
     }
     return g_loadstart_hook.call<int>();
 }
-SafetyHookInline g_sv8_hook, g_sv4_hook, g_sv6_hook, g_sv10_hook;
+SafetyHookInline g_sv4_hook, g_sv6_hook, g_sv10_hook;
 // For rejoin_safe ("SAVING"): the last frame the card manager polled any save op on this copy, and
 // whether the last real handler call was still busy (0) and on which frame. Read out of ticks only.
 uint64_t g_sv_poll_frame = 0, g_sv_busy_frame = 0; bool g_sv_busy = false;
+SafetyHookInline g_sv8_hook;
+bool g_sv8_wrote = false;   // the real op 8 handler returned 1 (it wrote the file and updated the card's slot list)
 int save_handler_real(SafetyHookInline& h, unsigned char* mgr) {
     int r = h.call<int>(mgr);
+    if (&h == &g_sv8_hook && r == 1) g_sv8_wrote = true;
     g_sv_busy = r == 0; if (g_sv_busy) g_sv_busy_frame = g_frames;
     return r;
 }
@@ -5515,9 +5522,13 @@ int save_handler(uint32_t op, SafetyHookInline& h, unsigned char* mgr) {
         toast("SAVING IS OFF: THE CO-OP SESSION ENDED");
         return -1;
     }
-    if (!g_ls_role && g_sv_host.have) {   // the session ended while the host held a result back: hand it over, do not write again
+    // The session ended, or the host's lockstep paused (ls_refuse, between epochs), while the host held
+    // a result back: hand it over now, do not write again. Kept for later it would answer a later
+    // request without a write (the real handler's last step returns 1 again when polled) and
+    // hooked_sv8 would keep a body that was never written.
+    if (g_sv_host.have && (!g_ls_role || (g_ls_role == 1 && !g_ls_active))) {
         g_sv_host.have = false;
-        logf("save: host op %u hands its held result %d to the game (the session ended)", op, g_sv_host.res);
+        logf("save: host op %u hands its held result %d to the game (%s)", op, g_sv_host.res, g_ls_role ? "lockstep paused" : "the session ended");
         return g_sv_host.res;
     }
     if (!g_ls_role) {   // no co-op role; after a lobby session ended (session_end), "savedry 1" still applies on the host
@@ -5540,6 +5551,10 @@ int save_handler(uint32_t op, SafetyHookInline& h, unsigned char* mgr) {
         return 0;
     }
     if (!g_ls_active) return g_save_dry ? 1 : save_handler_real(h, mgr);
+    if (g_sv_host.have && (g_sv_host.epoch != g_ls_epoch || g_sv_host.op != op)) {   // not this request's result
+        logf("save: host drops a held result %d of op %u epoch %u (now op %u epoch %u)", g_sv_host.res, g_sv_host.op, g_sv_host.epoch, op, g_ls_epoch);
+        g_sv_host.have = false;
+    }
     if (g_sv_host.have) {
         if (g_ls_T < g_sv_host.tick) return 0;
         g_sv_host.have = false;
@@ -5553,11 +5568,70 @@ int save_handler(uint32_t op, SafetyHookInline& h, unsigned char* mgr) {
          *reinterpret_cast<int*>(mgr + 0x13C), g_sv_host.tick);
     return 0;
 }
+// Keeping the newest save (read from the code dump; NOTES "Keeping the host's newest save"):
+// - the save actor (0xCF5D0) encodes the checkpoint into its own 0x72A6-byte body at actor+0x35C0
+//   with 0xDB300(body, slot, mode = [actor+0x35B8]), then asks the card manager to write it
+//   (0xF7B70, its only caller): manager+0x190 = that body, +0x198 = 0x72A6, +0x140 = 0 (step);
+// - the op 8 handler (0xFB450) steps through the write: step 11 encrypts the body in place (0xF8D40)
+//   right before the file write, step 12 decrypts it back (0xF8DA0) when the write ends, ok or not;
+// - the load screen decodes the same layout: 0xDA8B0(actor+0x35C0, [actor+0x35B8]).
+// So at step 0 the body is plain, complete, and in the form 0xDA8B0 takes, with its mode 8 bytes
+// before it. It is copied there (also under "savedry 1", where the real handler never runs) and
+// kept when the op hands result 1 to the game.
+std::vector<unsigned char> g_sv8_cand; int g_sv8_cand_mode = 0; bool g_sv8_cand_ok = false;
+uint64_t g_slot_guard_until = 0;   // last_slot_guard: frames to watch after a save result with no write here
+void sv8_capture(unsigned char* m) {
+    if (*reinterpret_cast<int*>(m + 0x140) != 0) return;   // not step 0: the body may be encrypted
+    auto* body = *reinterpret_cast<unsigned char**>(m + 0x190);
+    uint32_t len = *reinterpret_cast<uint32_t*>(m + 0x198);
+    g_sv8_cand_ok = false;
+    if (!body || len != kSaveBody) return;
+    uint32_t ver = at<uint32_t>(0x17D51CC);   // the same markers 0xDA8B0 checks first
+    if (body[0x1598] != 0xAA || body[0x159D] != 0x55 || std::memcmp(body + 0x1599, &ver, 4) != 0) return;
+    g_sv8_cand.assign(body, body + kSaveBody);
+    g_sv8_cand_mode = *reinterpret_cast<int*>(body - 8);
+    g_sv8_cand_ok = true;
+}
 int hooked_sv8(unsigned char* m) {
+    bool keep = g_save_keep && g_ls_role != 2 && !g_nosave;   // the guest never saves its own game
+    if (keep) sv8_capture(m);
     int r = save_handler(8, g_sv8_hook, m);
+    if (r == 0) return r;
     // a save this copy made (real or dry run; a guest's result is the host's save, not its own)
-    if (r == 1 && g_ls_role != 2 && !g_nosave && !g_saved_since_load) { g_saved_since_load = true; logf("save: saved since the last load (a resync or rejoin still restarts from the loaded save)"); }
+    if (r == 1 && keep && g_sv8_cand_ok) {
+        g_last_save = g_sv8_cand; g_last_save_mode = g_sv8_cand_mode; g_last_save_ver = at<uint32_t>(0x17D51CC);
+        g_last_save_src = 2; g_saved_since_load = false;
+        logf("save: kept this save for a later resync or rejoin (%zu bytes, mode %d)", g_last_save.size(), g_last_save_mode);
+    } else if (r == 1 && g_ls_role != 2 && !g_nosave && !g_saved_since_load) {
+        g_saved_since_load = true;
+        logf("save: saved since the last load, not kept (%s): a resync or rejoin restarts from an older save", g_save_keep ? "no body found" : "savekeep 0");
+    }
+    if (r == 1 && !g_sv8_wrote) { g_slot_guard_until = g_frames + 600; logf("save: op 8 result 1 without a write on this copy: watching the save screen's last slot"); }
+    g_sv8_cand_ok = false; g_sv8_wrote = false;
     return r;
+}
+// The save screen's slot list (0xCE3BE / 0xCF9D0) puts its cursor on the last slot used,
+// [0x17DBCF4] (slot; [0x17DBCF6] the card, 0x8000 none), and searches for it page by page in the
+// card manager's slot bitmap ([0x1698EE0]+0x1420, 2 bits per slot, 0xFAAA0), with no end if that
+// slot is not in the bitmap. Only the real op 8 handler's last step (0xFB6DD) adds a new slot there,
+// but the save screen sets the last slot (0xD05F7) on every copy that got result 1: a guest (it
+// never writes) or a dry-run host then hung for good the next time the list opened (seen live:
+// both copies, after a second SAVE in a Rose call). On those copies the last slot is set back to
+// none when the bitmap does not hold it, as after the guest's loads (lobby_apply_load, sync_restart).
+// Only for 600 frames after such a result (the save screen sets it a few frames later): on the
+// title the bitmap is not read yet, and a host's real last slot must stay.
+void last_slot_guard() {
+    if (!g_slot_guard_until) return;
+    if (g_frames > g_slot_guard_until) { g_slot_guard_until = 0; return; }
+    uint16_t slot = at<uint16_t>(0x17DBCF4);
+    if (slot == 0x8000 && at<uint16_t>(0x17DBCF6) == 0x8000) return;
+    auto* mgr = at<unsigned char*>(0x1698EE0);
+    if (!mgr) return;
+    bool have = slot <= 0x31 && ((*reinterpret_cast<uint32_t*>(mgr + 0x1420 + (slot >> 4) * 4) >> ((slot & 15) * 2)) & 3) != 0;
+    if (have) return;
+    logf("save: last slot %u (card %u) is not on this PC's card: set to none (the save list would search for it forever)", slot, at<uint16_t>(0x17DBCF6));
+    at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000;
+    g_slot_guard_until = 0;
 }
 int hooked_sv4(unsigned char* m) { return save_handler(4, g_sv4_hook, m); }
 int hooked_sv6(unsigned char* m) { return save_handler(6, g_sv6_hook, m); }
@@ -5589,7 +5663,7 @@ void lobby_apply_load() {
 
 // Loading the host's save in game, after the world check found different games (g_ls_off). The
 // guest asks (F8, or L1+R1+Select on its pad: LP_SYNCREQ); the host sends the last save it decoded
-// (g_last_save, kept from its own load: no file is read) in the LP_BLOB chunks of LOAD GAME, then
+// (g_last_save, kept from its own load or its newest save: no file is read) in the LP_BLOB chunks of LOAD GAME, then
 // LP_LOADGO with its live head fields. The guest decodes it in memory, writes the fields and runs
 // the start routine 0xDB1F0 (restore the checkpoint, request the stage), then LP_ACK; on the ACK
 // the host restarts from the body it sent (g_lobby_blob) the same way. Both then count epochs from
@@ -5686,9 +5760,9 @@ bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n) {
         if (g_ls_role != 1 || !g_ls_off) return true;
         if (g_sync >= 2) return true;   // already sending
         if (g_last_save.size() != kSaveBody) {
-            sync_send(LP_SYNCNO, "THE HOST HAS NO LOADED SAVE");
+            sync_send(LP_SYNCNO, "THE HOST HAS NO SAVE TO SHARE");
             logf("sync: the guest asked for the save, but this copy has none (new game?)");
-            if (g_rj.flight) rejoin_fail("THE HOST HAS NO LOADED SAVE");
+            if (g_rj.flight) rejoin_fail("THE HOST HAS NO SAVE TO SHARE");
             return true;
         }
         g_lobby_blob = g_last_save; g_lobby_blob_mode = g_last_save_mode; g_lobby_blob_ver = g_last_save_ver; g_lobby_blob_id = ++g_lobby_seq;
@@ -7428,7 +7502,7 @@ bool rejoin_safe(bool host, const char** why) {
 }
 int rejoin_host_status(const char** why) {
     if (main_menu_idle()) { *why = "THE HOST IS ON THE TITLE SCREEN"; return RJ_TITLE; }
-    if (g_last_save.size() != kSaveBody) { *why = "THE HOST MUST LOAD A SAVE"; return RJ_NOSAVE; }   // a NEW GAME session has no body to send (saves do not refresh it)
+    if (g_last_save.size() != kSaveBody) { *why = g_save_keep ? "THE HOST MUST SAVE OR LOAD A GAME" : "THE HOST MUST LOAD A SAVE"; return RJ_NOSAVE; }   // a NEW GAME with no save since: no body to send
     if (!rejoin_safe(true, why)) return RJ_BUSY;
     *why = ""; return RJ_READY;
 }
@@ -7535,7 +7609,7 @@ const char* rejoin_host_accept(uint64_t now) {
     g_rj.go = go; g_rj.go_extra = sim_settings_text(false);   // after the delay: the text carries it
     rejoin_begin_session(1, n, now);
     rj_send_go(); g_rj.req_state = 3; ++g_rjs.accepts;
-    g_sync_msg = "PLAYER 2 IS REJOINING"; g_sync_hint = "YOU RESTART FROM THE SAVE YOU LOADED";
+    g_sync_msg = "PLAYER 2 IS REJOINING"; g_sync_hint = g_saved_since_load ? "YOU RESTART FROM AN OLDER SAVE" : "YOU RESTART FROM YOUR LATEST SAVE";
     logf("rejoin: accepted request %d: session %08X, delay %d (%zu RTT samples)", g_rj.host_req, n, g_ls_delay, samples);
     return nullptr;
 }
@@ -7596,7 +7670,7 @@ bool rejoin_handle(const LobbyPacket& p, const char* extra, size_t extra_n, cons
             logf("rejoin: the host answers: %s%s%s", st == RJ_READY ? "ready" : st == RJ_NOSAVE ? "no save" : st == RJ_BUSY ? "busy" : st == RJ_TITLE ? "on the title" : "?", t[0] ? " - " : "", t);
             if (!g_rj.asking) {
                 if (st == RJ_READY) rj_msg("HOST IS BACK - PRESS F8 (OR L1+R1+SELECT) TO REJOIN", nullptr, 10000);
-                else if (st == RJ_NOSAVE) rj_msg("THE HOST IS BACK BUT HAS NO SAVE TO SHARE", "THE HOST MUST LOAD A SAVE", 8000);
+                else if (st == RJ_NOSAVE) rj_msg("THE HOST IS BACK BUT HAS NO SAVE TO SHARE", "THE HOST MUST SAVE OR LOAD A GAME", 8000);
                 else if (st == RJ_TITLE) rj_msg("THE HOST IS ON THE TITLE SCREEN", nullptr, 8000);
             }
             g_rj.shown_status = st;
@@ -7754,7 +7828,7 @@ bool rejoin_text(uint64_t now, const char** l1, const char** l2) {
         const char* why = "";
         std::snprintf(b1, sizeof b1, "PLAYER 2 WANTS TO REJOIN - F8 OR L1+R1+SELECT: ACCEPT");
         if (rejoin_host_status(&why) != RJ_READY) std::snprintf(b2, sizeof b2, "(NOT NOW: %s) - %d S", why, s);
-        else std::snprintf(b2, sizeof b2, g_saved_since_load ? "(FROM YOUR LOADED SAVE, NOT YOUR LATEST) - %d S" : "(YOU RESTART FROM THE SAVE YOU LOADED) - %d S", s);
+        else std::snprintf(b2, sizeof b2, g_saved_since_load ? "(FROM AN OLDER SAVE, NOT YOUR LATEST) - %d S" : "(YOU RESTART FROM YOUR LATEST SAVE) - %d S", s);
         *l1 = b1; *l2 = b2;
         return true;
     }
@@ -7791,7 +7865,7 @@ Value rejoin_state() {
     r.set("statesTx", static_cast<double>(g_rjs.states_tx)); r.set("statesRx", static_cast<double>(g_rjs.states_rx));
     r.set("foreignRx", static_cast<double>(g_rjs.foreign_rx)); r.set("asks", static_cast<double>(g_rjs.asks)); r.set("accepts", static_cast<double>(g_rjs.accepts));
     r.set("rejoins", static_cast<double>(g_rjs.rejoins)); r.set("fails", static_cast<double>(g_rjs.fails)); r.set("expired", static_cast<double>(g_rjs.expired)); r.set("lastFail", g_rjs.last_fail);
-    r.set("saveSource", g_last_save.size() != kSaveBody ? "none" : g_last_save_src == 1 ? "loaded" : "other"); r.set("savedSinceLoad", g_saved_since_load);
+    r.set("saveSource", g_last_save.size() != kSaveBody ? "none" : g_last_save_src == 1 ? "loaded" : g_last_save_src == 2 ? "saved" : "other"); r.set("savedSinceLoad", g_saved_since_load);
     r.set("pad0Flags", static_cast<double>(at<uint32_t>(0x167D734))); r.set("pauseLevel", static_cast<double>(at<uint32_t>(0x17DBC7C)));
     r.set("savePollAgo", static_cast<double>(g_frames - g_sv_poll_frame)); r.set("saveBusy", g_sv_busy);
     std::snprintf(b, sizeof b, "%08X", g_rj.req_nonce); r.set("reqNonce", b);
@@ -8643,6 +8717,7 @@ void hooked_frame() {
     // wait behind the host's lockstep packets until its own first epoch.
     if (g_sock != INVALID_SOCKET && g_ls_role && (g_ls_epoch || g_lobby_state == 4)) ls_receive();
     session_tick();   // lobby sessions: heartbeat, timeouts, BYE; may end the session (role 0 from here)
+    last_slot_guard();   // a copy that did not write the save the game thinks it made (guest, savedry)
     if (g_bginput) {   // same-PC testing: menus and movies also check [[0x13D5280]+0x94C] (window active)
         if (auto* app = at<unsigned char*>(0x13D5280)) app[0x94C] = 1;
     }
