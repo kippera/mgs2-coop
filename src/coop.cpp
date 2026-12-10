@@ -3194,6 +3194,7 @@ int g_autostart = 0;
 bool g_follow_host = true;       // outside lockstep (cinematics, area loads) the guest's pad follows the host's
 int g_ls_role = 0;               // lockstep: 0 off, 1 host (P1 local), 2 guest (P2 local); see "lockstep" below
 int g_ls_delay = 3, g_ls_spawn_tick = 60;
+bool g_delay_explicit = false;   // config "delay N": no automatic choice in lobby sessions
 std::wstring g_plugin_dir;
 float g_snap_dist = 300.0f;
 uint32_t g_tx_seq = 0;
@@ -3225,7 +3226,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "fixedtime %d", &v) == 1) g_fixed_time = v != 0;
         else if (std::sscanf(line, "autostart %d", &v) == 1) g_autostart = v;
         else if (std::sscanf(line, "lockstep %63s", a) == 1) g_ls_role = std::strcmp(a, "host") == 0 ? 1 : std::strcmp(a, "guest") == 0 ? 2 : 0;
-        else if (std::sscanf(line, "delay %d", &v) == 1) g_ls_delay = v;
+        else if (std::sscanf(line, "delay %d", &v) == 1) { g_ls_delay = v; g_delay_explicit = true; }
         else if (std::sscanf(line, "spawntick %d", &v) == 1) g_ls_spawn_tick = v;
         else if (std::sscanf(line, "camtwin %d", &v) == 1) g_cam_twin = v != 0;
         else if (std::sscanf(line, "followhost %d", &v) == 1) g_follow_host = v != 0;
@@ -4071,6 +4072,33 @@ int g_lobby_row = 0, g_lobby_mode = 0;   // mode 0 host, 1 join
 std::string g_lobby_ip = "127.0.0.1", g_lobby_port = "47011", g_lobby_msg = "";
 uint64_t g_lobby_last_rx = 0, g_lobby_last_tx = 0;
 int g_lobby_seq = 0, g_lobby_acked = -1;
+// Round trip to the peer, from the lobby's PING / PONG (every 250 ms while connected; the PONG echoes
+// the PING's seq). When the host starts a game it picks the input delay from it (unless the config
+// set "delay N"): with sound sync the copies absorb about `delay` ticks of round trip, so the delay
+// covers the 90th percentile of the last 16 samples plus a tick, 3..15. It travels in the NEWGAME /
+// LOADGO packet (pad_[0]) and the guest adopts it.
+int g_ping_seq = 0, g_pong_echo = 0;
+uint64_t g_ping_sent[8] = {};
+int g_ping_sent_seq[8] = {};
+std::vector<int> g_rtt;
+int rtt_pct(int pct) {
+    if (g_rtt.empty()) return -1;
+    std::vector<int> v = g_rtt; std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, v.size() * static_cast<size_t>(pct) / 100)];
+}
+int auto_delay() {
+    int r = rtt_pct(90);
+    if (r < 0 || g_delay_explicit) return g_ls_delay;
+    return std::clamp(static_cast<int>(std::ceil(r / (1000.0 / 60.0))) + 1, 3, 15);
+}
+void host_pick_delay(LobbyPacket& ng) {
+    if (!g_delay_explicit && !g_rtt.empty()) {
+        int d = auto_delay();
+        logf("lobby: round trip median %d ms, 90%% %d ms (%zu samples): input delay %d", rtt_pct(50), rtt_pct(90), g_rtt.size(), d);
+        g_ls_delay = d;
+    }
+    ng.pad_[0] = static_cast<uint8_t>(g_ls_delay);
+}
 LobbyPacket g_lobby_newgame{};
 bool g_lobby_suppress = false, g_lobby_pending_newgame = false;
 int g_lobby_prevkey[0x200];
@@ -4147,6 +4175,8 @@ void lobby_send(uint8_t type, const char* text = "") {
     std::snprintf(p.text, sizeof p.text, "%s", text);
     if (type == LP_NEWGAME || type == LP_LOADGO) { p = g_lobby_newgame; p.magic = kLobbyMagic; p.type = type; }
     if (type == LP_ACK) p.seq = g_lobby_newgame.seq;
+    if (type == LP_PING) { p.seq = ++g_ping_seq; g_ping_sent[g_ping_seq & 7] = GetTickCount64(); g_ping_sent_seq[g_ping_seq & 7] = g_ping_seq; }
+    if (type == LP_PONG) p.seq = g_pong_echo;
     std::string out(reinterpret_cast<const char*>(&p), sizeof p);
     if (type == LP_HELLO || type == LP_WELCOME) out += sim_settings_text(type == LP_HELLO);   // extra payload: settings
     net_tx(out.data(), static_cast<int>(out.size()));
@@ -4261,12 +4291,20 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     case LP_HELLO: if (g_lobby_state == 3 && g_ls_role == 1) lobby_send(LP_WELCOME); break;   // our WELCOME was lost
     case LP_WELCOME: if (g_lobby_state == 2) { sim_settings_apply(extra, extra_n, false); lobby_connected(2); } break;
     case LP_REJECT: if (g_lobby_state == 2) { g_lobby_state = 0; g_lobby_msg = std::string("REJECTED: ") + p.text; logf("lobby: rejected: %s", p.text); } break;
-    case LP_PING: lobby_send(LP_PONG); break;
+    case LP_PING: g_pong_echo = p.seq; lobby_send(LP_PONG); break;
+    case LP_PONG:
+        if (p.seq > 0 && g_ping_sent_seq[p.seq & 7] == p.seq) {
+            g_rtt.push_back(static_cast<int>(GetTickCount64() - g_ping_sent[p.seq & 7]));
+            if (g_rtt.size() > 16) g_rtt.erase(g_rtt.begin());
+            g_ping_sent_seq[p.seq & 7] = 0;
+        }
+        break;
     case LP_BYE: if (g_lobby_state >= 1 && g_lobby_state <= 3) lobby_leave(g_ls_role == 1 ? "PLAYER 2 LEFT" : "THE HOST LEFT"); break;
     case LP_NEWGAME:
         if (g_ls_role == 2 && (g_lobby_state == 3 || g_lobby_state == 4)) {
             if (g_lobby_state == 4) { if (p.seq == g_lobby_newgame.seq) lobby_send(LP_ACK); break; }   // our ACK was lost
             g_lobby_newgame = p; g_lobby_pending_newgame = true;
+            if (p.pad_[0] >= 1 && p.pad_[0] <= 30 && g_ls_delay != p.pad_[0]) { logf("lobby: input delay %d from the host (was %d)", p.pad_[0], g_ls_delay); g_ls_delay = p.pad_[0]; }
         }
         break;
     case LP_ACK: if (g_ls_role == 1 && p.seq == g_lobby_newgame.seq) g_lobby_acked = p.seq; break;
@@ -4293,6 +4331,7 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
         if (g_ls_role == 2 && (g_lobby_state == 3 || g_lobby_state == 4)) {
             if (g_lobby_state == 4) { if (p.seq == g_lobby_newgame.seq) lobby_send(LP_ACK); break; }
             g_lobby_newgame = p; g_lobby_pending_load = true;
+            if (p.pad_[0] >= 1 && p.pad_[0] <= 30 && g_ls_delay != p.pad_[0]) { logf("lobby: input delay %d from the host (was %d)", p.pad_[0], g_ls_delay); g_ls_delay = p.pad_[0]; }
         }
         break;
     }
@@ -4316,7 +4355,7 @@ void lobby_pump() {
     uint64_t now = GetTickCount64();
     if (g_lobby_state == 2 && now - g_lobby_last_tx > 500) lobby_send(LP_HELLO);
     if (g_lobby_state == 2 && now - g_lobby_last_rx > 10000) { g_lobby_state = 0; g_lobby_msg = "NO ANSWER FROM THE HOST"; }
-    if (g_lobby_state == 3 && now - g_lobby_last_tx > 1000) lobby_send(LP_PING);
+    if (g_lobby_state == 3 && now - g_lobby_last_tx > 250) lobby_send(LP_PING);
     if (g_lobby_state == 3 && now - g_lobby_last_rx > 6000) lobby_leave("CONNECTION LOST");
     if (g_lobby_state == 4 && g_ls_role == 1 && g_lobby_acked != g_lobby_newgame.seq && now - g_lobby_last_tx > 100) lobby_send(g_lobby_newgame.type == LP_LOADGO ? LP_LOADGO : LP_NEWGAME);
     if (g_ls_role == 1 && g_lobby_blob_sending && now - g_lobby_blob_tx > 100) {
@@ -4336,6 +4375,7 @@ void hooked_ngdie(unsigned char* sm) {
         auto* blk = state_block();
         g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.seq = ++g_lobby_seq; g_lobby_newgame.proc = proc;
         std::memcpy(g_lobby_newgame.arg, args, 8);
+        host_pick_delay(g_lobby_newgame);
         g_lobby_newgame.blk6 = blk ? *reinterpret_cast<uint16_t*>(blk + 6) & 0x0824u : 0;
         g_lobby_newgame.blk158a = blk ? *reinterpret_cast<uint16_t*>(blk + 0x158A) & 3u : 0;
         g_lobby_state = 4; g_ls_epoch = 0;
@@ -4395,6 +4435,7 @@ int hooked_loadstart() {   // 0xDB1F0
         LoadKeep k{}; std::memcpy(k.head, blk + 6, sizeof k.head); k.w158a = *reinterpret_cast<uint16_t*>(blk + 0x158A);
         g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.type = LP_LOADGO; g_lobby_newgame.seq = ++g_lobby_seq;
         g_lobby_newgame.proc = g_lobby_blob_id; g_lobby_newgame.blk158a = g_lobby_blob_hash;
+        host_pick_delay(g_lobby_newgame);
         static_assert(sizeof(LoadKeep) <= sizeof(LobbyPacket::text));
         std::memcpy(g_lobby_newgame.text, &k, sizeof k);
         g_lobby_state = 4; g_ls_epoch = 0; g_lobby_msg = "STARTING";
@@ -4717,6 +4758,10 @@ void lobby_draw() {
         y += 8;
         std::snprintf(line, sizeof line, "STATUS: %s", states[g_lobby_state]); lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
         if (!g_lobby_msg.empty()) { lobby_text(x, y, 0x80, 0x70, 0x40, g_lobby_msg.c_str()); y += 16; }
+        if (g_lobby_state >= 3 && !g_rtt.empty()) {
+            std::snprintf(line, sizeof line, "PING %d MS  INPUT DELAY %d%s", rtt_pct(50), g_ls_role == 1 ? auto_delay() : g_ls_delay, g_delay_explicit ? " (SET)" : g_ls_role == 1 ? " (AUTO)" : "");
+            lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
+        }
         lobby_text(x, y + 8, 0x50, 0x50, 0x50, "UP/DOWN: ROW   LEFT/RIGHT: CHANGE");
         lobby_text(x, y + 24, 0x50, 0x50, 0x50, "KEYBOARD: DIGITS . BACKSPACE");
         lobby_text(x, y + 40, 0x50, 0x50, 0x50, "F8 / SELECT: CLOSE");
@@ -5171,7 +5216,7 @@ void register_ls_methods(coopbridge::Server& s) {
         if (g_menu_drv) { v.set("drv78", static_cast<double>(*reinterpret_cast<int*>(g_menu_drv + 0x78))); v.set("drv7C", static_cast<double>(*reinterpret_cast<int*>(g_menu_drv + 0x7C))); }
         v.set("idle", main_menu_idle()); v.set("open", g_lobby_open); v.set("suppress", g_lobby_suppress);
         v.set("state", static_cast<double>(g_lobby_state)); v.set("row", static_cast<double>(g_lobby_row)); v.set("mode", static_cast<double>(g_lobby_mode));
-        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_model_label);
+        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_model_label); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay));
         v.set("role", static_cast<double>(g_ls_role)); v.set("active", g_ls_active); v.set("draws", static_cast<double>(g_lobby_draws));
         std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(at<uint64_t>(0x1541068) - reinterpret_cast<uint64_t>(g_base))); v.set("fontUpd", std::string(b));
         std::snprintf(b, sizeof b, "%llX/%llX", static_cast<unsigned long long>(at<uint64_t>(0x15410C8)), static_cast<unsigned long long>(at<uint64_t>(0x15410D8))); v.set("fontBuf", std::string(b));
