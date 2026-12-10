@@ -194,6 +194,7 @@ constexpr size_t kBlockSaveSize = 0x400;   // the saved copy also holds the inve
 struct Saved { unsigned char globals[8192]; unsigned char block[kBlockSaveSize]; };
 unsigned char* g_p2 = nullptr;
 Saved g_p1_saved, g_p2_saved;
+bool g_p2_swapped = false;      // between swap_in and swap_out: P2's ranges (inventory included) are in the live block
 int g_p2_diag_updates = 0;      // P2 updates left to diff
 int g_p1_diag_updates = 0;      // P1 updates left to diff
 uint64_t g_p2_updates = 0;
@@ -208,8 +209,9 @@ uint64_t p2_age() { return g_p2_updates - g_p2_updates_at_spawn; }
 // experience +0x11E..+0x131, damage stat +0x146. "blockswap full" restores the whole-0x200 swap.
 struct BlockRange { uint32_t off, size; };
 // Inventory (+0x15C..+0x3FB): ammo/item counts and maxima, Snake's set then Raiden's (selector
-// 0x074A20 points 0x1540C20..38 at one of them), int16 per id, -1 = not owned. Per player with
-// "invswap 1" (default): each player has their own ammo and item counts.
+// 0x074A20 points 0x1540C20..38 at one of them), int16 per id; not owned is -1 for weapons, 0 for
+// items (see inv_mirror). Per player with "invswap 1" (default): each player has their own ammo and
+// item counts.
 constexpr BlockRange kBlockPlayerRanges[] = {{0xE8, 0x10}, {0xFA, 0x20}, {0x11E, 0x14}, {0x146, 2}, {0x15C, 0x2A0}};
 bool g_block_swap_full = false;
 bool g_inv_per_player = true;
@@ -226,30 +228,105 @@ void load_globals(const Saved& s) {
     if (g_block_swap_full) std::memcpy(state_block(), s.block, kStateBlockSwap);
     else for (auto& r : kBlockPlayerRanges) if (block_range_on(r)) std::memcpy(state_block() + r.off, s.block + r.off, r.size);
 }
-// Inventory sharing rules with per-player counts: a weapon or item one player gets for the first
-// time (count -1 -> owned: story grants, pickups of new gear) is given to the other player too, with
-// the same count; one taken away (owned -> -1, e.g. by the script) is taken from both; maxima follow
-// P1's (story progression). Ammo and consumable counts stay with whoever picked up or used them.
-// Run before P2's update (P1 -> P2, P1's block live) and after it (P2 -> P1).
-constexpr BlockRange kInvCounts[] = {{0x15C, 36}, {0x1EC, 48}, {0x2AC, 36}, {0x33C, 48}};
+// Inventory sharing rules with per-player counts. Owned is a count != -1 for weapons (0x747B0 fills
+// them with -1, 0x74950 tests count < 0) and a count > 0 for items (not owned is 0: 0x747B0 zeroes
+// them, the add 0x74AD0 turns a negative count into 0 and the subtract 0x74890 stops at 0). Gear is
+// every weapon 0..21 and every item 1..40 except the consumables (1 ration, 3 medicine, 4 bandage,
+// 5 pentazemin, 33 dog tags, 34 MO disc), which stay per player and are never copied; item 0 (none)
+// and the padding ids of the 36/48-wide ranges (weapons 22..35, items 41..47) are never touched.
+// - Gain (both ways, so pickups made as P2 count): gear one player gets that the other does not own
+//   is given to the other: a gun (weapon flag 0x4000 in the table at 0x9476D0) with the same count,
+//   a single weapon (flag 0x8000: D.MIC, HF blade, coolant) with 1, other weapons (grenades, claymore,
+//   C4, magazine, book) with 0, i.e. ownership without the ammo; an item with 1 when its flag (table
+//   0x947620) has 0x8000 (the add 0x74AD0 caps those at 1), else with the same count. The security
+//   card (item 18) copies a higher level.
+// - Loss (P1 -> P2 only: the scripts change P1's live block): gear P1 loses is taken from P2 (-1 /
+//   0); if P2 has it equipped (+0x104 weapon / +0x106 item of P2's block), it is unequipped as the
+//   game's own checks 0x1E50B0 / 0x1E4FF0 do (id 0, weapon change flag 0x16E9940).
+// - Resync at each P2 rebuild (first pass after the spawn, after p2_persist_restore): P2's gear
+//   becomes P1's (P1 is the authority: scripts act on its block); missing gear is added as for a
+//   gain, gear P1 lacks is removed (and unequipped); P2's consumables and ammo are kept.
+// Maxima follow P1's (story progression). Run before P2's update (P1 -> P2, P1's block live) and
+// after it (P2 -> P1), at the same point of the tick on both copies.
 constexpr BlockRange kInvMax[] = {{0x1A4, 36}, {0x24C, 48}, {0x2F4, 36}, {0x39C, 48}};
+struct InvSet { uint32_t off; int n; bool weapon, snake; };
+constexpr InvSet kInvGear[] = {{0x15C, 22, true, true}, {0x1EC, 41, false, true}, {0x2AC, 22, true, false}, {0x33C, 41, false, false}};
+uint32_t g_item_flags[41], g_weapon_flags[22];   // read from the exe at init (inv_read_flags)
 int16_t g_inv_prev1[kBlockSaveSize / 2], g_inv_prev2[kBlockSaveSize / 2];
 bool g_inv_prev_ok = false;
 int g_inv_logs = 0;
-void inv_mirror(const unsigned char* cur, int16_t* prev, unsigned char* other, const char* dir) {
-    for (auto& r : kInvCounts)
-        for (uint32_t i = 0; i < r.size; ++i) {
-            uint32_t o = r.off + i * 2;
+unsigned char* p2_saved_global(uint32_t rva);
+void inv_read_flags() {
+    std::memcpy(g_item_flags, g_base + 0x947620, sizeof g_item_flags);
+    std::memcpy(g_weapon_flags, g_base + 0x9476D0, sizeof g_weapon_flags);
+    logf("inventory: flag tables read (item 0x947620: BDU %X NVG %X ration %X card %X; weapon 0x9476D0: SOCOM %X D.MIC %X grenade %X)",
+         g_item_flags[6], g_item_flags[12], g_item_flags[1], g_item_flags[18], g_weapon_flags[1], g_weapon_flags[12], g_weapon_flags[8]);
+}
+bool inv_consumable(int id) { return id == 1 || id == 3 || id == 4 || id == 5 || id == 33 || id == 34; }
+bool inv_gear(const InvSet& s, int id) { return s.weapon || (id >= 1 && !inv_consumable(id)); }
+bool inv_owned(const InvSet& s, int16_t x) { return s.weapon ? x != -1 : x > 0; }
+int16_t inv_gain_count(const InvSet& s, int id, int16_t c) {
+    if (s.weapon) return (g_weapon_flags[id] & 0x4000) ? c : (g_weapon_flags[id] & 0x8000) ? int16_t(1) : int16_t(0);
+    return (g_item_flags[id] & 0x8000) ? int16_t(1) : c;
+}
+const char* inv_kind(const InvSet& s) { return s.weapon ? "weapon" : "item"; }
+// Unequips gear P2 no longer owns (P2's block g_p2_saved.block), only for the active character's set
+// (state block +6 bit 0x1000 = Snake): P2's update then drops the weapon / item actor (0x53B510 /
+// 0x53AC80 rebuild on an id change).
+bool inv_unequip_p2(const InvSet& s, int id) {
+    unsigned char* live = state_block();
+    if (!live || ((*reinterpret_cast<uint16_t*>(live + 6) & 0x1000) != 0) != s.snake) return false;
+    int16_t eq; std::memcpy(&eq, g_p2_saved.block + (s.weapon ? 0x104 : 0x106), 2);
+    if (eq != id || id == 0) return false;
+    int16_t none = 0; std::memcpy(g_p2_saved.block + (s.weapon ? 0x104 : 0x106), &none, 2);
+    if (s.weapon) if (auto* f = p2_saved_global(0x16E9940)) { uint32_t one = 1; std::memcpy(f, &one, 4); }
+    return true;
+}
+void inv_mirror(const unsigned char* cur, int16_t* prev, unsigned char* other, const char* dir, bool loss) {
+    for (auto& s : kInvGear)
+        for (int id = 0; id < s.n; ++id) {
+            if (!inv_gear(s, id)) continue;
+            uint32_t o = s.off + id * 2;
             int16_t c, ot; std::memcpy(&c, cur + o, 2); std::memcpy(&ot, other + o, 2);
             int16_t pv = prev[o / 2];
-            if (pv == -1 && c != -1 && ot == -1) { std::memcpy(other + o, &c, 2); if (g_inv_logs++ < 40) logf("inventory: %s gets new %s +%X (count %d)", dir, r.off == 0x15C || r.off == 0x2AC ? "weapon" : "item", o, c); }
-            else if (pv != -1 && c == -1 && ot != -1) { int16_t m = -1; std::memcpy(other + o, &m, 2); if (g_inv_logs++ < 40) logf("inventory: %s loses +%X", dir, o); }
+            if (!s.weapon && id == 18) {   // security card: the level
+                if (inv_owned(s, c) && c > pv && c > ot) { std::memcpy(other + o, &c, 2); if (g_inv_logs++ < 200) logf("inventory: %s gets gear card level %d (%s's set)", dir, c, s.snake ? "Snake" : "Raiden"); continue; }
+            } else if (!inv_owned(s, pv) && inv_owned(s, c) && !inv_owned(s, ot)) {
+                int16_t n = inv_gain_count(s, id, c);
+                std::memcpy(other + o, &n, 2);
+                if (g_inv_logs++ < 200) logf("inventory: %s gets gear %s %d (%s's set, count %d)", dir, inv_kind(s), id, s.snake ? "Snake" : "Raiden", n);
+                continue;
+            }
+            if (loss && inv_owned(s, pv) && !inv_owned(s, c) && inv_owned(s, ot)) {
+                int16_t n = s.weapon ? -1 : 0;
+                std::memcpy(other + o, &n, 2);
+                bool uneq = inv_unequip_p2(s, id);
+                if (g_inv_logs++ < 200) logf("inventory: %s loses gear %s %d (%s's set)%s", dir, inv_kind(s), id, s.snake ? "Snake" : "Raiden", uneq ? ", unequipped" : "");
+            }
         }
+}
+// P2's gear := P1's at a P2 rebuild (see above); P2's counts of gear both own (ammo) are kept.
+void inv_resync_p2(const unsigned char* live) {
+    int add = 0, rem = 0, uneq = 0;
+    for (auto& s : kInvGear)
+        for (int id = 0; id < s.n; ++id) {
+            if (!inv_gear(s, id)) continue;
+            uint32_t o = s.off + id * 2;
+            int16_t c1, c2; std::memcpy(&c1, live + o, 2); std::memcpy(&c2, g_p2_saved.block + o, 2);
+            bool o1 = inv_owned(s, c1), o2 = inv_owned(s, c2);
+            int16_t n = c2;
+            if (o1 && !o2) { n = (!s.weapon && id == 18) ? c1 : inv_gain_count(s, id, c1); ++add; }
+            else if (!o1 && o2) { n = s.weapon ? -1 : 0; ++rem; if (inv_unequip_p2(s, id)) ++uneq; }
+            else if (o1 && !s.weapon && id == 18) n = c1;   // the card level follows P1's
+            std::memcpy(g_p2_saved.block + o, &n, 2);
+        }
+    logf("resync: P2 +%d/-%d gear (%d unequipped)", add, rem, uneq);
 }
 void inv_before_p2() {   // world pass: P1's block live
     if (!g_inv_per_player || g_block_swap_full || !state_block()) return;
     unsigned char* live = state_block();
-    if (g_inv_prev_ok) inv_mirror(live, g_inv_prev1, g_p2_saved.block, "P2");
+    if (g_inv_prev_ok) inv_mirror(live, g_inv_prev1, g_p2_saved.block, "P2", true);
+    else inv_resync_p2(live);   // before the snapshots, so it is not seen as a change
     for (auto& r : kInvMax) std::memcpy(g_p2_saved.block + r.off, live + r.off, r.size * 2);
     std::memcpy(reinterpret_cast<unsigned char*>(g_inv_prev1) + 0x15C, live + 0x15C, 0x2A0);
     if (!g_inv_prev_ok) std::memcpy(reinterpret_cast<unsigned char*>(g_inv_prev2) + 0x15C, g_p2_saved.block + 0x15C, 0x2A0);
@@ -258,7 +335,7 @@ void inv_before_p2() {   // world pass: P1's block live
 void inv_after_p2() {    // after swap_out: P2's in g_p2_saved, P1's live
     if (!g_inv_per_player || g_block_swap_full || !state_block() || !g_inv_prev_ok) return;
     unsigned char* live = state_block();
-    inv_mirror(g_p2_saved.block, g_inv_prev2, live, "P1");
+    inv_mirror(g_p2_saved.block, g_inv_prev2, live, "P1", false);
     std::memcpy(reinterpret_cast<unsigned char*>(g_inv_prev2) + 0x15C, g_p2_saved.block + 0x15C, 0x2A0);
     std::memcpy(reinterpret_cast<unsigned char*>(g_inv_prev1) + 0x15C, live + 0x15C, 0x2A0);
 }
@@ -278,18 +355,103 @@ void p2_persist_save() {
 // (0xA61C0) and CONTINUE restores from it; P2's persisted state is copied alongside, so after a
 // game over P2 comes back with what it had at the checkpoint, not with what it died with.
 unsigned char g_p2_ckpt[kBlockSaveSize]; bool g_p2_ckpt_ok = false;
-void p2_ckpt_take() { if (g_p2_persist_ok) { std::memcpy(g_p2_ckpt, g_p2_persist, kBlockSaveSize); g_p2_ckpt_ok = true; } }
+// P2's own confiscated counts (see inv_confiscate_p2): the game keeps P1's in its block at +0x3FC /
+// +0x444, outside the per-player ranges, so P2's are kept here, with the checkpoint copy beside them.
+struct InvConf { int16_t w[22], i[41]; bool on; };
+InvConf g_p2_conf{}, g_p2_conf_ckpt{};
+void p2_ckpt_take() {
+    g_p2_conf_ckpt = g_p2_conf;
+    if (g_p2_persist_ok) { std::memcpy(g_p2_ckpt, g_p2_persist, kBlockSaveSize); g_p2_ckpt_ok = true; }
+}
 void p2_ckpt_restore() {   // no snapshot since the load: the checkpoint is the loaded save, P2 is built fresh as at the load
+    g_p2_conf = g_p2_conf_ckpt;
     if (g_p2_ckpt_ok) { std::memcpy(g_p2_persist, g_p2_ckpt, kBlockSaveSize); g_p2_persist_ok = true; }
     else g_p2_persist_ok = false;
 }
-void p2_state_reset() { g_p2_ckpt_ok = false; g_p2_persist_ok = false; }
+void p2_state_reset() { g_p2_ckpt_ok = false; g_p2_persist_ok = false; g_p2_conf = InvConf{}; g_p2_conf_ckpt = InvConf{}; }
 void p2_persist_restore() {
     if (!g_p2_persist_on || g_block_swap_full || !g_p2_persist_ok) return;
     for (auto& r : kBlockPlayerRanges)
         if (r.off != 0xE8 && block_range_on(r)) std::memcpy(g_p2_saved.block + r.off, g_p2_persist + r.off, r.size);
     int16_t life; std::memcpy(&life, g_p2_saved.block + 0xFA, 2);
     logf("P2 spawn: own life %d, equipment and inventory restored", life);
+}
+// Story confiscation and return. The script's 0x747B0 copies the active set's weapon counts
+// ([0x1540C20], 22) to block +0x3FC and item counts ([0x1540C30], 41) to +0x444, fills the weapons
+// with -1 (0x72FAF0) and the items with 0 and sets weapon[0] = item[0] = 1 (0x7487A / 0x7487E);
+// 0x74280 merges the saved counts back (weapons 0x74320.., items 0x746FE..: a negative count becomes
+// 0, else a negative saved count is taken as 0; count += saved, capped at the maximum
+// [0x1540C28] / [0x1540C38]; 0x74789 caps item 34 at 0). Both act on P1's live block only, and through
+// inv_mirror P2 lost its gear for good but kept its consumables, then got P1's counts on the return.
+// So P2 gets its own confiscation and return, right after the game's, on the same tick on both
+// copies: its whole active set (consumables included) is saved to g_p2_conf and emptied the same way,
+// its equipped weapon / item are dropped, and the return merges its own counts back with the game's
+// rule. P2's counts are in g_p2_saved.block while P2 exists, else in g_p2_persist (P2 torn down for a
+// cutscene; the resync at its next spawn then sees P1's and P2's gear match). The inventory rule
+// sees no change to mirror afterwards: what P1 lost or got back, P2 lost or got back too.
+SafetyHookInline g_confisc_hook, g_confret_hook;
+extern uint32_t g_ls_epoch, g_ls_T;
+unsigned char* p2_inv_store() {
+    if (g_p2) return g_p2_saved.block;
+    return g_p2_persist_on && g_p2_persist_ok ? g_p2_persist : nullptr;
+}
+// The active set's weapon / item count offsets in the block (0x074A20 sets the pointers).
+bool inv_active_offs(unsigned char* live, uint32_t& w, uint32_t& it) {
+    w = static_cast<uint32_t>(at<unsigned char*>(0x1540C20) - live);
+    it = static_cast<uint32_t>(at<unsigned char*>(0x1540C30) - live);
+    return (w == 0x15C && it == 0x1EC) || (w == 0x2AC && it == 0x33C);
+}
+// Not in P2's update (P1's block live), per-player inventory on, and P2 has a store.
+unsigned char* inv_conf_target(const char* what, uint32_t& w, uint32_t& it) {
+    unsigned char* live = state_block();
+    if (!live || !g_inv_per_player || g_block_swap_full) return nullptr;
+    if (g_p2_swapped) { logf("inventory: %s ran with P2's block live; P2 not handled", what); return nullptr; }
+    if (!inv_active_offs(live, w, it)) { logf("inventory: %s: unexpected set pointers %X / %X; P2 not handled", what, w, it); return nullptr; }
+    return p2_inv_store();
+}
+int hooked_confiscate() {   // 0x747B0
+    int r = g_confisc_hook.call<int>();
+    uint32_t w, it;
+    unsigned char* st = inv_conf_target("confiscation (0x747B0)", w, it);
+    if (!st) return r;
+    std::memcpy(g_p2_conf.w, st + w, sizeof g_p2_conf.w);
+    std::memcpy(g_p2_conf.i, st + it, sizeof g_p2_conf.i);
+    g_p2_conf.on = true;
+    for (int k = 0; k < 22; ++k) { int16_t n = k == 0 ? 1 : -1; std::memcpy(st + w + k * 2, &n, 2); }
+    for (int k = 0; k < 41; ++k) { int16_t n = k == 0 ? 1 : 0; std::memcpy(st + it + k * 2, &n, 2); }
+    int16_t ew, ei; std::memcpy(&ew, st + 0x104, 2); std::memcpy(&ei, st + 0x106, 2);
+    int16_t none = 0;
+    if (ew) { std::memcpy(st + 0x104, &none, 2); if (g_p2) if (auto* f = p2_saved_global(0x16E9940)) { uint32_t one = 1; std::memcpy(f, &one, 4); } }
+    if (ei) std::memcpy(st + 0x106, &none, 2);
+    logf("inventory: confiscation (0x747B0) at epoch %u tick %u: P2's %s set saved and emptied (%s), weapon %d / item %d unequipped",
+         g_ls_epoch, g_ls_T, w == 0x15C ? "Snake's" : "Raiden's", g_p2 ? "P2 block" : "persisted copy", ew, ei);
+    return r;
+}
+int hooked_confreturn() {   // 0x74280
+    int r = g_confret_hook.call<int>();
+    if (!g_p2_conf.on) return r;
+    uint32_t w, it;
+    unsigned char* st = inv_conf_target("return (0x74280)", w, it);
+    if (!st) { if (!p2_inv_store()) { g_p2_conf.on = false; logf("inventory: return (0x74280): no P2 state; P2's confiscated counts dropped"); } return r; }
+    unsigned char* live = state_block();
+    auto merge = [](unsigned char* cnt, const int16_t* saved, const unsigned char* mx, int n) {
+        for (int k = 0; k < n; ++k) {
+            int16_t c, m, sv = saved[k];
+            std::memcpy(&c, cnt + k * 2, 2); std::memcpy(&m, mx + k * 2, 2);
+            if (c < 0) c = 0; else if (sv < 0) sv = 0;
+            c = static_cast<int16_t>(c + sv);
+            if (c > m) c = m;
+            std::memcpy(cnt + k * 2, &c, 2);
+        }
+    };
+    merge(st + w, g_p2_conf.w, live + w + 0x48, 22);    // maxima: P1's (+0x1A4 / +0x2F4)
+    merge(st + it, g_p2_conf.i, live + it + 0x60, 41);  // (+0x24C / +0x39C)
+    int16_t d; std::memcpy(&d, st + it + 34 * 2, 2);
+    if (d > 0) { d = 0; std::memcpy(st + it + 34 * 2, &d, 2); }
+    g_p2_conf.on = false;
+    logf("inventory: return (0x74280) at epoch %u tick %u: P2's own %s counts merged back (%s)",
+         g_ls_epoch, g_ls_T, w == 0x15C ? "Snake's" : "Raiden's", g_p2 ? "P2 block" : "persisted copy");
+    return r;
 }
 
 // Runtime cv2 registration (step 1 of P2 models, config "p2cv2 <hash> <path>"): some models are in
@@ -332,6 +494,77 @@ std::string p2_cv2_load() {
 }
 
 bool tanker_now();
+// ---- model guard and cache lookup ---------------------------------------------------------------
+// The model-object helper 0x67DF70 looks its kms up in the resource cache (key 0xAEA60(hash, 'k') =
+// 0x0A000000|hash, lookup 0xAEAE0) and passes the result to 0x8AD90 without a null test; 0x8AD90
+// calls 0x8A470, which reads [data+8] at 0x8A493 before any check, so gear whose model the area did
+// not load (NVG on the Tanker: 'ngl' is only in the r_plt*/r_tnk_r/r_vr_* residents) crashed both
+// copies. 0x8AD90 already returns 0 when 0x8A470 fails (0x8AD9E..0x8ADA8) and 0x67DF70 tests that
+// (0x67DFAC); the item ctor then drops its actor (0x717BF5) and 0x53AC80 handles the null item
+// (0x53ACE9). The guard makes 0x8AD90 return 0 for a null data pointer (0x8A470's only caller), the
+// same on both copies (the caches match in lockstep). Config "modelguard 0" turns it off.
+// A mid hook on 0x67DF70's lookup call (0x67DF90, ecx = key) notes the key and 0x67DF70's caller
+// for the log line.
+bool g_model_guard = true;
+SafetyHookInline g_modelbuild_hook;
+SafetyHookMid g_modelkey_mid;
+uint32_t g_mg_key = 0, g_mg_from = 0;
+std::vector<std::pair<uint32_t, uint32_t>> g_mg_logged;   // (caller, key) pairs already logged
+uint64_t g_mg_count = 0;
+void modelkey_mid(safetyhook::Context& ctx) {
+    g_mg_key = static_cast<uint32_t>(ctx.rcx);
+    g_mg_from = static_cast<uint32_t>(*reinterpret_cast<uint64_t*>(ctx.rsp + 0x28) - reinterpret_cast<uint64_t>(g_base));   // after push rdi / sub rsp,0x20
+}
+void* hooked_modelbuild(void* data, uint64_t a2, uint64_t a3, uint64_t a4) {
+    if (!data && g_model_guard) {
+        uint32_t ret = static_cast<uint32_t>(reinterpret_cast<uint64_t>(__builtin_return_address(0)) - reinterpret_cast<uint64_t>(g_base));
+        bool helper = ret == 0x67DFA9;   // called from 0x67DF70: key and caller noted by the mid hook
+        uint32_t from = helper ? g_mg_from : ret, key = helper ? g_mg_key : 0;
+        ++g_mg_count;
+        bool seen = false;
+        for (auto& [f, k] : g_mg_logged) if (f == from && k == key) seen = true;
+        if (!seen && g_mg_logged.size() < 64) {
+            g_mg_logged.emplace_back(from, key);
+            if (helper) logf("modelguard: model %08X not in the cache; build from %06X (via 0x67DF70) skipped (%llu so far)", key, from, static_cast<unsigned long long>(g_mg_count));
+            else logf("modelguard: null model data; build from %06X skipped (%llu so far)", from, static_cast<unsigned long long>(g_mg_count));
+        }
+        return nullptr;
+    }
+    return g_modelbuild_hook.call<void*>(data, a2, a3, a4);
+}
+// Read-only cache lookup: 0xAEAE0 -> 0xAE9D0 writes the free slot it met into 0x1681270 on a miss
+// (0xAEA38 / 0xAEA4A; read by the insert 0xAEB40 at 0xAEB85), which is put back.
+void* cache_find(uint32_t key) {
+    uint64_t keep = at<uint64_t>(0x1681270);
+    void* r = reinterpret_cast<void* (*)(uint32_t)>(g_base + 0x0AEAE0)(key);
+    at<uint64_t>(0x1681270) = keep;
+    return r;
+}
+uint32_t h24(const std::string& str);
+// Models a weapon / item builds (names from the ctors, strcode with GV_StrCode 0xAE990's per-step
+// 24-bit mask; kms key 0x0A000000|hash). Items 6 BDU (0x4B5600: rai_gbs_mt), 12 NVG / 13 thermal
+// (0x717BCF..0x717BED); weapons 4 / 19 PSG-1 (0x713A72), 6 Nikita (0x4B9502, [0x97B2A0]), 7 Stinger
+// (0x7158E8), 12 / 20 D.MIC (0x715F85, table 0x98DD70[3]), 13 HF blade (0x4C3530).
+struct GearModels { int kind, id; const char* names[2]; };
+constexpr GearModels kGearModels[] = {
+    {1, 6, {"rai_gbs_mt", nullptr}}, {1, 12, {"ngl", nullptr}}, {1, 13, {"tgl", nullptr}},
+    {0, 4, {"psg", nullptr}}, {0, 19, {"psg", nullptr}}, {0, 6, {"nkt", nullptr}}, {0, 7, {"stg_sub", nullptr}},
+    {0, 12, {"dmp_sub", "dmp_headphones"}}, {0, 20, {"dmp_sub", "dmp_headphones"}}, {0, 13, {"hfb_mt", nullptr}},
+};
+// The first model of that gear not in the current area's cache ("name key"), or "" (all there, or no
+// model known).
+std::string gear_missing_model(int kind, int id) {
+    for (auto& g : kGearModels) {
+        if (g.kind != kind || g.id != id) continue;
+        for (const char* n : g.names) {
+            if (!n) continue;
+            uint32_t key = 0x0A000000u | h24(n);
+            if (!cache_find(key)) { char b[64]; std::snprintf(b, sizeof b, "%s %08X", n, key); return b; }
+        }
+    }
+    return "";
+}
+
 // ---- runtime model loading (any area) ------------------------------------------------------------
 // A player model is a kms ('k'), its cv2 ('c'), a texture bank (tri, key type 0x13) and the HD
 // assets the PC port draws (.cmdl model, .ctxr textures, registered by name in the map 0xAAA470 by
@@ -699,8 +932,8 @@ void x_load(const std::vector<unsigned char>& b) { size_t o = 0; for (auto& [r, 
 uint32_t g_hb_p1 = 0, g_hb_p2 = 0;
 void hb_in() { auto& w = *reinterpret_cast<uint32_t*>(g_base + 0x17B4974); g_hb_p1 = w & 0x3FF; w = (w & ~0x3FFu) | g_hb_p2; }
 void hb_out() { auto& w = *reinterpret_cast<uint32_t*>(g_base + 0x17B4974); g_hb_p2 = w & 0x3FF; w = (w & ~0x3FFu) | g_hb_p1; }
-void swap_in() { save_globals(g_p1_saved); load_globals(g_p2_saved); if (!g_xglobals.empty()) { x_save(g_x_p1); x_load(g_x_p2); } hb_in(); }
-void swap_out() { save_globals(g_p2_saved); load_globals(g_p1_saved); if (!g_xglobals.empty()) { x_save(g_x_p2); x_load(g_x_p1); } hb_out(); }
+void swap_in() { save_globals(g_p1_saved); load_globals(g_p2_saved); if (!g_xglobals.empty()) { x_save(g_x_p1); x_load(g_x_p2); } hb_in(); g_p2_swapped = true; }
+void swap_out() { save_globals(g_p2_saved); load_globals(g_p1_saved); if (!g_xglobals.empty()) { x_save(g_x_p2); x_load(g_x_p1); } hb_out(); g_p2_swapped = false; }
 
 // "Enemy view" experiment: run the whole actor-system tick with P2's player pointers in the
 // globals (view 1), plus P2's position/facing in the state block (view 2), so every other actor
@@ -3263,6 +3496,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "menulend %d", &v) == 1) g_menu_lend = v != 0;
         else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
         else if (std::sscanf(line, "invswap %d", &v) == 1) g_inv_per_player = v != 0;
+        else if (std::sscanf(line, "modelguard %d", &v) == 1) g_model_guard = v != 0;
         else if (std::sscanf(line, "p2doors %d", &v) == 1) g_p2_doors = v != 0;
         else if (std::sscanf(line, "collide %d", &v) == 1) g_collide = v != 0;
         else if (std::sscanf(line, "friendlyfire %d", &v) == 1) g_friendly_fire = v != 0;
@@ -4346,6 +4580,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"traprelay", 'b', &g_trap_relay_on, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
+        {"modelguard", 'b', &g_model_guard, false},
         {"friendlyfire", 'b', &g_friendly_fire, false}, {"ffpunch", 'i', &g_ff_punch, false}, {"collider", 'f', &g_collide_r, false},
         {"p2persist", 'b', &g_p2_persist_on, false}, {"blockswapfull", 'b', &g_block_swap_full, false}, {"hitwrap", 'b', &g_hit_wrap, false},
         {"fpsound", 'b', &g_fp_sound, false}, {"guardnear", 'b', &g_guard_near, false}, {"p2helpers", 'b', &g_p2_helpers, false},
@@ -5301,6 +5536,45 @@ bool gameover_running() { return ((at<uint32_t>(0x154004C) | at<uint32_t>(0x1540
 bool p2_dying() { auto* st = p2_saved_global(0x1552098); return st && (*reinterpret_cast<uint32_t*>(st) & 0x8000); }
 // Test trigger (bridge ls.kill {who, tick}): lethal damage on the same lockstep tick on both copies.
 int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
+// Test: give a weapon or item (bridge ls.give {who 1|2, kind "weapon"|"item", id, count, tick}) on the
+// same lockstep tick on both copies. The counts are written straight into the active character's
+// arrays (state block +6 bit 0x1000 = Snake: weapons +0x15C / max +0x1A4, items +0x1EC / max +0x24C;
+// Raiden: +0x2AC / +0x2F4 / +0x33C / +0x39C; int16 per index): P1 in the live block, P2 in its
+// swapped-out copy g_p2_saved.block. The game's grant routine 0x74930 is not used (it reaches the
+// Steam achievement code). Maxima live in P1's block (P2's are copied from it every tick): a max of
+// 0 is raised to the count. Not owned is -1 for weapons, 0 for items. Gear given to one player is
+// shared with the other on the same tick by the inventory rule (inv_mirror), except consumables.
+// Gear whose model is not in the current area's cache (gear_missing_model, read-only lookup) is
+// refused at the tick only (the same point of the tick on both copies, so both decide alike), unless
+// force:1; the bridge reply only reports what the cache held when it answered.
+struct GiveReq { int who, kind, id, count; uint32_t epoch, tick; bool force; };
+std::vector<GiveReq> g_gives;
+void ls_apply_gives() {
+    for (size_t i = 0; i < g_gives.size();) {
+        GiveReq g = g_gives[i];
+        if (g.epoch != g_ls_epoch) { g_gives.erase(g_gives.begin() + i); continue; }
+        if (g.tick != g_ls_T) { ++i; continue; }
+        g_gives.erase(g_gives.begin() + i);
+        unsigned char* live = state_block();
+        if (!live) continue;
+        bool snake = (*reinterpret_cast<uint16_t*>(live + 6) & 0x1000) != 0;
+        uint32_t cnt_off = g.kind == 0 ? (snake ? 0x15C : 0x2AC) : (snake ? 0x1EC : 0x33C);
+        uint32_t max_off = g.kind == 0 ? (snake ? 0x1A4 : 0x2F4) : (snake ? 0x24C : 0x39C);
+        unsigned char* dst = g.who == 2 ? (g_p2 ? g_p2_saved.block : nullptr) : live;
+        if (!dst || g.id < 0 || g.id > (g.kind == 0 ? 21 : 40)) { logf("give: refused (who %d, %s %d)", g.who, g.kind == 0 ? "weapon" : "item", g.id); continue; }
+        if (std::string miss = gear_missing_model(g.kind, g.id); !miss.empty()) {
+            if (!g.force) { logf("give: refused (who %d, %s %d): model %s not loaded", g.who, g.kind == 0 ? "weapon" : "item", g.id, miss.c_str()); continue; }
+            logf("give: P%d %s %d forced although model %s is not loaded", g.who, g.kind == 0 ? "weapon" : "item", g.id, miss.c_str());
+        }
+        int16_t* mx = reinterpret_cast<int16_t*>(live + max_off) + g.id;
+        if (*mx < g.count) *mx = static_cast<int16_t>(g.count);
+        if (g.who == 2) std::memcpy(g_p2_saved.block + max_off + g.id * 2, mx, 2);
+        int16_t* c = reinterpret_cast<int16_t*>(dst + cnt_off) + g.id;
+        int16_t before = *c;
+        *c = static_cast<int16_t>(g.count);
+        logf("give: P%d %s %d (%s set): count %d -> %d, max %d, at epoch %u tick %u", g.who, g.kind == 0 ? "weapon" : "item", g.id, snake ? "Snake's" : "Raiden's", before, g.count, *mx, g_ls_epoch, g_ls_T);
+    }
+}
 // ---- holds -----------------------------------------------------------------------------------------
 // A tick that cannot run yet (the guest has no clock0, or no tick-20 effect RNG; the peer's input
 // or, on the guest, the host's sound sample for T is missing) is not waited for inside the pass:
@@ -5405,6 +5679,7 @@ void ls_pre_tick() {
         logf("test: lethal damage to P%d at tick %u", g_kill_who, g_ls_T);
         g_kill_who = 0;
     }
+    if (g_ls_active && !g_gives.empty()) ls_apply_gives();
     if (g_ls_active && g_ls_T == kRng2Tick) {
         if (g_ls_role == 1) { g_ls_rng2k = at<uint32_t>(0x98AE08); g_ls_rng2k_have = true; }
         else {
@@ -5968,6 +6243,46 @@ void register_ls_methods(coopbridge::Server& s) {
         g_kill_who = static_cast<int>(p.get("who").asNumber(1)); g_kill_tick = static_cast<uint32_t>(p.get("tick").asNumber(0)); g_kill_epoch = g_ls_epoch;
         Value v = Value::object(); v.set("epoch", static_cast<double>(g_kill_epoch)); v.set("tick", static_cast<double>(g_kill_tick)); return v;
     });
+    // test: {who 1|2, kind "weapon"|"item", id, count, tick, force}: applied at that tick of this epoch.
+    // Reply: queued, or refused with the reason for a bad who / id (the same on both copies). Whether
+    // the gear's model is loaded is decided only at the tick (ls_apply_gives, the same point of the
+    // tick on both copies): each copy answers at its own wall time, and during a stage load one copy's
+    // cache can already hold a model the other's does not yet, so a refusal here could queue the give
+    // on one copy only. The reply's 'model' is what this copy's cache holds now, for information;
+    // force:1 gives it anyway, the model guard then skips the build.
+    s.Register("ls.give", [](const Value& p) {
+        GiveReq g{static_cast<int>(p.get("who").asNumber(1)), p.get("kind").asString("item") == "weapon" ? 0 : 1,
+                  static_cast<int>(p.get("id").asNumber(0)), static_cast<int>(p.get("count").asNumber(1)), g_ls_epoch,
+                  static_cast<uint32_t>(p.get("tick").asNumber(0)), p.get("force").asNumber(0) != 0};
+        Value v = Value::object();
+        std::string why, miss;
+        if (g.who != 1 && g.who != 2) why = "who must be 1 or 2";
+        else if (g.id < 0 || g.id > (g.kind == 0 ? 21 : 40)) why = "id out of range";
+        if (why.empty()) miss = gear_missing_model(g.kind, g.id);
+        if (!why.empty()) logf("give: refused (who %d, %s %d): %s", g.who, g.kind == 0 ? "weapon" : "item", g.id, why.c_str());
+        else g_gives.push_back(g);
+        v.set("queued", why.empty()); v.set("refused", !why.empty()); v.set("reason", why);
+        v.set("model", miss.empty() ? std::string("ok") : "missing " + miss + (g.force ? " (forced)" : " (now; decided at the tick)"));
+        v.set("epoch", static_cast<double>(g.epoch)); v.set("tick", static_cast<double>(g.tick)); v.set("now", static_cast<double>(g_ls_T)); return v;
+    });
+    // test (read-only): {kind "weapon"|"item", id}: the active character's count of that id for P1
+    // (live block) and P2 (its swapped-out copy), and both players' equipped weapon / item ids
+    // (+0x104 / +0x106).
+    s.Register("ls.inv", [](const Value& p) {
+        Value v = Value::object();
+        unsigned char* live = state_block();
+        if (!live) throw coopbridge::Error(-32000, "no state block");
+        bool snake = (*reinterpret_cast<uint16_t*>(live + 6) & 0x1000) != 0;
+        int kind = p.get("kind").asString("item") == "weapon" ? 0 : 1, id = static_cast<int>(p.get("id").asNumber(0));
+        if (id < 0 || id > (kind == 0 ? 21 : 40)) throw coopbridge::Error(-32602, "id out of range");
+        uint32_t off = (kind == 0 ? (snake ? 0x15C : 0x2AC) : (snake ? 0x1EC : 0x33C)) + id * 2;
+        auto i16 = [](const unsigned char* b, uint32_t o) { int16_t x; std::memcpy(&x, b + o, 2); return static_cast<double>(x); };
+        v.set("set", snake ? "Snake" : "Raiden");
+        v.set("p1", i16(live, off)); v.set("p1Weapon", i16(live, 0x104)); v.set("p1Item", i16(live, 0x106));
+        v.set("p2Exists", g_p2 != nullptr);
+        if (g_p2) { v.set("p2", i16(g_p2_saved.block, off)); v.set("p2Weapon", i16(g_p2_saved.block, 0x104)); v.set("p2Item", i16(g_p2_saved.block, 0x106)); }
+        return v;
+    });
     s.Register("sync.force", [](const Value&) {   // test: pause co-op as if the games differed (the next F8 restarts both)
         ls_refuse("TEST", 1);
         Value v = Value::object(); v.set("off", g_ls_off); return v;
@@ -6354,6 +6669,7 @@ DWORD WINAPI worker(LPVOID) {
 
     static const unsigned char frame_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10};
     for (int i = 0; i < 600 && std::memcmp(g_base + kFrameRva, frame_bytes, sizeof frame_bytes) != 0; ++i) Sleep(100);   // SteamStub decrypts .text first
+    inv_read_flags();
     static const unsigned char update_bytes[] = {0x40, 0x53, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00};
     static const unsigned char die_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9};
     const char* r1 = hook(g_update_hook, kPlayerUpdateRva, update_bytes, sizeof update_bytes, &hooked_player_update);
@@ -6386,6 +6702,29 @@ DWORD WINAPI worker(LPVOID) {
         if (std::memcmp(g_base + 0x05D740, set, sizeof set) == 0) g_sndset_hook = safetyhook::create_inline(g_base + 0x05D740, reinterpret_cast<void*>(&hooked_sndset));
         logf("lockstep: sound sync %s; hooks block %s, channel %s, start %s", g_snd_sync ? "on" : "off",
              g_sndblk_hook ? "ok" : "failed", g_sndch_hook ? "ok" : "failed", g_sndset_hook ? "ok" : "failed");
+    }
+    {
+        static const unsigned char mb_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x49, 0x8B, 0xD9, 0xE8};
+        if (std::memcmp(g_base + 0x08AD90, mb_bytes, sizeof mb_bytes) == 0)
+            g_modelbuild_hook = safetyhook::create_inline(g_base + 0x08AD90, reinterpret_cast<void*>(&hooked_modelbuild));
+        const char* rmb = g_modelbuild_hook ? "ok" : "not hooked";
+        // 0x67DF8E: mov ecx,eax; call 0xAEAE0 (rel32 checked)
+        static const unsigned char mk_bytes[] = {0x8B, 0xC8, 0xE8};
+        int32_t rel; std::memcpy(&rel, g_base + 0x67DF91, 4);
+        bool okk = std::memcmp(g_base + 0x67DF8E, mk_bytes, sizeof mk_bytes) == 0 && 0x67DF95 + rel == 0x0AEAE0;
+        if (okk) g_modelkey_mid = safetyhook::create_mid(g_base + 0x67DF90, modelkey_mid);
+        logf("modelguard: model build hook (0x08AD90) %s, key note (0x67DF90) %s; guard %s", rmb, okk && g_modelkey_mid ? "ok" : "not hooked", g_model_guard ? "on" : "off");
+    }
+    {
+        // 0x747B0 (leaf, ret at 0x74883): mov rcx,[0x949340]; mov rdx,[0x1540C30]. 0x74280: mov [rsp+20h],rbx;
+        // push rbp/rsi/rdi/r12/r13.
+        static const unsigned char conf_bytes[] = {0x48, 0x8B, 0x0D, 0x89, 0x4B, 0x8D, 0x00, 0x48, 0x8B, 0x15, 0x72, 0xC4, 0x4C, 0x01};
+        static const unsigned char ret_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55};
+        const char* rc = hook_leaf(g_confisc_hook, 0x0747B0, conf_bytes, sizeof conf_bytes, 0xD3, &hooked_confiscate);
+        const char* rr = hook(g_confret_hook, 0x074280, ret_bytes, sizeof ret_bytes, &hooked_confreturn);
+        if (!g_confisc_hook || !g_confret_hook) { g_confisc_hook = {}; g_confret_hook = {}; }   // both or neither
+        logf("inventory: confiscation hook (0x0747B0) %s, return hook (0x074280) %s%s", rc, rr,
+             g_confisc_hook ? "" : "; P2 follows P1's confiscation through the inventory rule only");
     }
     static const unsigned char setcam_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9};
     logf("camera: set-current hook (0x014090) %s", hook(g_setcam_hook, 0x014090, setcam_bytes, sizeof setcam_bytes, &hooked_setcam));

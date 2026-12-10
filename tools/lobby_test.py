@@ -5,7 +5,7 @@ copy 1 opens the CO-OP panel (F8) and hosts, copy 2 opens it, switches to JOIN a
 intro; the host's confirm presses advance it (the guest's pad follows the host's) until the player
 appears on both and lockstep runs. Prints the lobby and lockstep state at each stage and takes
 screenshots (local/shots/lobbytest_*).
-Usage: python3 -I lobby_test.py [--chapter tanker-plant|tanker|plant] [--ticks N] [--load] [--p2look LABEL]"""
+Usage: python3 -I lobby_test.py [--chapter tanker-plant|tanker|plant] [--ticks N] [--load [--up N] [--area AREA]] [--p2look LABEL]"""
 import argparse
 import os
 import sys
@@ -76,6 +76,8 @@ def main():
     ap.add_argument("--ticks", type=int, default=600, help="lockstep ticks to watch after P2 spawns")
     ap.add_argument("--p2look", default="", help="model label the guest picks on the P2 LOOK row (dvr sna iro gbs nin)")
     ap.add_argument("--load", action="store_true", help="the host loads its newest save (LOAD GAME) instead of NEW GAME")
+    ap.add_argument("--up", type=int, default=0, help="with --load: press UP N times in the load list before the confirm (unverified direction; see the loadlist_cursor shot)")
+    ap.add_argument("--area", default="", help="with --load: the area the host's save must load (e.g. w14a); fail otherwise")
     a = ap.parse_args()
     host, guest = Copy("game"), Copy("game2")
     for c in (host, guest):
@@ -108,8 +110,12 @@ def main():
         print("FAILED: not connected"); return 1
     # host: close the panel, NEW GAME, chapter, then default options until the game starts
     host.key(0x77)
-    if a.load:   # the menu opens on LOAD GAME when a save exists; the load list opens on the newest save
+    if a.load:   # the menu opens on LOAD GAME when a save exists; the load list opens on the newest save (--up N: N presses of UP)
         host.pad("CONFIRM"); time.sleep(3)
+        # unverified: assumes older saves are UP from the newest (goto_plant.py: the list is a grid,
+        # the cursor starts top-right); the screenshot shows which slot the cursor is on
+        for _ in range(max(0, a.up)): host.pad("UP"); time.sleep(0.4)
+        if a.up: host.shot("loadlist_cursor")
         host.pad("CONFIRM"); time.sleep(2.5)   # that slot -> "Load?" with No selected
         host.pad("LEFT"); time.sleep(0.6)       # Yes
         host.pad("CONFIRM")
@@ -144,6 +150,9 @@ def main():
         if i % 10 == 0: print(f"intro {i}: host {s1['area']} guest {s2['area']}", flush=True)
         host.pad("START" if i % 2 == 0 else "CONFIRM"); time.sleep(0.8)   # Start skips cinematics, confirm advances the codec
     print(f"in game: host {host.state()} guest {guest.state()}", flush=True)
+    # the host's area only: on a refused world check the guest reaches it after the F8 reload
+    if a.area and host.state().get("area") != a.area:
+        print(f"FAILED: the host loaded {host.state().get('area')}, expected {a.area}"); return 3
     end = time.time() + 6 + a.ticks / 60
     while time.time() < end: time.sleep(1)
     for c in (host, guest):
