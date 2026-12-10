@@ -30,6 +30,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <string>
 #include <utility>
@@ -1312,6 +1313,13 @@ bool g_snd_sync = true;          // config "soundsync 0": no agreed sound state 
 bool g_fp_sound = false;         // config "fpsound 1": include real-time sound state in the desync hash (diagnostic)
 bool g_cam_twin = false;         // config "camtwin 1": slot-1 copies of the zone cameras, switched by P2's zone checks
 bool g_p2_updating = false;     // true while P2's update runs (globals swapped to P2)
+// selftrap (see "Self-effect traps" by hooked_traprun): a classified trap's commands run in P2's pass
+struct SelfClass;
+extern const SelfClass* g_p2_self;   // set while a self-effect trap / callback / helper runs for P2
+uint32_t g_p2_ctrl_name = 0;         // P2's own control name ([g_p2+0xB0]) at the start of its update
+bool self_helper_update(unsigned char* actor, void (*fn)(unsigned char*));   // true: a self helper, run here
+void self_helper_died(unsigned char* actor);
+void self_p2_removed();
 extern bool g_p2_ckpt_pending;
 void trap_relay_run(unsigned char* p1w);   // runs trap entries P2 set off, as P1 (see hooked_traprun)
 void exit_gate_after_p1(unsigned char* p1w);   // area exits that wait for both players (see hooked_traprun)
@@ -1406,6 +1414,7 @@ void hooked_player_update(unsigned char* actor) {
         auto* p1w = at<unsigned char*>(kPlayerWorkRva);
         uint32_t p2_name = *reinterpret_cast<uint32_t*>(actor + 0x190);
         g_p2_own_name = p2_name;
+        g_p2_ctrl_name = *reinterpret_cast<uint32_t*>(actor + 0xB0);   // before the zone check lends P1's name there
         if (g_cam_twin && p1w) *reinterpret_cast<uint32_t*>(actor + 0x190) = *reinterpret_cast<uint32_t*>(p1w + 0x190);
         std::vector<unsigned char*> pb;
         if (g_p2_prim_watch > 0 || g_p2) pb = prim_snapshot();
@@ -1501,6 +1510,7 @@ void p2h_thunk(unsigned char* actor) {
     if (it == g_p2h_orig.end()) return;
     auto fn = reinterpret_cast<void (*)(unsigned char*)>(it->second);
     uint64_t orig = it->second;
+    if (self_helper_update(actor, fn)) return;   // selftrap: a self-effect trap's timer / effect
     if (!g_p2 || g_p2_updating || g_p2h_active) { fn(actor); p2_visor_force(actor, orig); return; }
     auto pb = prim_snapshot();
     swap_in();
@@ -1527,6 +1537,7 @@ void p2h_die_thunk(unsigned char* actor) {
     auto fn = reinterpret_cast<void (*)(unsigned char*)>(it->second);
     g_p2h_die.erase(it);
     g_p2h_orig.erase(actor);
+    self_helper_died(actor);
     ++g_p2h_dies;
     if (g_p2_updating || g_p2h_active) { fn(actor); return; }
     swap_in();
@@ -1584,6 +1595,7 @@ void p2_adopt_one(unsigned char* a, uint32_t off) {
         uint64_t die; std::memcpy(&die, a + 0x20, 8);
         if (!upd || upd == reinterpret_cast<uint64_t>(&p2h_thunk)) return;
         g_p2h_orig[a] = upd;
+        self_helper_died(a);   // a stale self-helper entry at a reused address (self_run marks its own after this)
         uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(a + 8, &t, 8);
         if (die) { g_p2h_die[a] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(a + 0x20, &dt, 8); }
         if (upd == reinterpret_cast<uint64_t>(g_base + 0x4EDA20))   // the camera item reads its pad at +0xD0 (0x4EDB50): P2's
@@ -2051,6 +2063,7 @@ void p2_adopt_helpers(const std::vector<unsigned char*>& before, unsigned char* 
             if (q >= lo && q < lo + kWork) { uint64_t n = reinterpret_cast<uint64_t>(p2) + (q - lo); std::memcpy(a + o, &n, 8); ++moved; }
         }
         g_p2h_orig[a] = upd;
+        self_helper_died(a);
         uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(a + 8, &t, 8);
         uint64_t die; std::memcpy(&die, a + 0x20, 8);
         if (die) { g_p2h_die[a] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(a + 0x20, &dt, 8); }
@@ -2061,6 +2074,7 @@ void p2_adopt_helpers(const std::vector<unsigned char*>& before, unsigned char* 
 void p2_destroy_twins();
 void p2_shadow_release(unsigned char* p2);
 void p2_doors_release();
+void p2_team_release();
 void hooked_player_die(unsigned char* actor) {
     if (g_view_active) {
         if (actor && actor == g_p2) {
@@ -2079,8 +2093,10 @@ void hooked_player_die(unsigned char* actor) {
     if (actor && actor == g_p2) {
         logf("P2 die (after %llu updates, %llu helper dies so far)", static_cast<unsigned long long>(g_p2_updates), static_cast<unsigned long long>(g_p2h_dies));
         p2_doors_release();
+        p2_team_release();   // queues the team's leaves; they run after P1's update, not in here
         swap_in();
         g_p2h_active = true;   // helpers destroyed from inside run without a second swap
+        self_p2_removed();     // selftrap: P2's script values and callback go, its self helpers are removed
         p2_destroy_twins();
         p2_shadow_release(actor);
         g_die_hook.call<void>(actor);
@@ -2686,6 +2702,12 @@ uint64_t hooked_gclcam(uint32_t id) {
                 break;
             }
     }
+    // selftrap: cameras a self-effect run switches (P2's twin) are driven by P2's own commands, not
+    // mirrored from P1's (cam_twin_tick), also when the switch comes from a timer or a callback
+    if (g_p2_self && std::find(g_zone_cam_ids.begin(), g_zone_cam_ids.end(), id) == g_zone_cam_ids.end()) {
+        g_zone_cam_ids.push_back(id);
+        logf("camtwin: camera %06X is driven by a self-effect trap", id);
+    }
     char stack[300] = {}; size_t sl = 0;
     for (USHORT i = 0; i < n && sl < sizeof stack - 12; ++i) {
         auto a = reinterpret_cast<uint64_t>(frames[i]);
@@ -2726,7 +2748,8 @@ uint64_t g_twin_redirects = 0;
 unsigned char* hooked_camlookup(uint32_t id) {
     if (!g_cam_twin) return g_camlookup_hook.call<unsigned char*>(id);
     auto find = reinterpret_cast<CamLookup2>(g_base + 0x075560);
-    if (g_p2_updating) { ++g_twin_redirects; return find(id, 1); }
+    // selftrap: a self-effect trap's timer and callback cut P2's twins (they run outside P2's update too)
+    if (g_p2_updating || g_p2_self) { ++g_twin_redirects; return find(id, 1); }
     return find(id, 0);
 }
 
@@ -2809,7 +2832,8 @@ void cam_twin_tick() {
 // (0x06C4F0); its argument is peeked with the game's own reader and the cursor put back.
 SafetyHookMid g_gcldisp_hook;
 uint64_t g_p2_blocked = 0;
-std::vector<uint32_t> g_p2_blocked_hashes;
+std::vector<uint64_t> g_p2_blocked_seen;   // (trap, command) pairs logged this epoch (cleared in ls_epoch_begin)
+extern uint32_t g_cur_trap;
 int64_t gcl_noop(void*) { return 0; }
 struct { uint32_t hash, pad; void* fn; } g_noop_entry{0, 0, reinterpret_cast<void*>(&gcl_noop)};
 extern bool g_p2h_active;
@@ -2832,9 +2856,11 @@ void note_blocked(uint32_t h, uintptr_t rsp) {
         logf("P2 pass block %06X (frame %llu, %s, exec %llX) stack:%s", h, static_cast<unsigned long long>(g_frames),
              g_p2h_active ? "helper" : "P2", static_cast<unsigned long long>(at<uint64_t>(0x1674968)), stack);
     }
-    if (std::find(g_p2_blocked_hashes.begin(), g_p2_blocked_hashes.end(), h) == g_p2_blocked_hashes.end() && g_p2_blocked_hashes.size() < 64) {
-        g_p2_blocked_hashes.push_back(h);
-        logf("camtwin: P2 pass blocked script command %06X", h);
+    uint64_t k = (static_cast<uint64_t>(g_cur_trap) << 32) | h;
+    if (std::find(g_p2_blocked_seen.begin(), g_p2_blocked_seen.end(), k) == g_p2_blocked_seen.end() && g_p2_blocked_seen.size() < 512) {
+        g_p2_blocked_seen.push_back(k);
+        if (g_cur_trap) logf("camtwin: P2 pass blocked script command %06X (trap %06X)", h, g_cur_trap);
+        else logf("camtwin: P2 pass blocked script command %06X", h);
     }
 }
 extern int g_p2_trap_wild;
@@ -2859,10 +2885,71 @@ struct { uint32_t hash, pad; void* fn; } g_noop_query_entry{0, 0, reinterpret_ca
 int64_t gcl_noop_miss(void*) { return -1; }
 struct { uint32_t hash, pad; void* fn; } g_noop_miss_entry{0, 0, reinterpret_cast<void*>(&gcl_noop_miss)};
 uint64_t g_p2_chara_checked = 0;
+// Handlers a relayed trap never runs (team relay): doorway / collision walls, player-work writers
+// (hang, press-button and fall traps), the status word 0x15520A0, the player message registration.
+const char* team_deny_fn(void* f) {
+    auto is = [&](uint32_t rva) { return f == g_base + rva; };
+    if (!f) return nullptr;
+    if (is(0x547C50) || is(0x547BC0)) return "doorway wall";
+    if (is(0x4C21A0) || is(0x4C21B0)) return "player status word";
+    if (is(0x550780)) return "player message hook";
+    // 0x516600..0x5169FF: player-work writers, except the pure queries 0x516630 / 0x5166F0 / 0x516720
+    // and the status bit 48 pair 0x516810 (8B19F0, sets) / 0x5167F0 (2981FA, clears): those go with
+    // the team's scripted scenes and pad locks (w12b 8BC637, w13a 624638, w14a 79C638 are TEAM_MOVE
+    // only with them allowed), and a relayed trap acts on P1 as the team on purpose
+    uintptr_t r = static_cast<uintptr_t>(static_cast<unsigned char*>(f) - g_base);
+    if (r >= 0x516600 && r < 0x516A00 && r != 0x516630 && r != 0x5166F0 && r != 0x516720 && r != 0x516810 && r != 0x5167F0)
+        return "player-work writer";
+    return nullptr;
+}
+extern bool g_trap_relaying;
+uint64_t g_relay_denied = 0;
+int g_relay_deny_logs = 0;
+void* chara_fn(uint32_t h);
+bool self_fn_ok(void* f);         // selftrap: handlers a self-effect trap may run for P2
+uint64_t g_self_dropped = 0;      // selftrap: commands / messages dropped in self runs (rumble, foreign mesg)
+bool g_p2_cam_block = false;      // selftrap phase 0: P2's pass runs a trap that stores a player callback
 void hooked_gcldisp(SafetyHookContext& ctx) {
-    if (!g_p2_updating || !g_cam_twin) return;
+    if (g_trap_relaying) {   // a trap run as P1 for the team: the deny list again (defence in depth)
+        auto* entry = reinterpret_cast<unsigned char*>(ctx.rdi);
+        auto* fn = *reinterpret_cast<unsigned char**>(entry + 8);
+        if (fn != g_base + 0x07E930 && fn != g_base + 0x07E9A0) return;
+        uint32_t h = 0;
+        if (!gcl_peek_hash(reinterpret_cast<const unsigned char*>(ctx.rcx), &h)) return;
+        const char* why = team_deny_fn(chara_fn(h & 0xFFFFFF));
+        if (!why) return;
+        ++g_relay_denied;
+        if (g_relay_deny_logs < 40) { ++g_relay_deny_logs; logf("trap relay: dropped chara %06X (%s)", h & 0xFFFFFF, why); }
+        ctx.rdi = fn == g_base + 0x07E9A0 ? reinterpret_cast<uintptr_t>(&g_noop_query_entry) : reinterpret_cast<uintptr_t>(&g_noop_entry);
+        return;
+    }
+    if (!(g_p2_updating || g_p2_self) || !g_cam_twin) return;
     auto* entry = reinterpret_cast<unsigned char*>(ctx.rdi);
     auto* fn = *reinterpret_cast<unsigned char**>(entry + 8);
+    if (g_p2_self) {   // selftrap: a self-effect trap's commands for P2 (with P2's globals)
+        if (fn == g_base + 0x07E930 || fn == g_base + 0x07E9A0) {
+            bool query = fn == g_base + 0x07E9A0;
+            uint32_t h = 0;
+            bool peeked = gcl_peek_hash(reinterpret_cast<const unsigned char*>(ctx.rcx), &h);
+            void* target = peeked ? g_charaid_hook.call<void*>(h) : nullptr;
+            ++g_p2_chara_checked;
+            if (peeked && !target) { ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_miss_entry); return; }
+            if (target == g_base + 0x06F120) {   // vibration: its update always drives pad 0 (the host's controller)
+                ++g_self_dropped;
+                ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry);
+                return;
+            }
+            if (target && self_fn_ok(target)) return;
+            note_blocked((query ? 0x2000000 : 0x1000000) | (h & 0xFFFFFF), ctx.rsp);
+            ctx.rdi = query ? reinterpret_cast<uintptr_t>(&g_noop_query_entry) : reinterpret_cast<uintptr_t>(&g_noop_entry);
+            return;
+        }
+        if (fn == g_base + 0x07E9F0) return;                                  // mesg: rewritten / filtered in hooked_msgsend
+        if (fn >= g_base + 0x0A8000 && fn < g_base + 0x0A8400) return;        // the interpreter's own built-ins
+        note_blocked(*reinterpret_cast<uint32_t*>(entry), ctx.rsp);
+        ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry);
+        return;
+    }
     if (fn == g_base + 0x07E930 || fn == g_base + 0x07E9A0) {             // chara / chara-call with a result
         bool query = fn == g_base + 0x07E9A0;
         uint32_t h = 0;
@@ -2873,7 +2960,9 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
             ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_miss_entry);   // lookup (all stages' tables) would resolve it: do what vanilla does
             return;
         }
-        if (target && (query ? p2_query_chara(target) : target == g_base + 0x06C4F0)) return;   // P2's camera twins / pure player-state queries
+        // P2's camera twins / pure player-state queries; the camera not for a trap that stores a player
+        // callback (selftrap phase 0: its camera's off switch is in the callback, which P2 never runs)
+        if (target && (query ? p2_query_chara(target) : (target == g_base + 0x06C4F0 && !g_p2_cam_block))) return;
         note_blocked((query ? 0x2000000 : 0x1000000) | (h & 0xFFFFFF), ctx.rsp);
         ctx.rdi = query ? reinterpret_cast<uintptr_t>(&g_noop_query_entry) : reinterpret_cast<uintptr_t>(&g_noop_entry);
         return;
@@ -2952,10 +3041,6 @@ size_t readable_span(unsigned char* p, size_t want) {
     }
     return got < want ? got : want;
 }
-// Trap entries P2 sets off (event 0x670D6B) whose script wants more than cameras (a command was
-// blocked in P2's pass) are run again right after P2's update, as P1 (P1's globals, P1's zone
-// state work+0x180): stage events fire for the team, e.g. the stairs cutscene's second cut, whose
-// trigger P2 (spawned on P1's spot) entered first, so P1's lean never ran.
 const char* pass_name();
 // P2 opens doors like any other actor (p2doors): a door counts the actors inside its zone from
 // "any actor" trap scripts (trap name 0x14C9: mesg <door> 1 on enter, 2 on leave; door update
@@ -2967,22 +3052,29 @@ bool g_p2_doors = true;
 int g_p2_trap_wild = 0;
 std::map<uint32_t, int> g_p2_door_net;
 char g_p2_door_area[16] = {};
-struct TrapRelay { uint64_t trap, ev, arg; };
+// ---- Team relay (traprelay 1, default on; host's value) -------------------------------------------
+// P2 borrows P1's trap name, so P2's zone checks set off the stage's player traps too, but P2's pass
+// runs only their camera commands (the script filter above, the variable sandbox below). Story and
+// team traps P2 reaches first (w12b's stairs scene 8BC637, codec calls, story flags) are run again
+// "as P1" right after P2's update: P1's globals, a zone state with P2's position and P1's name.
+// Which traps: a static walk of the trap's script closure (trap_class: the trap is for the player's
+// name, is no area exit, no zone camera (-c), has no button condition (-b/-k), the walk is complete,
+// reaches nothing on the deny list (doorway walls, player-work writers, hang / fall / clamp
+// messages to the player) and at least one team marker (forced codec, pad lock, commit, scene
+// controller, skip watcher, script camera, event mode, fade, letterbox, restart, or a write to a
+// shared script variable)). Events follow the team's presence (the union of both players, ledger
+// g_team): P2's enter is relayed only while P1 is outside, and P1's own enter is then skipped
+// (the team is in already); P1's leave while P2 is inside is skipped and P2's later leave relayed;
+// a stay is relayed only while P1 is outside. An entry is released once neither player is inside,
+// P1 is free (spawnwait's g_p1_free_ticks) and no scripted scene runs. Everything read is simulation
+// state (script bytes, zone states, positions, the lockstep epoch): both copies decide alike.
+struct TrapRelay { uint64_t trap, key, ev, arg; uint32_t zone = 0; };   // zone: the dispatcher's zone hash (zs+0x18) when queued, 0 = the trap's own
 std::vector<TrapRelay> g_trap_relay;
-bool g_trap_relay_on = false, g_trap_relaying = false;   // off: relaying door traps left doors open but solid
+bool g_trap_relay_on = true, g_trap_relaying = false;
+std::string g_relay_move = "place";   // config "relaymove place|wait": scripted scenes that act on P1 (TEAM_MOVE)
+uint64_t g_team_relays = 0, g_team_kept = 0, g_team_skips = 0, g_team_dropped = 0;
 int g_trap_logs = 0;
-void trap_relay_run(unsigned char* p1w) {
-    if (g_trap_relay.empty()) return;
-    auto q = std::move(g_trap_relay); g_trap_relay.clear();
-    if (!p1w) return;
-    for (auto& r : q) {
-        logf("trap relay: trap %06X event %06llX run as P1 (frame %llu)", *reinterpret_cast<uint32_t*>(r.trap) & 0xFFFFFF,
-             static_cast<unsigned long long>(r.ev & 0xFFFFFF), static_cast<unsigned long long>(g_frames));
-        g_trap_relaying = true;
-        g_traprun_hook.call<void>(r.trap, reinterpret_cast<uint64_t>(p1w + 0x180), r.ev, r.arg);
-        g_trap_relaying = false;
-    }
-}
+uint32_t g_cur_trap = 0;   // the trap whose script runs in P2's pass (note_blocked)
 // ---- Area exits wait for both players (exitgate 1, default on; host's value) ------------------------
 // An area exit is a trap for the player's name (w12a's roof door: trap F2C637 -> `8B3DF5 'w12b'` (a
 // stage prefetch, handler 0x7E710), proc 14C221 (pad lock, caption, fade with -p 23ADF5 -> ED23EE ->
@@ -3000,15 +3092,13 @@ void trap_relay_run(unsigned char* p1w) {
 // {id24, args}, 0x3x expression, 0x8x block, 0x00 end. Procs: table [0x1674950] of {id, offset}
 // (count [0x1674958], sorted), body at [0x1674960] + offset. Everything read is simulation state
 // (the same script on both copies), so both copies decide alike.
-extern bool g_session, g_ls_active; extern uint32_t g_ls_T;
+extern bool g_session, g_ls_active; extern uint32_t g_ls_T, g_ls_epoch;
 bool g_exit_gate = true;
 bool g_spawn_wait = true;   // config "spawnwait 0|1": P2's epoch spawn waits for P1's walk-in (ls_pre_tick)
 struct ExitPend { uint64_t trap = 0, arg = 0; uint32_t hash = 0; uint64_t since = 0; char area[16] = {}; bool on = false; };
 ExitPend g_exit_pend;
 bool g_exit_p2_waiting = false;   // P2 stands in an exit trap that P1 is not in (hint only)
 uint64_t g_exit_waits = 0, g_exit_runs = 0;
-struct ExitCacheEnt { uint64_t trap, key; int r; char area[16]; };
-std::vector<ExitCacheEnt> g_exit_cache;
 const unsigned char* gcl_hdr(const unsigned char* p, uint32_t* len) {
     unsigned n = p[0] & 0xF;
     if (n == 0xD) { *len = p[1]; return p + 2; }
@@ -3029,100 +3119,538 @@ const unsigned char* gcl_proc_body(uint32_t id) {
     }
     return nullptr;
 }
-int g_exit_steps = 0;
-bool gcl_scan_block(const unsigned char* p, const unsigned char* end, int depth, char* area);
-bool gcl_scan_proc(uint32_t id, int depth, char* area) {
-    const unsigned char* b = gcl_proc_body(id);
-    if (!b || readable_span(const_cast<unsigned char*>(b), 4) < 4 || (b[0] & 0xF0) != 0x80) return false;
-    uint32_t ln; const unsigned char* q = gcl_hdr(b, &ln);
-    if (ln > 0x40000 || readable_span(const_cast<unsigned char*>(q), ln) < ln) return false;
-    return gcl_scan_block(q, q + ln, depth, area);
+// A proc reference (value type 0xE, 2-byte index): the reader 0xA7B00 takes entry <index> of the
+// u32 table [0x1674978] (bit 31 cleared) as an offset from [0x1674980]. Bounded by the proc count.
+const unsigned char* gcl_proc_ref(unsigned idx) {
+    auto* tbl = at<unsigned char*>(0x1674978); auto* base = at<unsigned char*>(0x1674980); int n = at<int>(0x1674958);
+    if (!tbl || !base || n <= 0 || idx >= static_cast<unsigned>(n) || readable_span(tbl + idx * 4, 4) < 4) return nullptr;
+    return base + (*reinterpret_cast<uint32_t*>(tbl + idx * 4) & 0x7FFFFFFF);
 }
-// one argument; returns the next one (nullptr: stop), *found when a nested block holds an exit
-const unsigned char* gcl_scan_arg(const unsigned char* p, const unsigned char* end, int depth, char* area, bool* found) {
-    unsigned b = p[0], hi = b & 0xF0;
-    if ((b & 0xC0) == 0xC0) return p + 1;
-    if (hi == 0) {
-        switch (b) {
-        case 0: return nullptr;
-        case 1: return p + 3;
-        case 2: case 3: case 4: return p + 2;
-        case 6: case 8: return p + 4;
-        case 7: return p + 2 + p[1];
-        case 9: case 0xA: case 0xD: return p + 5;
-        case 0xE: return p + 3;
-        default: return nullptr;
+// ---- Generic GCL walker -------------------------------------------------------------------------
+// Walks a script closure statically: command statements (hash, decoded arguments with option
+// letters), proc calls (0x7x), blocks in arguments (timer -e, if branches), and, when enabled,
+// the tokens of 0x3x expressions (postfix: operands as in arguments, 0xA0 end, 0xA1..0xBF
+// operators that each pop two entries and push one (unary ones take a dummy 0 first; 0xB6 assigns
+// to the entry below the top, a variable or a 0x9x local: 0xA8420), inline 0x8x blocks) and
+// literal strcodes / proc references that name an existing proc (callbacks such as -p #proc). A
+// strict walk fails closed: an unknown token, a missing proc or the depth / step cap sets
+// `unparsed` and stops it; a lenient walk (the exit test, as before) skips what it cannot read.
+struct GclArg { uint8_t kind = 0; uint32_t v = 0; const unsigned char* s = nullptr; };
+enum { GA_OTHER = 0, GA_INT, GA_STR, GA_VAR, GA_OPT, GA_LOCAL, GA_ARGREF, GA_TEXT };
+constexpr int kGclMaxArgs = 32;
+struct GclWalker {
+    bool strict = false, follow_literals = false, descend_expr = false;
+    int steps = 0, max_steps = 20000;
+    const char* unparsed = nullptr;
+    bool stop = false;
+    bool missed = false;   // a proc call not walked (depth, missing proc), lenient walks included
+    std::vector<std::pair<const unsigned char*, int>> seen;   // bodies walked, with the depth they had left
+    virtual ~GclWalker() = default;
+    virtual void on_cmd(uint32_t, const GclArg*, int) {}
+    virtual void on_call(uint32_t, const GclArg*, int) {}
+    virtual void on_assign(const GclArg&) {}
+    void bad(const char* why) { if (!unparsed) unparsed = why; if (strict) stop = true; }
+    // a 0x8x statement with its header (a proc body, a referenced block)
+    void body(const unsigned char* b, int depth) {
+        if (stop) return;
+        if (!b || readable_span(const_cast<unsigned char*>(b), 4) < 4 || (b[0] & 0xF0) != 0x80) { bad("block"); return; }
+        for (auto& s : seen) if (s.first == b && s.second >= depth) return;
+        seen.emplace_back(b, depth);
+        uint32_t ln; const unsigned char* q = gcl_hdr(b, &ln);
+        if (ln > 0x40000 || readable_span(const_cast<unsigned char*>(q), ln) < ln) { bad("block length"); return; }
+        block(q, q + ln, depth);
+    }
+    void call(uint32_t id, int depth) {
+        if (depth <= 0) { missed = true; if (strict) bad("depth"); return; }
+        const unsigned char* b = gcl_proc_body(id);
+        if (!b) { missed = true; if (strict) bad("missing proc"); return; }
+        body(b, depth - 1);
+    }
+    // one value; returns the next one (nullptr: the end of the arguments, or unreadable)
+    const unsigned char* arg(const unsigned char* p, const unsigned char* end, int depth, bool follow, GclArg* out) {
+        *out = GclArg{};
+        if (p >= end) return nullptr;
+        unsigned b = p[0], hi = b & 0xF0;
+        auto need = [&](size_t n) { if (p + n > end) { bad("truncated value"); return false; } return true; };
+        if ((b & 0xC0) == 0xC0) { out->kind = GA_INT; out->v = (b & 0x3F) - 1; return p + 1; }
+        if (hi == 0) {
+            switch (b) {
+            case 0: return nullptr;
+            case 1: if (!need(3)) return nullptr; out->kind = GA_INT; out->v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(p[1] | (p[2] << 8)))); return p + 3;
+            case 2: case 3: case 4: if (!need(2)) return nullptr; out->kind = GA_INT; out->v = p[1]; return p + 2;
+            case 6: case 8: {
+                if (!need(4)) return nullptr;
+                out->kind = GA_STR; out->v = p[1] | (p[2] << 8) | (p[3] << 16);
+                if (follow && follow_literals && gcl_proc_body(out->v)) call(out->v, depth);
+                return p + 4;
+            }
+            case 7: if (!need(2) || !need(2 + p[1])) return nullptr; out->kind = GA_TEXT; out->v = p[1]; out->s = p + 2; return p + 2 + p[1];
+            case 9: case 0xA: case 0xD: if (!need(5)) return nullptr; out->kind = GA_INT; std::memcpy(&out->v, p + 1, 4); return p + 5;
+            case 0xE: {
+                if (!need(3)) return nullptr;
+                if (follow && follow_literals) {
+                    if (depth <= 0) bad("depth");
+                    else if (const unsigned char* r = gcl_proc_ref(p[1] | (p[2] << 8))) body(r, depth - 1);
+                    else bad("proc reference");
+                }
+                return p + 3;
+            }
+            default: bad("value type"); return nullptr;
+            }
+        }
+        if (hi == 0x10 || hi == 0x20) {
+            if (!need(4)) return nullptr;
+            out->kind = GA_VAR; out->v = (static_cast<uint32_t>(p[0]) << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+            const unsigned char* q = p + 4;
+            if (hi == 0x20) for (int k = 0; k < 2 && q; ++k) { GclArg ix; q = arg(q, end, depth, false, &ix); if (!q) { bad("variable index"); return nullptr; } }
+            return q;
+        }
+        uint32_t ln;
+        if (hi == 0x30) {
+            const unsigned char* q = gcl_hdr(p, &ln);
+            if (q + ln > end) { bad("expression length"); return nullptr; }
+            if (descend_expr) expr(q, q + ln, depth);
+            return q + ln;
+        }
+        if (hi == 0x40) { if ((b & 0xF) == 0xF && !need(2)) return nullptr; out->kind = GA_ARGREF; out->v = (b & 0xF) == 0xF ? p[1] : (b & 0xF); return p + ((b & 0xF) == 0xF ? 2 : 1); }
+        if (hi == 0x50) { const unsigned char* q = gcl_hdr(p, &ln); if (q + 1 > end) { bad("option"); return nullptr; } out->kind = GA_OPT; out->v = q[0]; return q + 1; }   // an option letter; its values follow inline
+        if (hi == 0x80) {
+            const unsigned char* q = gcl_hdr(p, &ln);
+            if (q + ln > end) { bad("block length"); return nullptr; }
+            block(q, q + ln, depth);
+            return q + ln;
+        }
+        if (hi == 0x90) { out->kind = GA_LOCAL; out->v = b & 0xF; return p + 1; }
+        bad("token"); return nullptr;
+    }
+    void expr(const unsigned char* p, const unsigned char* end, int depth) {
+        GclArg st[64]; int sp = 0;
+        while (p < end && !stop) {
+            if (++steps > max_steps) { bad("step cap"); stop = true; return; }
+            unsigned b = p[0];
+            if (b == 0xA0) return;
+            if ((b & 0xE0) == 0xA0) {
+                GclArg y = sp ? st[--sp] : GclArg{}, x = sp ? st[--sp] : GclArg{};
+                (void)y;
+                if (b == 0xB6) on_assign(x);
+                if (sp < 64) st[sp++] = GclArg{};
+                ++p; continue;
+            }
+            GclArg v; const unsigned char* q = arg(p, end, depth, false, &v);
+            if (!q) { bad("expression token"); return; }
+            if (sp < 64) st[sp++] = v;
+            p = q;
         }
     }
-    if (hi == 0x10 || hi == 0x20) {
-        const unsigned char* q = p + 4;
-        if ((p[0] & 0xF0) == 0x20) { for (int k = 0; k < 2 && q && q < end; ++k) q = gcl_scan_arg(q, end, depth, area, found); }
-        return q;
+    void block(const unsigned char* p, const unsigned char* end, int depth) {
+        while (p < end && !stop) {
+            if (++steps > max_steps) { bad("step cap"); stop = true; return; }
+            unsigned b = p[0], hi = b & 0xF0;
+            if (hi == 0) return;
+            uint32_t ln; const unsigned char* q = gcl_hdr(p, &ln);
+            const unsigned char* nxt = q + ln;
+            if (nxt <= p || nxt > end) { bad("statement length"); return; }
+            if (hi == 0x60 || hi == 0x70) {
+                if (q + 3 > nxt) { bad("statement"); return; }
+                uint32_t h = q[0] | (q[1] << 8) | (q[2] << 16); q += 3;
+                if (hi == 0x60) { if (q >= nxt) { bad("args header"); return; } q += (q[0] & 0x80) ? 2 : 1; }   // the args-length header, read by 0xA76C0
+                else call(h, depth);
+                // literal names are not followed where they name a chara or an actor (chara <hash> <name>,
+                // chara-call <hash>, mesg <name>): those spaces share hashes with proc ids
+                int skip = hi == 0x70 ? 0 : h == 0x6592A7 ? 2 : (h == 0x082BC9 || h == 0x3822C7) ? 1 : 0;
+                GclArg a[kGclMaxArgs]; int n = 0;
+                while (q && q < nxt && !stop) {
+                    GclArg v; q = arg(q, nxt, depth, n >= skip, &v);
+                    if (!q) break;
+                    if (n < kGclMaxArgs) a[n] = v;
+                    ++n;
+                }
+                if (stop) return;
+                if (hi == 0x60) on_cmd(h, a, std::min(n, kGclMaxArgs)); else on_call(h, a, std::min(n, kGclMaxArgs));
+            } else if (hi == 0x30) {
+                if (descend_expr) expr(q, nxt, depth);
+            } else { bad("statement type"); return; }
+            p = nxt;
+        }
     }
-    uint32_t ln;
-    if (hi == 0x30) { const unsigned char* q = gcl_hdr(p, &ln); return q + ln; }
-    if (hi == 0x40) return p + ((b & 0xF) == 0xF ? 2 : 1);
-    if (hi == 0x50) { const unsigned char* q = gcl_hdr(p, &ln); return q + 1; }   // an option letter; its values follow inline
-    if (hi == 0x80) {
-        const unsigned char* q = gcl_hdr(p, &ln);
-        if (q + ln > end) return nullptr;
-        if (gcl_scan_block(q, q + ln, depth, area)) *found = true;
-        return q + ln;
+    // a trap's script: trap+0x10 bit 2: +0x18 is a proc id, else a block pointer
+    void trap_script(const unsigned char* t, int depth) {
+        if (t[0x10] & 2) { call(*reinterpret_cast<const uint32_t*>(t + 0x18), depth + 1); return; }
+        auto* b = *reinterpret_cast<unsigned char* const*>(t + 0x18);
+        if (!b || readable_span(b, 4) < 4) { bad("trap script"); return; }
+        if ((b[0] & 0xF0) == 0x80) body(b, depth);
+        else { size_t n = readable_span(b, 0x4000); block(b, b + n, depth); }
     }
-    if (hi == 0x90) return p + 1;
+};
+// GM_GetCharaID's own lookup (stage and resident tables; not MGSHDFix's, which knows every stage)
+extern SafetyHookInline g_charaid_hook;
+void* chara_fn(uint32_t h) { return g_charaid_hook ? g_charaid_hook.call<void*>(h) : nullptr; }
+const char* team_deny_fn(void* f);
+// Team markers among chara / chara-call handlers (the trap acts for the whole team)
+bool team_strong_mark(void* f, const GclArg* a, int n, const char** what) {
+    auto has_opt = [&](char c) { for (int k = 0; k < n; ++k) if (a[k].kind == GA_OPT && a[k].v == static_cast<uint32_t>(c)) return true; return false; };
+    auto is = [&](uint32_t rva) { return f == g_base + rva; };
+    if (is(0x1C7820)) { if (has_opt('c')) { *what = "forced codec"; return true; } return false; }   // 4A243A: -o / -r are neutral
+    if (is(0x06F3C0)) { if (has_opt('r')) { *what = "pad lock"; return true; } return false; }       // 6A725A
+    if (is(0x06B050)) { *what = "commit"; return true; }             // 5B316E
+    if (is(0x54FAC0)) { *what = "scene controller"; return true; }   // 5C0BAE
+    if (is(0x5C4A60)) { *what = "skip watcher"; return true; }       // 8E298D
+    if (is(0x06B850)) { *what = "script camera"; return true; }      // 061ADE
+    if (is(0x06AAB0)) { *what = "event mode"; return true; }         // 635875
+    if (is(0x2BF8D0)) { *what = "fade"; return true; }
+    if (is(0x3D8190)) { *what = "letterbox"; return true; }
+    return false;
+}
+// Doorway-wall and letterbox actor names of the loaded script: `chara <ctor> <name>` in any proc
+// with the wall ctors 0x547C50 / 0x547BC0 or the letterbox 0x3D8190, also when the name is a proc
+// argument (`chara #F91B9F arg1`, w12b proc 4600F1) and a proc call passes it as a literal.
+// Also (selftrap) the names of cosmetic followers: `chara <ctor 0x0C9820> <name>` (#2A9DD5, the light
+// that follows the player in w31a); a self-effect trap's messages to them are dropped for P2.
+struct GclNameMaps { uintptr_t img[3] = {}; std::vector<uint32_t> wall, lbox, cosm; };
+GclNameMaps g_gcl_names;
+struct NameScan : GclWalker {
+    int pass = 0; uint32_t cur = 0;
+    std::vector<std::pair<uint32_t, int>> wall_args, lbox_args;   // (proc, argument number) holding a name
+    void on_cmd(uint32_t h, const GclArg* a, int n) override {
+        if (pass != 0 || h != 0x6592A7 || n < 2 || (a[0].kind != GA_STR && a[0].kind != GA_INT)) return;
+        void* f = chara_fn(a[0].v & 0xFFFFFF);
+        bool wall = f == g_base + 0x547C50 || f == g_base + 0x547BC0, lbox = f == g_base + 0x3D8190;
+        if (f == g_base + 0x0C9820 && (a[1].kind == GA_STR || a[1].kind == GA_INT)) g_gcl_names.cosm.push_back(a[1].v & 0xFFFFFF);
+        if (!wall && !lbox) return;
+        if (a[1].kind == GA_STR || a[1].kind == GA_INT) (wall ? g_gcl_names.wall : g_gcl_names.lbox).push_back(a[1].v & 0xFFFFFF);
+        else if (a[1].kind == GA_ARGREF && a[1].v > 0) (wall ? wall_args : lbox_args).emplace_back(cur, static_cast<int>(a[1].v));
+    }
+    void on_call(uint32_t h, const GclArg* a, int n) override {
+        if (pass != 1) return;
+        for (int k = 0; k < 2; ++k)
+            for (auto& [pid, an] : k ? lbox_args : wall_args)
+                if (pid == h && an <= n && (a[an - 1].kind == GA_STR || a[an - 1].kind == GA_INT))
+                    (k ? g_gcl_names.lbox : g_gcl_names.wall).push_back(a[an - 1].v & 0xFFFFFF);
+    }
+};
+void gcl_name_maps() {
+    uintptr_t img[3] = { at<uintptr_t>(0x1674950), static_cast<uintptr_t>(at<uint32_t>(0x1674958)), at<uintptr_t>(0x1674960) };
+    if (std::memcmp(img, g_gcl_names.img, sizeof img) == 0) return;
+    g_gcl_names = GclNameMaps{}; std::memcpy(g_gcl_names.img, img, sizeof img);
+    auto* tbl = at<unsigned char*>(0x1674950); int n = at<int>(0x1674958);
+    if (!tbl || n <= 0 || n > 0x10000 || readable_span(tbl, static_cast<size_t>(n) * 8) < static_cast<size_t>(n) * 8) return;
+    NameScan ns;
+    for (ns.pass = 0; ns.pass < 2; ++ns.pass)
+        for (int i = 0; i < n; ++i) {
+            ns.cur = *reinterpret_cast<uint32_t*>(tbl + i * 8);
+            ns.seen.clear(); ns.steps = 0; ns.stop = false;
+            if (const unsigned char* b = gcl_proc_body(ns.cur)) ns.body(b, 0);
+        }
+    for (auto* v : { &g_gcl_names.wall, &g_gcl_names.lbox, &g_gcl_names.cosm }) { std::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
+    logf("traprelay: script names: %zu doorway walls, %zu letterboxes, %zu cosmetic followers", g_gcl_names.wall.size(), g_gcl_names.lbox.size(), g_gcl_names.cosm.size());
+}
+bool gcl_wall_name(uint32_t n) { gcl_name_maps(); return std::binary_search(g_gcl_names.wall.begin(), g_gcl_names.wall.end(), n & 0xFFFFFF); }
+bool gcl_lbox_name(uint32_t n) { gcl_name_maps(); return std::binary_search(g_gcl_names.lbox.begin(), g_gcl_names.lbox.end(), n & 0xFFFFFF); }
+bool gcl_cosm_name(uint32_t n) { gcl_name_maps(); return std::binary_search(g_gcl_names.cosm.begin(), g_gcl_names.cosm.end(), n & 0xFFFFFF); }
+// Finds exits (lenient: the exit gate's reach as before) or classifies a trap (strict, full closure).
+struct TrapScan : GclWalker {
+    uint32_t player = 0;   // the trap's name (R1: P1's lent name)
+    bool exit = false; char area[16] = {};
+    const char* deny = nullptr; uint32_t deny_h = 0;
+    const char* mark = nullptr; uint32_t mark_h = 0;   // a team marker (a handler, restart)
+    uint32_t vmark = 0; bool has_vmark = false;         // a write to a shared script variable
+    bool move = false, pmesg = false;
+    void set_deny(const char* w, uint32_t h) { if (!deny) { deny = w; deny_h = h & 0xFFFFFF; } }
+    void set_mark(const char* w, uint32_t h) { if (!mark) { mark = w; mark_h = h & 0xFFFFFF; } }
+    void on_cmd(uint32_t h, const GclArg* a, int n) override {
+        if (h == 0x8B3DF5 || h == 0x37C884) {   // prefetch / load: an area exit
+            exit = true;
+            if (n > 0 && a[0].kind == GA_TEXT) for (uint32_t k = 0; k < a[0].v && k < 15 && a[0].s[k]; ++k) area[k] = static_cast<char>(a[0].s[k]);
+            stop = true; return;
+        }
+        if (!strict) return;
+        if (h == 0x6BB005) { move = true; set_mark("restart", h); return; }
+        if (h == 0x6592A7 || h == 0x082BC9) {   // chara / chara-call
+            if (n < 1 || (a[0].kind != GA_STR && a[0].kind != GA_INT)) { set_deny("chara with a computed hash", h); return; }
+            void* f = chara_fn(a[0].v & 0xFFFFFF);
+            if (!f) return;   // not in the stage: the vanilla command does nothing
+            if (const char* d = team_deny_fn(f)) { set_deny(d, a[0].v); return; }
+            const char* w = nullptr;
+            if (team_strong_mark(f, a, n, &w)) set_mark(w, a[0].v);
+            return;
+        }
+        if (h == 0x3822C7) {   // mesg <name> <word0> ...
+            if (n < 1 || (a[0].kind != GA_STR && a[0].kind != GA_INT)) { set_deny("mesg to a computed name", h); return; }
+            uint32_t to = a[0].v & 0xFFFFFF;
+            if (gcl_wall_name(to)) { set_deny("mesg to a doorway wall", to); return; }
+            if (to == player) {
+                pmesg = true;
+                if (n < 2 || (a[1].kind != GA_STR && a[1].kind != GA_INT)) { set_deny("player mesg with a computed code", to); return; }
+                uint32_t c = a[1].v;
+                if (c == 2 || c == 4 || c == 5 || c == 0xE || c == 0x10) { set_deny("player mesg (clamp/hang/attach/facing/action)", c); return; }
+                if (c == 0xC || c == 0xA || c == 0) move = true;
+                return;
+            }
+            if (gcl_lbox_name(to)) set_mark("letterbox", to);
+        }
+    }
+    void on_assign(const GclArg& x) override {
+        if (!strict) return;
+        if (x.kind == GA_LOCAL) return;
+        if (x.kind != GA_VAR) { bad("assignment"); return; }
+        unsigned area_bits = (x.v >> 20) & 0xF, off = x.v & 0xFFFF;
+        if (area_bits == 8 && off < 0x200) return;      // the per-player part of the state block (swapped)
+        if (area_bits != 8 && area_bits != 1 && off == 0x17A) return;   // $HV+17A: the player's floor / action state (slip, hang)
+        if (!has_vmark) { has_vmark = true; vmark = x.v & 0xFFFFFF; }
+    }
+};
+// ---- Self-effect traps (selftrap 1, default on; host's value) ---------------------------------------
+// Some player traps act on "the current player" only: w31a's electrified floor (trap 8BC657 on the
+// player's name, Shell 2 Core 1F) knocks the player back with a forced action (`mesg <player> 0 6 ..`),
+// stores a callback for the action's end (chara-call 0x516670 -p 04E904: [[0x17DF8E0]+0x1C], per player)
+// and the callback takes 20 life from [[0x17DF780]+0x8D2] (0x516560 -m 1 -v -20). P2's pass ran only its
+// camera command, so P2 was immune (and its camera twin stuck on). A self-effect trap runs in P2's pass
+// with P2's globals (self_run): its handlers act on P2, its messages to the lent player name go to P2's
+// own control name, its script variables (the write-set, e.g. the latch $L8C1 bit 4 and the timer
+// counter $L374) have a copy per player, its timer / effect actors run with P2's globals, and P2's
+// callback (0x6A670 from 0x535220, return 0x5353DC) runs the same way. Classified statically (the
+// rule below, from the trap's script closure); enabled only for the traps of the allow table, other
+// matches are logged as candidates. Everything read is simulation state (script bytes, the stage's
+// chara tables, the state block's area name); P2's variable copies are mod state reset at each epoch
+// start (ls_epoch_begin) and when P2 is removed (hooked_player_die).
+// Rule: trap for the player's name (not 0x14C9); a life anchor (chara-call 0x516560 without -m or with
+// -m != 0, also inside a callback); every chara in {camera 0x6C4F0, effect 0x2BB7C0, timer 0x5C4860,
+// vibration 0x6F120}; every chara-call in {0x516670, 0x516560, 0x5582E0, 0x6FE20} or a pure player
+// query (p2_query_chara); mesg only to the player, to a name a chara of the closure makes, or to a
+// cosmetic follower (ctor 0x0C9820); only built-ins otherwise (no load / prefetch); the walk complete.
+bool g_selftrap = true;
+struct SelfClass { uint64_t trap, key; uint32_t hash, player; std::vector<uint32_t> wr, names; };
+std::deque<SelfClass> g_self_cls;            // enabled self-effect traps of this epoch (stable addresses)
+const SelfClass* g_p2_self = nullptr;
+std::map<uint32_t, uint32_t> g_p2_vars;      // P2's values of the write-set variables, by variable code
+struct SelfCb { uint32_t id = 0; const SelfClass* sc = nullptr; };
+SelfCb g_p2_self_cb;                         // P2's pending callback stored by a self-effect run
+std::map<unsigned char*, const SelfClass*> g_p2_self_helpers;   // actors a self-effect run made (timer, effect)
+std::vector<unsigned char> g_self_a0[3];     // the variable areas at the epoch start (P2's first values)
+bool g_self_a0_have = false;
+uint64_t g_self_runs = 0, g_self_cbs = 0, g_self_helper_runs = 0, g_self_cands = 0, g_cam_blocks = 0, g_sparks_p2 = 0;
+int g_self_logs = 0;
+struct SelfAllow { uint32_t hash; const char* areas[3]; };
+constexpr SelfAllow kSelfAllow[] = {
+    {0x8BC657, {"w31a", "a31a", "ta31a"}},   // the electrified floor (Shell 2 Core 1F, air purification room)
+};
+bool self_chara_ok(void* f) {
+    return f == g_base + 0x06C4F0 || f == g_base + 0x2BB7C0 || f == g_base + 0x5C4860 || f == g_base + 0x06F120;
+}
+bool self_ccall_ok(void* f) {
+    return f == g_base + 0x516670 || f == g_base + 0x516560 || f == g_base + 0x5582E0 || f == g_base + 0x06FE20 || p2_query_chara(f);
+}
+bool self_fn_ok(void* f) { return f && (self_chara_ok(f) || self_ccall_ok(f)); }
+// GCL command table (dispatcher 0xA8090): list [0x1674998] of {+0 next, +8 count, +0x10 entries {u32 hash, fn at +8}}
+void* gcl_cmd_fn(uint32_t h) {
+    auto* node = at<unsigned char*>(0x1674998);
+    for (int k = 0; node && k < 64; ++k, node = *reinterpret_cast<unsigned char**>(node)) {
+        if (readable_span(node, 0x18) < 0x18) return nullptr;
+        int n = *reinterpret_cast<int*>(node + 8);
+        auto* e = *reinterpret_cast<unsigned char**>(node + 0x10);
+        if (!e || n <= 0 || n > 4096 || readable_span(e, static_cast<size_t>(n) * 16) < static_cast<size_t>(n) * 16) continue;
+        for (int i = 0; i < n; ++i)
+            if (*reinterpret_cast<uint32_t*>(e + i * 16) == h) return *reinterpret_cast<void**>(e + i * 16 + 8);
+    }
     return nullptr;
 }
-bool gcl_scan_block(const unsigned char* p, const unsigned char* end, int depth, char* area) {
-    while (p < end) {
-        if (++g_exit_steps > 20000) return false;
-        unsigned b = p[0], hi = b & 0xF0;
-        if (hi == 0) return false;
-        uint32_t ln; const unsigned char* q = gcl_hdr(p, &ln);
-        const unsigned char* nxt = q + ln;
-        if (nxt <= p || nxt > end) return false;
-        if (hi == 0x60 || hi == 0x70) {
-            if (q + 3 > nxt) return false;
-            uint32_t h = q[0] | (q[1] << 8) | (q[2] << 16); q += 3;
-            if (hi == 0x60) {
-                if (h == 0x8B3DF5 || h == 0x37C884) {
-                    if (q < nxt) { const unsigned char* a = q + ((q[0] & 0x80) ? 2 : 1); if (a + 2 < nxt && a[0] == 7) { size_t n = std::min<size_t>(a[1], 15); for (size_t k = 0; k < n && a + 2 + k < nxt && a[2 + k]; ++k) area[k] = static_cast<char>(a[2 + k]); } }
-                    return true;
-                }
-                q += (q[0] & 0x80) ? 2 : 1;   // the args-length header, read by 0xA76C0 (not the statement format)
-            } else if (depth > 0 && gcl_scan_proc(h, depth - 1, area)) return true;
-            bool found = false;
-            while (q && q < nxt && !found) q = gcl_scan_arg(q, nxt, depth, area, &found);
-            if (found) return true;
-        } else if (hi != 0x30) return false;
-        p = nxt;
+// Script variables by code (writer 0xA6770, jump table 0xA687C on the type nibble (code >> 24) & 0xF):
+// 1 u16, 2 / 3 u8, 4 bit ((code >> 16) & 0xF, counted from the byte), 6 / 9 u32, 8 24-bit; area
+// (0xA6240) (code >> 20) & 0xF: 8 -> [0x949340], 1 -> 0x1670320, else [0x949330]; + (code & 0xFFFF).
+// Raw bytes (a bit variable shares its byte with other flags: only its bit is copied).
+struct VarBases { unsigned char* p[3] = {}; size_t n[3] = {}; };
+VarBases var_live() {
+    VarBases b;
+    b.p[0] = at<unsigned char*>(0x949340); b.n[0] = b.p[0] ? readable_span(b.p[0], 0x1598) : 0;
+    b.p[1] = g_base + 0x1670320; b.n[1] = 0x200;
+    b.p[2] = at<unsigned char*>(0x949330); b.n[2] = b.p[2] ? readable_span(b.p[2], 0x1C00) : 0;
+    return b;
+}
+VarBases var_a0() {
+    VarBases b;
+    for (int i = 0; i < 3; ++i) { b.p[i] = g_self_a0[i].empty() ? nullptr : g_self_a0[i].data(); b.n[i] = g_self_a0[i].size(); }
+    return b;
+}
+bool var_type_ok(uint32_t c) { unsigned t = (c >> 24) & 0xF; return t == 1 || t == 2 || t == 3 || t == 4 || t == 6 || t == 8 || t == 9; }
+// width 1..4 bytes, or 0 for a bit (*bit = its number in the byte)
+unsigned char* var_ptr(const VarBases& b, uint32_t c, unsigned* width, unsigned* bit) {
+    unsigned t = (c >> 24) & 0xF, a = (c >> 20) & 0xF, off = c & 0xFFFF, w = 0, bt = 0;
+    int ai = a == 8 ? 0 : a == 1 ? 1 : 2;
+    switch (t) {
+    case 1: w = 2; break;
+    case 2: case 3: w = 1; break;
+    case 4: bt = (c >> 16) & 0xF; off += bt >> 3; bt &= 7; w = 0; break;
+    case 6: case 9: w = 4; break;
+    case 8: w = 3; break;
+    default: return nullptr;
     }
-    return false;
+    if (!b.p[ai] || off + (w ? w : 1) > b.n[ai]) return nullptr;
+    *width = w; *bit = bt;
+    return b.p[ai] + off;
+}
+bool var_get(const VarBases& b, uint32_t c, uint32_t* v) {
+    unsigned w, bt; unsigned char* q = var_ptr(b, c, &w, &bt);
+    if (!q) return false;
+    if (!w) { *v = (*q >> bt) & 1; return true; }
+    *v = 0; std::memcpy(v, q, w); return true;
+}
+bool var_set(const VarBases& b, uint32_t c, uint32_t v) {
+    unsigned w, bt; unsigned char* q = var_ptr(b, c, &w, &bt);
+    if (!q) return false;
+    if (!w) { *q = static_cast<unsigned char>(v & 1 ? (*q | (1u << bt)) : (*q & ~(1u << bt))); return true; }
+    std::memcpy(q, &v, w); return true;
+}
+// The self-effect rule over a trap's closure (lenient walk; anything not read fails the rule).
+struct SelfScan : GclWalker {
+    uint32_t player = 0;
+    bool anchor = false, cbstore = false;
+    const char* fail = nullptr; uint32_t fail_h = 0;
+    std::vector<uint32_t> wr, made, to;
+    void no(const char* w, uint32_t h) { if (!fail) { fail = w; fail_h = h & 0xFFFFFF; } }
+    void on_cmd(uint32_t h, const GclArg* a, int n) override {
+        if (h == 0x37C884 || h == 0x8B3DF5) { no("load / prefetch", h); return; }
+        if (h == 0x6592A7 || h == 0x082BC9) {   // chara / chara-call
+            if (n < 1 || (a[0].kind != GA_STR && a[0].kind != GA_INT)) { no("chara with a computed hash", h); return; }
+            uint32_t ch = a[0].v & 0xFFFFFF;
+            void* f = chara_fn(ch);
+            if (!f) return;   // not in the stage: the vanilla command does nothing
+            if (f == g_base + 0x516670) cbstore = true;
+            if (h == 0x6592A7) {
+                if (!self_chara_ok(f)) { no("chara", ch); return; }
+                if (f != g_base + 0x06C4F0 && n >= 2 && (a[1].kind == GA_STR || a[1].kind == GA_INT)) made.push_back(a[1].v & 0xFFFFFF);
+                return;
+            }
+            if (!self_ccall_ok(f)) { no("chara-call", ch); return; }
+            if (f == g_base + 0x516560) {   // life: -m absent or non-zero
+                int k = -1;
+                for (int i = 1; i < n; ++i) if (a[i].kind == GA_OPT && a[i].v == static_cast<uint32_t>('m')) { k = i; break; }
+                if (k < 0 || k + 1 >= n || a[k + 1].kind != GA_INT || a[k + 1].v != 0) anchor = true;
+            }
+            return;
+        }
+        if (h == 0x3822C7) {   // mesg <name> ...
+            if (n < 1 || (a[0].kind != GA_STR && a[0].kind != GA_INT)) { no("mesg to a computed name", h); return; }
+            to.push_back(a[0].v & 0xFFFFFF);
+            return;
+        }
+        void* f = gcl_cmd_fn(h);
+        if (f && f >= g_base + 0x0A8000 && f < g_base + 0x0A8400) return;   // the interpreter's built-ins (if, return, ...)
+        no("command", h);
+    }
+    void on_assign(const GclArg& x) override {
+        if (x.kind == GA_LOCAL) return;
+        if (x.kind != GA_VAR) { no("assignment to a computed target", 0); return; }
+        if ((x.v >> 28) != 1) { no("array variable write", x.v); return; }
+        unsigned area = (x.v >> 20) & 0xF, off = x.v & 0xFFFF;
+        if (area == 8 && off < 0x200) return;   // the per-player head of the state block (swapped)
+        if (!var_type_ok(x.v)) { no("variable type", x.v); return; }
+        if (std::find(wr.begin(), wr.end(), x.v) == wr.end()) wr.push_back(x.v);
+    }
+};
+constexpr int kSelfDepth = 4;   // proc levels (trap -> DF0C01; trap -> -p 65E3BC -> -p 04E904)
+enum : uint8_t { TC_KEEP = 0, TC_TEAM = 1, TC_TEAM_MOVE = 2 };
+// self: 0 no, 1 matches the self-effect rule (candidate), 2 enabled (allow table); cbstore: the closure
+// stores a player callback (0x516670; selftrap phase 0 blocks its camera in P2's sandboxed pass)
+struct TrapInfo { uint64_t trap, key; int8_t exit; uint8_t cls; uint8_t logged; char area[16]; char why[64];
+                  uint8_t self; bool cbstore; const SelfClass* sc; };
+std::vector<TrapInfo> g_trap_info;   // per trap entry, cleared at each epoch start (ls_epoch_begin)
+constexpr int kTeamDepth = 12;       // proc levels for the classifier (w13a 624638's scene start is 10 deep)
+uint64_t trap_key(const unsigned char* t) {
+    return (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(t) & 0xFFFFFF) << 40) ^ *reinterpret_cast<const uint64_t*>(t + 0x18) ^ (t[0x10] & 2)
+         ^ (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(t + 4) & 0xFFFFFF) << 8) ^ (static_cast<uint64_t>(*reinterpret_cast<const uint16_t*>(t + 0x10)) << 32);
+}
+void current_area(char* out);
+// Classifies trap t for selftrap (fills e->self / cbstore / sc; logs enabled traps and candidates).
+void self_classify(const unsigned char* t, TrapInfo* e) {
+    uint32_t hash = *reinterpret_cast<const uint32_t*>(t) & 0xFFFFFF, name = *reinterpret_cast<const uint32_t*>(t + 4) & 0xFFFFFF;
+    SelfScan s; s.follow_literals = true; s.descend_expr = true; s.player = name;
+    s.trap_script(t, kSelfDepth);
+    e->cbstore = s.cbstore;
+    if (name == 0x14C9) return;   // an "any actor" trap
+    char why[96] = {};
+    if (s.unparsed) std::snprintf(why, sizeof why, "unparsed: %s", s.unparsed);
+    else if (s.missed) std::snprintf(why, sizeof why, "a proc not walked (depth %d or missing)", kSelfDepth);
+    else if (s.fail) std::snprintf(why, sizeof why, "%s %06X", s.fail, s.fail_h);
+    else if (!s.anchor) std::snprintf(why, sizeof why, "no life anchor");
+    else for (uint32_t m : s.to)
+        if (m != name && std::find(s.made.begin(), s.made.end(), m) == s.made.end() && !gcl_cosm_name(m)) { std::snprintf(why, sizeof why, "mesg to %06X", m); break; }
+    char area[16]; current_area(area);
+    bool listed = false;
+    for (auto& al : kSelfAllow)
+        if (al.hash == hash) for (const char* ar : al.areas) if (ar && std::strcmp(area, ar) == 0) listed = true;
+    if (why[0]) {
+        if (listed) logf("selftrap: trap %06X in %s is in the allow table but fails the rule (%s): not enabled", hash, area, why);
+        return;
+    }
+    char ws[160] = {}; size_t wl = 0;
+    for (uint32_t c : s.wr) if (wl + 10 < sizeof ws) wl += std::snprintf(ws + wl, sizeof ws - wl, " %08X", c);
+    if (!listed) {
+        e->self = 1; ++g_self_cands;
+        logf("selftrap: trap %06X (name %06X) in %s matches the self-effect rule: candidate only, not in the allow table (writes:%s)", hash, name, area, ws[0] ? ws : " none");
+        return;
+    }
+    uint64_t key = trap_key(t);
+    const SelfClass* sc = nullptr;
+    for (auto& c : g_self_cls) if (c.trap == reinterpret_cast<uint64_t>(t) && c.key == key) sc = &c;
+    if (!sc) {
+        if (g_self_cls.size() >= 64) { logf("selftrap: trap %06X: too many self-effect traps this epoch: not enabled", hash); return; }
+        SelfClass c{reinterpret_cast<uint64_t>(t), key, hash, name, s.wr, s.made};
+        std::sort(c.names.begin(), c.names.end()); c.names.erase(std::unique(c.names.begin(), c.names.end()), c.names.end());
+        g_self_cls.push_back(std::move(c));
+        sc = &g_self_cls.back();
+        char ns[96] = {}; size_t nl = 0;
+        for (uint32_t m : sc->names) if (nl + 8 < sizeof ns) nl += std::snprintf(ns + nl, sizeof ns - nl, " %06X", m);
+        logf("selftrap: trap %06X in %s runs for each player (write-set:%s; its names:%s)", hash, area, ws[0] ? ws : " none", ns[0] ? ns : " none");
+    }
+    e->self = 2; e->sc = sc;
+}
+// nullptr: not a readable trap entry. The pointer is valid until the next trap_info call.
+TrapInfo* trap_info(uint64_t trap) {
+    auto* t = reinterpret_cast<unsigned char*>(trap);
+    if (!t || readable_span(t, 0x20) < 0x20) return nullptr;
+    uint64_t key = trap_key(t);
+    for (auto& c : g_trap_info) if (c.trap == trap && c.key == key) return &c;
+    TrapInfo e{trap, key, 0, TC_KEEP, 0, {}, {}};
+    uint32_t hash = *reinterpret_cast<uint32_t*>(t) & 0xFFFFFF;
+    {   // the exit gate's test, as before: proc calls 3 deep, blocks in arguments, no expressions
+        TrapScan x; x.player = *reinterpret_cast<uint32_t*>(t + 4) & 0xFFFFFF;
+        x.trap_script(t, 3);
+        e.exit = x.exit ? 1 : 0; std::memcpy(e.area, x.area, 16);
+    }
+    {   // the team class (R2..R6; R1, the trap's name, is checked per event)
+        TrapScan s; s.strict = true; s.follow_literals = true; s.descend_expr = true;
+        s.player = *reinterpret_cast<uint32_t*>(t + 4) & 0xFFFFFF;
+        s.trap_script(t, kTeamDepth);
+        if (s.exit) std::snprintf(e.why, sizeof e.why, "area exit%s%s", s.area[0] ? " to " : "", s.area);
+        else if (t[0x10] & 1) std::snprintf(e.why, sizeof e.why, "zone camera (-c)");
+        else if (*reinterpret_cast<uint16_t*>(t + 0x12) & 4) std::snprintf(e.why, sizeof e.why, "button condition (-b/-k)");
+        else if (s.unparsed) std::snprintf(e.why, sizeof e.why, "unparsed: %s", s.unparsed);
+        else if (s.deny) std::snprintf(e.why, sizeof e.why, "%s %06X", s.deny, s.deny_h);
+        else if (s.pmesg && !s.mark) std::snprintf(e.why, sizeof e.why, "player mesg without a team marker");
+        else if (!s.mark && !s.has_vmark) std::snprintf(e.why, sizeof e.why, "no team marker");
+        else {
+            e.cls = s.move ? TC_TEAM_MOVE : TC_TEAM;
+            if (s.mark) std::snprintf(e.why, sizeof e.why, "%s %06X%s", s.mark, s.mark_h, s.move ? ", moves the player" : "");
+            else std::snprintf(e.why, sizeof e.why, "story variable %06X%s", s.vmark, s.move ? ", moves the player" : "");
+        }
+    }
+    self_classify(t, &e);   // selftrap
+    if (e.self == 2) { e.cls = TC_KEEP; std::snprintf(e.why, sizeof e.why, "self-effect trap (selftrap)"); }   // never the team's
+    if (g_trap_info.size() >= 512) g_trap_info.clear();
+    g_trap_info.push_back(e);
+    if (e.exit) logf("exitgate: trap %06X is an area exit (to %s)", hash, e.area[0] ? e.area : "?");
+    return &g_trap_info.back();
 }
 // 1 exit, 0 not, cached per trap entry (the key also holds the trap's hash and script reference: the
 // trap table is reused by the next area)
 int trap_exit(uint64_t trap, char* area_out) {
-    auto* t = reinterpret_cast<unsigned char*>(trap);
-    if (!t || readable_span(t, 0x20) < 0x20) return 0;
-    uint64_t key = (static_cast<uint64_t>(*reinterpret_cast<uint32_t*>(t) & 0xFFFFFF) << 40) ^ *reinterpret_cast<uint64_t*>(t + 0x18) ^ (t[0x10] & 2);
-    for (auto& c : g_exit_cache) if (c.trap == trap && c.key == key) { if (area_out) std::memcpy(area_out, c.area, 16); return c.r; }
-    char area[16] = {};
-    g_exit_steps = 0;
-    bool r;
-    if (t[0x10] & 2) r = gcl_scan_proc(*reinterpret_cast<uint32_t*>(t + 0x18), 3, area);
-    else {
-        auto* b = *reinterpret_cast<unsigned char**>(t + 0x18);
-        r = false;
-        if (b && readable_span(b, 4) >= 4) {
-            if ((b[0] & 0xF0) == 0x80) { uint32_t ln; const unsigned char* q = gcl_hdr(b, &ln); if (ln <= 0x40000 && readable_span(const_cast<unsigned char*>(q), ln) >= ln) r = gcl_scan_block(q, q + ln, 3, area); }
-            else { size_t n = readable_span(b, 0x4000); r = gcl_scan_block(b, b + n, 3, area); }
-        }
-    }
-    if (g_exit_cache.size() > 256) g_exit_cache.clear();
-    ExitCacheEnt e{trap, key, r ? 1 : 0, {}}; std::memcpy(e.area, area, 16); g_exit_cache.push_back(e);
-    if (r) logf("exitgate: trap %06X is an area exit (to %s)", *reinterpret_cast<uint32_t*>(t) & 0xFFFFFF, area[0] ? area : "?");
-    if (area_out) std::memcpy(area_out, area, 16);
-    return r ? 1 : 0;
+    TrapInfo* i = trap_info(trap);
+    if (!i) return 0;
+    if (area_out) std::memcpy(area_out, i->area, 16);
+    return i->exit;
 }
+bool trap_for(uint64_t trap, uint32_t name) { return (*reinterpret_cast<uint32_t*>(trap + 4) & 0xFFFFFF) == (name & 0xFFFFFF); }
+uint8_t trap_cls(uint64_t trap) { TrapInfo* i = trap_info(trap); return i ? i->cls : static_cast<uint8_t>(TC_KEEP); }
 bool zone_has(unsigned char* zs, uint64_t trap) {
     if (!zs) return false;
     unsigned n = *reinterpret_cast<uint16_t*>(zs + 0x1E);
@@ -3133,15 +3661,222 @@ bool zone_has(unsigned char* zs, uint64_t trap) {
 bool p2_dying();
 // camtwin: P2's zone state holds player traps only while P1's name is lent to it
 bool exit_gate_live() { return g_exit_gate && g_cam_twin && g_ls_active && g_p2 && !p2_dying(); }
+bool gameover_running();
+bool team_relay_live() { return g_trap_relay_on && g_cam_twin && g_ls_active && g_p2 && !p2_dying(); }
+bool relay_move_wait() { return g_trap_relay_on && g_relay_move == "wait"; }
+// An exit, or (relaymove wait) a scripted scene for the player's name: both players must be inside.
+int trap_gated(uint64_t trap, char* area, uint32_t p1_name) {
+    if (trap_exit(trap, area)) return 1;
+    return relay_move_wait() && trap_for(trap, p1_name) && trap_cls(trap) == TC_TEAM_MOVE ? 1 : 0;
+}
+// ---- the team's presence ledger ----
+constexpr uint32_t kEvEnter = 0x670D6B, kEvStay = 0x54A56B, kEvLeave = 0x61D56B;
+bool mask_has(uint32_t mask, uint32_t ev) {
+    mask &= 0xFFFFFF;
+    if (mask == 0x1516) return true;                                   // '*': every event
+    if (mask == 0x14C9) return ev == kEvEnter || ev == kEvLeave;       // '?': enter and leave
+    return mask == ev;
+}
+const char* ev_name(uint32_t ev) { return ev == kEvEnter ? "enter" : ev == kEvStay ? "stay" : ev == kEvLeave ? "leave" : "event"; }
+uint8_t ev_bit(uint32_t ev) { return ev == kEvEnter ? 1 : ev == kEvStay ? 2 : ev == kEvLeave ? 4 : 0; }
+struct TeamEnt { uint64_t trap, key, arg; bool open; };
+std::vector<TeamEnt> g_team;
+TeamEnt* team_find(uint64_t trap) {
+    auto* t = reinterpret_cast<unsigned char*>(trap);
+    if (!t || readable_span(t, 0x20) < 0x20) return nullptr;
+    uint64_t key = trap_key(t);
+    for (auto& e : g_team) if (e.trap == trap && e.key == key) return &e;
+    return nullptr;
+}
+void team_open(uint64_t trap, uint64_t arg) {
+    if (TeamEnt* e = team_find(trap)) { e->open = true; e->arg = arg; return; }
+    g_team.push_back({trap, trap_key(reinterpret_cast<unsigned char*>(trap)), arg, true});
+}
+size_t team_open_count() { size_t n = 0; for (auto& e : g_team) n += e.open; return n; }
+void team_reset() { g_team.clear(); g_trap_relay.clear(); }
+void team_log(uint64_t trap, uint8_t bit, const char* fmt, ...) {
+    TrapInfo* i = trap_info(trap);
+    if (!i || (i->logged & bit)) return;
+    i->logged |= bit;
+    char b[256]; va_list ap; va_start(ap, fmt); std::vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    logf("%s", b);
+}
+void team_queue(uint64_t trap, uint64_t zs, uint32_t ev, uint64_t arg) {
+    auto* t = reinterpret_cast<unsigned char*>(trap);
+    // zs+0x18 is set per zone by the dispatcher before 0xB19B0 (0xB2318 / 0xB23FD / 0xB251C); it is
+    // this trap's zone only now, so it is kept for the relay (the runner passes it as arg1, 0xB1909)
+    g_trap_relay.push_back({trap, trap_key(t), static_cast<uint64_t>(ev), arg, *reinterpret_cast<uint32_t*>(zs + 0x18)});
+}
+// P2's pass ran trap `trap` for P2 (zone state zs = g_p2 + 0x180, P1's lent name at +0x10)
+void team_p2_event(uint64_t trap, uint64_t zs, uint32_t ev, uint64_t arg) {
+    if (!team_relay_live() || gameover_running() || !g_p1w_cache || !trap_for(trap, *reinterpret_cast<uint32_t*>(zs + 0x10))) return;
+    TrapInfo* i = trap_info(trap);
+    if (!i) return;
+    if (i->self == 2) return;   // a self-effect trap acts on the player who sets it off (selftrap), never as the team
+    uint32_t hash = *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF;
+    if (i->cls == TC_KEEP) {
+        if (!(i->logged & 0x80)) { ++g_team_kept; team_log(trap, 0x80, "trap kept: %06X (P2's %s) [%s]", hash, ev_name(ev), i->why); }
+        return;
+    }
+    if (i->cls == TC_TEAM_MOVE && relay_move_wait()) return;   // the exit gate holds it until both players are inside
+    if (zone_has(g_p1w_cache + 0x180, trap)) return;            // P1 is inside: the team is in, P1's own events run
+    uint32_t mask = *reinterpret_cast<uint32_t*>(trap + 8);
+    TeamEnt* e = team_find(trap);
+    if (ev == kEvEnter) {
+        if (e && e->open) return;                                // still open from an earlier presence
+        team_queue(trap, zs, ev, arg); team_open(trap, arg);
+    } else if (ev == kEvLeave) {
+        if (!e || !e->open) return;
+        team_queue(trap, zs, ev, arg); e->open = false;
+    } else if (ev == kEvStay) {
+        if (mask_has(mask, kEvEnter) && !(e && e->open)) return;  // its enter was not the team's
+        team_queue(trap, zs, ev, arg);
+    }
+}
+// P1's own event for trap `trap` (P1's zone state): true = skip it (the team's presence already holds)
+bool team_p1_event(uint64_t trap, uint32_t ev, uint64_t arg, unsigned char* p1w) {
+    if (!g_trap_relay_on || !g_ls_active || !trap_for(trap, *reinterpret_cast<uint32_t*>(p1w + 0x190))) return false;
+    uint32_t hash = *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF;
+    if (ev == kEvEnter) {
+        // P2 was removed inside (p2_team_release) and P1 enters before that leave ran (it runs after
+        // P1's update): the same presence goes on, so the queued leave and P1's enter are both dropped
+        auto* t = reinterpret_cast<unsigned char*>(trap);
+        uint64_t key = trap_key(t);
+        for (size_t k = 0; k < g_trap_relay.size(); ++k) {
+            auto& r = g_trap_relay[k];
+            if (r.trap != trap || r.key != key || static_cast<uint32_t>(r.ev & 0xFFFFFF) != kEvLeave) continue;
+            g_trap_relay.erase(g_trap_relay.begin() + static_cast<std::ptrdiff_t>(k));
+            ++g_team_skips;
+            team_log(trap, 0x08, "trap relay: %06X P1's enter takes over player 2's presence (queued leave dropped, tick %u)", hash, g_ls_T);
+            return true;
+        }
+        TeamEnt* e = team_find(trap);
+        if (!e || !e->open) return false;
+        ++g_team_skips;
+        team_log(trap, 0x08, "trap relay: %06X P1's enter skipped (the team is in already, tick %u)", hash, g_ls_T);
+        return true;
+    }
+    if (ev == kEvLeave) {
+        if (team_relay_live() && zone_has(g_p2 + 0x180, trap)) {
+            TrapInfo* ti = trap_info(trap);
+            uint8_t cls = trap_cls(trap);
+            if (!(ti && ti->self == 2) && cls != TC_KEEP && !(cls == TC_TEAM_MOVE && relay_move_wait())) {   // self-effect / kept: P1's own
+                team_open(trap, arg); ++g_team_skips;
+                team_log(trap, 0x10, "trap relay: %06X P1's leave skipped (player 2 is still inside, tick %u)", hash, g_ls_T);
+                return true;
+            }
+        }
+        // P1's own leave runs (also while P2 is dying inside): the team's presence ends here, so
+        // p2_team_release queues no second leave and P2's next enter is relayed again
+        if (TeamEnt* e = team_find(trap)) e->open = false;
+    }
+    return false;
+}
+// P2 is removed (area change, scene hold, model switch, death): the leaves of the traps the team
+// was in through P2 only are queued (run after P1's next update, not inside the die path).
+void p2_team_release() {
+    auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+    for (auto& e : g_team) {
+        if (!e.open) continue;
+        auto* t = reinterpret_cast<unsigned char*>(e.trap);
+        if (readable_span(t, 0x20) < 0x20 || trap_key(t) != e.key) continue;
+        if (!mask_has(*reinterpret_cast<uint32_t*>(t + 8), kEvLeave) || (p1w && zone_has(p1w + 0x180, e.trap))) continue;
+        g_trap_relay.push_back({e.trap, e.key, static_cast<uint64_t>(kEvLeave), e.arg});
+        e.open = false;
+        logf("trap relay: %06X: player 2 removed inside: its leave is queued (tick %u)", *reinterpret_cast<uint32_t*>(t) & 0xFFFFFF, g_ls_T);
+    }
+}
+bool scene_active();
+extern int g_p1_free_ticks;
+// once per tick after P1's update: entries neither player holds any more are released
+void team_release_tick(unsigned char* p1w) {
+    bool calm = g_p1_free_ticks >= 20 && !scene_active();
+    for (size_t k = 0; k < g_team.size();) {
+        auto& e = g_team[k];
+        auto* t = reinterpret_cast<unsigned char*>(e.trap);
+        bool stale = readable_span(t, 0x20) < 0x20 || trap_key(t) != e.key;
+        bool inside = !stale && ((p1w && zone_has(p1w + 0x180, e.trap)) || (g_p2 && zone_has(g_p2 + 0x180, e.trap)));
+        if (stale || !e.open || (!inside && calm)) {
+            if (!stale && e.open) logf("trap relay: %06X released at tick %u", *reinterpret_cast<uint32_t*>(t) & 0xFFFFFF, g_ls_T);
+            g_team.erase(g_team.begin() + static_cast<std::ptrdiff_t>(k));
+        } else ++k;
+    }
+}
+// TEAM_MOVE (relaymove place): a scripted scene walks / poses "the player" from where P1 stands; P1
+// is first put on P2's spot when farther than 1500 (position work+0x60 and the init's copies
+// +0x620 / +0x630, as P2's spawn does), so the walk-to starts inside the trigger P2 entered.
+// false: not now (the relay is dropped and P1's own entry into the trap runs it later). P1 is moved
+// only when it has been free for 20 ticks (no scripted walk, pad lock, load), is not dying and is not
+// waiting at an exit. Zone position: the control routine (0x735F0..0x73664) tests traps at
+// work+0x60 + [work+0x150] when +0x150 is set and +0x158 is clear (an offset vector, seen live as
+// (0, -1.6, 0) for a standing player); P1 is placed so that its zone position equals P2's.
+const float* zone_off(const unsigned char* w) {
+    auto* o = *reinterpret_cast<float* const*>(w + 0x150);
+    return (o && !*reinterpret_cast<const uint64_t*>(w + 0x158) && readable_span(reinterpret_cast<unsigned char*>(o), 12) >= 12) ? o : nullptr;
+}
+bool team_move_place(unsigned char* p1w, uint32_t hash) {
+    if (!g_p2 || p2_dying() || !p1w) return true;
+    float a[3], b[3]; std::memcpy(a, p1w + 0x60, 12); std::memcpy(b, g_p2 + 0x60, 12);
+    const float *oa = zone_off(p1w), *ob = zone_off(g_p2);
+    for (int k = 0; k < 3; ++k) b[k] += (ob ? ob[k] : 0.0f) - (oa ? oa[k] : 0.0f);   // P2's zone position, in P1's frame
+    float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    if (g_p1_free_ticks < 20 || (at<uint64_t>(0x1552098) & 0x8000) || g_exit_pend.on) {
+        logf("trap relay: %06X moves the player: P1 is not free (busy, dying or at a door; tick %u): not relayed, P1's own entry runs it", hash, g_ls_T);
+        return false;
+    }
+    if (dx * dx + dy * dy + dz * dz <= 1500.0f * 1500.0f) return true;
+    std::memcpy(p1w + 0x60, b, 12); std::memcpy(p1w + 0x620, b, 12); std::memcpy(p1w + 0x630, b, 12);
+    logf("trap relay: %06X moves the player: P1 placed on P2's spot %.0f %.0f %.0f (was %.0f %.0f %.0f, tick %u)", hash, b[0], b[1], b[2], a[0], a[1], a[2], g_ls_T);
+    return true;
+}
+// Runs the queued team events as P1, right after P2's update and after P1's update (leaves queued
+// when P2 was removed). Zone state: P2's position pointer (+0), or P1's when P2 is gone, P1's name at
+// +0x10 and the triggering zone's hash at +0x18; the runner reads only those three fields (0x0B18F0).
+void trap_relay_run(unsigned char* p1w) {
+    if (g_trap_relay.empty()) return;
+    auto q = std::move(g_trap_relay); g_trap_relay.clear();
+    if (!p1w) return;
+    // a game over (or P1 dying): nothing runs as P1 (the game-over actor owns the screen; the epoch
+    // restart after CONTINUE clears the ledger). Here, outside P2's swap, 0x1552098 is P1's status.
+    if (gameover_running() || (at<uint64_t>(0x1552098) & 0x8000)) { g_team_dropped += q.size(); return; }
+    for (auto& r : q) {
+        auto* t = reinterpret_cast<unsigned char*>(r.trap);
+        if (readable_span(t, 0x20) < 0x20 || trap_key(t) != r.key) { ++g_team_dropped; continue; }   // the trap table changed
+        uint32_t hash = *reinterpret_cast<uint32_t*>(t) & 0xFFFFFF, ev = static_cast<uint32_t>(r.ev & 0xFFFFFF);
+        TrapInfo* i = trap_info(r.trap);
+        if (!i) continue;
+        uint8_t cls = i->cls;
+        team_log(r.trap, ev_bit(ev), "trap relay: %06X %s as P1 [%s] (tick %u)", hash, ev_name(ev), i->why, g_ls_T);
+        if (cls == TC_TEAM_MOVE && ev == kEvEnter && g_relay_move != "wait" && !team_move_place(p1w, hash)) {
+            if (TeamEnt* e = team_find(r.trap)) e->open = false;
+            ++g_team_dropped; continue;
+        }
+        alignas(16) unsigned char fz[0x60] = {};
+        bool p2 = g_p2 && !p2_dying();
+        std::memcpy(fz, p2 ? g_p2 + 0x180 : p1w + 0x180, 0x20);
+        *reinterpret_cast<uint16_t*>(fz + 0x1E) = 0;
+        // +0x18 (arg1): the zone that matched when the event was queued; leaves queued when P2 was
+        // removed use the trap's own hash (0xB19B0 matches 24 bits, 32 when the trap's high byte is set)
+        *reinterpret_cast<uint32_t*>(fz + 0x18) = r.zone ? r.zone : *reinterpret_cast<uint32_t*>(t);
+        *reinterpret_cast<uint32_t*>(fz + 0x10) = *reinterpret_cast<uint32_t*>(p1w + 0x190);
+        ++g_team_relays;
+        g_trap_relaying = true;
+        g_traprun_hook.call<void>(r.trap, reinterpret_cast<uint64_t>(fz), r.ev, r.arg);
+        g_trap_relaying = false;
+    }
+}
 // P1's update just ran (the main lockstep path): a waiting exit runs once P2 is in its trap too.
 void exit_gate_after_p1(unsigned char* p1w) {
     g_exit_p2_waiting = false;
     if (!p1w) return;
+    team_release_tick(p1w);
+    trap_relay_run(p1w);
     if (exit_gate_live()) {   // hint: P2 waits in an exit P1 is not in
         auto* zs2 = g_p2 + 0x180; unsigned n = *reinterpret_cast<uint16_t*>(zs2 + 0x1E);
+        uint32_t p1_name = *reinterpret_cast<uint32_t*>(p1w + 0x190);
         for (unsigned i = 0; i < n && i < 32; ++i) {
             uint64_t t = reinterpret_cast<uint64_t*>(zs2 + 0x50)[i];
-            if (!zone_has(p1w + 0x180, t) && trap_exit(t, nullptr)) { g_exit_p2_waiting = true; break; }
+            if (!zone_has(p1w + 0x180, t) && trap_gated(t, nullptr, p1_name)) { g_exit_p2_waiting = true; break; }
         }
     }
     if (!g_exit_pend.on) return;
@@ -3159,24 +3894,185 @@ const char* exit_notice_text() {
     if (g_exit_p2_waiting) return host ? "PLAYER 2 IS WAITING AT THE DOOR" : "WAITING FOR PLAYER 1 AT THE DOOR";
     return nullptr;
 }
+// ---- selftrap: running a self-effect trap for P2 -----------------------------------------------------
+bool self_live() { return g_selftrap && g_cam_twin && g_p2 && !p2_dying(); }
+// P2's zone check set off trap `trap` (zone state zs, P1's lent name at +0x10): its class, if it runs as a self-effect
+const SelfClass* self_for_p2(uint64_t trap, uint64_t zs) {
+    if (!self_live() || g_p2_self) return nullptr;
+    uint32_t name = *reinterpret_cast<uint32_t*>(trap + 4) & 0xFFFFFF;
+    if (name == 0x14C9 || !trap_for(trap, *reinterpret_cast<uint32_t*>(zs + 0x10))) return nullptr;
+    TrapInfo* i = trap_info(trap);
+    return i && i->self == 2 ? i->sc : nullptr;
+}
+// Runs fn (a trap, a callback, a self helper's update) as P2's self-effect run: P2's globals are
+// already loaded (P2's update or swap_in); the write-set variables hold P2's values meanwhile, the
+// variable areas are put back after it (P1's values return, stray writes are dropped); actors it
+// makes (timer, effect) run with P2's globals from then on; a callback it stores is P2's to run.
+template <class F> void self_run(const SelfClass* sc, F&& fn) {
+    if (g_p2_self) { fn(); return; }   // nested: already in a self run
+    auto before = all_actors(); std::sort(before.begin(), before.end());
+    VarBases live = var_live();
+    const size_t from[3] = {0x200, 0, 0};   // the state block's per-player head is swapped with the globals
+    std::vector<unsigned char> save[3];
+    for (int i = 0; i < 3; ++i) if (live.n[i] > from[i]) save[i].assign(live.p[i] + from[i], live.p[i] + live.n[i]);
+    VarBases a0 = var_a0();
+    for (uint32_t c : sc->wr) {
+        uint32_t v = 0;
+        auto it = g_p2_vars.find(c);
+        if (it != g_p2_vars.end()) v = it->second;
+        else if (!(g_self_a0_have && var_get(a0, c, &v)) && !var_get(live, c, &v)) continue;
+        var_set(live, c, v);
+    }
+    g_p2_self = sc;
+    fn();
+    g_p2_self = nullptr;
+    for (uint32_t c : sc->wr) { uint32_t v; if (var_get(live, c, &v)) g_p2_vars[c] = v; }
+    for (int i = 0; i < 3; ++i) if (!save[i].empty()) std::memcpy(live.p[i] + from[i], save[i].data(), save[i].size());
+    for (auto* a : all_actors()) {
+        if (a == g_p2 || std::binary_search(before.begin(), before.end(), a) || g_p2h_orig.count(a)) continue;
+        uint64_t upd; std::memcpy(&upd, a + 8, 8);
+        if (!upd || upd == reinterpret_cast<uint64_t>(g_base + 0x06B5F0) || upd == reinterpret_cast<uint64_t>(g_base + 0x0A8800)) continue;   // cameras, actors being removed
+        p2_adopt_one(a, 0x4000);
+        if (g_p2h_orig.count(a)) {
+            g_p2_self_helpers[a] = sc;
+            logf("selftrap: %06X: actor %p (update %06X) runs for P2", sc->hash, static_cast<void*>(a), static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)));
+        }
+    }
+    if (auto* cs = at<unsigned char*>(0x17DF8E0)) {   // P2's action-callback slot (P2's globals are loaded)
+        uint32_t id = *reinterpret_cast<uint32_t*>(cs + 0x1C);
+        if (id) g_p2_self_cb = {id, sc}; else g_p2_self_cb = {};
+    }
+}
+// The game's deferred destroy (0x0A8CB0: the next actor pass unlinks it and runs its die)
+void self_helper_remove(unsigned char* a) {
+    g_p2_self_helpers.erase(a);
+    if (*reinterpret_cast<uint32_t*>(a + 0x10) & 0x200) return;   // being removed already
+    if (*reinterpret_cast<uint64_t*>(a + 8) != reinterpret_cast<uint64_t>(&p2h_thunk)) return;
+    reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8CB0)(a);
+    logf("selftrap: P2's self-effect actor %p removed", static_cast<void*>(a));
+}
+bool self_helper_update(unsigned char* actor, void (*fn)(unsigned char*)) {
+    auto h = g_p2_self_helpers.find(actor);
+    if (h == g_p2_self_helpers.end()) return false;
+    const SelfClass* sc = h->second;
+    if (!g_p2) { self_helper_remove(actor); return true; }   // never with P1's globals
+    ++g_self_helper_runs;
+    if (g_p2_updating || g_p2h_active) { self_run(sc, [&] { fn(actor); }); return true; }
+    auto pb = prim_snapshot();
+    swap_in();
+    g_p2h_active = true;
+    self_run(sc, [&] { fn(actor); });
+    g_p2h_active = false;
+    swap_out();
+    p2_prims_note(pb);
+    return true;
+}
+void self_helper_died(unsigned char* actor) { g_p2_self_helpers.erase(actor); }
+// P2 is removed (hooked_player_die, P2's globals loaded): its copies go, its self helpers are removed
+void self_p2_removed() {
+    std::vector<unsigned char*> hs;
+    for (auto& kv : g_p2_self_helpers) hs.push_back(kv.first);
+    auto live = all_actors();
+    for (auto* a : hs) if (std::find(live.begin(), live.end(), a) != live.end()) self_helper_remove(a);
+    g_p2_self_helpers.clear();
+    if (!g_p2_vars.empty() || g_p2_self_cb.sc) logf("selftrap: player 2 removed: its %zu script values%s reset", g_p2_vars.size(), g_p2_self_cb.sc ? " and its callback" : "");
+    g_p2_vars.clear(); g_p2_self_cb = {};
+}
+// Epoch start (ls_epoch_begin, both copies on the same tick): P2's first values are the areas' values now.
+void self_epoch_reset() {
+    if (!g_p2_self_helpers.empty()) {   // normally gone with the area; never left to run without their class
+        std::vector<unsigned char*> hs;
+        for (auto& kv : g_p2_self_helpers) hs.push_back(kv.first);
+        auto live = all_actors();
+        for (auto* a : hs) if (std::find(live.begin(), live.end(), a) != live.end()) self_helper_remove(a);
+    }
+    g_p2_vars.clear(); g_p2_self_cb = {}; g_p2_self_helpers.clear(); g_self_cls.clear();
+    VarBases b = var_live();
+    g_self_a0_have = b.n[0] && b.n[2];
+    for (int i = 0; i < 3; ++i) g_self_a0[i].assign(b.p[i], b.p[i] + b.n[i]);
+}
+// P2's action callback: 0x535220 (the player's action code, inside P2's update) clears the slot
+// [[0x17DF8E0]+0x1C] when the forced action ends and calls 0x6A670(id, argv) at 0x5353D7 (return
+// 0x5353DC); 0x6A670 jumps to the proc runner 0xA7920 unless a load is pending ([0x1540058]). The
+// callback a self-effect run stored for P2 (04E904: latch, -20 life on P2's work, camera off) runs
+// as a self-effect run too.
+SafetyHookInline g_cbrun_hook, g_actcb_hook;
+int64_t hooked_cbrun(uint64_t id, void* argv) {
+    if (g_p2_updating && g_p2_self_cb.sc && !g_p2_self && __builtin_return_address(0) == g_base + 0x5353DC &&
+        static_cast<uint32_t>(id) == g_p2_self_cb.id) {
+        const SelfClass* sc = g_p2_self_cb.sc;
+        g_p2_self_cb = {};
+        ++g_self_cbs;
+        if (g_self_logs < 80) { ++g_self_logs; logf("selftrap: P2 callback %06X of trap %06X (tick %u)", static_cast<uint32_t>(id) & 0xFFFFFF, sc->hash, g_ls_T); }
+        uint32_t prev = g_cur_trap; g_cur_trap = sc->hash;
+        int64_t r = 0;
+        self_run(sc, [&] { r = g_cbrun_hook.call<int64_t>(id, argv); });
+        g_cur_trap = prev;
+        return r;
+    }
+    return g_cbrun_hook.call<int64_t>(id, argv);
+}
+// Fallback when 0x6A670 cannot be hooked: 0x535220 itself while P2's slot holds the stored callback
+// and no event proc (+0x24) is set (it then calls only the end callback).
+void hooked_actcb(void* a, uint64_t b, uint64_t c, uint64_t d) {
+    auto* cs = at<unsigned char*>(0x17DF8E0);
+    if (g_p2_updating && g_p2_self_cb.sc && !g_p2_self && cs && *reinterpret_cast<uint32_t*>(cs + 0x1C) == g_p2_self_cb.id &&
+        *reinterpret_cast<uint32_t*>(cs + 0x24) == 0) {
+        const SelfClass* sc = g_p2_self_cb.sc;
+        uint32_t prev = g_cur_trap; g_cur_trap = sc->hash;
+        self_run(sc, [&] { g_actcb_hook.call<void>(a, b, c, d); });   // re-reads the slot: kept, or cleared once it ran
+        g_cur_trap = prev;
+        if (!g_p2_self_cb.sc || g_p2_self_cb.id != *reinterpret_cast<uint32_t*>(cs + 0x1C)) {
+            ++g_self_cbs;
+            if (g_self_logs < 80) { ++g_self_logs; logf("selftrap: P2 callback of trap %06X ran (0x535220 fallback, tick %u)", sc->hash, g_ls_T); }
+        }
+        return;
+    }
+    g_actcb_hook.call<void>(a, b, c, d);
+}
+// The w31a floor's body sparks (actor AF2208, ctor 0x1AFD60, update 0x1AE6C0): drawn on "the player"
+// when its position ([0x1552088] +0 / +8, plus the ride offset at +0xF0 when +0xF8 is clear) is inside
+// 4000 < x < 9375, -242000 < z < -239500 (0x736570, 0x7385E4, 0x7385F4, 0x7385F0). With P1 outside
+// and P2 inside, the update runs with P2's globals (like guardnear: positions only, both copies alike).
+SafetyHookInline g_sparks_hook;
+bool sparks_inside(const unsigned char* c) {
+    if (!c || readable_span(const_cast<unsigned char*>(c), 0x100) < 0x100) return false;
+    float x = *reinterpret_cast<const float*>(c), z = *reinterpret_cast<const float*>(c + 8);
+    auto* ride = *reinterpret_cast<unsigned char* const*>(c + 0xF0);
+    if (ride && !*reinterpret_cast<const uint64_t*>(c + 0xF8)) { x += *reinterpret_cast<float*>(ride); z += *reinterpret_cast<float*>(ride + 8); }
+    return at<float>(0x736570) < x && x < at<float>(0x7385E4) && at<float>(0x7385F4) < z && z < at<float>(0x7385F0);
+}
+void hooked_sparks(unsigned char* a) {
+    if (!g_selftrap || !g_p2 || g_p2_updating || g_p2h_active || p2_dying()) { g_sparks_hook.call<void>(a); return; }
+    unsigned char* p2c = nullptr;
+    if (auto* q = p2_saved_global(0x1552088)) std::memcpy(&p2c, q, 8);
+    if (sparks_inside(at<unsigned char*>(0x1552088)) || !sparks_inside(p2c)) { g_sparks_hook.call<void>(a); return; }
+    if (g_sparks_p2++ < 4) logf("selftrap: floor sparks (AF2208) on player 2 (tick %u)", g_ls_T);
+    swap_in();
+    g_p2h_active = true;
+    g_sparks_hook.call<void>(a);
+    g_p2h_active = false;
+    swap_out();
+}
 void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
-    bool stay = (ev & 0xFFFFFF) == 0x54A56B;
+    uint32_t e = static_cast<uint32_t>(ev & 0xFFFFFF);
+    bool stay = e == kEvStay;
     if (!stay && g_trap_logs < 200 && !g_trap_relaying) {
         ++g_trap_logs;
         logf("trap: %06X event %06llX in %s pass (frame %llu, name %06X)", *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF,
              static_cast<unsigned long long>(ev & 0xFFFFFF), pass_name(), static_cast<unsigned long long>(g_frames),
              *reinterpret_cast<uint32_t*>(zs + 0x10) & 0xFFFFFF);
     }
-    if (!g_p2_updating && !g_trap_relaying && (ev & 0xFFFFFF) == 0x670D6B && exit_gate_live()) {
+    if (!g_p2_updating && !g_trap_relaying && e == kEvEnter && exit_gate_live()) {
         auto* p1w = at<unsigned char*>(kPlayerWorkRva);
         char area[16] = {};
-        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && !zone_has(g_p2 + 0x180, trap) && trap_exit(trap, area)) {
+        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && !zone_has(g_p2 + 0x180, trap) && trap_gated(trap, area, *reinterpret_cast<uint32_t*>(p1w + 0x190))) {
             g_exit_pend.trap = trap; g_exit_pend.arg = arg; g_exit_pend.hash = *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF;
             g_exit_pend.since = g_ls_T; std::memcpy(g_exit_pend.area, area, 16); g_exit_pend.on = true; ++g_exit_waits;
             logf("exitgate: P1 at the exit %06X to %s at tick %u: waiting for P2", g_exit_pend.hash, area[0] ? area : "?", g_ls_T);
             return;
         }
-        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && zone_has(g_p2 + 0x180, trap) && trap_exit(trap, area)) {
+        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && zone_has(g_p2 + 0x180, trap) && trap_gated(trap, area, *reinterpret_cast<uint32_t*>(p1w + 0x190))) {
             ++g_exit_runs;
             logf("exitgate: exit %06X to %s runs at tick %u (player 2 was already at the door)", *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF, area[0] ? area : "?", g_ls_T);
         }
@@ -3186,8 +4082,26 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
         auto* p1w = at<unsigned char*>(kPlayerWorkRva);
         if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180)) return;
     }
-    if (!(g_p2_updating && g_cam_twin && g_trap_sandbox)) { g_traprun_hook.call<void>(trap, zs, ev, arg); return; }
-    uint64_t blocked0 = g_p2_blocked;
+    // team relay, P1's side: P1's enter while the team is in through P2, P1's leave while P2 is inside
+    if (!g_p2_updating && !g_trap_relaying && !g_p2h_active && (e == kEvEnter || e == kEvLeave)) {
+        auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && team_p1_event(trap, e, arg, p1w)) return;
+    }
+    bool p2_pass = g_p2_updating && g_cam_twin && g_p2 && zs == reinterpret_cast<uint64_t>(g_p2 + 0x180);
+    // selftrap: a self-effect trap P2 sets off runs for P2, with P2's globals and script values
+    if (p2_pass) if (const SelfClass* sc = self_for_p2(trap, zs)) {
+        ++g_self_runs;
+        if (g_self_logs < 80) { ++g_self_logs; logf("selftrap: P2 runs %06X (%s, tick %u)", sc->hash, ev_name(e), g_ls_T); }
+        uint32_t prev = g_cur_trap; g_cur_trap = sc->hash;
+        self_run(sc, [&] { g_traprun_hook.call<void>(trap, zs, ev, arg); });
+        g_cur_trap = prev;
+        return;   // not the team's (team relay)
+    }
+    if (!(g_p2_updating && g_cam_twin && g_trap_sandbox)) {
+        g_traprun_hook.call<void>(trap, zs, ev, arg);
+        if (p2_pass) team_p2_event(trap, zs, e, arg);
+        return;
+    }
     bool wild = g_p2_doors && (*reinterpret_cast<uint32_t*>(trap + 4) & 0xFFFFFF) == 0x14C9;   // "any actor" trap
     if (wild) ++g_p2_trap_wild;
     unsigned char* sb = at<unsigned char*>(0x949340);
@@ -3201,9 +4115,19 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
         a.save.resize(a.n);
         if (a.n) std::memcpy(a.save.data(), a.p, a.n);
     }
+    uint32_t prev_trap = g_cur_trap;
+    g_cur_trap = *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF;
+    // selftrap phase 0: a trap that stores a player callback switches its camera off in that callback,
+    // which P2's pass never runs: its camera command is not run for P2 either (P2's twin stuck on)
+    bool prev_block = g_p2_cam_block;
+    if (p2_pass) if (TrapInfo* ti = trap_info(trap); ti && ti->cbstore) {
+        g_p2_cam_block = true; ++g_cam_blocks;
+        if (!(ti->logged & 0x20)) { ti->logged |= 0x20; logf("selftrap: trap %06X stores a player callback: no camera commands for P2 in it", g_cur_trap); }
+    }
     g_traprun_hook.call<void>(trap, zs, ev, arg);
+    g_p2_cam_block = prev_block;
+    g_cur_trap = prev_trap;
     if (wild) --g_p2_trap_wild;
-    if (g_trap_relay_on && (ev & 0xFFFFFF) == 0x670D6B && g_p2_blocked != blocked0 && !(exit_gate_live() && trap_exit(trap, nullptr))) g_trap_relay.push_back({trap, ev, arg});
     size_t changed[3] = {};
     for (int i = 0; i < 3; ++i) {
         auto& a = g_var_areas[i];
@@ -3220,6 +4144,7 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
              *reinterpret_cast<uint32_t*>(t) & 0xFFFFFF, static_cast<unsigned long long>(ev & 0xFFFFFF), static_cast<unsigned long long>(g_frames),
              changed[0], changed[1], changed[2]);
     }
+    if (p2_pass) team_p2_event(trap, zs, e, arg);   // after the variables are put back: the relay runs with the real ones
 }
 
 // Diagnostics for scripted player actions (cutscene walk/lean): messages to either player
@@ -3266,10 +4191,39 @@ void p2_doors_release() {
             }
     g_p2_door_net.clear();
 }
+bool gcl_wall_name(uint32_t n);
 int64_t hooked_msgsend(unsigned char* m) {
+    // selftrap: a self-effect trap's mesg in P2's run: to the lent player name -> P2's own control name;
+    // to a name its charas made (effect, timer) as is; anything else (the follower light) dropped
+    if (g_p2_self && __builtin_return_address(0) == g_base + 0x07EA6D) {
+        uint32_t to = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
+        if (to == g_p2_self->player && g_p2_ctrl_name) {
+            *reinterpret_cast<uint32_t*>(m) = (*reinterpret_cast<uint32_t*>(m) & 0xFF000000u) | (g_p2_ctrl_name & 0xFFFFFF);
+            auto* w = *reinterpret_cast<int32_t**>(m + 8);
+            int n = *reinterpret_cast<int*>(m + 0x3C);
+            if (g_self_logs < 80) { ++g_self_logs; logf("selftrap: %06X: mesg to the player -> P2's %06X (words %X %X, tick %u)", g_p2_self->hash, g_p2_ctrl_name & 0xFFFFFF, w && n > 0 ? w[0] : -1, w && n > 1 ? w[1] : -1, g_ls_T); }
+        } else if (!std::binary_search(g_p2_self->names.begin(), g_p2_self->names.end(), to)) {
+            ++g_self_dropped;
+            note_blocked(0x3000000 | to, 0);
+            return 0;
+        }
+    }
     if (g_p2_trap_wild && g_p2_updating && __builtin_return_address(0) == g_base + 0x07EA6D) {
         int64_t r = door_msg_filter(m);
         if (r != -2) return r;
+    }
+    if (g_trap_relaying) {   // a trap run as P1 for the team: no doorway walls, no clamp / hang / action messages to the player
+        uint32_t to = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
+        auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+        auto* w = *reinterpret_cast<int32_t**>(m + 8);
+        int n = *reinterpret_cast<int*>(m + 0x3C);
+        bool to_player = p1w && to == (*reinterpret_cast<uint32_t*>(p1w + 0x190) & 0xFFFFFF);
+        bool drop = gcl_wall_name(to) || (to_player && w && n >= 1 && (w[0] == 4 || w[0] == 5 || w[0] == 0x10));
+        if (drop) {
+            ++g_relay_denied;
+            if (g_relay_deny_logs < 40) { ++g_relay_deny_logs; logf("trap relay: dropped mesg to %06X (word0 %X)", to, w && n >= 1 ? w[0] : -1); }
+            return 0;
+        }
     }
     uint32_t addr = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
     if ((addr == 0x9B1527 || addr == 0x4E6010) && g_msg_logs < 300) {
@@ -3316,6 +4270,7 @@ bool p2_query_chara(void* fn) {
 int64_t chara_query_noop() { return 0; }
 void* hooked_charaid(uint32_t h) {
     void* fn = g_charaid_hook.call<void*>(h);
+    if (g_p2_self) return fn;   // selftrap: decided at the dispatch (hooked_gcldisp)
     if (g_p2_updating && g_cam_twin && fn && __builtin_return_address(0) == g_base + 0x07E9B0) {
         if (p2_query_chara(fn)) return fn;
         note_blocked(0x2000000 | h, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
@@ -4261,6 +5216,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "exitgate %d", &v) == 1) g_exit_gate = v != 0;
         else if (std::sscanf(line, "spawnwait %d", &v) == 1) g_spawn_wait = v != 0;
         else if (std::sscanf(line, "traprelay %d", &v) == 1) g_trap_relay_on = v != 0;
+        else if (std::sscanf(line, "selftrap %d", &v) == 1) g_selftrap = v != 0;
+        else if (std::sscanf(line, "relaymove %63s", a) == 1) { if (!std::strcmp(a, "place") || !std::strcmp(a, "wait")) g_relay_move = a; else logf("config: relaymove %s: expected place or wait", a); }
         else if (std::sscanf(line, "viewfold %d", &v) == 1) g_view_fold = v != 0;
         else if (std::sscanf(line, "menulend %d", &v) == 1) g_menu_lend = v != 0;
         else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
@@ -4833,9 +5790,10 @@ void warp_apply(const char* area) {
     uint32_t cur = *reinterpret_cast<uint32_t*>(sb + 0xBC);
     *reinterpret_cast<uint32_t*>(sb + 0xC4) = cur; *reinterpret_cast<uint32_t*>(sb + 0xD4) = cur;
     char name[16]; std::snprintf(name, sizeof name, "%s", area);
+    char from[16]; std::snprintf(from, sizeof from, "%s", reinterpret_cast<const char*>(sb + 0x2C));
     reinterpret_cast<void (*)(uint32_t, const char*)>(g_base + 0x069D10)(cur, name);
     at<uint32_t>(0x1540058) = 0x11;
-    logf("warp: load '%s' requested at epoch %u tick %u (from %s)", name, g_ls_epoch, g_ls_T, reinterpret_cast<const char*>(sb + 0x2C));
+    logf("warp: load '%s' requested at epoch %u tick %u (from %s)", name, g_ls_epoch, g_ls_T, from);
 }
 void toast(const char* s);
 // "" when scheduled, else why not
@@ -5422,7 +6380,7 @@ struct SimSetting { const char* name; char kind; void* p; bool guest_owned; };
 const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
         {"delay", 'i', &g_ls_delay, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
-        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false},
+        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"modelguard", 'b', &g_model_guard, false},
@@ -5732,6 +6690,19 @@ void hooked_ngdie(unsigned char* sm) {
     }
 }
 // Guest: start the same game as the host (on the idle main menu).
+// The host's LOAD GAME goes through the title script, which stops the title music (sd_set 0x01FFFF0B,
+// twice) before the start routine 0xDB1F0. The guest (and a resync / rejoin restart, both copies)
+// calls 0xDB1F0 directly, so the current song kept playing (BGM state [0x17833D8] 3) while the new
+// stage's sound package reloaded the sequence bank (0x61AB0 -> 0x1793C40) under it: the old song's
+// channels then read the new bank's bytes, and now and then a loop-end opcode (0xE8, 0x68930) jumped
+// to a null loop point and the sound update faulted at 0x677B5 (seen in about 1 of 3 guest loads).
+// Stop the song first with the game's own BGM command (0x6F8D0(0x01FFFFFF): queued, the sequencer
+// runs it within two frames: song -1, all channels off 0x66040, state 0).
+void bgm_stop_before_load() {
+    int st = at<int32_t>(0x17833D8); uint32_t song = at<uint32_t>(0x17833DC);
+    reinterpret_cast<void (*)(uint32_t)>(g_base + 0x06F8D0)(0x01FFFFFFu);
+    logf("sound: music stopped before the load (BGM state %d, song %08X)", st, song);
+}
 void lobby_apply_newgame() {
     if (!g_lobby_pending_newgame || !main_menu_idle()) return;
     g_lobby_pending_newgame = false;
@@ -5941,6 +6912,7 @@ void lobby_apply_load() {
     if (r != 1) return fail("THE HOST'S SAVE DID NOT DECODE");
     LoadKeep k; std::memcpy(&k, n.text, sizeof k);
     std::memcpy(blk + 6, k.head, sizeof k.head); *reinterpret_cast<uint16_t*>(blk + 0x158A) = k.w158a;
+    bgm_stop_before_load();
     reinterpret_cast<int (*)()>(g_base + 0x0DB1F0)();
     at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000;   // no save slot of this PC is in use
     reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(g_menu_drv);
@@ -6019,6 +6991,7 @@ bool sync_restart(const std::vector<unsigned char>& saved, int mode, uint32_t ve
     logf("sync: decoded the %s save -> %d", guest ? "host's" : "own", r);
     if (r != 1) { g_sync_msg = "THE SAVE DID NOT DECODE"; return false; }
     std::memcpy(blk + 6, k.head, sizeof k.head); *reinterpret_cast<uint16_t*>(blk + 0x158A) = k.w158a;
+    bgm_stop_before_load();
     reinterpret_cast<int (*)()>(g_base + 0x0DB1F0)();
     if (guest) { at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000; }   // no save slot of this PC is in use
     // Restarted epochs are numbered from the base (>= 1000, above every epoch used before), so packets
@@ -6977,6 +7950,24 @@ int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
 // force:1; the bridge reply only reports what the cache held when it answered.
 struct GiveReq { int who, kind, id, count; uint32_t epoch, tick; bool force; };
 std::vector<GiveReq> g_gives;
+// Test: place a player (bridge ls.place {who 1|2, x, y, z, tick}, called on both copies with the same
+// tick): its work position +0x60 and the copies +0x620 / +0x630 (as P2's spawn writes them).
+struct PlaceReq { int who; float x, y, z; uint32_t epoch, tick; };
+std::vector<PlaceReq> g_places;
+void ls_apply_places() {
+    for (size_t i = 0; i < g_places.size();) {
+        PlaceReq r = g_places[i];
+        if (r.epoch != g_ls_epoch) { g_places.erase(g_places.begin() + static_cast<long>(i)); continue; }
+        if (g_ls_T < r.tick) { ++i; continue; }
+        unsigned char* w = r.who == 2 ? g_p2 : at<unsigned char*>(kPlayerWorkRva);
+        if (w) {
+            float v[3] = {r.x, r.y, r.z};
+            std::memcpy(w + 0x60, v, 12); std::memcpy(w + 0x620, v, 12); std::memcpy(w + 0x630, v, 12);
+            logf("test: P%d placed at %.0f %.0f %.0f at tick %u", r.who, r.x, r.y, r.z, g_ls_T);
+        }
+        g_places.erase(g_places.begin() + static_cast<long>(i));
+    }
+}
 void ls_apply_gives() {
     for (size_t i = 0; i < g_gives.size();) {
         GiveReq g = g_gives[i];
@@ -7126,7 +8117,7 @@ void ls_epoch_begin() {
             g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;   // anything stored for the new number is stale
             ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0;
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0;
-            g_exit_pend.on = false; g_exit_cache.clear(); g_entry_held = false; g_p1_free_ticks = 0;
+            g_exit_pend.on = false; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
@@ -7200,6 +8191,7 @@ void ls_pre_tick() {
     }
     if (g_ls_active && !g_gear_reqs.empty()) ls_apply_gearloads();
     if (g_ls_active && !g_gives.empty()) ls_apply_gives();
+    if (g_ls_active && !g_places.empty()) ls_apply_places();
     if (g_ls_active && g_wp.have && (g_wp.epoch != g_ls_epoch || g_ls_T >= g_wp.tick)) {
         if (g_wp.epoch != g_ls_epoch) logf("warp: '%s' for epoch %u dropped (now epoch %u)", g_wp.area, g_wp.epoch, g_ls_epoch);
         else {
@@ -8520,6 +9512,12 @@ void register_ls_methods(coopbridge::Server& s) {
     // cache can already hold a model the other's does not yet, so a refusal here could queue the give
     // on one copy only. The reply's 'model' is what this copy's cache holds now, for information;
     // force:1 gives it anyway, the model guard then skips the build.
+    s.Register("ls.place", [](const Value& p) {   // test: {who, x, y, z, tick} on both copies
+        PlaceReq r{static_cast<int>(p.get("who").asNumber(2)), static_cast<float>(p.get("x").asNumber(0)), static_cast<float>(p.get("y").asNumber(0)),
+                   static_cast<float>(p.get("z").asNumber(0)), g_ls_epoch, static_cast<uint32_t>(p.get("tick").asNumber(0))};
+        g_places.push_back(r);
+        Value v = Value::object(); v.set("queued", true); v.set("epoch", static_cast<double>(r.epoch)); v.set("tick", static_cast<double>(r.tick)); v.set("now", static_cast<double>(g_ls_T)); return v;
+    });
     s.Register("ls.give", [](const Value& p) {
         GiveReq g{static_cast<int>(p.get("who").asNumber(1)), p.get("kind").asString("item") == "weapon" ? 0 : 1,
                   static_cast<int>(p.get("id").asNumber(0)), static_cast<int>(p.get("count").asNumber(1)), g_ls_epoch,
@@ -8743,6 +9741,12 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("area", g_ls_area); v.set("peerArea", g_ls_peer_area); v.set("lobbyDraws", static_cast<double>(g_lobby_draws));
         v.set("renderRng2", static_cast<double>(g_render_rng2_changed)); v.set("rng2", static_cast<double>(at<uint32_t>(0x98AE08)));
         v.set("sceneQuiet", static_cast<double>(g_scene_quiet)); v.set("sceneHeld", g_scene_held); v.set("exitPending", g_exit_pend.on); v.set("exitWaits", static_cast<double>(g_exit_waits)); v.set("exitRuns", static_cast<double>(g_exit_runs)); v.set("exitP2Waiting", g_exit_p2_waiting); v.set("entryHeld", g_entry_held); v.set("p1FreeTicks", static_cast<double>(g_p1_free_ticks)); v.set("p2CharaChecked", static_cast<double>(g_p2_chara_checked)); v.set("p2Blocked", static_cast<double>(g_p2_blocked)); v.set("scenes", static_cast<double>(g_scene_count));
+        v.set("teamRelays", static_cast<double>(g_team_relays)); v.set("teamKept", static_cast<double>(g_team_kept)); v.set("teamOpen", static_cast<double>(team_open_count()));
+        v.set("teamSkips", static_cast<double>(g_team_skips)); v.set("teamDenied", static_cast<double>(g_relay_denied));
+        v.set("selfRuns", static_cast<double>(g_self_runs)); v.set("selfCallbacks", static_cast<double>(g_self_cbs)); v.set("selfHelperRuns", static_cast<double>(g_self_helper_runs));
+        v.set("selfHelpers", static_cast<double>(g_p2_self_helpers.size())); v.set("selfVars", static_cast<double>(g_p2_vars.size())); v.set("selfDropped", static_cast<double>(g_self_dropped));
+        v.set("selfCandidates", static_cast<double>(g_self_cands)); v.set("selfCamBlocks", static_cast<double>(g_cam_blocks)); v.set("selfSparksP2", static_cast<double>(g_sparks_p2));
+        v.set("selfCbPending", g_p2_self_cb.sc != nullptr);
         v.set("cam6Shown", static_cast<double>(g_c6_shown)); v.set("cam6Changed", static_cast<double>(g_c6_changed.size()));
         session_state(v);
         return v;
@@ -9354,6 +10358,18 @@ DWORD WINAPI worker(LPVOID) {
     logf("camera: zone check hook (0x0B2C10) %s", hook(g_zonecheck_hook, 0x0B2C10, zonecheck_bytes, sizeof zonecheck_bytes, &hooked_zonecheck));
     static const unsigned char traprun_bytes[] = {0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00};
     logf("camera: trap runner hook (0x0B18F0) %s", hook(g_traprun_hook, 0x0B18F0, traprun_bytes, sizeof traprun_bytes, &hooked_traprun));
+    {
+        // selftrap: 0x6A670 (leaf: cmp dword [rip -> 0x1540058], 0; je +3; xor eax, eax; ret at +0xB; jmp 0xA7920)
+        static const unsigned char cbrun_bytes[] = {0x83, 0x3D, 0xE1, 0x59, 0x4D, 0x01, 0x00, 0x74, 0x03, 0x33, 0xC0};
+        const char* rc = hook_leaf(g_cbrun_hook, 0x06A670, cbrun_bytes, sizeof cbrun_bytes, 0x0B, &hooked_cbrun);
+        logf("selftrap: callback runner hook (0x06A670) %s", rc);
+        if (!g_cbrun_hook) {   // fallback: the player's action-callback routine 0x535220
+            static const unsigned char actcb_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
+            logf("selftrap: action callback hook (0x535220, fallback) %s", hook(g_actcb_hook, 0x535220, actcb_bytes, sizeof actcb_bytes, &hooked_actcb));
+        }
+        static const unsigned char sparks_bytes[] = {0x40, 0x55, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xA8, 0x48, 0x81, 0xEC, 0x58, 0x01, 0x00, 0x00};
+        logf("selftrap: floor sparks hook (0x1AE6C0) %s", hook(g_sparks_hook, 0x1AE6C0, sparks_bytes, sizeof sparks_bytes, &hooked_sparks));
+    }
     static const unsigned char msgsend_bytes[] = {0x40, 0x56, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xBE, 0x80, 0x00, 0x00, 0x00};
     logf("diag: message send hook (0x0AF910) %s", hook(g_msgsend_hook, 0x0AF910, msgsend_bytes, sizeof msgsend_bytes, &hooked_msgsend));
     static const unsigned char walkto_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20};

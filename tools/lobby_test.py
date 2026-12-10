@@ -88,7 +88,7 @@ def main():
     host.key(0x0D)
     # guest: open the panel, MODE -> JOIN, type the host's address, last row (JOIN GAME), confirm
     guest.key(0x77); guest.set_mode(1)
-    guest.type_ip("127.0.0.1")
+    if guest.lobby()["ip"] != "127.0.0.1": guest.type_ip("127.0.0.1")   # the field keeps its value
     typed = guest.lobby()["ip"]
     print(f"guest typed ip '{typed}'", flush=True)
     if typed != "127.0.0.1":
