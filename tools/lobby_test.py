@@ -126,7 +126,14 @@ def main():
             if host.lobby()["state"] == 4: break
     time.sleep(1)
     show("load" if a.load else "new game", (host, guest))
-    if guest.lobby()["state"] != 4:
+    # STARTING (state 4) is brief: the guest started if it reached it or its lockstep / area moved on
+    started = False
+    for _ in range(20):
+        lb, st = guest.lobby(), guest.mod.call("ls.state")
+        if lb["state"] == 4 or st.get("active") or guest.state().get("area") not in (None, "", "n_title"):
+            started = True; break
+        time.sleep(0.5)
+    if not started:
         print("FAILED: the guest did not start"); return 1
     time.sleep(3)
     for c in (host, guest): c.shot("intro")

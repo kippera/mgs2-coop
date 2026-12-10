@@ -342,13 +342,18 @@ bool tanker_now();
 // bp_assets.txt, under its own 24-bit key S = h("coop_" label) so it never collides with the
 // area's models, at a fixed tick of each epoch on both copies, only while no stage load runs.
 void current_area(char* out);
-struct ModelSrc { const char* label; const char* stage; uint32_t key; };
+struct ModelSrc { const char* label; const char* stage; uint32_t key; const char* cv2_stage = nullptr; uint32_t cv2_key = 0; };
 const ModelSrc kModelCatalogue[] = {
     {"sna", "r_tnk0", 0x413AA8},   // Snake, Tanker outfit (sna_def_stage_r_plt10_r + sna_def.cv2)
     {"iro", "r_vr_p", 0x413AA8},   // Pliskin (iro_def_mt + sna_def_stage_r_vr_p_r.cv2)
     {"gbs", "r_plt4", 0xC13A4E},   // Raiden in the guard disguise (rai_gbs_mt + rai_def_stage_r_plt4_r.cv2)
     {"dvr", "r_plt1", 0xC13A4E},   // Raiden at the start of the Plant (rai_def_stage_r_plt1_r + its cv2)
     {"nin", "r_vr_b", 0xC13A4E},   // Ninja Raiden, VR missions (rai_def_stage_r_vr_b_r + its cv2)
+    // Non-player models, with Raiden's cv2 (their own cv2 looked the same in game; the players'
+    // animations run on the player skeleton). Olga's kms has 23 joints, the Tengu's 22.
+    {"olg", "w01e", 0xB3F701, "r_plt1", 0xC13A4E},   // Olga, Tanker (org_def_sh_mt)
+    {"olp", "a13c", 0xF4B943, "r_plt1", 0xC13A4E},   // Olga, Plant outfit (org_plant_sh_mt)
+    {"tng", "w41a", 0x296D9C, "r_plt1", 0xC13A4E},   // Tengu soldier (tng_high)
 };
 // Names for the co-op panel ("" = P1's model, Raiden on the Plant).
 const char* model_display_name(const std::string& label) {
@@ -358,6 +363,9 @@ const char* model_display_name(const std::string& label) {
     if (label == "iro") return "PLISKIN";
     if (label == "gbs") return "RAIDEN (GUARD DISGUISE)";
     if (label == "nin") return "NINJA RAIDEN";
+    if (label == "olg") return "OLGA (TANKER)";
+    if (label == "olp") return "OLGA (PLANT)";
+    if (label == "tng") return "TENGU SOLDIER";
     return label.c_str();
 }
 struct HdFile { std::string name_tail, src; std::vector<unsigned char> data; };   // name_tail: after the folder
@@ -426,7 +434,11 @@ PreparedModel& model_prepare(const std::string& label) {
         for (auto& r : rows) if (r.size() >= 2 && ends_with(r[1], suffix)) return r[0];
         return "";
     };
-    std::string kms_p = col1_for(man, std::string("/") + k8 + ".kms"), cv2_p = col1_for(man, std::string("/") + k8 + ".cv2");
+    std::string kms_p = col1_for(man, std::string("/") + k8 + ".kms"), cv2_p;
+    if (m->cv2_stage) {   // the cv2 from another stage / key
+        char c8[16]; std::snprintf(c8, sizeof c8, "%08x", m->cv2_key);
+        cv2_p = col1_for(read_csv(std::string(region_dir()) + "/stage/" + m->cv2_stage + "/manifest.txt"), std::string("/") + c8 + ".cv2");
+    } else cv2_p = col1_for(man, std::string("/") + k8 + ".cv2");
     if (kms_p.empty() || cv2_p.empty()) { P.error = "kms / cv2 not in the manifest"; return P; }
     if (!read_whole(resolve_path(kms_p), P.kms) || !read_whole(resolve_path(cv2_p), P.cv2)) { P.error = "cannot read kms / cv2"; return P; }
     uint32_t km = *reinterpret_cast<uint32_t*>(P.kms.data());
@@ -592,7 +604,7 @@ std::string wig_load() {
     logf("wig: loaded into %s (tri %d bounding %d evm %d)", area, rt, rk, re);
     return find(0x04000000u | W.SZ) ? "READY" : "registration failed";
 }
-bool wig_look(const std::string& label) { return label == "gbs" || label == "dvr"; }
+bool wig_look(const std::string& label) { return label == "gbs"; }   // the diving suit's hood covers the hair
 bool wig_ready(uint32_t& SZ, uint32_t& SB) {
     if (!g_wig.ok) return false;
     auto find = reinterpret_cast<void* (*)(uint32_t)>(g_base + 0x0AEAE0);
@@ -682,8 +694,13 @@ std::vector<std::pair<uint32_t, uint32_t>> g_xglobals;
 std::vector<unsigned char> g_x_p1, g_x_p2;
 void x_save(std::vector<unsigned char>& b) { size_t o = 0; for (auto& [r, n] : g_xglobals) { std::memcpy(b.data() + o, g_base + r, n); o += n; } }
 void x_load(const std::vector<unsigned char>& b) { size_t o = 0; for (auto& [r, n] : g_xglobals) { std::memcpy(g_base + r, b.data() + o, n); o += n; } }
-void swap_in() { save_globals(g_p1_saved); load_globals(g_p2_saved); if (!g_xglobals.empty()) { x_save(g_x_p1); x_load(g_x_p2); } }
-void swap_out() { save_globals(g_p2_saved); load_globals(g_p1_saved); if (!g_xglobals.empty()) { x_save(g_x_p2); x_load(g_x_p1); } }
+// Item HUD suppress bits ([0x17B4974] & 0x3FF; 0x1 = camera viewfinder off) are per player: P2's
+// camera item set them every tick and switched P1's viewfinder off too (0x8000, hide all, is shared).
+uint32_t g_hb_p1 = 0, g_hb_p2 = 0;
+void hb_in() { auto& w = *reinterpret_cast<uint32_t*>(g_base + 0x17B4974); g_hb_p1 = w & 0x3FF; w = (w & ~0x3FFu) | g_hb_p2; }
+void hb_out() { auto& w = *reinterpret_cast<uint32_t*>(g_base + 0x17B4974); g_hb_p2 = w & 0x3FF; w = (w & ~0x3FFu) | g_hb_p1; }
+void swap_in() { save_globals(g_p1_saved); load_globals(g_p2_saved); if (!g_xglobals.empty()) { x_save(g_x_p1); x_load(g_x_p2); } hb_in(); }
+void swap_out() { save_globals(g_p2_saved); load_globals(g_p1_saved); if (!g_xglobals.empty()) { x_save(g_x_p2); x_load(g_x_p1); } hb_out(); }
 
 // "Enemy view" experiment: run the whole actor-system tick with P2's player pointers in the
 // globals (view 1), plus P2's position/facing in the state block (view 2), so every other actor
@@ -1069,13 +1086,23 @@ void p2h_die_thunk(unsigned char* actor) {
 // update when P2's equipped id changes) are adopted like the helpers, so the gun's update and die
 // (player index, hands pointer, magazine, status bits) run with P2's globals.
 void p2_adopt_one(unsigned char* a, uint32_t off);
+void p2_adopt_tree(unsigned char* a, int d);
 void p2_adopt_equipment(unsigned char* p2) {
     for (uint32_t off : {0xB98u, 0xBC0u}) {
         auto* a = *reinterpret_cast<unsigned char**>(p2 + off);
         p2_adopt_one(a, off);
-        // the camera item's children (zoom driver, viewfinder, ...: first child +0x38, next +0x40)
-        if (a && off == 0xBC0)
-            for (auto* c = *reinterpret_cast<unsigned char**>(a + 0x38); c; c = *reinterpret_cast<unsigned char**>(c + 0x40)) p2_adopt_one(c, 0x1000);
+        // its children (camera: zoom sound, viewfinder HUD + its text actor, film-slot batch, photo
+        // actor...): the game links them first child +0x38, next sibling +0x48 (0xA9470 / 0xA8910)
+        if (a) p2_adopt_tree(a, 0);
+    }
+}
+void p2_adopt_tree(unsigned char* a, int d) {
+    if (d > 4) return;
+    int n = 0;
+    for (auto* c = *reinterpret_cast<unsigned char**>(a + 0x38); c && n < 64; c = *reinterpret_cast<unsigned char**>(c + 0x48), ++n) {
+        uint64_t u = *reinterpret_cast<uint64_t*>(c + 8);
+        if (u != reinterpret_cast<uint64_t>(g_base + 0x57A800)) p2_adopt_one(c, 0x1000);   // not the zoom camera (a camera actor)
+        p2_adopt_tree(c, d + 1);
     }
 }
 void p2_adopt_one(unsigned char* a, uint32_t off) {
@@ -1087,6 +1114,8 @@ void p2_adopt_one(unsigned char* a, uint32_t off) {
         g_p2h_orig[a] = upd;
         uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(a + 8, &t, 8);
         if (die) { g_p2h_die[a] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(a + 0x20, &dt, 8); }
+        if (upd == reinterpret_cast<uint64_t>(g_base + 0x4EDA20))   // the camera item reads its pad at +0xD0 (0x4EDB50): P2's
+            *reinterpret_cast<uint64_t*>(a + 0xD0) = reinterpret_cast<uint64_t>(g_base + 0x167D738);
         logf("P2 equip adopt: +%X actor %p update %06X (frame %llu)", off, static_cast<void*>(a),
              static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)), static_cast<unsigned long long>(g_frames));
     }
@@ -1114,8 +1143,21 @@ void zoomcam_mid(SafetyHookContext& ctx) {
 }
 // The camera's viewfinder (0x4A3F10) takes slot 0's chosen camera (xor ecx,ecx; call 0x80E90 at
 // 0x4A3F1D) to draw against: P2's (adopted, runs as P2) takes slot 1, where P2's zoom camera is.
-SafetyHookMid g_vfslot_mid;
+SafetyHookMid g_vfslot_mid, g_vfslot_more[7];
 void vfslot_mid(SafetyHookContext& ctx) { if (g_p2_updating || g_p2h_active) ctx.rcx = 1; }
+// The camera item's "looking through" test reads the holder's body flags & 0x1000 (0x4EDA63): view
+// 0's first-person hide bit; P2's first person sets 0x2000 (0x1000 << pad index, 0x52A3F2).
+SafetyHookMid g_camfp_mid;
+void camfp_mid(SafetyHookContext& c) {
+    if (!(g_p2_updating || g_p2h_active) || !g_p2 || !c.rax) return;
+    uint32_t f = *reinterpret_cast<uint32_t*>(c.rax + 0x58), own = 0x1000u << *reinterpret_cast<int*>(g_p2 + 0x1428);
+    static unsigned char fake[0x60];
+    *reinterpret_cast<uint32_t*>(fake + 0x58) = (f & ~0x1000u) | ((f & own) ? 0x1000u : 0u);
+    c.rax = reinterpret_cast<uintptr_t>(fake);
+}
+// The viewfinder's shutter reads pad 0's presses [0x167D718] (0x4A3FDD, 0x4A4019): P2's are [0x167D740].
+SafetyHookMid g_shutter_mid[2];
+void shutter_mid(SafetyHookContext& c) { if (g_p2_updating || g_p2h_active) c.rax = (c.rax & ~0xFFFFFFFFull) | *reinterpret_cast<uint32_t*>(g_base + 0x167D740); }
 SafetyHookMid g_aimcam_mid[2];
 void aimcam_slot_mid(SafetyHookContext& ctx) { ctx.rdx = at<uint32_t>(0x17DF7E8); }
 SafetyHookMid g_p2_index_mid[2];
@@ -1785,6 +1827,7 @@ Value p2_spawn(const Value& p) {
         *reinterpret_cast<int16_t*>(actor + 0x8D2) = life;
     }
     g_inv_prev_ok = false;
+    g_hb_p2 = 0;   // as 0x6B40B zeroes the word for a new stage
     {
         size_t o98 = 0, o = 0;
         for (auto& gl : kPlayerGlobals) { if (gl.rva == 0x1552098) o98 = o; o += gl.size; }
@@ -2595,6 +2638,69 @@ void prims_sanitize() {
 
 void lobby_draw();
 uint64_t g_render_rng2_changed = 0;   // frames whose draw changed the effect RNG (diagnostic)
+
+// ---- camera viewfinder per screen ----------------------------------------------------------------
+// The viewfinder (HUD actor 0x4A3E20) builds its frame as a UI layout for view 0 (0x4A4E56:
+// 0x11F5F0(id, view 0)); the UI manager [0x16C9370] (update 0x126E00) writes each element's commands
+// into the chain of its view word +0x34, and chain n is drawn only in view n's pass (0x095410 skips a
+// prim with 0x10 << view). The guest draws P2's screen as view 1, so P2's frame was in chain 0: drawn
+// on the host, never on the guest. While the UI manager runs, P2's viewfinder elements are given
+// view 1 (and block 1's viewport the size of block 0's: block 1 is the picture-in-picture box), then
+// put back. The film slots and counter text are view-4 prims drawn on every screen: around each
+// copy's draw, the other player's are hidden (flags | 0x1F0).
+SafetyHookInline g_uimgr_hook;
+std::vector<unsigned char*> p2_viewfinders() {
+    std::vector<unsigned char*> v;
+    for (auto& [a, upd] : g_p2h_orig) if (upd == reinterpret_cast<uint64_t>(g_base + 0x4A3E20)) v.push_back(a);
+    return v;
+}
+void hooked_uimgr(unsigned char* mgr) {
+    bool relabel = g_p2 && g_ls_role && (g_ls_role == 1 || (g_cam_view_p2 && g_view_fold));
+    std::vector<std::pair<uint16_t*, uint16_t>> saved;
+    uint32_t vp[2] = {};
+    if (relabel) {
+        auto* lm = at<unsigned char*>(0x1699328);
+        for (auto* a : p2_viewfinders()) {
+            int slot = *reinterpret_cast<int32_t*>(a + 0x58);
+            if (!lm || slot < 0 || slot >= 32) continue;
+            auto* lay = *reinterpret_cast<unsigned char**>(lm + 0x58 + slot * 8);
+            if (!lay) continue;
+            int n = *reinterpret_cast<int32_t*>(lay + 0x50);
+            auto* nodes = *reinterpret_cast<unsigned char**>(lay + 0x58);
+            for (int i = 0; nodes && i < n && i < 512; ++i) {
+                auto* e = *reinterpret_cast<unsigned char**>(nodes + i * 0x68 + 8);
+                if (!e) continue;
+                auto* w = reinterpret_cast<uint16_t*>(e + 0x34);
+                saved.emplace_back(w, *w); *w = 1;
+            }
+        }
+        if (!saved.empty()) {
+            vp[0] = at<uint32_t>(0x1552AF8); vp[1] = at<uint32_t>(0x1552AFC);
+            at<uint32_t>(0x1552AF8) = at<uint32_t>(0x15525C8); at<uint32_t>(0x1552AFC) = at<uint32_t>(0x15525CC);
+        }
+    }
+    g_uimgr_hook.call<void>(mgr);
+    for (auto& [w, old] : saved) *w = old;
+    if (!saved.empty()) { at<uint32_t>(0x1552AF8) = vp[0]; at<uint32_t>(0x1552AFC) = vp[1]; }
+}
+// The other player's viewfinder text and film-slot prims, hidden around this copy's draw.
+std::vector<std::pair<uint32_t*, uint32_t>> vf_hide_other() {
+    std::vector<std::pair<uint32_t*, uint32_t>> out;
+    if (!g_p2 || !g_ls_role) return out;
+    auto hide = [&](unsigned char* prim) { if (!prim) return; auto* f = reinterpret_cast<uint32_t*>(prim); out.emplace_back(f, *f); *f |= 0x1F0; };
+    auto text_prim = [](unsigned char* hud) -> unsigned char* { auto* t = *reinterpret_cast<unsigned char**>(hud + 0x140); return t ? *reinterpret_cast<unsigned char**>(t + 0x60) : nullptr; };
+    if (g_ls_role == 1) {   // host: P2's
+        for (auto& [a, upd] : g_p2h_orig) {
+            if (upd == reinterpret_cast<uint64_t>(g_base + 0x4A3E20)) hide(text_prim(a));
+            else if (upd == reinterpret_cast<uint64_t>(g_base + 0x1D3A20)) hide(*reinterpret_cast<unsigned char**>(a + 0x58));
+        }
+    } else {                // guest: P1's
+        if (auto* b = at<unsigned char*>(0x16ECB08)) hide(*reinterpret_cast<unsigned char**>(b + 0x58));
+        for (auto* a : all_actors())
+            if (*reinterpret_cast<uint64_t*>(a + 8) == reinterpret_cast<uint64_t>(g_base + 0x4A3E20)) hide(text_prim(a));
+    }
+    return out;
+}
 uint64_t render_inner(void* a);
 uint64_t hooked_render(void* a) {
     uint32_t r2 = at<uint32_t>(0x98AE08);
@@ -2613,7 +2719,9 @@ uint64_t render_inner(void* a) {
     if (!(g_cam_twin && g_cam_view_p2 && g_p2 && c1 && cam_registered(c1) && *reinterpret_cast<int*>(c1 + 0xA4) == 1)) {
         uint32_t* hf = nullptr; uint32_t hold = 0;   // P2's held camera stays visible in P1's view
         if (auto* m = p2_held_item_model()) { hf = reinterpret_cast<uint32_t*>(m + 0x58); hold = *hf; *hf &= ~0x1000u; }
+        auto vfh = vf_hide_other();
         uint64_t rr = g_render_hook.call<uint64_t>(a);
+        for (auto& [f, old] : vfh) *f = old;
         if (hf) *hf = hold;
         return rr;
     }
@@ -2691,7 +2799,9 @@ uint64_t render_inner(void* a) {
         if (rmask) vmask = rmask;
         if (rmask != g_p2_rooms_last) { g_p2_rooms_last = rmask; logf("camview: P2's rooms %08X (P1's view %08X): draw mask %08X", rooms, vis0, rmask ? rmask : vmask_old); }
     }
+    auto vfh = vf_hide_other();
     uint64_t r = g_render_hook.call<uint64_t>(a);
+    for (auto& [f, old] : vfh) *f = old;
     if (rmask) {   // as the host's draw leaves it: +0x308 of the last enabled view block (0x089CD0's order)
         vmask = vmask_old;
         if (!at<uint64_t>(0x1553EF0)) {
@@ -2788,11 +2898,13 @@ Value cam_slots_value() {
         Value sv = Value::object();
         auto* chosen = *reinterpret_cast<unsigned char**>(st + slot * 0xBD0 + 0xBF0);
         char b[96];
-        if (chosen) { std::snprintf(b, sizeof b, "%06X", *reinterpret_cast<uint32_t*>(chosen + 0x9C)); sv.set("chosen", std::string(b)); }
+        // read from the bridge thread while the game thread relinks these lists: check every link
+        if (chosen && readable(reinterpret_cast<uint64_t>(chosen), 0xA0)) { std::snprintf(b, sizeof b, "%06X", *reinterpret_cast<uint32_t*>(chosen + 0x9C)); sv.set("chosen", std::string(b)); }
         Value layers = Value::array();
         for (int layer = 0; layer < 10; ++layer) {
             std::string line;
-            for (auto* c = *reinterpret_cast<unsigned char**>(st + slot * 0xBD0 + layer * 0x110 + 0x40 + 0x30); c; c = *reinterpret_cast<unsigned char**>(c + 0x30)) {
+            int hops = 0;
+            for (auto* c = *reinterpret_cast<unsigned char**>(st + slot * 0xBD0 + layer * 0x110 + 0x40 + 0x30); c && hops < 64 && readable(reinterpret_cast<uint64_t>(c), 0xA0); c = *reinterpret_cast<unsigned char**>(c + 0x30), ++hops) {
                 std::snprintf(b, sizeof b, "%s%06X%s", line.empty() ? "" : " ", *reinterpret_cast<uint32_t*>(c + 0x9C), *reinterpret_cast<int*>(c + 0x2C) ? "*" : "");
                 line += b;
                 if (line.size() > 200) break;
@@ -4410,7 +4522,7 @@ void sync_pump() {
     if (g_ls_role == 1 && g_sync == 3 && now - g_sync_tx > 100) { g_sync_tx = now; lobby_send(LP_LOADGO); }
 }
 // Panel input (in the pad post hook, before the game's own use of the pads).
-extern const char* const kModelCycle[6];
+extern const char* const kModelCycle[9];
 void lobby_input() {
     auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
     auto edge = [&](int vk) { return keys[vk] && !g_lobby_prevkey[vk]; };
@@ -4553,24 +4665,59 @@ void lockstep_spawn_p2(const char* why) {
 // (model_load), P2 and its helpers are destroyed as at an area change (0x0A8CB0; the die hook saves
 // P2's life / equipment / inventory), and P2 is built again with the new model 32 ticks later (after
 // the drawable purge window) at the position it had.
-extern const char* const kModelCycle[6];
-const char* const kModelCycle[6] = {"", "dvr", "sna", "iro", "gbs", "nin"};
+extern const char* const kModelCycle[9];
+const char* const kModelCycle[9] = {"", "dvr", "sna", "iro", "gbs", "nin", "olg", "olp", "tng"};
 int g_switch_wait = 0, g_switch_select = 0;
 float g_switch_pos[3];
 // diagnostic: who destroys actors immediately (0x0A8D40) around a model switch
 SafetyHookInline g_destroy_hook;
 int g_destroy_logs = 0;
 void hooked_destroy_now(unsigned char* a) {
-    if (g_switch_wait > 0 && g_destroy_logs < 60) {
+    if ((g_switch_wait > 0 || g_spawning) && g_destroy_logs < 120) {
         ++g_destroy_logs;
         uint64_t u = a ? *reinterpret_cast<uint64_t*>(a + 8) : 0;
-        logf("destroy-now %p (update %llX) from %06llX", static_cast<void*>(a), static_cast<unsigned long long>(u - reinterpret_cast<uint64_t>(g_base)),
-             static_cast<unsigned long long>(reinterpret_cast<uint64_t>(__builtin_return_address(0)) - reinterpret_cast<uint64_t>(g_base)));
+        uint32_t camid = a && readable(reinterpret_cast<uint64_t>(a) + 0x40 + 0x9C, 4) ? *reinterpret_cast<uint32_t*>(a + 0x40 + 0x9C) & 0xFFFFFF : 0;
+        void* frames[16]; USHORT n = RtlCaptureStackBackTrace(0, 16, frames, nullptr);
+        std::string st;
+        for (USHORT i = 0; i < n; ++i) {
+            auto f = reinterpret_cast<uint64_t>(frames[i]), b = reinterpret_cast<uint64_t>(g_base);
+            if (f >= b && f < b + 0x2000000) { char x[16]; std::snprintf(x, sizeof x, " %06llX", static_cast<unsigned long long>(f - b)); st += x; }
+        }
+        logf("destroy-now %p (update %llX, camera id %06X)%s, game stack:%s", static_cast<void*>(a), static_cast<unsigned long long>(u - reinterpret_cast<uint64_t>(g_base)),
+             camid, g_spawning ? " during P2's constructor" : "", st.c_str());
     }
     g_destroy_hook.call<void>(a);
 }
 void inert_update(unsigned char*) {}
 // Remove P2 and its helpers (model switch, scripted scenes); returns the number of helpers.
+// Camera unregister (0x80C80, called by a camera actor's die 0x6B840) finds the camera to drop from
+// the camera table [0x1540CE0] by id (0x75480: the first entry with that id is flagged dead and
+// removed). P1 and P2 each own cameras with the same ids (1BF6B8, B5BFA1: slot 0 / slot 1), and P1's
+// come first: every removal of P2 (model switch, scripted scene, game over) killed P1's cameras and
+// left P2's, freed, in the table. P1's first person then kept the zone camera. While a camera
+// unregisters, other cameras with its id carry a placeholder id, so the lookup finds this one.
+SafetyHookInline g_camunreg_hook;
+uint64_t g_camunreg_fixed = 0;
+void hooked_camunreg(unsigned char* cam) {
+    std::vector<std::pair<uint32_t*, uint32_t>> hidden;
+    if (cam && !(*reinterpret_cast<uint32_t*>(cam + 0xA0) & 0x40000000)) {
+        uint32_t id = *reinterpret_cast<uint32_t*>(cam + 0x9C);
+        int n = at<int>(0x1540CD8);
+        auto** tab = reinterpret_cast<unsigned char**>(g_base + 0x1540CE0);
+        bool self = false;
+        for (int i = 0; i < n && i < 256; ++i) if (tab[i] == cam) self = true;
+        for (int i = 0; self && i < n && i < 256; ++i) {
+            auto* c = tab[i];
+            if (!c || c == cam) continue;
+            auto* f = reinterpret_cast<uint32_t*>(c + 0x9C);
+            if (*f == id) { hidden.emplace_back(f, *f); *f = 0xFFFFFFFF; }
+        }
+        if (!hidden.empty() && ++g_camunreg_fixed <= 40)
+            logf("camera: unregister of %p (id %06X, slot %d) kept off %zu other camera(s) with its id", static_cast<void*>(cam), id & 0xFFFFFF, *reinterpret_cast<int*>(cam + 0xA4), hidden.size());
+    }
+    g_camunreg_hook.call<void>(cam);
+    for (auto& [f, v] : hidden) *f = v;
+}
 int p2_remove() {
     // Remove P2 and its helpers exactly the way an area change removes actors (0x0A8BC0): mark each
     // one (flag +0x10 |= 0x200 "being removed", 0x1C83A0, 0x0A8850, clear the skip bits 0xF0000,
@@ -5357,7 +5504,19 @@ DWORD WINAPI worker(LPVOID) {
         bool ok = std::memcmp(g_base + 0x4A3F1D, vf, sizeof vf) == 0;
         if (ok) g_vfslot_mid = safetyhook::create_mid(g_base + 0x4A3F1F, vfslot_mid);
         logf("camera: viewfinder slot hook (0x4A3F1F) %s", ok && g_vfslot_mid ? "ok" : "bytes differ; not hooked");
+        const uint32_t more[7] = {0x4A4A99, 0x4A4AA7, 0x4A4BCB, 0x4A51B9, 0x4A52CD, 0x4A59CF, 0x4A5B7A};
+        int n = 0;
+        for (int i = 0; i < 7; ++i)
+            if (std::memcmp(g_base + more[i] - 2, vf, sizeof vf) == 0 && (g_vfslot_more[i] = safetyhook::create_mid(g_base + more[i], vfslot_mid))) ++n;
+        static const unsigned char fp[] = {0xF7, 0x40, 0x58, 0x00, 0x10, 0x00, 0x00};
+        bool okfp = std::memcmp(g_base + 0x4EDA63, fp, sizeof fp) == 0 && (g_camfp_mid = safetyhook::create_mid(g_base + 0x4EDA63, camfp_mid));
+        static const unsigned char sh1[] = {0x44, 0x0F, 0x29, 0x6C, 0x24, 0x30}, sh2[] = {0xF3, 0x0F, 0x10, 0x35};
+        bool oks = std::memcmp(g_base + 0x4A3FE3, sh1, sizeof sh1) == 0 && std::memcmp(g_base + 0x4A401F, sh2, sizeof sh2) == 0;
+        if (oks) { g_shutter_mid[0] = safetyhook::create_mid(g_base + 0x4A3FE3, shutter_mid); g_shutter_mid[1] = safetyhook::create_mid(g_base + 0x4A401F, shutter_mid); }
+        logf("camera: viewfinder slot hooks %d/7, P2 first-person test %s, shutter pad %s", n, okfp ? "ok" : "not hooked", oks && g_shutter_mid[1] ? "ok" : "not hooked");
     }
+    static const unsigned char ui_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57};
+    logf("camera: UI manager hook (0x126E00) %s", hook(g_uimgr_hook, 0x126E00, ui_bytes, sizeof ui_bytes, &hooked_uimgr));
     logf("gameover: stream answer hook (0x07DEF0) %s", hook_leaf(g_stream_hook, 0x07DEF0, st_bytes, sizeof st_bytes, 0x1A, &hooked_stream));
         static const unsigned char go_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x83, 0x3D};
         static const unsigned char snap_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15};
@@ -5399,6 +5558,8 @@ DWORD WINAPI worker(LPVOID) {
             if (std::memcmp(g_base + 0x4AFE6C, bul_bytes, sizeof bul_bytes) == 0) g_ff_bullet_mid = safetyhook::create_mid(g_base + 0x4AFE6C, ff_bullet_mid);
             logf("p2: bullet owner mid hook (0x4AFE6C) %s", g_ff_bullet_mid ? "ok" : "failed");
         }
+        static const unsigned char cu_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20};
+        logf("camera: unregister hook (0x080C80) %s", hook(g_camunreg_hook, 0x080C80, cu_bytes, sizeof cu_bytes, &hooked_camunreg));
         static const unsigned char dn_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9};
         logf("diag: destroy-now hook (0x0A8D40) %s", hook(g_destroy_hook, 0x0A8D40, dn_bytes, sizeof dn_bytes, &hooked_destroy_now));
         static const unsigned char hit0[] = {0x40, 0x53, 0x56, 0x57, 0x41, 0x54, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00};
