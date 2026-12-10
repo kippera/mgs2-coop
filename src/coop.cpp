@@ -3818,6 +3818,11 @@ bool team_move_place(unsigned char* p1w, uint32_t hash) {
     if (!g_p2 || p2_dying() || !p1w) return true;
     float a[3], b[3]; std::memcpy(a, p1w + 0x60, 12); std::memcpy(b, g_p2 + 0x60, 12);
     const float *oa = zone_off(p1w), *ob = zone_off(g_p2);
+    // the offsets are small for a standing player (P1's: (0, -1.6, 0)); P2's +0x150 was seen pointing at
+    // something else (an offset of about 4700 in y put P1 in the air), so only small ones are used
+    auto small = [](const float* o) { return o && std::fabs(o[0]) < 100.0f && std::fabs(o[1]) < 100.0f && std::fabs(o[2]) < 100.0f; };
+    if (!small(ob)) ob = nullptr;
+    if (!small(oa)) oa = nullptr;
     for (int k = 0; k < 3; ++k) b[k] += (ob ? ob[k] : 0.0f) - (oa ? oa[k] : 0.0f);   // P2's zone position, in P1's frame
     float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
     if (g_p1_free_ticks < 20 || (at<uint64_t>(0x1552098) & 0x8000) || g_exit_pend.on) {
@@ -5659,6 +5664,7 @@ struct LsPacket {
     int32_t sv_res;
     uint32_t wp_seq, wp_epoch, wp_tick;   // host: the latest test warp (warp_request), applied at wp_tick on both copies
     char wp_area[8];
+    int32_t wp_pos[3]; uint8_t wp_has_pos, wpad_[3];   // optional start position (load -p)
     unsigned char e[8][kIn];
     uint32_t snd_first;       // host: agreed sound state for ticks snd_first .. snd_first + snd_count - 1
     uint8_t snd_count, spad_[3];
@@ -5769,7 +5775,7 @@ uint32_t g_sv_seq = 0, g_sv_guest_done = 0;
 // at this point of the story. Like a save result, the host schedules it at tick + delay + 3 and sends
 // it in every lockstep packet, so the guest has it before it can run that tick; both copies apply it
 // at the start of the same tick.
-struct WarpReq { uint32_t seq = 0, epoch = 0, tick = 0; char area[8] = {}; bool have = false; };
+struct WarpReq { uint32_t seq = 0, epoch = 0, tick = 0; char area[8] = {}; bool have = false; bool has_pos = false; int32_t pos[3] = {}; };
 WarpReq g_wp, g_wp_tx;   // g_wp: to apply on this copy; g_wp_tx: the host's latest, sent in every packet
 uint32_t g_wp_seq = 0, g_wp_done = 0;
 bool stage_file_exists(const std::string& area) {
@@ -5783,7 +5789,7 @@ bool stage_file_exists(const std::string& area) {
     return false;
 }
 unsigned char* state_block();
-void warp_apply(const char* area) {
+void warp_apply(const char* area, const int32_t* pos = nullptr) {
     auto* sb = state_block();
     if (!sb) { logf("warp: no state block"); return; }
     std::memmove(sb + 0xC8, sb + 0xC4, 0xC);
@@ -5792,12 +5798,16 @@ void warp_apply(const char* area) {
     char name[16]; std::snprintf(name, sizeof name, "%s", area);
     char from[16]; std::snprintf(from, sizeof from, "%s", reinterpret_cast<const char*>(sb + 0x2C));
     reinterpret_cast<void (*)(uint32_t, const char*)>(g_base + 0x069D10)(cur, name);
+    if (pos) {   // load -p fields (+0xD8..) and the player position the next stage starts the player at (+0xE8.., ints; seen live)
+        std::memcpy(sb + 0xD8, &pos[0], 4); std::memcpy(sb + 0xDC, &pos[1], 4); std::memcpy(sb + 0xE0, &pos[2], 4);
+        std::memcpy(sb + 0xE8, &pos[0], 4); std::memcpy(sb + 0xEC, &pos[1], 4); std::memcpy(sb + 0xF0, &pos[2], 4);
+    }
     at<uint32_t>(0x1540058) = 0x11;
-    logf("warp: load '%s' requested at epoch %u tick %u (from %s)", name, g_ls_epoch, g_ls_T, from);
+    logf("warp: load '%s' requested at epoch %u tick %u (from %s)%s", name, g_ls_epoch, g_ls_T, from, pos ? " with a start position" : "");
 }
 void toast(const char* s);
 // "" when scheduled, else why not
-const char* warp_request(std::string area) {
+const char* warp_request(std::string area, const int32_t* pos = nullptr) {
     for (auto& c : area) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (g_ls_role != 1) return "ONLY THE HOST CAN WARP";
     if (!g_ls_active || g_ls_off) return "NOT NOW (CO-OP IS NOT RUNNING)";
@@ -5805,6 +5815,7 @@ const char* warp_request(std::string area) {
     if (!stage_file_exists(area)) return "NO SUCH AREA";
     if (g_wp.have) return "A WARP IS ALREADY ON ITS WAY";
     WarpReq w; w.seq = ++g_wp_seq; w.epoch = g_ls_epoch; w.tick = g_ls_T + static_cast<uint32_t>(g_ls_delay) + 3; std::snprintf(w.area, sizeof w.area, "%s", area.c_str()); w.have = true;
+    if (pos) { w.has_pos = true; std::memcpy(w.pos, pos, sizeof w.pos); }
     g_wp_tx = w; g_wp = w;
     logf("warp: host asks for '%s' at epoch %u tick %u", w.area, w.epoch, w.tick);
     return "";
@@ -5917,7 +5928,7 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
     if (live) {
         pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0; pk.rng2 = g_ls_rng2; pk.world = g_ls_world; std::memcpy(pk.area, g_ls_area, 16);
         pk.rng2k = g_ls_rng2k; pk.rng2k_have = g_ls_rng2k_have && g_ls_role == 1;
-        if (g_ls_role == 1 && g_wp_tx.seq) { pk.wp_seq = g_wp_tx.seq; pk.wp_epoch = g_wp_tx.epoch; pk.wp_tick = g_wp_tx.tick; std::memcpy(pk.wp_area, g_wp_tx.area, sizeof pk.wp_area); }
+        if (g_ls_role == 1 && g_wp_tx.seq) { pk.wp_seq = g_wp_tx.seq; pk.wp_epoch = g_wp_tx.epoch; pk.wp_tick = g_wp_tx.tick; std::memcpy(pk.wp_area, g_wp_tx.area, sizeof pk.wp_area); pk.wp_has_pos = g_wp_tx.has_pos; std::memcpy(pk.wp_pos, g_wp_tx.pos, sizeof pk.wp_pos); }
         if (g_ls_role == 1 && g_sv_seq) { pk.sv_seq = g_sv_host.seq ? g_sv_host.seq : g_sv_seq; pk.sv_epoch = g_sv_host.epoch; pk.sv_tick = g_sv_host.tick; pk.sv_op = g_sv_host.op; pk.sv_res = g_sv_host.res; }
     } else {
         pk.clock0 = pv.clock0; pk.frame0 = pv.frame0; pk.rng2 = pv.rng2; pk.world = pv.world; std::memcpy(pk.area, pv.area, 16);
@@ -6047,6 +6058,7 @@ void ls_receive() {
         if (g_ls_role == 2 && pk.rng2k_have && !g_ls_rng2k_have) { g_ls_rng2k = pk.rng2k; g_ls_rng2k_have = true; }
         if (g_ls_role == 2 && pk.wp_seq && pk.wp_seq != g_wp.seq && pk.wp_seq != g_wp_done && pk.wp_tick) {
             g_wp = WarpReq{}; g_wp.seq = pk.wp_seq; g_wp.epoch = pk.wp_epoch; g_wp.tick = pk.wp_tick; std::memcpy(g_wp.area, pk.wp_area, sizeof g_wp.area); g_wp.area[7] = 0; g_wp.have = true;
+            g_wp.has_pos = pk.wp_has_pos != 0; std::memcpy(g_wp.pos, pk.wp_pos, sizeof g_wp.pos);
             logf("warp: the host's warp to '%s' at epoch %u tick %u", g_wp.area, g_wp.epoch, g_wp.tick);
         }
         if (g_ls_role == 2 && pk.sv_seq && pk.sv_seq != g_sv_guest.seq && pk.sv_seq != g_sv_guest_done && pk.sv_tick) {
@@ -7563,7 +7575,9 @@ void chat_type(uint64_t now) {
             while (!t.empty() && t.back() == ' ') t.pop_back();
             if (t.rfind("/WARP ", 0) == 0 || t.rfind("/warp ", 0) == 0) {
                 std::string a = t.substr(6); while (!a.empty() && a.front() == ' ') a.erase(a.begin());
-                const char* why = warp_request(a);
+                char an[16] = {}; int32_t xyz[3]; int got = std::sscanf(a.c_str(), "%15s %d %d %d", an, &xyz[0], &xyz[1], &xyz[2]);
+                a = an;
+                const char* why = warp_request(a, got == 4 ? xyz : nullptr);
                 if (*why) toast(why); else { static char b[40]; std::snprintf(b, sizeof b, "WARPING TO %s", a.c_str()); toast(b); }
                 chat_close(false, "warp command");
             } else {
@@ -8196,7 +8210,7 @@ void ls_pre_tick() {
         if (g_wp.epoch != g_ls_epoch) logf("warp: '%s' for epoch %u dropped (now epoch %u)", g_wp.area, g_wp.epoch, g_ls_epoch);
         else {
             if (g_ls_T != g_wp.tick) logf("warp: late (tick %u, wanted %u)", g_ls_T, g_wp.tick);
-            warp_apply(g_wp.area);
+            warp_apply(g_wp.area, g_wp.has_pos ? g_wp.pos : nullptr);
         }
         g_wp_done = g_wp.seq; g_wp.have = false;
     }
@@ -9686,7 +9700,9 @@ void register_ls_methods(coopbridge::Server& s) {
         return v;
     });
     s.Register("ls.warp", [](const Value& p) {   // test warp (host): {area}
-        const char* why = warp_request(p.get("area").asString(""));
+        int32_t xyz[3] = {static_cast<int32_t>(p.get("x").asNumber(0)), static_cast<int32_t>(p.get("y").asNumber(0)), static_cast<int32_t>(p.get("z").asNumber(0))};
+        bool pos = p.get("pos").asNumber(0) != 0;
+        const char* why = warp_request(p.get("area").asString(""), pos ? xyz : nullptr);
         Value v = Value::object(); v.set("ok", !*why); v.set("why", why); v.set("tick", static_cast<double>(g_wp.tick)); return v;
     });
     s.Register("sync.force", [](const Value&) {   // test: pause co-op as if the games differed (the next F8 restarts both)
