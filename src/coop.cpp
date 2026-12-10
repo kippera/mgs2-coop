@@ -1535,7 +1535,11 @@ void p2_index_mid(SafetyHookContext& ctx) {
 // an adopted P2 helper runs, the same on both copies. For P2 the missile is built with index 0.
 bool nik_p2() { return g_p2_updating || g_p2h_active; }
 SafetyHookMid g_nik_start_mid, g_nik_index_mid, g_nik_camslot_mid, g_nik_pad_mid, g_nik_stick_mid[2], g_nik_input_mid[3];
-void nik_start_mid(SafetyHookContext& c) {   // 0x4B8EE0: rax = [0x17DF6A0] -> P2's first-person camera
+// 0x4B8EEE (lea rcx,[rsp+0x30]): rax still holds [0x17DF6A0] loaded at 0x4B8ED9 (the lea rdx / and at
+// 0x4B8EE0 / 0x4B8EE7 do not touch it) and is first read at 0x4B8EF3. The hook sits after those two
+// instructions on purpose: MGSHDFix finds its GM_CameraDir variable by scanning for them, and a hook
+// on 0x4B8EE0 made its scan fail and crashed it at start-up.
+void nik_start_mid(SafetyHookContext& c) {   // rax = [0x17DF6A0] -> P2's first-person camera
     if (nik_p2() && at<uint64_t>(0x17DF6A0 + 8)) c.rax = at<uint64_t>(0x17DF6A0 + 8);
 }
 void nik_index_mid(SafetyHookContext& c) { if (nik_p2()) c.r15 = 0; }   // 0x4EB1F6: index (r15) 0
@@ -3767,6 +3771,7 @@ std::string g_net_info = "off";
 
 bool remote_fresh() { return g_remote_ms && GetTickCount64() - g_remote_ms < 500; }
 
+bool chat_config_line(const char* line);
 void net_load_config(const std::wstring& dir) {
     g_plugin_dir = dir;
     FILE* f = _wfopen((dir + L"\\mgs2coop_net.txt").c_str(), L"r");
@@ -3833,6 +3838,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "simdelay %d", &v) == 1) { g_netsim.delay_ms = std::max(0, v); sim_init(); }
         else if (std::sscanf(line, "simjitter %d", &v) == 1) { g_netsim.jitter_ms = std::max(0, v); sim_init(); }
         else if (std::sscanf(line, "camfollow %d", &v) == 1) { g_cam_follow_p2 = v != 0; g_cam_follow_mode = v; }
+        else if (chat_config_line(line)) {}   // chatkey / chatmod / chatpreset (see "chat")
         else if (std::sscanf(line, "bginput %d", &v) == 1 && v) {
             g_bginput = true;   // also: keep the window-active flag set every frame (see hooked_frame)
             // Two copies on one PC: the pad update (0x0AC160) only runs when the window-active
@@ -4676,6 +4682,7 @@ uint32_t hooked_stream() {
     if (g_snd_active && g_ls_active) return g_snd_cur.stream;
     return g_stream_hook.call<uint32_t>();
 }
+void chat_filter_input(unsigned char* e);
 void ls_pads() {
     uint32_t T = g_ls_T;
     unsigned char* pad0 = g_base + 0x167D710;
@@ -4687,6 +4694,7 @@ void ls_pads() {
     // The input is the unfiltered direct pad (pad 0 is already filtered by the game's pad flags,
     // e.g. zeroed during the VR briefing, which reads the direct pad).
     mine.epoch = g_ls_epoch; mine.tick = sched; mine.have = true; std::memcpy(mine.e, g_base + 0x167D7B0, kIn);
+    chat_filter_input(mine.e);   // chat box open: neutral; quick-chat buttons removed (both copies get the result)
     if (g_ls_role == 2 && g_cam_twin && g_cam_view_p2 && g_p2) p2_stick_rotate(mine.e);
     if (g_snd_sync) {   // this copy's real sound state at the start of tick T (only the host's is used)
         SndSlot& x = g_snd_local[T % kRing];
@@ -4824,8 +4832,8 @@ bool main_menu_idle() {
     return g_menu_drv && g_frames - g_menu_drv_frame <= 2 && *reinterpret_cast<int*>(g_menu_drv + 0x78) == 1 && *reinterpret_cast<int*>(g_menu_drv + 0x7C) == 0;
 }
 constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
-constexpr uint32_t kLobbyProto = 3;   // 2: session flag, automatic delay in pad_[0]; 3: session nonce, STATUS, BYE in game
-enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS };
+constexpr uint32_t kLobbyProto = 4;   // 2: session flag, automatic delay in pad_[0]; 3: session nonce, STATUS, BYE in game; 4: CHAT / CHATACK
+enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK };
 #pragma pack(push, 1)
 struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
 #pragma pack(pop)
@@ -5032,6 +5040,7 @@ void lobby_connected(int role) {
     g_session = true; g_peer_last_rx = g_lobby_last_rx; g_refused_since = 0;
     g_peer_progress_ms = g_self_progress_ms = g_lobby_last_rx; g_peer_status = PeerStatus{}; g_peer_ls_epoch = g_peer_ls_T = 0;
     g_session_played = false; g_end_pending = SE_NONE; g_nosave = false; g_bye_left = 0;
+    { void chat_reset(); chat_reset(); }   // sequence numbers, the outbox and the chat log are per session
     { extern bool g_ft_restore; g_ft_restore = false; }   // an earlier session's pending fixedtime restore must not turn it off in this one
     if (role == 1) session_connect();
     g_lobby_msg = role == 1 ? "PLAYER 2 JOINED" : "WAITING FOR THE HOST";
@@ -5043,6 +5052,7 @@ void lobby_connected(int role) {
 // leaves their packets alone once a game is starting.
 bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n);
 bool session_handle(const LobbyPacket& p, bool from_peer);
+bool chat_handle(const LobbyPacket& p, bool from_peer);
 uint32_t session_new_nonce();
 bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     if (n < static_cast<int>(sizeof(LobbyPacket))) return false;
@@ -5054,6 +5064,7 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     if (from_peer && (g_session || g_lobby_state >= 2)) peer_alive();
     if (sync_handle(p, extra, extra_n)) return true;
     if (session_handle(p, from_peer)) return true;   // STATUS, BYE (in game too), PING in game
+    if (chat_handle(p, from_peer)) return true;      // CHAT, CHATACK (sessions only)
     if (g_lobby_state == 0 && !(g_session && (p.type == LP_PING || p.type == LP_PONG))) return true;
     if (p.arg[3] == 0x5359 && (p.type == LP_BLOB || p.type == LP_BLOBACK || p.type == LP_LOADGO || p.type == LP_ACK)) return true;   // a resync's, not ours
     if (g_lobby_state == 1 && p.type == LP_HELLO && from) {
@@ -5542,6 +5553,7 @@ const char* menu_notice_text() {
     return nullptr;
 }
 extern std::string g_end_msg, g_end_msg2; extern uint64_t g_end_until, g_session_ends;
+bool chat_draw_wanted(uint64_t now); void chat_draw(uint64_t now);
 void lobby_draw() {
     uint64_t now = GetTickCount64();
     bool ingame = !main_menu_idle() && (g_ls_work || at<unsigned char*>(kPlayerWorkRva));
@@ -5552,14 +5564,17 @@ void lobby_draw() {
     const char* menumsg = menu_notice_text();
     bool hint = !g_lobby_open && main_menu_idle() && !g_ls_active;
     bool status = !g_lobby_open && g_lobby_state != 0 && !g_ls_work && main_menu_idle();
-    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg && !endmsg && !menumsg) return;
+    bool chatmsg = ingame && !g_lobby_open && chat_draw_wanted(now);   // chat lines / the chat box (sessions)
+    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg && !endmsg && !menumsg && !chatmsg) return;
     if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8)) return;
-    // text buffer: starts at 0x15411B0, [0x15410C8] is its end, [0x15410D8] the write cursor
-    auto cur = at<uint64_t>(0x15410D8), lo = reinterpret_cast<uint64_t>(g_base + 0x15411B0), hi = at<uint64_t>(0x15410C8);
+    // text buffer: 0x15411B0..0x15491B0 (0x8000 bytes), [0x1541140] is its end (set at 0x76FB0),
+    // [0x15410D8] the write cursor ([0x15410C8] is the font-descriptor table, 0x77B77)
+    auto cur = at<uint64_t>(0x15410D8), lo = reinterpret_cast<uint64_t>(g_base + 0x15411B0), hi = at<uint64_t>(0x1541140);
     if (cur < lo || cur + 0x1000 > hi) return;
     float inset = at<float>(0x15410EC); unsigned char slots[0x30]; std::memcpy(slots, g_base + 0x15410F0, sizeof slots);
     reinterpret_cast<void (*)(float)>(g_base + 0x77840)(0.0f);
     ++g_lobby_draws;
+    if (chatmsg) chat_draw(now);
     if (endmsg || menumsg || toastmsg || syncmsg) {   // in game: each kind on its own line
         if (endmsg) {
             lobby_text(20, 202, 0x80, 0x60, 0x40, g_end_msg.c_str());
@@ -5601,13 +5616,387 @@ void lobby_draw() {
         lobby_text(x, y + 40, 0x50, 0x50, 0x50, "F8 / SELECT: CLOSE");
     } else if (status) {
         lobby_text(300, 330, 0x60, 0x80, 0x60, (std::string("CO-OP: ") + g_lobby_msg).c_str());
-    } else {
+    } else if (hint) {   // (chat alone reaches here too)
         lobby_text(300, 330, 0x50, 0x50, 0x50, "F8 / SELECT: CO-OP");
     }
     at<float>(0x15410EC) = inset; std::memcpy(g_base + 0x15410F0, slots, sizeof slots);
 }
 
+// ---- chat between the players (lobby sessions) ----------------------------------------------------
+// Text chat and quick chat, in lobby sessions only (g_session; config-mode lockstep has none).
+// Messages are lobby packets: LP_CHAT (seq = the sender's message number, proc = session nonce,
+// blk6 = the sender's player 1 / 2, arg[0] = kind 0 typed / 1 preset, arg[1] = preset index,
+// blk158a = the preset's sound slot, text), acknowledged with LP_CHATACK and resent every 200 ms
+// until acknowledged or the session ends (g_to_silence); the receiver drops repeats by number. They
+// change nothing but the mod's own state and the 2D text drawn in the render pass (lobby_draw, not
+// on held frames), so they cannot make the copies differ. Each message shows on both screens, the
+// sender's at once: the last 4 lines in the top-left corner under the life bar, "P1:" (host) /
+// "P2:" (guest), 8 s each, fading over the last 2 s. The log is per session (chat_reset).
+// Free text: the chat key (chat_pick_key: T unless the game binds it, config "chatkey") opens a box
+// while lockstep runs. Typed: A-Z, 0-9, space and . , ! ? ' - : / + ( ) (shown in uppercase: the
+// 2D font has cells for 0x20..0x7F (0x77AF0: (c - 0x20) in a 32-wide grid, widths from a table) and
+// the mod has only ever drawn uppercase); at most kChatMax. Backspace deletes, Enter sends, Esc
+// cancels. Typing is read every frame (chat_type, from session_tick too, so held frames lose no
+// letters). While the box is open, and after it closes until no key is held (10 s at most), this
+// copy's input is made neutral where lockstep captures it (chat_filter_input, from ls_pads), so
+// both copies run the same neutral input for this player and no game memory is changed on one
+// copy only. Buttons already held when the box opens stay held until the player lets go
+// (g_chat_hold), so opening it makes no release edge (a held Square would fire, a held R2 equip).
+// The keyboard reaches the game only through that input: every read of the key array 0x167D8D0 is
+// in the pad code 0x0AD000..0x0AEA00 (the keyboard handler 0x0AE160 builds a pad report from the
+// bindings 0x949800 and a few fixed keys), and the PC action table (0xAB850, 0x167D448) reads the
+// mouse object 0x167D3D0, not keys. The handler also keeps state between frames in 0x167D8B0:
+// toggles (bit 1: 0x0AE419, action 0xE; bit 0: 0x0AE6AB, action 0x15) and a held bit (bit 4:
+// 0x0AE72A, read outside the pad code by 0xAD1B0 from 0x522250); chat_input puts bits 0, 1, 4 back
+// as they were at open while the box is open or releasing, so typed keys leave none of them
+// changed. This is the local handler's state before capture, so both copies still see the same
+// input. Outside lockstep (cutscenes) nothing is captured, so the box cannot open there; a gap
+// between epochs (a load) keeps it open, and it closes (keeping the draft, with a toast) only when
+// co-op stops for this session.
+// Quick chat (controllers): hold the modifier (R3, 0x400; config "chatmod") and press a d-pad
+// direction: up FOLLOW ME, right OK, down WAIT, left ENEMY HERE (config "chatpreset"). While the
+// modifier is held, it and the d-pad bits are removed from the captured input, and a direction
+// the d-pad made is reset (the parser 0x0AC520 takes the direction from the d-pad bits when any is
+// set, else from the left stick with +0x12 bit 4), so while a d-pad direction is held the player
+// stands (the parser ignores the stick then); stick walking without the d-pad is unchanged. D-pad
+// bits held under the modifier stay removed until they are released (g_qc_latch), even when the
+// modifier is let go first. A preset fires on a d-pad press, not a stick push, at most every
+// 600 ms; a d-pad press one tick before the modifier also counts (that one tick has already gone
+// into lockstep).
+// Preset sounds (slot per preset, empty for now): the slot travels with the message (blk158a); the
+// playing itself is not implemented. To play one on both copies on the same tick safely, the sender
+// must not play it when the packet arrives (each copy would start it at its own wall time, and a
+// started sound changes the sound status the game reads: 0x05D740 sets bits, channel states
+// 0x6464B0). Instead the preset index would go into the lockstep input itself (a spare byte of
+// the captured entry, e.g. a pressure byte the modifier owns), so both copies see it at the same
+// tick T, and ls_pre_tick would call the game's sound start (GM_SeSet in MGSHDFix's map; its
+// address in this exe is not checked) with the slot's id at that point of the tick on both copies,
+// with sound sync on (the host's sample then includes it, the mirrored start bits match). Only short
+// one-shot effect ids are safe (no streams: 0x7DEF0 / the stream actor wait on those).
+constexpr size_t kChatMax = 40;      // fits LobbyPacket::text and one line at x 20 (the mod's in-game lines reach ~60 characters)
+constexpr int kChatLines = 4, kChatX = 20, kChatY = 60;   // top-left under the life bar: lines y 60..108, the box at 124, above the notices (202..266)
+constexpr uint64_t kChatShowMs = 8000, kChatFadeMs = 2000;
+constexpr uint32_t kNoSound = 0xFFFFFFFFu;
+struct ChatLine { int who; std::string text; uint64_t at; int kind, preset; uint32_t sound; };
+std::vector<ChatLine> g_chat_log;     // the newest 16 (the screen shows the last kChatLines)
+struct ChatPreset { const char* dir; std::string text; uint32_t sound; };
+ChatPreset g_chat_presets[4] = {{"up", "FOLLOW ME", kNoSound}, {"right", "OK", kNoSound}, {"down", "WAIT", kNoSound}, {"left", "ENEMY HERE", kNoSound}};
+struct ChatOut { LobbyPacket p; uint64_t first, last; };
+std::vector<ChatOut> g_chat_out;      // sent, not yet acknowledged
+std::vector<int32_t> g_chat_seen;     // the peer's latest message numbers (repeats are dropped)
+int32_t g_chat_tx_seq = 0;
+uint64_t g_chat_tx = 0, g_chat_rx = 0, g_chat_acked = 0, g_chat_resends = 0, g_chat_lost = 0, g_chat_dups = 0;
+uint64_t g_chat_neutral_ticks = 0, g_chat_strip_ticks = 0, g_chat_quick = 0;
+int g_chat_key_cfg = 0, g_chat_key = 0;   // config "chatkey VK" (0 = pick); the key in use
+bool g_chat_key_picked = false;           // chat_pick_key ran this session (g_chat_key may still be 0: none free)
+uint32_t g_chat_mod = 0x400;              // config "chatmod MASK": the quick-chat modifier (R3); 0 = no quick chat
+std::string g_chat_key_note;
+bool g_chat_open = false, g_chat_release = false;
+std::string g_chat_draft;
+uint64_t g_chat_closed_ms = 0, g_chat_bs_ms = 0, g_qc_last = 0;
+uint32_t g_qc_prev = 0, g_qc_prev2 = 0;   // the raw captured button word one / two ticks ago
+uint32_t g_qc_latch = 0;                  // d-pad bits held under the modifier: removed until released
+uint32_t g_qc_out = 0;                    // the button word last put into lockstep (after the filter)
+uint32_t g_chat_hold = 0;                 // buttons held when the box opened: kept until released
+uint32_t g_chat_kbtoggle = 0;             // 0x167D8B0 bits 0, 1, 4 when the box opened (restored while open)
+constexpr uint32_t kKbStateBits = 0x13;
+int g_chat_prevkey[0x100];                // key array as chat_type last saw it (typing edges)
+int g_chat_prevpad[0x100];                // key array as chat_input last saw it (the open key)
+
+// Config lines: "chatkey 0x54" (a virtual-key code), "chatmod 400" (hex button mask, 0 = off),
+// "chatpreset <up|right|down|left> <sound id or -> <TEXT>": the preset's text and its sound slot
+// (MGS2's own sound id, e.g. 0x1F; "-" = none; not played yet, see above).
+bool chat_config_line(const char* line) {
+    char a[32] = {}, snd[32] = {}; int n = 0; unsigned m = 0;
+    if (std::sscanf(line, "chatkey %31s", a) == 1) { g_chat_key_cfg = static_cast<int>(std::strtol(a, nullptr, 0)) & 0xFF; return true; }
+    if (std::sscanf(line, "chatmod %x", &m) == 1) { g_chat_mod = m & 0xFFFF; return true; }
+    if (std::sscanf(line, "chatpreset %31s %31s %n", a, snd, &n) == 2 && n > 0) {
+        for (auto& pr : g_chat_presets) {
+            if (_stricmp(pr.dir, a) != 0) continue;
+            std::string t;
+            for (const char* c = line + n; *c && *c != '\r' && *c != '\n'; ++c) t += *c;
+            while (!t.empty() && t.back() == ' ') t.pop_back();
+            extern std::string chat_clean(const std::string&);
+            t = chat_clean(t);
+            if (!t.empty()) pr.text = t;
+            pr.sound = std::strcmp(snd, "-") == 0 ? kNoSound : static_cast<uint32_t>(std::strtoul(snd, nullptr, 0));
+        }
+        return true;
+    }
+    return false;
+}
+// Allowed characters, uppercase, at most kChatMax.
+std::string chat_clean(const std::string& in) {
+    std::string out;
+    for (char c : in) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || std::strchr(" .,!?'-:/+()", c)) out += c;
+        if (out.size() >= kChatMax) break;
+    }
+    size_t b = out.find_first_not_of(' ');
+    return b == std::string::npos ? std::string() : out.substr(b);
+}
+// A typed key (virtual-key code, US layout) -> a character, 0 = none.
+char chat_char(int vk, bool shift) {
+    if (vk >= 0x41 && vk <= 0x5A) return static_cast<char>(vk);
+    if (vk >= 0x30 && vk <= 0x39) {
+        if (!shift) return static_cast<char>(vk);
+        return vk == 0x31 ? '!' : vk == 0x39 ? '(' : vk == 0x30 ? ')' : 0;
+    }
+    if (vk >= 0x60 && vk <= 0x69) return static_cast<char>('0' + vk - 0x60);
+    switch (vk) {
+    case 0x20: return ' ';
+    case 0xBE: case 0x6E: return '.';
+    case 0xBC: return ',';
+    case 0xBD: case 0x6D: return '-';
+    case 0xBF: return shift ? '?' : '/';
+    case 0x6F: return '/';
+    case 0xDE: return shift ? 0 : '\'';
+    case 0xBA: return shift ? ':' : 0;
+    case 0xBB: return shift ? '+' : 0;
+    case 0x6B: return '+';
+    }
+    return 0;
+}
+// The chat key: "chatkey" if set, else the first of T, Y, F7, F6 that the game's keyboard bindings
+// (0x949800: 21 entries {action, key, key}, read by 0x0AD070) do not use and the keyboard handler
+// does not read itself (0x0AE160: Enter, Backspace, 1, 2, shift, mouse buttons; Esc / F8 / F10 /
+// Alt are kept out too). The bindings are the player's (the launcher can remap them), so they are
+// read at run time, once per session.
+std::string g_chat_bind_text;
+void chat_pick_key() {
+    auto* tbl = reinterpret_cast<const int32_t*>(g_base + 0x949800);
+    std::vector<int> bound;
+    g_chat_bind_text.clear();
+    for (int i = 0; i < 21; ++i) {
+        char b[24]; std::snprintf(b, sizeof b, "%s%d:%X/%X", i ? " " : "", tbl[i * 3], tbl[i * 3 + 1], tbl[i * 3 + 2]);
+        g_chat_bind_text += b;
+        bound.push_back(tbl[i * 3 + 1]); bound.push_back(tbl[i * 3 + 2]);
+    }
+    static const int fixed[] = {0x01, 0x02, 0x04, 0x08, 0x0D, 0x10, 0x11, 0x12, 0x1B, 0x31, 0x32, 0x77, 0x79, 0xA0, 0xA1};
+    auto used = [&](int vk) {
+        for (int f : fixed) if (f == vk) return true;
+        for (int b : bound) if (b == vk) return true;
+        return false;
+    };
+    if (g_chat_key_cfg) {
+        g_chat_key = g_chat_key_cfg;
+        g_chat_key_note = used(g_chat_key) ? "config; ALSO A GAME KEY" : "config";
+    } else {
+        g_chat_key = 0;
+        for (int vk : {0x54, 0x59, 0x76, 0x75}) if (!used(vk)) { g_chat_key = vk; break; }
+        g_chat_key_note = g_chat_key ? "picked" : "none free";
+    }
+    logf("chat: key %02X (%s); game key bindings {action:key/key}: %s", g_chat_key, g_chat_key_note.c_str(), g_chat_bind_text.c_str());
+    g_chat_key_picked = true;   // once per session, even when none is free (no search and log every frame)
+    if (!g_chat_key) toast("CHAT: NO FREE KEY (SET CHATKEY)");
+}
+void chat_reset() {
+    g_chat_out.clear(); g_chat_seen.clear(); g_chat_log.clear(); g_chat_tx_seq = 0;   // the log too: P1 / P2 name other people next session
+    g_chat_open = false; g_chat_release = false; g_chat_draft.clear(); g_chat_key = 0; g_chat_key_picked = false;
+    g_qc_prev = g_qc_prev2 = g_qc_latch = g_qc_out = g_chat_hold = 0;
+}
+void chat_log_add(int who, const std::string& text, int kind, int preset, uint32_t sound) {
+    g_chat_log.push_back({who, text, GetTickCount64(), kind, preset, sound});
+    if (g_chat_log.size() > 16) g_chat_log.erase(g_chat_log.begin());
+}
+bool chat_send(const std::string& text, int kind, int preset, uint32_t sound) {
+    if (!g_session || g_sock == INVALID_SOCKET || (g_ls_role != 1 && g_ls_role != 2) || text.empty()) return false;
+    ChatOut o{};
+    LobbyPacket& p = o.p;
+    p.magic = kLobbyMagic; p.type = LP_CHAT; p.proto = kLobbyProto; p.build = lobby_build();
+    p.seq = ++g_chat_tx_seq; p.proc = static_cast<int32_t>(g_session_nonce);
+    p.arg[0] = static_cast<int16_t>(kind); p.arg[1] = static_cast<int16_t>(preset);
+    p.blk6 = static_cast<uint32_t>(g_ls_role); p.blk158a = sound;
+    std::snprintf(p.text, sizeof p.text, "%s", text.c_str());
+    o.first = o.last = GetTickCount64();
+    if (g_chat_out.size() >= 16) { g_chat_out.erase(g_chat_out.begin()); ++g_chat_lost; }
+    g_chat_out.push_back(o);
+    net_tx(&p, sizeof p);
+    ++g_chat_tx;
+    chat_log_add(g_ls_role, text, kind, preset, sound);   // the sender's own screen too
+    logf("chat: P%d says \"%s\" (%s, message %d)", g_ls_role, text.c_str(), kind ? "quick chat" : "typed", p.seq);
+    return true;
+}
+void chat_pump(uint64_t now) {   // session_tick, every frame in a session
+    for (size_t i = 0; i < g_chat_out.size();) {
+        ChatOut& o = g_chat_out[i];
+        if (now - o.first > static_cast<uint64_t>(g_to_silence)) { logf("chat: message %d was not acknowledged in %d ms", o.p.seq, g_to_silence); ++g_chat_lost; g_chat_out.erase(g_chat_out.begin() + static_cast<long>(i)); continue; }   // the session ends (NO SIGNAL) by then
+        if (now - o.last >= 200) { o.last = now; o.p.proc = static_cast<int32_t>(g_session_nonce); net_tx(&o.p, sizeof o.p); ++g_chat_resends; }
+        ++i;
+    }
+}
+bool chat_handle(const LobbyPacket& p, bool from_peer) {
+    if (p.type != LP_CHAT && p.type != LP_CHATACK) return false;
+    if (!g_session || !from_peer || static_cast<uint32_t>(p.proc) != g_session_nonce) return true;
+    if (p.type == LP_CHATACK) {
+        for (size_t i = 0; i < g_chat_out.size(); ++i)
+            if (g_chat_out[i].p.seq == p.seq) { g_chat_out.erase(g_chat_out.begin() + static_cast<long>(i)); ++g_chat_acked; break; }
+        return true;
+    }
+    LobbyPacket a{}; a.magic = kLobbyMagic; a.type = LP_CHATACK; a.proto = kLobbyProto; a.build = lobby_build();
+    a.seq = p.seq; a.proc = static_cast<int32_t>(g_session_nonce);
+    net_tx(&a, sizeof a);   // every copy is acknowledged (the first ACK may be lost)
+    if (static_cast<int>(p.blk6) != 3 - g_ls_role) return true;   // only the other player's
+    for (int32_t s : g_chat_seen) if (s == p.seq) { ++g_chat_dups; return true; }
+    g_chat_seen.push_back(p.seq);
+    if (g_chat_seen.size() > 64) g_chat_seen.erase(g_chat_seen.begin());
+    std::string t = chat_clean(std::string(p.text, strnlen(p.text, sizeof p.text)));
+    if (t.empty()) return true;
+    chat_log_add(static_cast<int>(p.blk6), t, p.arg[0], p.arg[1], p.blk158a);
+    ++g_chat_rx;
+    logf("chat: P%u said \"%s\" (%s, message %d)", p.blk6, t.c_str(), p.arg[0] ? "quick chat" : "typed", p.seq);
+    return true;
+}
+void chat_close(bool keep_draft, const char* why) {
+    if (!g_chat_open) return;
+    g_chat_open = false;
+    if (!keep_draft) g_chat_draft.clear();
+    // the input stays neutral until no key is held (the Enter / Esc that closed it, letters still down)
+    g_chat_release = true; g_chat_closed_ms = GetTickCount64();
+    logf("chat: box closed (%s)", why);
+}
+// Typing into the open box: every frame (session_tick, held frames too, and chat_input before the
+// capture), so a key pressed and released during a lockstep hold is not lost.
+void chat_type(uint64_t now) {
+    auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
+    auto edge = [&](int vk) { return keys[vk] && !g_chat_prevkey[vk]; };
+    if (g_chat_open) {
+        bool shift = keys[0x10] || keys[0xA0] || keys[0xA1];
+        for (int vk = 0x20; vk < 0x100; ++vk) {
+            if (!edge(vk) || g_chat_draft.size() >= kChatMax) continue;
+            if (vk == 0x20 && g_chat_draft.empty()) continue;   // no leading space
+            if (char c = chat_char(vk, shift)) g_chat_draft += c;
+        }
+        if (edge(0x08)) { if (!g_chat_draft.empty()) g_chat_draft.pop_back(); g_chat_bs_ms = now + 400; }
+        else if (keys[0x08] && now >= g_chat_bs_ms) { if (!g_chat_draft.empty()) g_chat_draft.pop_back(); g_chat_bs_ms = now + 60; }   // held: repeat
+        if (edge(0x0D)) {
+            std::string t = chat_clean(g_chat_draft);
+            while (!t.empty() && t.back() == ' ') t.pop_back();
+            if (!t.empty()) chat_send(t, 0, -1, kNoSound);
+            chat_close(false, t.empty() ? "empty" : "sent");
+        } else if (edge(0x1B)) chat_close(false, "cancelled");
+    }
+    for (int vk = 0; vk < 0x100; ++vk) g_chat_prevkey[vk] = keys[vk];
+}
+// The open key, the end of the release, the keyboard handler's state (pad post hook, before ls_pads
+// captures this tick's input).
+void chat_input() {
+    auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
+    auto* kbstate = reinterpret_cast<uint32_t*>(g_base + 0x167D8B0);
+    uint64_t now = GetTickCount64();
+    bool can = g_session && g_ls_active && !g_ls_off && !g_ls_dead && (g_ls_role == 1 || g_ls_role == 2);
+    bool keep = g_session && !g_ls_off && !g_ls_dead && (g_ls_role == 1 || g_ls_role == 2);   // a load between epochs does not close the box
+    if (can && !g_chat_key_picked) chat_pick_key();
+    if (g_chat_open && !keep) {
+        chat_close(true, g_session ? "co-op paused; draft kept" : "session over");
+        if (g_session) toast("CHAT CLOSED (DRAFT KEPT)");
+    } else if (!g_chat_open && can && g_chat_key && keys[g_chat_key] && !g_chat_prevpad[g_chat_key] && !keys[0x12]) {
+        g_chat_open = true;
+        if (!g_chat_release) {   // a new box: keep the buttons lockstep holds now (no release edge), no d-pad
+            g_chat_hold = g_qc_out & ~0xF000u;
+            g_chat_kbtoggle = *kbstate & kKbStateBits;
+        }
+        g_chat_release = false;
+        for (int vk = 0; vk < 0x100; ++vk) g_chat_prevkey[vk] = keys[vk];   // the open key is not typed
+        logf("chat: box opened");
+    } else chat_type(now);
+    if (g_chat_release) {   // after closing: neutral until no key at all is held (at most 10 s)
+        bool held = false;
+        for (int vk = 1; vk < 0x100 && !held; ++vk) if (keys[vk]) held = true;
+        if (!held || now - g_chat_closed_ms > 10000) g_chat_release = false;
+    }
+    if (g_chat_open || g_chat_release) {   // typed keys flip no toggle (bits 0 / 1: 0x0AE6AB / 0x0AE419) and set no held bit (4: 0x0AE72A)
+        g_chat_kbtoggle &= *kbstate | 0x3u;   // a held bit that dropped stays dropped
+        *kbstate = (*kbstate & ~kKbStateBits) | g_chat_kbtoggle;
+    }
+    for (int vk = 0; vk < 0x100; ++vk) g_chat_prevpad[vk] = keys[vk];
+}
+// The captured input (ls_pads, this copy's direct-pad entry for tick T + delay), before it is
+// scheduled and sent: what both copies will run for this player.
+void chat_filter_input(unsigned char* e) {
+    if (!g_session) return;
+    uint32_t raw; std::memcpy(&raw, e + 4, 4);
+    if (g_chat_open || g_chat_release) {   // typing: stand still, no new button
+        g_chat_hold &= raw;                              // held at open: kept until let go (the release edge then comes as it would have)
+        std::memcpy(e + 4, &g_chat_hold, 4);
+        std::memset(e + 8, 0, 8);                        // edges (ls_apply recomputes them)
+        uint16_t dir = 0xFFFF, fl = 0; std::memcpy(e + 0x10, &dir, 2); std::memcpy(e + 0x12, &fl, 2);
+        std::memset(e + 0x14, 0x80, 4);                  // sticks centred
+        if (!g_chat_hold) std::memset(e + 0x18, 0, kIn - 0x18);   // pressure bytes (kept while a held button needs its pressure)
+        ++g_chat_neutral_ticks;
+        g_qc_latch = 0;
+        g_qc_prev2 = g_qc_prev; g_qc_prev = raw; g_qc_out = g_chat_hold;
+        return;
+    }
+    if (g_chat_mod && (raw & g_chat_mod) == g_chat_mod) {
+        uint16_t fl; std::memcpy(&fl, e + 0x12, 2);
+        bool dpad_dir = !(fl & 4);   // the direction (if any) came from the d-pad, not the stick
+        // a d-pad press this tick, or on the tick before the modifier went down
+        bool first = (g_qc_prev & g_chat_mod) != g_chat_mod;
+        uint32_t press = raw & 0xF000u & ~(first ? (g_qc_prev & g_qc_prev2) : g_qc_prev);
+        uint64_t now = GetTickCount64();
+        if (press && dpad_dir && now - g_qc_last >= 600 && (g_ls_role == 1 || g_ls_role == 2)) {
+            int i = (press & 0x1000) ? 0 : (press & 0x2000) ? 1 : (press & 0x4000) ? 2 : 3;
+            g_qc_last = now;
+            if (chat_send(g_chat_presets[i].text, 1, i, g_chat_presets[i].sound)) ++g_chat_quick;
+        }
+        g_qc_latch = raw & 0xF000u;   // these stay removed until released, even after the modifier
+        uint32_t b = raw & ~(g_chat_mod | 0xF000u);
+        std::memcpy(e + 4, &b, 4);
+        if (dpad_dir) { uint16_t dir = 0xFFFF, f0 = 0; std::memcpy(e + 0x10, &dir, 2); std::memcpy(e + 0x12, &f0, 2); }
+        ++g_chat_strip_ticks;
+    } else if (g_qc_latch) {   // the modifier is up, but d-pad bits of the combo are still held
+        g_qc_latch &= raw;
+        if (g_qc_latch) {
+            uint32_t b = raw & ~g_qc_latch;
+            std::memcpy(e + 4, &b, 4);
+            uint16_t fl; std::memcpy(&fl, e + 0x12, 2);
+            if (!(fl & 4)) { uint16_t dir = 0xFFFF, f0 = 0; std::memcpy(e + 0x10, &dir, 2); std::memcpy(e + 0x12, &f0, 2); }
+            ++g_chat_strip_ticks;
+        }
+    }
+    g_qc_prev2 = g_qc_prev; g_qc_prev = raw;
+    std::memcpy(&g_qc_out, e + 4, 4);
+}
+// Drawing (lobby_draw, render pass).
+bool chat_draw_wanted(uint64_t now) {
+    if (!g_session && g_chat_log.empty()) return false;
+    if (g_chat_open) return true;
+    for (auto& l : g_chat_log) if (now - l.at < kChatShowMs) return true;
+    return false;
+}
+void chat_text(int x, int y, int r, int g, int b, int a, const char* s) {
+    // 0x20 bytes a glyph (0x95020), no bounds check in 0x77AF0: skip a line that would leave the
+    // game's own text drawn after ours less than 0x100 bytes of the buffer (end [0x1541140])
+    if (at<uint64_t>(0x15410D8) + (std::strlen(s) + 4) * 0x20 + 0x100 > at<uint64_t>(0x1541140)) return;
+    reinterpret_cast<void (*)(int, int, int, int)>(g_base + 0x77970)(1, x, y, 0);
+    reinterpret_cast<void (*)(int, int, int, int, int)>(g_base + 0x77940)(1, r, g, b, a);
+    reinterpret_cast<void (*)(const char*, ...)>(g_base + 0x777A0)("%s", s);
+}
+void chat_draw(uint64_t now) {
+    size_t n = g_chat_log.size(), first = n > static_cast<size_t>(kChatLines) ? n - kChatLines : 0;
+    char line[64];
+    int row = 0;
+    for (size_t i = first; i < n; ++i, ++row) {   // oldest at the top; a line keeps its row while it fades
+        const ChatLine& l = g_chat_log[i];
+        uint64_t age = now - l.at;
+        if (!g_chat_open && age >= kChatShowMs) continue;
+        int a = 0x80;
+        if (!g_chat_open && age > kChatShowMs - kChatFadeMs) a = static_cast<int>(0x80 * (kChatShowMs - age) / kChatFadeMs);
+        if (a <= 0) continue;   // the glyph writer (0x77C2A) treats alpha 0 as 0x80 (opaque)
+        int r = l.who == 1 ? 0x60 : 0x80, g = 0x80, b = l.who == 1 ? 0x80 : 0x50;   // P1 cyan, P2 yellow
+        std::snprintf(line, sizeof line, "P%d: %s", l.who, l.text.c_str());
+        chat_text(kChatX, kChatY + row * 16, r * a / 0x80, g * a / 0x80, b * a / 0x80, a, line);
+    }
+    if (g_chat_open) {
+        std::snprintf(line, sizeof line, "SAY: %s_", g_chat_draft.c_str());
+        chat_text(kChatX, kChatY + kChatLines * 16, 0x80, 0x80, 0x80, 0x80, line);
+    }
+}
+
 void hooked_padpost(void* a, void* b) {   // 0x0AB020, called by the pad actor right after the pad update
+    chat_input();   // before ls_pads captures this tick's input (the frame that opens the box is already neutral)
     if (g_ls_role && (g_ls_off || g_sync)) sync_pump();   // drains the socket itself only while co-op is paused in game
     if (g_ls_role && g_ls_active && g_sock != INVALID_SOCKET) { g_idle_was = false; ls_pads(); }
     else if (g_ls_role && !g_ls_active && !g_ls_off && (g_sync == 0 || g_sync == 4) && g_sock != INVALID_SOCKET) idle_follow();
@@ -6405,6 +6794,7 @@ void session_tick() {
     session_quit_check();
     notice_update(now);
     if (!g_session) return;
+    { void chat_pump(uint64_t); void chat_type(uint64_t); chat_pump(now); chat_type(now); }   // resends until acknowledged; typing into the box (held frames too)
     if (now - g_status_last >= 250) {   // in every lobby state: a guest still on its title (state 3, until lobby_apply_* finds the main menu idle) shows its running frames to a host that has started
         g_status_last = now; session_send_status();
         static uint64_t ping_last = 0;
@@ -6786,6 +7176,48 @@ void register_ls_methods(coopbridge::Server& s) {
         auto take = [&](const char* k, int& dst, int lo) { if (!p.get(k).isNull()) dst = std::max(lo, static_cast<int>(p.get(k).asNumber(dst))); };
         take("silence", g_to_silence, 1000); take("stuck", g_to_stuck, 1000); take("refused", g_to_refused, 100); take("lobby", g_to_lobby, 1000); take("notice", g_notice_ms, 0);
         Value v = Value::object(); session_state(v); return v.get("timeouts");
+    });
+    // Chat (see "chat"). chat.send {text} or {preset 0..3}: this player sends as if typed / quick
+    // chat (sessions only). chat.state: read-only.
+    s.Register("chat.send", [](const Value& p) {
+        int preset = p.get("preset").isNull() ? -1 : static_cast<int>(p.get("preset").asNumber(-1));
+        Value v = Value::object();
+        if (preset > 3) preset = -1;
+        std::string t = preset >= 0 ? g_chat_presets[preset].text : chat_clean(p.get("text").asString(""));
+        while (!t.empty() && t.back() == ' ') t.pop_back();
+        bool ok = chat_send(t, preset >= 0 ? 1 : 0, preset, preset >= 0 ? g_chat_presets[preset].sound : kNoSound);
+        if (ok && preset >= 0) ++g_chat_quick;
+        v.set("sent", ok); v.set("text", t); v.set("seq", static_cast<double>(g_chat_tx_seq));
+        if (!ok) v.set("why", std::string(!g_session ? "no session" : t.empty() ? "empty text" : "no socket / role"));
+        return v;
+    });
+    s.Register("chat.state", [](const Value&) {
+        Value v = Value::object();
+        uint64_t now = GetTickCount64();
+        v.set("session", g_session); v.set("player", static_cast<double>(g_session ? g_ls_role : 0));
+        v.set("open", g_chat_open); v.set("release", g_chat_release); v.set("draft", g_chat_draft);
+        v.set("key", static_cast<double>(g_chat_key)); v.set("keyNote", g_chat_key_note); v.set("bindings", g_chat_bind_text);
+        v.set("mod", static_cast<double>(g_chat_mod));
+        v.set("tx", static_cast<double>(g_chat_tx)); v.set("rx", static_cast<double>(g_chat_rx)); v.set("acked", static_cast<double>(g_chat_acked));
+        v.set("resends", static_cast<double>(g_chat_resends)); v.set("lost", static_cast<double>(g_chat_lost)); v.set("dups", static_cast<double>(g_chat_dups));
+        v.set("outbox", static_cast<double>(g_chat_out.size()));
+        v.set("neutralTicks", static_cast<double>(g_chat_neutral_ticks)); v.set("stripTicks", static_cast<double>(g_chat_strip_ticks)); v.set("quickSent", static_cast<double>(g_chat_quick));
+        Value log = Value::array();
+        for (auto& l : g_chat_log) {
+            Value e = Value::object();
+            e.set("who", static_cast<double>(l.who)); e.set("text", l.text); e.set("ageMs", static_cast<double>(now - l.at));
+            e.set("kind", std::string(l.kind ? "quick" : "typed")); e.set("preset", static_cast<double>(l.preset));
+            e.set("sound", l.sound == kNoSound ? -1.0 : static_cast<double>(l.sound));
+            log.push(e);
+        }
+        v.set("log", log);
+        Value pr = Value::array();
+        for (auto& c : g_chat_presets) {
+            Value e = Value::object(); e.set("dir", std::string(c.dir)); e.set("text", c.text); e.set("sound", c.sound == kNoSound ? -1.0 : static_cast<double>(c.sound));
+            pr.push(e);
+        }
+        v.set("presets", pr);
+        return v;
     });
 }
 
@@ -7241,7 +7673,7 @@ DWORD WINAPI worker(LPVOID) {
         const std::initializer_list<unsigned char> idx_load = {0x8B, 0x8F, 0xA0, 0x05, 0x00, 0x00};   // mov ecx,[rdi+0x5A0]
         std::vector<std::string> bad;
         auto need = [&](bool ok, const char* what) { if (!ok) bad.emplace_back(what); };
-        need(rel_ok(0x4B8ED9, {0x48, 0x8B, 0x05}, 0x17DF6A0), "4B8ED9");
+        need(rel_ok(0x4B8ED9, {0x48, 0x8B, 0x05}, 0x17DF6A0) && bytes_ok(0x4B8EEE, {0x48, 0x8D, 0x4C, 0x24, 0x30}), "4B8ED9");
         need(bytes_ok(0x4EB1EE, {0x4C, 0x63, 0xBC, 0x24, 0xD0, 0x00, 0x00, 0x00}), "4EB1EE");
         need(rel_ok(0x4EB442, {0x8B, 0x15}, 0x17DF7E8), "4EB442");
         need(bytes_ok(0x4EB537, {0x48, 0x8D, 0x04, 0xC5, 0x10, 0xD7, 0x67, 0x01}) && bytes_ok(0x4EB550, {0x48, 0x89, 0x86, 0x98, 0x05, 0x00, 0x00}), "4EB537");
@@ -7259,7 +7691,7 @@ DWORD WINAPI worker(LPVOID) {
         if (bad.empty()) {
             int n = 0, want = 0;
             auto mk = [&](SafetyHookMid& h, uint32_t rva, safetyhook::MidHookFn fn) { ++want; if ((h = safetyhook::create_mid(g_base + rva, fn))) ++n; };
-            mk(g_nik_start_mid, 0x4B8EE0, nik_start_mid);
+            mk(g_nik_start_mid, 0x4B8EEE, nik_start_mid);
             mk(g_nik_index_mid, 0x4EB1F6, nik_index_mid);
             mk(g_nik_camslot_mid, 0x4EB448, nik_camslot_mid);
             mk(g_nik_pad_mid, 0x4EB550, nik_pad_mid);
