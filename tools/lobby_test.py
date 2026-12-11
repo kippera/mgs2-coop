@@ -5,9 +5,10 @@ copy 1 opens the CO-OP panel (F8) and hosts, copy 2 opens it, switches to JOIN a
 intro; the host's confirm presses advance it (the guest's pad follows the host's) until the player
 appears on both and lockstep runs. Prints the lobby and lockstep state at each stage and takes
 screenshots (local/shots/lobbytest_*).
-Usage: python3 -I lobby_test.py [--chapter tanker-plant|tanker|plant] [--ticks N] [--load [--up N] [--area AREA]] [--p2look LABEL]"""
+Usage: python3 -I lobby_test.py [--chapter tanker-plant|tanker|plant] [--ticks N] [--load [--up N] [--area AREA]] [--p2look LABEL] [--p1look LABEL|area]"""
 import argparse
 import os
+import struct
 import sys
 import time
 
@@ -45,6 +46,65 @@ class Copy:
             if self.lobby()["row"] == row: return
             self.pad("DOWN")
 
+    def looks(self):
+        return self.mod.call("lobby.looks")["looks"]
+
+    def pick_look(self, label):
+        """The P2 LOOK row's list: CONFIRM (Enter) opens it, UP / DOWN to the wanted line ("random", a
+        label, "" = P1's look), Enter picks it. Returns True when the panel shows that pick."""
+        if self.lobby().get("p2look") == label: return True
+        self.goto_row(4)
+        self.key(0x0D)
+        lp = self.lobby().get("lookPicker", {})
+        if not lp.get("open"):
+            print(f"{self.game}: the look list did not open: {lp}", flush=True)
+            return False
+        lines = lp.get("lines", [])
+        if label not in lines:
+            print(f"{self.game}: '{label}' is not in the look list", flush=True)
+            self.key(0x1B); return False
+        for _ in range(len(lines) + 2):
+            lp = self.lobby()["lookPicker"]
+            if lp.get("label") == label: break
+            want, cur = lines.index(label), lp.get("cur", 0)
+            self.pad("DOWN" if want > cur else "UP")
+        lp = self.lobby()["lookPicker"]
+        if lp.get("label") != label:
+            print(f"{self.game}: the list cursor is on '{lp.get('label')}', not '{label}'", flush=True)
+            self.key(0x1B); return False
+        self.key(0x0D)
+        lb = self.lobby()
+        if lb["lookPicker"].get("open") or not lb["open"]:
+            print(f"{self.game}: after the pick the list is {'open' if lb['lookPicker'].get('open') else 'closed'}, the panel {'open' if lb['open'] else 'closed'}", flush=True)
+            return False
+        return lb.get("p2look") == label
+
+    def pick_p1_look(self, label):
+        """HOST mode: the same row is P1 LOOK (TEST); its list holds "" (AREA DEFAULT) and the P1 looks.
+        CONFIRM (Enter) opens it, UP / DOWN to the label, Enter picks. True when the panel shows it."""
+        if self.lobby().get("p1look") == label: return True
+        self.goto_row(4)
+        self.key(0x0D)
+        lp = self.lobby().get("lookPicker", {})
+        if not lp.get("open") or not lp.get("p1"):
+            print(f"{self.game}: the P1 look list did not open: {lp}", flush=True)
+            return False
+        lines = lp.get("lines", [])
+        if label not in lines:
+            print(f"{self.game}: '{label}' is not in the P1 look list", flush=True)
+            self.key(0x1B); return False
+        for _ in range(len(lines) + 2):
+            lp = self.lobby()["lookPicker"]
+            if lp.get("label") == label: break
+            want, cur = lines.index(label), lp.get("cur", 0)
+            self.pad("DOWN" if want > cur else "UP")
+        if self.lobby()["lookPicker"].get("label") != label:
+            print(f"{self.game}: the P1 list cursor is on '{self.lobby()['lookPicker'].get('label')}', not '{label}'", flush=True)
+            self.key(0x1B); return False
+        self.key(0x0D)
+        lb = self.lobby()
+        return not lb["lookPicker"].get("open") and lb["open"] and lb.get("p1look") == label
+
     def set_mode(self, mode):
         if self.lobby()["mode"] != mode:
             self.goto_row(0); self.pad("RIGHT")
@@ -74,22 +134,30 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chapter", default="plant", choices=sorted(CHAPTER_ROW))
     ap.add_argument("--ticks", type=int, default=600, help="lockstep ticks to watch after P2 spawns")
-    ap.add_argument("--p2look", default="any", help="model label the guest picks on the P2 LOOK row (dvr sna iro gbs nin olg olp tng; empty: P1's look; "
-                    "random: the panel's RANDOM; any (default): this test picks one of the six at random, for coverage)")
+    ap.add_argument("--p2look", default="any", help="look label the guest picks in the P2 LOOK row's list (see the bridge's lobby.looks, e.g. dvr sna tng gtk; "
+                    "empty: P1's look; random: the panel's RANDOM; any (default): this test picks one of the tested looks at random, for coverage)")
     ap.add_argument("--load", action="store_true", help="the host loads its newest save (LOAD GAME) instead of NEW GAME")
     ap.add_argument("--up", type=int, default=0, help="with --load: press UP N times in the load list before the confirm (unverified direction; see the loadlist_cursor shot)")
     ap.add_argument("--area", default="", help="with --load: the area the host's save must load (e.g. w14a); fail otherwise")
+    ap.add_argument("--p1look", default=None, help="P1 LOOK (TEST): the label the host picks in its P1 LOOK list (lobby.looks with p1; 'area': the area's model). "
+                    "Default: leave the host's setting as it is")
     a = ap.parse_args()
+    if a.p1look == "area": a.p1look = ""
+    host, guest = Copy("game"), Copy("game2")
     if a.p2look == "any":
         import random
-        a.p2look = random.choice(["", "dvr", "sna", "iro", "gbs", "nin", "olg", "olp", "tng"])
+        a.p2look = random.choice([lk["label"] for lk in guest.looks() if lk["tested"]])
         print(f"P2 look for this run (random): '{a.p2look}'", flush=True)
-    host, guest = Copy("game"), Copy("game2")
     for c in (host, guest):
         if not c.lobby()["idle"]:
             print(f"{c.game} is not on the idle main menu"); return 1
     # host: open the panel, go to the last row (HOST GAME), confirm
-    host.key(0x77); host.set_mode(0); host.goto_row(5)
+    host.key(0x77); host.set_mode(0)
+    if a.p1look is not None:
+        if not host.pick_p1_look(a.p1look):
+            print(f"FAILED: P1 look (host has '{host.lobby().get('p1look')}')"); return 1
+        print(f"host P1 look '{host.lobby().get('p1look')}'", flush=True)
+    host.goto_row(5)
     host.key(0x0D)
     # guest: open the panel, MODE -> JOIN, type the host's address, last row (JOIN GAME), confirm
     guest.key(0x77); guest.set_mode(1)
@@ -98,12 +166,8 @@ def main():
     print(f"guest typed ip '{typed}'", flush=True)
     if typed != "127.0.0.1":
         print("FAILED: IP entry"); return 1
-    # P2 LOOK row: right until the wanted label is set (always: the guest remembers its last pick)
-    if guest.lobby().get("p2look") != a.p2look:
-        guest.goto_row(4)
-        for _ in range(11):
-            if guest.lobby().get("p2look") == a.p2look: break
-            guest.pad("RIGHT")
+    # P2 LOOK row: pick the wanted look in its list (always checked: the guest remembers its last pick)
+    guest.pick_look(a.p2look)
     print(f"guest P2 look '{guest.lobby().get('p2look')}'", flush=True)
     if guest.lobby().get("p2look") != a.p2look:
         print("FAILED: P2 look"); return 1
@@ -170,6 +234,22 @@ def main():
         c.shot("play")
     sts = [c.mod.call("ls.state") for c in (host, guest)]
     ok = all(st["active"] and st["tick"] > 0 and st["mismatches"] == 0 for st in sts)
+    lbs = [c.lobby() for c in (host, guest)]
+    for c, lb in zip((host, guest), lbs):
+        print(f"{c.game}: P1 look setting '{lb.get('p1look')}' built with '{lb.get('p1lookOn')}' (tag {lb.get('p1lookTag')})", flush=True)
+    if a.p1look is not None and any(lb.get("p1lookOn") != a.p1look for lb in lbs):
+        print(f"FAILED: P1 look not '{a.p1look}' on both copies (a refusal: see the 'P1 look' log lines)"); return 4
+    # P1's close-up body (script chara 0x547370: update 0x547010 and the level-3 actor 0x547300) is not
+    # built while P1 wears a look (hooked_closeup_ctor), so its camera-dependent [0x15520A0] bit 0x40 stays clear.
+    from actors import BASE, actors, readabs
+    closeup_bad = []
+    for c, lb in zip((host, guest), lbs):
+        cu = sum(1 for x in actors(c.re) if x[2] in (0x547010, 0x547300))
+        f = struct.unpack("<I", readabs(c.re, BASE + 0x15520A0, 4))[0]
+        print(f"{c.game}: close-up body actors (0x547010 / 0x547300) {cu}, [0x15520A0] {f:08X}", flush=True)
+        if lb.get("p1lookOn") and (cu or f & 0x40): closeup_bad.append(c.game)
+    if closeup_bad:
+        print(f"FAILED: P1 wears a look but the close-up body is built or bit 0x40 is set on {closeup_bad}"); return 5
     print("PASS" if ok else "FAILED: lockstep not running" if not all(st["active"] for st in sts) else "MISMATCHES")
     return 0 if ok else 2
 

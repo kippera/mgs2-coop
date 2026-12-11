@@ -493,6 +493,16 @@ int hooked_confreturn() {   // 0x74280
 // only while no stage load is running (game control state 1, no pending HD/stage work).
 extern std::wstring g_plugin_dir;
 std::string g_p2cv2_path; uint32_t g_p2cv2_hash = 0; int g_p2cv2_tick = 30;
+unsigned char* g_p2cv2_buf = nullptr; size_t g_p2cv2_n = 0;   // the last p2_cv2_load's heap 2 block (look heap budget)
+// look heap (defined after the gear loader): the budget check, heap 2 logging, freeing what a failed load took.
+// A heap 2 block of n bytes at alignment 0x80 (0xAAEA0): n rounded to 16 plus the 0x30 header
+// (0xAAEA5..0xAAEB2), plus the worst-case alignment padding the allocator charges to the block
+// (0xAAF04..0xAAF4A: the padding depends on the block's address, so the budget takes the most).
+inline size_t look_blk(size_t n) { return ((n + 15) & ~static_cast<size_t>(15)) + 0x30 + 0x80; }
+std::string look_budget_check(size_t need, const char* what, size_t reserve = 0x200000);
+void heap2_log(const char* what);
+void heap2_free_now(void* p);
+std::string cache_room(int keys, const char* what);
 std::string p2_cv2_load() {
     if (!g_p2cv2_hash || g_p2cv2_path.empty()) return "off";
     using Find = void* (*)(uint32_t);
@@ -513,14 +523,22 @@ std::string p2_cv2_load() {
     } else return "cannot open the file";
     if (data.size() < 8 || *reinterpret_cast<uint32_t*>(data.data()) != 0x11B65D || *reinterpret_cast<uint32_t*>(data.data() + 4) < 21)
         return "not a usable cv2 (magic 0x11B65D, >= 21 entries)";
-    if (static_cast<uint64_t>(at<uint32_t>(0x17DBC54)) < data.size() + 0x200000) return "heap 2 too full";
+    if (std::string b = look_budget_check(look_blk(data.size()), "p2cv2"); !b.empty()) return b;
+    if (std::string b = cache_room(1, "p2cv2"); !b.empty()) return b;
     using Alloc = void* (*)(int, void**, uint64_t, int);
     auto* buf = static_cast<unsigned char*>(reinterpret_cast<Alloc>(g_base + 0x0AAEA0)(2, nullptr, data.size(), 0x80));
-    if (!buf) return "heap 2 allocation failed";
+    if (!buf) { heap2_log("p2cv2: heap 2 allocation failed (heap differs between copies?)"); return "heap 2 allocation failed"; }
     std::memcpy(buf, data.data(), data.size());
     using Reg = int (*)(void*, uint32_t, int);
     int r = reinterpret_cast<Reg>(g_base + 0x0AEB40)(buf, kc, 1);
-    if (r != 1 || !find(kc)) return "registration failed (" + std::to_string(r) + ")";
+    if (r != 1 || !find(kc)) {   // a cv2 binds nothing at registration: an unregistered block is freed at once
+        if (find(kc) != buf) heap2_free_now(buf);
+        else { g_p2cv2_buf = buf; g_p2cv2_n = data.size(); }   // registered after all: counted until the area changes
+        heap2_log("p2cv2: registration failed (heap differs between copies?)");
+        return "registration failed (" + std::to_string(r) + ")";
+    }
+    g_p2cv2_buf = buf; g_p2cv2_n = data.size();
+    heap2_log("p2cv2 loaded");
     return "READY";
 }
 
@@ -571,6 +589,112 @@ void* cache_find(uint32_t key) {
     at<uint64_t>(0x1681270) = keep;
     return r;
 }
+// Room in the resource cache (512 slots; a full table makes the insert 0xAEB40 return -1: 0xAE9D0
+// met no empty slot, [0x1681270] = 0). Each load counts the cache keys it will add (kms 0x0A / cv2 0x02
+// / evm 0x04; tri keys never enter the cache) and is refused before any allocation unless "cachereserve"
+// empty slots stay for the game's own inserts (a pack swapped during play: the zms swap 0xAEE50).
+// Lockstep: the table is the same on both copies (the area load, the game's in-play swaps on the
+// same tick, the mod's inserts and cache_delete at the same ticks), the setting is shared, so both
+// copies refuse at the same tick; every "look heap:" line logs the empty count to show it.
+int g_cache_reserve = 16;   // shared sim setting "cachereserve": empty resource-cache slots kept for the game's own inserts
+int cache_empty_slots() {   // slots 0xAE9D0 treats as empty (key & 0x1FFFFFFF == 0)
+    auto* t = &at<unsigned char>(0x167E270); int n = 0;
+    for (int i = 0; i < 0x200; ++i) n += (*reinterpret_cast<const uint32_t*>(t + i * 0x18) & 0x1FFFFFFFu) == 0;
+    return n;
+}
+std::string cache_room(int keys, const char* what) {
+    int e = cache_empty_slots();
+    if (e - keys >= g_cache_reserve) return "";
+    logf("look heap: %s refused at epoch %u tick %u: resource cache %d empty, needs %d, keeps %d", what, g_ls_epoch, g_ls_T, e, keys, g_cache_reserve);
+    return "resource cache full";
+}
+// A failed registration leaves the HD names it registered (0x17F90) unbound in the map 0xAAA470
+// ([0xAAA478] counts them), which stage_loader_idle needs empty. pend0 (the count before the load's
+// HD names) is 0 when stage_loader_idle passed, so only this load's names are there: cleared as the
+// stage loader does after a load (0x18A70: lea rcx,0xAAA470; jmp 0x16B50; its caller 0xA37E0).
+void hd_pending_clear(uint64_t pend0, const char* what) {
+    uint64_t pend = at<uint64_t>(0xAAA478);
+    if (pend0 || !pend) return;
+    reinterpret_cast<void (*)()>(g_base + 0x018A70)();
+    logf("%s: %llu unbound HD names cleared, HD pending now %llu", what, static_cast<unsigned long long>(pend), static_cast<unsigned long long>(at<uint64_t>(0xAAA478)));
+}
+// ---- look heap: taking a runtime load out of heap 2 again ------------------------------------------
+// The mod's loads (a look's kms / cv2 / tri / helmet pieces, the wig, gear sets, p2cv2) are heap 2
+// blocks (0xAAEA0, align 0x80) registered with the resource cache (0xAEB40). An unload mirrors the
+// game's own mid-play unload 0xA44F0 (a pack swapped during play, called from 0x1D51CE / 0x1D525A):
+// per entry, for a tri (key 0x13xxxxxx) the texture-bank record is taken out of the tri table by
+// 0x83190(tri) (finds the record whose +0x418 is the tri, shifts the table 0x17D4DC0 down, lowers the
+// count [0x15520E4], returns the record) and freed (0xAB160); 0x18760(p, p + size) marks the HD
+// entries bound inside the block (the address map [0xAAA488]) for release; the block is freed; after
+// the loop, 0x18840 purges the marked HD entries once. Without the HD release a new kms placed at a
+// freed address would match the old HD model and draw it.
+// 0xA44F0 leaves the resource cache alone; the mod's blocks are registered under private keys, so
+// each one's cache slot is emptied first (cache_delete: the slot holding the key with +8 = the block;
+// later entries of its probe chain move back, Knuth's algorithm R, so every other key is still found
+// and the slot is free for the next registration). The cache 0x167E270 is 0x200 slots of 0x18
+// (key, +8 data, +0x10), home key & 0x1FF, linear probe with wrap; the find 0xAE9D0 stops at a slot
+// whose key & 0x1FFFFFFF is 0 (0xAEA13) and matches the masked slot key against the key. Moving
+// entries is safe: only 0xAE9D0 and the wipe 0xAEAC0 address the table, and each caller (0xAEA70,
+// 0xAEAE0, 0xAEB00, the insert 0xAEB40, the zms swap 0xAEE50) uses the slot it got within the same
+// call ([0x1681270] too). Key bit 31 is not a free mark: a mode-3 insert sets it on a live entry
+// (0xAEBE1), so a slot is taken out only on key and block. Tri keys never enter the cache
+// (0xAEB63..0xAEB74). (The old way, a tombstone: +8 = 0 and bit 31 kept the slot in the chain, so
+// the table filled up over a session's look switches and registrations failed.)
+// Blocks are freed through 0xAB160, the game's deferred heap 2 free: it pushes the block on heap 2's
+// pending list [0x17DBC40] (heap 2's +0x30, +0x10 link), which 0xAB020 drains (free bytes +0x44
+// grow, neighbours merge; heaps 0..2) in the pad actor L0:0x0AAA20 after the pad read 0xAC160 (the
+// mod's padpost hook on 0xAB020 runs first, then the drain), once per tick; so the free lists change
+// at the same point of the tick on both copies. Blocks never registered are freed at once (0xAB180 ->
+// 0xAB190, heap 2).
+struct HeapBlk { unsigned char* p; size_t n; uint32_t key; };   // key 0: not in the cache
+bool cache_delete(uint32_t key, const void* buf) {
+    auto* t = &at<unsigned char>(0x167E270);
+    auto mkey = [&](int i) { return *reinterpret_cast<const uint32_t*>(t + i * 0x18) & 0x1FFFFFFFu; };
+    int i = key & 0x1FF, n = 0;
+    for (; n < 0x200; ++n, i = (i + 1) & 0x1FF) {   // 0xAE9D0's walk
+        uint32_t m = mkey(i);
+        if (!m) return false;
+        if (m == key) break;
+    }
+    if (n == 0x200 || *reinterpret_cast<const void* const*>(t + i * 0x18 + 8) != buf) return false;   // not ours (or already gone)
+    std::memset(t + i * 0x18, 0, 0x18);
+    for (int j = (i + 1) & 0x1FF;; j = (j + 1) & 0x1FF) {   // ends at an empty slot (slot i at the latest)
+        uint32_t m = mkey(j);
+        if (!m) break;
+        int h = m & 0x1FF;   // the entry at j stays when its home is cyclically in (i, j]
+        bool stays = i <= j ? (h > i && h <= j) : (h > i || h <= j);
+        if (!stays) { std::memcpy(t + i * 0x18, t + j * 0x18, 0x18); std::memset(t + j * 0x18, 0, 0x18); i = j; }
+    }
+    return true;
+}
+void heap2_free_now(void* p) { if (p) reinterpret_cast<void (*)(void*)>(g_base + 0x0AB180)(p); }
+// Unloads the blocks (and the tri, when tri is set) in 0xA44F0's order; returns the bytes the budget counted.
+size_t heap_unload(const HeapBlk* b, int nb, unsigned char* tri, size_t trin) {
+    auto defer_free = reinterpret_cast<void (*)(void*)>(g_base + 0x0AB160);
+    auto hd_release = reinterpret_cast<void (*)(void*, void*)>(g_base + 0x018760);
+    size_t bytes = 0;
+    for (int i = 0; i < nb; ++i) if (b[i].p && b[i].key) cache_delete(b[i].key, b[i].p);
+    if (tri) {
+        if (void* rec = reinterpret_cast<void* (*)(void*)>(g_base + 0x083190)(tri)) { defer_free(rec); bytes += look_blk(0x460); }
+        hd_release(tri, tri + trin);
+        defer_free(tri); bytes += look_blk(trin);
+    }
+    for (int i = 0; i < nb; ++i) {
+        if (!b[i].p) continue;
+        hd_release(b[i].p, b[i].p + b[i].n);
+        defer_free(b[i].p); bytes += look_blk(b[i].n);
+    }
+    reinterpret_cast<void (*)()>(g_base + 0x018840)();
+    return bytes;
+}
+// Heap 2's free bytes (0xAB290(2) = [0x17DBC54]) and largest free block (0xAB2B0(2)): logged at every
+// load and unload on both copies (never decided on: each copy's own heap). The two logs should show the
+// same values (or the same changes); a deferred free shows only after the next heap pass.
+void heap2_log(const char* what) {
+    uint32_t fr = reinterpret_cast<uint32_t (*)(int)>(g_base + 0x0AB290)(2);
+    uint32_t big = reinterpret_cast<uint32_t (*)(int)>(g_base + 0x0AB2B0)(2);
+    logf("look heap: %s at epoch %u tick %u: heap 2 free %u, largest %u, cache empty %d", what, g_ls_epoch, g_ls_T, fr, big, cache_empty_slots());
+}
 uint32_t h24(const std::string& str);
 // Models a weapon / item builds (names from the ctors, strcode with GV_StrCode 0xAE990's per-step
 // 24-bit mask; kms key 0x0A000000|hash). Items 6 BDU (0x4B5600: rai_gbs_mt), 12 NVG / 13 thermal
@@ -612,33 +736,108 @@ std::string gear_missing_model(int kind, int id) {
 // bp_assets.txt, under its own 24-bit key S = h("coop_" label) so it never collides with the
 // area's models, at a fixed tick of each epoch on both copies, only while no stage load runs.
 void current_area(char* out);
-struct ModelSrc { const char* label; const char* stage; uint32_t key; const char* cv2_stage = nullptr; uint32_t cv2_key = 0; };
-const ModelSrc kModelCatalogue[] = {
-    {"sna", "r_tnk0", 0x413AA8},   // Snake, Tanker outfit (sna_def_stage_r_plt10_r + sna_def.cv2)
-    {"iro", "r_vr_p", 0x413AA8},   // Pliskin (iro_def_mt + sna_def_stage_r_vr_p_r.cv2)
-    {"gbs", "r_plt4", 0xC13A4E},   // Raiden in the guard disguise (rai_gbs_mt + rai_def_stage_r_plt4_r.cv2)
-    {"dvr", "r_plt1", 0xC13A4E},   // Raiden at the start of the Plant (rai_def_stage_r_plt1_r + its cv2)
-    {"nin", "r_vr_b", 0xC13A4E},   // Ninja Raiden, VR missions (rai_def_stage_r_vr_b_r + its cv2)
-    // Non-player models, with Raiden's cv2 (their own cv2 looked the same in game; the players'
-    // animations run on the player skeleton). Olga's kms has 23 joints, the Tengu's 22.
-    {"olg", "w01e", 0xB3F701, "r_plt1", 0xC13A4E},   // Olga, Tanker (org_def_sh_mt)
-    {"olp", "a13c", 0xF4B943, "r_plt1", 0xC13A4E},   // Olga, Plant outfit (org_plant_sh_mt)
-    {"tng", "w41a", 0x296D9C, "r_plt1", 0xC13A4E},   // Tengu soldier (tng_high)
+// The look catalogue: every look P2 (and later P1) can wear, one row each. label: the mod's name
+// for it (prefs p2look, HELLO p2modellabel, the "nin" checks; also the private keys
+// h24("coop_" label) / h24("coop_tex_" label), none of which collide across the table); group and
+// name: the panel's and the in-game picker's lists (name <= 28 characters, upper case, only
+// characters seen on screen); bar: P2's life bar label when P2 set no name (<= 12, name_clean's
+// characters); stage / key: the stage manifest and the model's kms key (stage nullptr: P1's model,
+// no load); cv2_stage / cv2_key: the cv2 from another stage (non-player models get Raiden's: their
+// own looked the same in game, the players' animations run on the player skeleton); acc / nacc: the
+// look's accessories (below).
+// The table is compiled in and HELLO / rejoin refuse a different build, so an index means the same
+// look on both copies of a session (the in-game picker sends indices).
+enum LookGroup : uint8_t { LG_PLAYERS, LG_SOLDIERS, LG_CHARACTERS, LG_EXTRAS, LG_COUNT };
+constexpr uint8_t LF_TESTED = 1;   // seen right in game: in RANDOM and the Select + R1 / L1 cycle (modelswitch 1)
+constexpr uint8_t LF_P1 = 2;       // allowed as P1's experimental look (no helmet / wig handling needed, bone scale near 1)
+constexpr uint8_t LF_RHAIR = 4;    // P2 replays P1's recorded script hair (Raiden's rai_hair_mh_mt, p2_make_hair): a Raiden head without hair of its own
+constexpr uint8_t LF_WIG = 8;      // on the Tanker (r_tnk*, which has none of Raiden's hair files) P2 wears the brown wig instead (wig_load / p2_make_wig)
+// An accessory: a rigid kms ('k', the only type so far) another character's code attaches to a body
+// joint, e.g. Emma's glasses (her init 0x2521FB: ema_glasses_mt 0xAB31CA on head joint 12 through
+// 0x25A2A0). It is loaded with the look (model_load: its kms under the private key
+// h24("coop_acc_" label "_" index), its texture bank under a private id when it is not the body's)
+// and built for P2 at P2's spawn as an attach actor 0x276850 (p2_make_accessories), adopted as a twin.
+struct AccDef { const char* stage; uint32_t key; char type; uint8_t joint; };
+const AccDef kEmaAcc[] = {{"a16a", 0xAB31CA, 'k', 12}};   // ema_glasses_mt_stage_a16a (bank ema_bounding 0x961318: 3 textures)
+struct LookDef {
+    const char* label; LookGroup group; const char* name; const char* bar;
+    const char* stage; uint32_t key; const char* cv2_stage; uint32_t cv2_key; uint8_t flags;
+    const AccDef* acc = nullptr; uint8_t nacc = 0;
 };
-// Names for the co-op panel ("" = P1's model, Raiden on the Plant).
-const char* model_display_name(const std::string& label) {
-    if (label.empty()) return "SAME AS PLAYER 1";
-    if (label == "dvr") return "RAIDEN (DIVING SUIT)";
-    if (label == "sna") return "SNAKE (TANKER)";
-    if (label == "iro") return "PLISKIN";
-    if (label == "gbs") return "RAIDEN (GUARD DISGUISE)";
-    if (label == "nin") return "NINJA RAIDEN";
-    if (label == "olg") return "OLGA (TANKER)";
-    if (label == "olp") return "OLGA (PLANT)";
-    if (label == "tng") return "TENGU SOLDIER";
-    return label.c_str();
-}
+#define RCV2 "r_plt1", 0xC13A4E   // Raiden's cv2: the pairing verified for Olga and the Tengu
+const LookDef kLooks[] = {
+    // index 0: P1's model in this area (no load)
+    {"",    LG_PLAYERS,    "SAME AS PLAYER 1",          "",          nullptr,   0,        nullptr, 0,        LF_TESTED},
+    // PLAYERS
+    {"dvr", LG_PLAYERS,    "RAIDEN (DIVING SUIT)",      "RAIDEN",    "r_plt1",  0xC13A4E, nullptr, 0,        LF_TESTED | LF_P1},  // rai_def_stage_r_plt1_r + its cv2
+    {"gbs", LG_PLAYERS,    "RAIDEN (GUARD DISGUISE)",   "RAIDEN",    "r_plt4",  0xC13A4E, nullptr, 0,        LF_TESTED | LF_RHAIR | LF_WIG},      // rai_gbs_mt; the wig on the Tanker
+    {"nin", LG_PLAYERS,    "NINJA RAIDEN",              "NINJA",     "r_vr_b",  0xC13A4E, nullptr, 0,        LF_TESTED},          // VR missions; helmet patches
+    {"rnk", LG_PLAYERS,    "RAIDEN (NAKED)",            "RAIDEN",    "a43a",    0x875C09, RCV2,              LF_P1 | LF_RHAIR | LF_WIG},          // its own cv2 (21) exists; a43a's script gives it rai_hair_mh_mt (proc B63F47)
+    {"sna", LG_PLAYERS,    "SNAKE (TANKER)",            "SNAKE",     "r_tnk0",  0x413AA8, nullptr, 0,        LF_TESTED | LF_P1},  // sna_def_stage_r_plt10_r + sna_def.cv2
+    {"iro", LG_PLAYERS,    "PLISKIN",                   "PLISKIN",   "r_vr_p",  0x413AA8, nullptr, 0,        LF_TESTED | LF_P1},  // iro_def_mt + sna_def_stage_r_vr_p_r.cv2
+    {"sn1", LG_PLAYERS,    "SNAKE (MGS1)",              "SNAKE",     "r_plt10", 0x2BDED9, RCV2,              LF_P1},              // 180-texture shared bank
+    {"stx", LG_PLAYERS,    "SNAKE (TUXEDO)",            "SNAKE",     "r_plt10", 0xC4CC69, RCV2,              LF_P1},              // 7.8 MB bank
+    // SOLDIERS
+    {"tng", LG_SOLDIERS,   "TENGU SOLDIER",             "TENGU",     "w41a",    0x296D9C, RCV2,              LF_TESTED | LF_P1},  // tng_high (22 joints)
+    {"gtk", LG_SOLDIERS,   "GURLUKOVICH SOLDIER",       "SOLDIER",   "a00a",    0x613791, RCV2,              LF_P1},              // gbs_def; its own cv2 (21)
+    {"gbc", LG_SOLDIERS,   "GURLUKOVICH SOLDIER (CAP)", "SOLDIER",   "d01t",    0x613790, RCV2,              LF_P1},
+    {"gta", LG_SOLDIERS,   "TANKER SOLDIER (RADIO)",    "SOLDIER",   "a00a",    0xC9AAAF, RCV2,              LF_P1},              // its own cv2 (23)
+    {"hts", LG_SOLDIERS,   "HI-TECH SOLDIER",           "SOLDIER",   "a12a",    0xFBBAAF, RCV2,              LF_P1},              // htc_def_mt, identity not checked
+    {"gpm", LG_SOLDIERS,   "PLANT SOLDIER (MASK)",      "SOLDIER",   "a12a",    0xD83AAF, RCV2,              LF_P1},
+    {"gpr", LG_SOLDIERS,   "PLANT SOLDIER (RADIO)",     "SOLDIER",   "a12a",    0xD7AAAF, RCV2,              LF_P1},
+    {"sel", LG_SOLDIERS,   "NAVY SEAL",                 "SEAL",      "a45a",    0xF13A96, RCV2,              LF_P1},
+    {"mar", LG_SOLDIERS,   "US MARINE",                 "MARINE",    "w04a",    0x77E995, RCV2,              LF_P1},
+    {"nyp", LG_SOLDIERS,   "NYPD OFFICER",              "NYPD",      "d001p01", 0x273017, RCV2,              LF_P1},
+    // CHARACTERS
+    {"olg", LG_CHARACTERS, "OLGA (TANKER)",             "OLGA",      "w01e",    0xB3F701, RCV2,              LF_TESTED | LF_P1},  // org_def_sh_mt (23 joints)
+    {"olp", LG_CHARACTERS, "OLGA (PLANT)",              "OLGA",      "a13c",    0xF4B943, RCV2,              LF_TESTED | LF_P1},  // org_plant_sh_mt
+    {"mrx", LG_CHARACTERS, "MR. X",                     "MR. X",     "d021p01", 0xC43F41, RCV2,              LF_P1},
+    {"for", LG_CHARACTERS, "FORTUNE",                   "FORTUNE",   "w51a",    0xB365AD, RCV2,              LF_P1},
+    {"mer", LG_CHARACTERS, "MERYL",                     "MERYL",     "sp06a",   0xB3D715, RCV2,              LF_P1},
+    {"otc", LG_CHARACTERS, "OTACON",                    "OTACON",    "d070p01", 0xB3F7F1, RCV2,              LF_P1},
+    {"oc1", LG_CHARACTERS, "OCELOT (MGS1)",             "OCELOT",    "r_plt10", 0x2BD4C3, RCV2,              LF_P1},
+    {"ocp", LG_CHARACTERS, "OCELOT",                    "OCELOT",    "w41a",    0x9BA944, RCV2,              LF_P1},              // spurs
+    {"vmp", LG_CHARACTERS, "VAMP",                      "VAMP",      "a31c",    0xE650A6, RCV2,              0},                  // bone scale 1.075
+    {"fat", LG_CHARACTERS, "FATMAN",                    "FATMAN",    "w20c",    0xB35EB5, RCV2,              0},                  // bone scale 1.11
+    {"ema", LG_CHARACTERS, "EMMA",                      "EMMA",      "a16a",    0xB35469, RCV2,              0, kEmaAcc, 1},      // bone scale 0.875; her glasses
+    // EXTRAS
+    {"ptr", LG_EXTRAS,     "PETER STILLMAN",            "STILLMAN",  "a24f",    0xB4082D, RCV2,              LF_P1},
+    {"jam", LG_EXTRAS,     "PRESIDENT JOHNSON",         "JOHNSON",   "a24f",    0xB39E99, RCV2,              LF_P1},
+    {"ric", LG_EXTRAS,     "RICHARD AMES",              "AMES",      "a24c",    0x613A5E, RCV2,              LF_P1},
+    {"sco", LG_EXTRAS,     "SCOTT DOLPH",               "DOLPH",     "a24f",    0x44CF01, RCV2,              LF_P1},              // 6288 vertices
+    {"hos", LG_EXTRAS,     "HOSTAGE",                   "HOSTAGE",   "a24c",    0x97FA2E, RCV2,              LF_P1},
+    {"cit", LG_EXTRAS,     "CIVILIAN",                  "CIVILIAN",  "d082p01", 0xB7A732, RCV2,              LF_P1},              // cit_malec_def: cit_malea_def 0x97A732 with a haired head (object 12 only differs)
+    {"tnc", LG_EXTRAS,     "TANKER CREW",               "CREW",      "a02b",    0x613AE8, RCV2,              LF_P1},              // identity not checked
+};
+#undef RCV2
+constexpr int kLookCount = static_cast<int>(sizeof kLooks / sizeof kLooks[0]);   // 39 (an in-game request carries 15 bits)
+static_assert(kLookCount < 0x8000, "look index must fit the input entry's request word");
+const char* const kGroupName[LG_COUNT] = {"PLAYERS", "SOLDIERS", "CHARACTERS", "EXTRAS"};
+int look_find(const std::string& label) { for (int i = 0; i < kLookCount; ++i) if (label == kLooks[i].label) return i; return -1; }
+// Names for the panel and the pickers ("" = P1's model; an unknown label is a raw model, shown as is).
+const char* model_display_name(const std::string& label) { int i = look_find(label); return i >= 0 ? kLooks[i].name : label.c_str(); }
+// RANDOM and the old cycle use the tested looks only (RANDOM leaves out index 0, P1's look).
+int look_tested_count() { int n = 0; for (auto& d : kLooks) n += (d.flags & LF_TESTED) && *d.label; return n; }
+const char* look_tested_nth(int k) { for (auto& d : kLooks) if ((d.flags & LF_TESTED) && *d.label && k-- == 0) return d.label; return ""; }
 struct HdFile { std::string name_tail, src; std::vector<unsigned char> data; };   // name_tail: after the folder
+// A look's accessory (AccDef) as read: its kms with the bank patched (the body's private bank, or the
+// private id of its own bank in PreparedModel::banks), its cmdl as _win/<priv>.cmdl, and the block
+// the last model_load put in heap 2 (null: none).
+struct PreparedAcc {
+    uint32_t key = 0, priv = 0, bank = 0, newbank = 0; uint8_t joint = 0;
+    std::vector<unsigned char> kms;
+    HdFile cmdl;
+    unsigned char* kb = nullptr;
+};
+// An accessory's texture bank other than the body's: its tri and HD textures (newbank/_win/...),
+// registered under newbank = h24("coop_tex_acc_" label "_" bank) (one per look, so unloading one look
+// never takes a bank another look still draws with), and the last model_load's tri block.
+struct PreparedBank {
+    uint32_t bank = 0, newbank = 0;
+    std::vector<unsigned char> tri;
+    std::vector<HdFile> ctxr;
+    unsigned char* tb = nullptr;
+};
 struct PreparedModel {
     std::string label, error;
     bool ok = false;
@@ -648,7 +847,21 @@ struct PreparedModel {
     uint32_t FO = 0, FC = 0;
     std::vector<unsigned char> face_open, face_close;
     std::vector<HdFile> hd;   // ctxr..., then the cmdl
+    std::vector<PreparedAcc> acc;      // the look's accessories (kLooks[].acc), in the table's order
+    std::vector<PreparedBank> banks;   // their texture banks that are not the body's
+    // What the last model_load put in heap 2 (see "look heap"): kms, cv2, tri (null: the bank was
+    // already there), helmet pieces, accessories (acc[].kb, banks[].tb); sizes are the vectors' above.
+    // Stale (look_live false) once the cache no longer holds kb under 0x0A|S (an area change wiped it:
+    // the memory went with the heap).
+    bool loaded = false;
+    unsigned char *kb = nullptr, *cb = nullptr, *tb = nullptr, *fob = nullptr, *fcb = nullptr;
 };
+// Forgets what the record says is in heap 2 (after an unload, or when the area change took it).
+void look_record_clear(PreparedModel& P) {
+    P.loaded = false; P.kb = P.cb = P.tb = P.fob = P.fcb = nullptr;
+    for (auto& a : P.acc) a.kb = nullptr;
+    for (auto& b : P.banks) b.tb = nullptr;
+}
 std::map<std::string, PreparedModel> g_models;
 uint32_t h24(const std::string& str) { uint32_t h = 0; for (unsigned char c : str) h = (((h >> 19) | (h << 5)) + c) & 0xFFFFFF; return h; }
 const char* region_dir() { return reinterpret_cast<const char**>(g_base + 0x949310)[at<int>(0x1659B40)]; }
@@ -692,8 +905,8 @@ PreparedModel& model_prepare(const std::string& label) {
     auto& P = g_models[label];
     if (P.ok || !P.error.empty()) return P;
     P.label = label;
-    const ModelSrc* m = nullptr;
-    for (auto& c : kModelCatalogue) if (label == c.label) m = &c;
+    const LookDef* m = nullptr;
+    for (auto& c : kLooks) if (c.stage && label == c.label) m = &c;
     if (!m) { P.error = "unknown model"; return P; }
     ULONGLONG t0 = GetTickCount64();
     std::string base = std::string(region_dir()) + "/stage/" + m->stage + "/";
@@ -772,10 +985,71 @@ PreparedModel& model_prepare(const std::string& label) {
         P.FC = piece(0x3D69B3, "face_close", P.face_close);
         if (!P.FO || !P.FC) { P.FO = P.FC = 0; P.face_open.clear(); P.face_close.clear(); }
     }
+    // Accessories: each kms from its stage (key 0x0A|priv, cmdl _win/<priv>.cmdl). A kms in the body's
+    // bank gets the body's private bank; another bank is read from the accessory's stage once per look
+    // (tri + HD textures, same checks as the body's) under its own private id. Any failure fails the
+    // look, as the body's would: the guest's pick check (look_game_pick) then refuses it before the tick.
+    for (int i = 0; i < m->nacc; ++i) {
+        const AccDef& d = m->acc[i];
+        char ak8[16]; std::snprintf(ak8, sizeof ak8, "%08x", d.key);
+        std::string what = "accessory " + std::to_string(i) + " (" + ak8 + "): ";
+        if (d.type != 'k') { P.error = what + "type not supported"; return P; }
+        std::string abase = std::string(region_dir()) + "/stage/" + d.stage + "/";
+        bool same = std::strcmp(d.stage, m->stage) == 0;
+        auto aman = same ? man : read_csv(abase + "manifest.txt"), abp = same ? bp : read_csv(abase + "bp_assets.txt");
+        if (aman.empty() || abp.empty()) { P.error = what + "no manifest / bp_assets for " + abase; return P; }
+        PreparedAcc A; A.key = d.key; A.joint = d.joint;
+        std::string kp = col1_for(aman, std::string("/") + ak8 + ".kms");
+        if (kp.empty() || !read_whole(resolve_path(kp), A.kms)) { P.error = what + "kms not found"; return P; }
+        uint32_t akm = A.kms.size() >= 0x40 ? *reinterpret_cast<uint32_t*>(A.kms.data()) : 0;
+        if (!(akm == 0xC81371 || akm == 0xB253A3 || akm == 0x4DD2C1 || akm == 0x4E9AE2) || *reinterpret_cast<uint32_t*>(A.kms.data() + 8) < 1) { P.error = what + "kms check failed"; return P; }
+        A.priv = h24("coop_acc_" + label + "_" + std::to_string(i));
+        A.bank = *reinterpret_cast<uint32_t*>(A.kms.data() + 0x10) & 0xFFFFFF;
+        if (A.bank == P.bank) A.newbank = P.newbank;   // its textures are in the body's bank
+        else {
+            PreparedBank* B = nullptr;
+            for (auto& b : P.banks) if (b.bank == A.bank) B = &b;
+            if (!B) {
+                PreparedBank nb; nb.bank = A.bank;
+                char ab8[16]; std::snprintf(ab8, sizeof ab8, "%08x", A.bank);
+                nb.newbank = h24("coop_tex_acc_" + label + "_" + ab8);
+                if (!nb.newbank || nb.newbank == nb.bank) nb.newbank = h24("coop_tex2_acc_" + label + "_" + ab8);
+                char an8[16]; std::snprintf(an8, sizeof an8, "%08x", nb.newbank);
+                std::string tp = col1_for(aman, std::string("/") + ab8 + ".tri");
+                if (tp.empty() || !read_whole(resolve_path(tp), nb.tri)) { P.error = what + "tri for bank " + ab8 + " not found"; return P; }
+                uint32_t atn = nb.tri.size() >= 0x20 ? *reinterpret_cast<uint32_t*>(nb.tri.data() + 0x10) : 0;
+                if (!atn || nb.tri.size() < 0x20 + atn * 0xC0ull) { P.error = what + "tri check failed"; return P; }
+                for (auto& r : abp) {
+                    if (r.size() < 3 || r[2].find(std::string("/") + ab8 + "/") == std::string::npos || !ends_with(r[2], ".ctxr")) continue;
+                    HdFile h; h.src = insert_win(r[0]);
+                    h.name_tail = std::string(an8) + "/_win/" + r[2].substr(r[2].rfind('/') + 1);
+                    if (!read_whole(resolve_path(h.src), h.data) || h.data.size() < 4 || std::memcmp(h.data.data(), "TXTR", 4) != 0) { P.error = what + "ctxr " + h.src; return P; }
+                    nb.ctxr.push_back(std::move(h));
+                }
+                P.banks.push_back(std::move(nb));
+                B = &P.banks.back();
+            }
+            A.newbank = B->newbank;
+        }
+        *reinterpret_cast<uint32_t*>(A.kms.data() + 0x10) = A.newbank;
+        char ap8[16]; std::snprintf(ap8, sizeof ap8, "%08x", A.priv);
+        for (auto& r : abp)
+            if (r.size() >= 3 && ends_with(r[2], std::string("/") + ak8 + ".cmdl")) {
+                A.cmdl.src = insert_win(r[0]); A.cmdl.name_tail = std::string("_win/") + ap8 + ".cmdl";
+                if (!read_whole(resolve_path(A.cmdl.src), A.cmdl.data) || A.cmdl.data.size() < 4 || std::memcmp(A.cmdl.data.data(), "MODL", 4) != 0) { P.error = what + "cmdl " + A.cmdl.src; return P; }
+                break;
+            }
+        if (A.cmdl.data.empty()) { P.error = what + "no cmdl in bp_assets"; return P; }
+        logf("model %s: accessory %d %06X from %s (slot %06X, joint %d, bank %06X -> %06X%s)", label.c_str(), i, A.key, d.stage, A.priv, A.joint, A.bank, A.newbank,
+             A.bank == P.bank ? ", the body's" : "");
+        P.acc.push_back(std::move(A));
+    }
     size_t bytes = P.kms.size() + P.cv2.size() + P.tri.size() + P.face_open.size() + P.face_close.size(); for (auto& h : P.hd) bytes += h.data.size();
+    for (auto& a : P.acc) bytes += a.kms.size() + a.cmdl.data.size();
+    for (auto& b : P.banks) { bytes += b.tri.size(); for (auto& h : b.ctxr) bytes += h.data.size(); }
     P.ok = true;
-    logf("model %s: prepared from %s (key %06X -> slot %06X, bank %06X -> %06X, %zu HD files, helmet %s, %zu bytes, %llu ms)", label.c_str(), m->stage, m->key, P.S, P.bank, P.newbank,
-         P.hd.size(), P.FO ? "yes" : "no", bytes, static_cast<unsigned long long>(GetTickCount64() - t0));
+    logf("model %s: prepared from %s (key %06X -> slot %06X, bank %06X -> %06X, %zu HD files, helmet %s, %zu accessories, %zu bytes, %llu ms)", label.c_str(), m->stage, m->key, P.S, P.bank, P.newbank,
+         P.hd.size(), P.FO ? "yes" : "no", P.acc.size(), bytes, static_cast<unsigned long long>(GetTickCount64() - t0));
     return P;
 }
 bool tri_bank_present(uint32_t bank) {
@@ -784,8 +1058,14 @@ bool tri_bank_present(uint32_t bank) {
     for (int i = 0; i < n && i < 256; ++i) if (recs[i] && (*reinterpret_cast<uint32_t*>(recs[i] + 0x408) & 0xFFFFFF) == bank) return true;
     return false;
 }
-bool stage_loader_idle() {
-    return at<uint32_t>(0x15400F8) == 1 && static_cast<int32_t>(at<uint32_t>(0x15400FC)) <= 0 && at<uint32_t>(0x1659BB0) == 0 &&
+// at_p1_ctor: P1's look is loaded from P1's constructor (p1_look_begin), which the area script runs
+// while game control is still in state 0 ([0x15400F8] = 0: state 0 waits on [0x17B49F8] at 0x69FFE,
+// runs the init calls and the script 0xA7A80 at 0x6A0FB, and only then sets state 1 at 0x6A10A); the
+// probe (config "p1probe") found the other five values idle at every P1 constructor (save load,
+// CONTINUE, a door to a new area, a new Tanker game) on both copies, so only state 0 is accepted too.
+bool stage_loader_idle(bool at_p1_ctor = false) {
+    uint32_t gc = at<uint32_t>(0x15400F8);
+    return (gc == 1 || (at_p1_ctor && gc == 0)) && static_cast<int32_t>(at<uint32_t>(0x15400FC)) <= 0 && at<uint32_t>(0x1659BB0) == 0 &&
            static_cast<int32_t>(at<uint32_t>(0x17B49F8)) == -1 && at<int64_t>(0x853038) == -1 && at<uint64_t>(0xAAA478) == 0;
 }
 // Raiden looks on the Tanker wear the brown wig. The Tanker's resident (r_tnk*) has none of Raiden's
@@ -793,7 +1073,10 @@ bool stage_loader_idle() {
 // 'bk' brown textures of bank rai_tex_mw 0x31EAD4) built by the hair constructor 0xC9CC0 (0x4B6520).
 // The model, its collision kms rai_hair_bounding (optional) and the bank are loaded from r_plt0 under
 // private keys (as the other models), then the hair is built for P2 at its spawn.
-struct WigFiles { bool ok = false; std::string error; std::vector<unsigned char> evm, kms, tri; std::vector<HdFile> hd; uint32_t SZ = 0, SB = 0, WB = 0; };
+struct WigFiles {
+    bool ok = false; std::string error; std::vector<unsigned char> evm, kms, tri; std::vector<HdFile> hd; uint32_t SZ = 0, SB = 0, WB = 0;
+    unsigned char *eb = nullptr, *kb = nullptr, *tb = nullptr;   // the last wig_load's heap 2 blocks (look heap budget; never unloaded)
+};
 WigFiles g_wig;
 bool tanker_now() { auto* blk = state_block(); return blk && std::memcmp(blk + 0x1C, "r_tnk", 5) == 0; }
 WigFiles& wig_prepare() {
@@ -844,19 +1127,25 @@ std::string wig_load() {
     if (!stage_loader_idle()) return "stage loader busy";
     if (at<int>(0x15520E4) >= 127) return "tri table full";
     bool need_tri = !tri_bank_present(W.WB);
-    size_t heap_need = W.evm.size() + W.kms.size() + (need_tri ? W.tri.size() + 0x460 : 0) + 0x200000;
-    if (static_cast<uint64_t>(at<uint32_t>(0x17DBC54)) < heap_need) return "heap 2 too full";
+    size_t heap_need = look_blk(W.evm.size()) + (W.kms.empty() ? 0 : look_blk(W.kms.size())) + (need_tri ? look_blk(W.tri.size()) + look_blk(0x460) : 0);
+    if (std::string b = look_budget_check(heap_need, "wig"); !b.empty()) return b;
+    if (std::string b = cache_room(1 + (W.kms.empty() ? 0 : 1), "wig"); !b.empty()) return b;
     using Alloc = void* (*)(int, void**, uint64_t, int);
     auto alloc = reinterpret_cast<Alloc>(g_base + 0x0AAEA0);
     auto* eb = static_cast<unsigned char*>(alloc(2, nullptr, W.evm.size(), 0x80));
     unsigned char* kb = W.kms.empty() ? nullptr : static_cast<unsigned char*>(alloc(2, nullptr, W.kms.size(), 0x80));
     unsigned char* tb = need_tri ? static_cast<unsigned char*>(alloc(2, nullptr, W.tri.size(), 0x80)) : nullptr;
-    if (!eb || (!W.kms.empty() && !kb) || (need_tri && !tb)) return "heap 2 allocation failed";
+    if (!eb || (!W.kms.empty() && !kb) || (need_tri && !tb)) {   // nothing registered yet: freed at once
+        heap2_free_now(eb); heap2_free_now(kb); heap2_free_now(tb);
+        heap2_log("wig: heap 2 allocation failed (heap differs between copies?)");
+        return "heap 2 allocation failed";
+    }
     std::memcpy(eb, W.evm.data(), W.evm.size());
     if (kb) std::memcpy(kb, W.kms.data(), W.kms.size());
     if (tb) std::memcpy(tb, W.tri.data(), W.tri.size());
     char area[16]; current_area(area);
     std::string folder = std::string(region_dir()) + "/stage/" + area + "/cache/";
+    uint64_t pend0 = at<uint64_t>(0xAAA478);
     using HdReg = void* (*)(intptr_t, const char*, const char*, void*, int);
     auto hdreg = reinterpret_cast<HdReg>(g_base + 0x017F90);
     for (auto& h : W.hd) {
@@ -872,9 +1161,20 @@ std::string wig_load() {
     int re = reg(eb, 0x04000000u | W.SZ, 1);
     reinterpret_cast<void (*)()>(g_base + 0x025550)();
     logf("wig: loaded into %s (tri %d bounding %d evm %d)", area, rt, rk, re);
-    return find(0x04000000u | W.SZ) ? "READY" : "registration failed";
+    // Counted by the budget while the cache holds eb (the wig is small and shared by the Raiden
+    // looks: never unloaded).
+    bool ok = find(0x04000000u | W.SZ) != nullptr;
+    if (ok) { W.eb = eb; W.kb = kb; W.tb = tb; heap2_log("wig loaded"); return "READY"; }
+    const HeapBlk blocks[] = {{eb, W.evm.size(), 0x04000000u | W.SZ}, {kb, W.kms.size(), 0x0A000000u | W.SB}};
+    heap_unload(blocks, 2, tb, W.tri.size());   // what did register is taken out again (as a look's unload)
+    W.eb = W.kb = W.tb = nullptr;
+    hd_pending_clear(pend0, "wig");
+    heap2_log("wig: registration failed (heap differs between copies?), its blocks freed");
+    return "registration failed";
 }
-bool wig_look(const std::string& label) { return label == "gbs"; }   // the diving suit's hood covers the hair
+// The looks with Raiden's bare head (LF_WIG: gbs, rnk; the diving suit's hood covers the hair).
+bool look_flag(const std::string& label, uint8_t f) { int i = look_find(label); return i >= 0 && (kLooks[i].flags & f); }
+bool wig_look(const std::string& label) { return look_flag(label, LF_WIG); }
 bool wig_ready(uint32_t& SZ, uint32_t& SB) {
     if (!g_wig.ok) return false;
     auto find = reinterpret_cast<void* (*)(uint32_t)>(g_base + 0x0AEAE0);
@@ -882,35 +1182,79 @@ bool wig_ready(uint32_t& SZ, uint32_t& SB) {
     SZ = g_wig.SZ; SB = find(0x0A000000u | g_wig.SB) ? g_wig.SB : 0;
     return true;
 }
+// A look's record still describes live heap 2 blocks: the cache holds its kms under 0x0A|S. After an
+// area change (0xAAAD0: cache wipe 0xAEAC0, heap rebuild) it is stale and simply forgotten.
+bool look_live(const PreparedModel& P) { return P.loaded && P.kb && cache_find(0x0A000000u | P.S) == P.kb; }
+// Takes a look's blocks out of heap 2 (heap_unload: cache slots emptied, tri record removed, HD entries
+// released, blocks freed through the deferred free) and clears its record; returns the bytes counted.
+// The accessories' kms go with the body's blocks; their own banks' tris after (one heap_unload each).
+size_t look_unload_record(PreparedModel& P) {
+    std::vector<HeapBlk> blocks = {{P.kb, P.kms.size(), 0x0A000000u | P.S}, {P.cb, P.cv2.size(), 0x02000000u | P.S},
+                                   {P.fob, P.face_open.size(), 0x0A000000u | P.FO}, {P.fcb, P.face_close.size(), 0x0A000000u | P.FC}};
+    for (auto& a : P.acc) blocks.push_back({a.kb, a.kms.size(), 0x0A000000u | a.priv});
+    size_t bytes = heap_unload(blocks.data(), static_cast<int>(blocks.size()), P.tb, P.tri.size());
+    for (auto& b : P.banks) if (b.tb) bytes += heap_unload(nullptr, 0, b.tb, b.tri.size());
+    look_record_clear(P);
+    return bytes;
+}
 // Loads a catalogue model into the current area. Returns "READY" (also when already loaded) or why not.
-std::string model_load(const std::string& label) {
+// at_p1_ctor: called from P1's constructor (P1's look; stage_loader_idle's relaxed check).
+std::string model_load(const std::string& label, bool at_p1_ctor = false) {
     auto& P = model_prepare(label);
     if (!P.ok) return "prepare failed: " + P.error;
     using Find = void* (*)(uint32_t);
     auto find = reinterpret_cast<Find>(g_base + 0x0AEAE0);
     uint32_t kk = 0x0A000000u | P.S, kc = 0x02000000u | P.S, kt = 0x13000000u | P.newbank;
+    // READY when the body and every accessory are in the cache; a part of the set alone is refused
+    // (an area change wipes all of it at once, and a failed load takes all of it out again).
     bool hk = find(kk) != nullptr, hc = find(kc) != nullptr;
-    if (hk && hc) return "READY";
-    if (hk != hc) return "half loaded: refusing";
-    if (!stage_loader_idle()) return "stage loader busy";
-    if (at<int>(0x15520E4) >= 127) return "tri table full";
+    size_t ha = 0;
+    for (auto& a : P.acc) ha += cache_find(0x0A000000u | a.priv) != nullptr;
+    if (hk && hc && ha == P.acc.size()) return "READY";
+    if (hk || hc || ha) return "half loaded: refusing";
+    if (!stage_loader_idle(at_p1_ctor)) return "stage loader busy";
     bool need_tri = !tri_bank_present(P.newbank);
-    size_t heap_need = P.kms.size() + P.cv2.size() + P.face_open.size() + P.face_close.size() + (need_tri ? P.tri.size() + 0x460 : 0) + 0x200000;
-    if (static_cast<uint64_t>(at<uint32_t>(0x17DBC54)) < heap_need) return "heap 2 too full";
+    std::vector<bool> bank_tri(P.banks.size());   // per accessory bank: its tri is not there yet
+    int ntri = need_tri ? 1 : 0;
+    for (size_t i = 0; i < P.banks.size(); ++i) { bank_tri[i] = !tri_bank_present(P.banks[i].newbank); ntri += bank_tri[i] ? 1 : 0; }
+    if (at<int>(0x15520E4) + std::max(ntri, 1) > 127) return "tri table full";
+    bool helmet = P.FO && !find(0x0A000000u | P.FO);
+    size_t heap_need = look_blk(P.kms.size()) + look_blk(P.cv2.size()) + (helmet ? look_blk(P.face_open.size()) + look_blk(P.face_close.size()) : 0) +
+                       (need_tri ? look_blk(P.tri.size()) + look_blk(0x460) : 0);
+    for (auto& a : P.acc) heap_need += look_blk(a.kms.size());
+    for (size_t i = 0; i < P.banks.size(); ++i) if (bank_tri[i]) heap_need += look_blk(P.banks[i].tri.size()) + look_blk(0x460);
+    // At P1's constructor the area's own actors are not allocated yet: a larger reserve (5 MB).
+    if (std::string b = look_budget_check(heap_need, label.c_str(), at_p1_ctor ? 0x500000 : 0x200000); !b.empty()) return b;
+    if (std::string b = cache_room(2 + static_cast<int>(P.acc.size()) + (helmet ? 2 : 0), label.c_str()); !b.empty()) return b;
     using Alloc = void* (*)(int, void**, uint64_t, int);
     auto alloc = reinterpret_cast<Alloc>(g_base + 0x0AAEA0);
     auto* kb = static_cast<unsigned char*>(alloc(2, nullptr, P.kms.size(), 0x80));
     auto* cb = static_cast<unsigned char*>(alloc(2, nullptr, P.cv2.size(), 0x80));
     unsigned char* tb = need_tri ? static_cast<unsigned char*>(alloc(2, nullptr, P.tri.size(), 0x80)) : nullptr;
-    if (!kb || !cb || (need_tri && !tb)) return "heap 2 allocation failed";
+    // then the accessories' banks and kms, in the table's order (the same sizes and order on both copies)
+    std::vector<unsigned char*> btb(P.banks.size(), nullptr), akb(P.acc.size(), nullptr);
+    bool got = kb && cb && (!need_tri || tb);
+    for (size_t i = 0; got && i < P.banks.size(); ++i)
+        if (bank_tri[i] && !(btb[i] = static_cast<unsigned char*>(alloc(2, nullptr, P.banks[i].tri.size(), 0x80)))) got = false;
+    for (size_t i = 0; got && i < P.acc.size(); ++i)
+        if (!(akb[i] = static_cast<unsigned char*>(alloc(2, nullptr, P.acc[i].kms.size(), 0x80)))) got = false;
+    if (!got) {   // nothing registered yet: freed at once
+        heap2_free_now(kb); heap2_free_now(cb); heap2_free_now(tb);
+        for (auto* b : btb) heap2_free_now(b);
+        for (auto* b : akb) heap2_free_now(b);
+        heap2_log((std::string("model ") + label + ": heap 2 allocation failed (heap differs between copies?)").c_str());
+        return "heap 2 allocation failed";
+    }
     std::memcpy(kb, P.kms.data(), P.kms.size()); std::memcpy(cb, P.cv2.data(), P.cv2.size());
     if (tb) std::memcpy(tb, P.tri.data(), P.tri.size());
+    for (size_t i = 0; i < P.banks.size(); ++i) if (btb[i]) std::memcpy(btb[i], P.banks[i].tri.data(), P.banks[i].tri.size());
+    for (size_t i = 0; i < P.acc.size(); ++i) std::memcpy(akb[i], P.acc[i].kms.data(), P.acc[i].kms.size());
     unsigned char* fob = nullptr; unsigned char* fcb = nullptr;
-    if (P.FO && !find(0x0A000000u | P.FO)) {
+    if (helmet) {
         fob = static_cast<unsigned char*>(alloc(2, nullptr, P.face_open.size(), 0x80));
         fcb = static_cast<unsigned char*>(alloc(2, nullptr, P.face_close.size(), 0x80));
         if (fob && fcb) { std::memcpy(fob, P.face_open.data(), P.face_open.size()); std::memcpy(fcb, P.face_close.data(), P.face_close.size()); }
-        else fob = fcb = nullptr;
+        else { heap2_free_now(fob); heap2_free_now(fcb); fob = fcb = nullptr; logf("model %s: no heap 2 room for the helmet pieces (heap differs between copies?)", label.c_str()); }
     }
     char area[16]; current_area(area);
     std::string folder = std::string(region_dir()) + "/stage/" + area + "/cache/";
@@ -925,21 +1269,59 @@ std::string model_load(const std::string& label) {
         hdreg(0, name.c_str(), h.src.c_str(), copy.data(), static_cast<int>(copy.size()));
         ++hd;
     }
+    for (size_t i = 0; i < P.banks.size(); ++i) {   // an accessory bank's textures, when its tri is new
+        if (!bank_tri[i]) continue;
+        for (auto& h : P.banks[i].ctxr) {
+            std::string name = folder + h.name_tail;
+            std::vector<unsigned char> copy(h.data);
+            hdreg(0, name.c_str(), h.src.c_str(), copy.data(), static_cast<int>(copy.size()));
+            ++hd;
+        }
+    }
+    for (auto& a : P.acc) {   // the accessories' HD models
+        std::string name = folder + a.cmdl.name_tail;
+        std::vector<unsigned char> copy(a.cmdl.data);
+        hdreg(0, name.c_str(), a.cmdl.src.c_str(), copy.data(), static_cast<int>(copy.size()));
+        ++hd;
+    }
     using Reg = int (*)(void*, uint32_t, int);
     auto reg = reinterpret_cast<Reg>(g_base + 0x0AEB40);
+    // Every tri before any kms: a kms binds its textures when it is registered (0x95D0F -> 0x83520).
     reinterpret_cast<void (*)(intptr_t, const char*)>(g_base + 0x025530)(0, folder.c_str());
     int rt = tb ? reg(tb, kt, 1) : 1;
+    bool acc_ok = true;
+    for (size_t i = 0; i < P.banks.size(); ++i)
+        if (btb[i]) {
+            int r = reg(btb[i], 0x13000000u | P.banks[i].newbank, 1);
+            logf("model %s: accessory bank %06X -> %d", label.c_str(), P.banks[i].newbank, r);
+            acc_ok = acc_ok && r == 1;
+        }
     int rk = reg(kb, kk, 1);
     int rc = reg(cb, kc, 1);
     int rfo = fob ? reg(fob, 0x0A000000u | P.FO, 1) : 0, rfc = fcb ? reg(fcb, 0x0A000000u | P.FC, 1) : 0;
     if (fob) logf("model %s: helmet pieces %06X -> %d, %06X -> %d", label.c_str(), P.FO, rfo, P.FC, rfc);
+    for (size_t i = 0; i < P.acc.size(); ++i) {
+        int r = reg(akb[i], 0x0A000000u | P.acc[i].priv, 1);
+        logf("model %s: accessory %zu %06X -> %d", label.c_str(), i, P.acc[i].priv, r);
+        acc_ok = acc_ok && r == 1;
+    }
     reinterpret_cast<void (*)()>(g_base + 0x025550)();
     uint64_t pend = at<uint64_t>(0xAAA478);
     char msg[200];
-    std::snprintf(msg, sizeof msg, "tri %d kms %d cv2 %d, %d HD files, HD pending %llu -> %llu", rt, rk, rc, hd,
+    std::snprintf(msg, sizeof msg, "tri %d kms %d cv2 %d, %zu accessories, %d HD files, HD pending %llu -> %llu", rt, rk, rc, P.acc.size(), hd,
                   static_cast<unsigned long long>(pend0), static_cast<unsigned long long>(pend));
-    if (rt != 1 || rk != 1 || rc != 1 || !find(kk) || !find(kc)) return std::string("registration failed: ") + msg;
+    P.loaded = true; P.kb = kb; P.cb = cb; P.tb = tb; P.fob = fob; P.fcb = fcb;
+    for (size_t i = 0; i < P.banks.size(); ++i) P.banks[i].tb = btb[i];
+    for (size_t i = 0; i < P.acc.size(); ++i) P.acc[i].kb = akb[i];
+    for (auto& a : P.acc) if (cache_find(0x0A000000u | a.priv) != a.kb) acc_ok = false;
+    if (rt != 1 || rk != 1 || rc != 1 || !acc_ok || !find(kk) || !find(kc)) {   // what did register is taken out again
+        size_t freed = look_unload_record(P);
+        hd_pending_clear(pend0, ("model " + label).c_str());
+        heap2_log((std::string("model ") + label + ": registration failed (heap differs between copies?), " + std::to_string(freed) + " bytes freed").c_str());
+        return std::string("registration failed: ") + msg;
+    }
     logf("model %s: loaded into %s as %06X (%s)", label.c_str(), area, P.S, msg);
+    heap2_log((std::string("model ") + label + " loaded").c_str());
     return "READY";
 }
 // ---- gear loader (test only: gear models the area's resident lacks) ------------------------------
@@ -985,8 +1367,14 @@ struct PreparedGear {
     std::vector<unsigned char> tri;
     std::vector<HdFile> ctxr;         // the bank's HD textures (newbank/_win/...)
     std::map<uint32_t, HdFile> cmdl;  // each kms' HD model (_win/<hash>.cmdl)
+    // What gear_load put in heap 2 in this area (look heap budget; gear is never unloaded): each kms
+    // block under its key, and the tri (null: the bank was already there). Stale once the cache no
+    // longer holds the first kms (an area change).
+    std::vector<HeapBlk> held;
+    unsigned char* tb = nullptr;
 };
 std::map<std::string, PreparedGear> g_gear;
+bool gear_live(const PreparedGear& P) { return !P.held.empty() && cache_find(P.held[0].key) == P.held[0].p; }
 std::vector<std::string> g_gear_on;            // sets switched on (ls.gearload)
 std::map<std::string, std::string> g_gear_last;   // each set's last load result (diag.gear)
 struct GearReq { std::string set; bool on; uint32_t epoch, tick; };
@@ -1066,25 +1454,33 @@ std::string gear_load(const std::string& label) {
     if (!stage_loader_idle()) return "stage loader busy";
     if (at<int>(0x15520E4) >= 127) return "tri table full";
     bool need_tri = !tri_bank_present(P.newbank);
-    size_t heap_need = (need_tri ? P.tri.size() + 0x460 : 0) + 0x200000;
-    for (size_t i : need) heap_need += P.kms[i].second.size();
-    if (static_cast<uint64_t>(at<uint32_t>(0x17DBC54)) < heap_need) return "heap 2 too full";
+    size_t heap_need = need_tri ? look_blk(P.tri.size()) + look_blk(0x460) : 0;
+    for (size_t i : need) heap_need += look_blk(P.kms[i].second.size());
+    if (std::string b = look_budget_check(heap_need, ("gear " + label).c_str()); !b.empty()) return b;
+    if (std::string b = cache_room(static_cast<int>(need.size()), ("gear " + label).c_str()); !b.empty()) return b;
     using Alloc = void* (*)(int, void**, uint64_t, int);
     auto alloc = reinterpret_cast<Alloc>(g_base + 0x0AAEA0);
     unsigned char* tb = need_tri ? static_cast<unsigned char*>(alloc(2, nullptr, P.tri.size(), 0x80)) : nullptr;
-    if (need_tri && !tb) return "heap 2 allocation failed";
-    if (tb) std::memcpy(tb, P.tri.data(), P.tri.size());
     std::vector<unsigned char*> kb;
+    bool got = !need_tri || tb;
     for (size_t i : need) {
+        if (!got) break;
         auto* b = static_cast<unsigned char*>(alloc(2, nullptr, P.kms[i].second.size(), 0x80));
-        if (!b) return "heap 2 allocation failed";
+        if (!b) { got = false; break; }
         std::memcpy(b, P.kms[i].second.data(), P.kms[i].second.size());
         kb.push_back(b);
     }
+    if (!got) {   // nothing registered yet: freed at once
+        heap2_free_now(tb); for (auto* b : kb) heap2_free_now(b);
+        heap2_log(("gear " + label + ": heap 2 allocation failed (heap differs between copies?)").c_str());
+        return "heap 2 allocation failed";
+    }
+    if (tb) std::memcpy(tb, P.tri.data(), P.tri.size());
     char area[16]; current_area(area);
     std::string folder = std::string(region_dir()) + "/stage/" + area + "/cache/";
     using HdReg = void* (*)(intptr_t, const char*, const char*, void*, int);
     auto hdreg = reinterpret_cast<HdReg>(g_base + 0x017F90);
+    uint64_t pend0 = at<uint64_t>(0xAAA478);
     int hd = 0;
     auto hd_add = [&](const HdFile& h) {
         std::string name = folder + h.name_tail;
@@ -1110,14 +1506,96 @@ std::string gear_load(const std::string& label) {
     for (auto& k : P.kms) if (!cache_find(0x0A000000u | k.first)) all = false;
     char msg[96];
     std::snprintf(msg, sizeof msg, "tri %d (%s), %d HD files, kms", rt, need_tri ? "new" : "kept", hd);
-    if (!all) return std::string("registration failed: ") + msg + ks;
+    std::vector<HeapBlk> blocks;
+    for (size_t j = 0; j < need.size(); ++j) blocks.push_back({kb[j], P.kms[need[j]].second.size(), 0x0A000000u | P.kms[need[j]].first});
+    if (!all) {   // what did register is taken out again
+        size_t freed = heap_unload(blocks.data(), static_cast<int>(blocks.size()), tb, P.tri.size());
+        hd_pending_clear(pend0, ("gear " + label).c_str());
+        heap2_log(("gear " + label + ": registration failed (heap differs between copies?), " + std::to_string(freed) + " bytes freed").c_str());
+        return std::string("registration failed: ") + msg + ks;
+    }
+    if (!gear_live(P)) { P.held.clear(); P.tb = nullptr; }   // the previous area's record: gone with its heap
+    P.held.insert(P.held.end(), blocks.begin(), blocks.end());
+    if (tb) P.tb = tb;
     logf("gear %s: loaded into %s (%s%s)", label.c_str(), area, msg, ks.c_str());
+    heap2_log(("gear " + label + " loaded").c_str());
     return "READY";
+}
+// The look budget (config / shared setting "lookbudget", bytes, default 6 MB): the mod's loads in the
+// current area may hold at most this much of heap 2. It replaces the old checks of heap 2's free-byte
+// count [0x17DBC54] (0xAB290(2)): each copy read its own count, so a refusal was not sure to land on
+// both copies. "used" is recomputed at each check from the live records only (look_live / gear_live /
+// the wig's and p2cv2's cache entries), each block counted as look_blk(file size) (the tri also with its
+// 0x460-byte bank record): file sizes and cache contents are the same on both copies, so the refusal
+// ("look budget for this area used up") is too. With the unload at P2's rebuild only P2's current look
+// is held (two during a switch's 32 ticks; the largest look takes about 1 MB), plus P1's look when P1
+// wears one (loaded at P1's constructor, the area's first load, counted here like any look, and kept
+// for the area: looks_unload_unused leaves g_p1_look_label alone), so the budget bounds gear, the wig
+// and failure cases. Heap 2's real headroom per area is in the "look heap:" log lines.
+// Backstop after the budget: heap 2's free bytes (0xAB290(2) = [0x17DBC54]) must stay above need +
+// reserve, so heap 2 never drops below the game's 1 MB actor floor (reserve 2 MB; P1's look, loaded at
+// P1's constructor before the area has built its actors, passes 5 MB). Both copies' heaps have the same
+// layout (helper blocks at a constant 0x6FFF80 offset; the old free-count refusals landed on the same
+// ticks), so this fires on both copies at the same tick; in normal play the budget fires first. A
+// backstop refusal on one copy only means the heaps have diverged (its "look heap:" line shows it).
+// To do: tune the 6 MB down (or base it on the measured headroom) once the "after the unload's heap
+// pass" lines have been gathered across areas.
+int g_look_budget = 6 * 1024 * 1024;
+size_t look_heap_used(std::string* parts = nullptr) {
+    size_t used = 0;
+    auto note = [&](const std::string& what, size_t n) { used += n; if (parts) *parts += " " + what + " " + std::to_string(n); };
+    for (auto& [label, P] : g_models) {
+        if (!look_live(P)) continue;
+        size_t n = look_blk(P.kms.size()) + look_blk(P.cv2.size());
+        if (P.fob) n += look_blk(P.face_open.size()) + look_blk(P.face_close.size());
+        if (P.tb) n += look_blk(P.tri.size()) + look_blk(0x460);
+        for (auto& a : P.acc) if (a.kb) n += look_blk(a.kms.size());
+        for (auto& b : P.banks) if (b.tb) n += look_blk(b.tri.size()) + look_blk(0x460);
+        note(label, n);
+    }
+    if (g_wig.eb && cache_find(0x04000000u | g_wig.SZ) == g_wig.eb)
+        note("wig", look_blk(g_wig.evm.size()) + (g_wig.kb ? look_blk(g_wig.kms.size()) : 0) + (g_wig.tb ? look_blk(g_wig.tri.size()) + look_blk(0x460) : 0));
+    for (auto& [label, G] : g_gear) {
+        if (!gear_live(G)) continue;
+        size_t n = G.tb ? look_blk(G.tri.size()) + look_blk(0x460) : 0;
+        for (auto& b : G.held) n += look_blk(b.n);
+        note("gear " + label, n);
+    }
+    if (g_p2cv2_buf && cache_find(0x02000000u | g_p2cv2_hash) == g_p2cv2_buf) note("p2cv2", look_blk(g_p2cv2_n));
+    return used;
+}
+std::string look_budget_check(size_t need, const char* what, size_t reserve) {
+    std::string parts;
+    size_t used = look_heap_used(&parts);
+    if (used + need > static_cast<size_t>(std::max(g_look_budget, 0))) {
+        logf("look heap: %s refused at epoch %u tick %u: needs %zu, %zu of %d used (%s)", what, g_ls_epoch, g_ls_T, need, used, g_look_budget, parts.empty() ? "nothing" : parts.c_str() + 1);
+        return "look budget for this area used up";
+    }
+    uint32_t fr = reinterpret_cast<uint32_t (*)(int)>(g_base + 0x0AB290)(2);
+    if (static_cast<uint64_t>(fr) < need + reserve) {
+        heap2_log((std::string(what) + ": refused (needs " + std::to_string(need) + " + " + std::to_string(reserve) + "), heap 2 near the game's 1 MB actor floor").c_str());
+        return "heap 2 too full";
+    }
+    return "";
 }
 
 // The model P2 should use: a catalogue label (loaded at the load tick) or P1's model ("").
 std::string g_p2_model_label;
-bool g_model_switch = true;   // controller 2: Select + R1 / L1 changes P2's model
+int g_model_switch = 2;   // "modelswitch": 0 off, 1 controller 2's Select + R1 / L1 cycles P2's tested looks, 2 the guest's look picker in lobby sessions (host's value), the cycle in config-mode lockstep
+// The guest's look picker in game (config "lookmenu X Y ROWS", this copy's own): the left column under
+// the notices (y 170..266); title at Y, "..." at Y + 16 and Y + 32 + ROWS * 16. Not checked against the
+// item box: see a screenshot.
+int g_look_x = 20, g_look_y = 282, g_look_rows = 6;
+bool g_p1_probe = false;   // config "p1probe 1": log what a P1 look would meet at P1's constructor (logging only)
+// P1's look (experimental, p1_look_begin): the catalogue look (LF_P1 only) P1 is built with in story areas.
+std::string g_p1_model_label;   // shared (the host's sim setting "p1modellabel", WELCOME); "" = the area's own model
+std::string g_p1_own_label;     // this copy's own pick (config p1model, the lobby file's p1look, the host's panel); put back when its guest session ends
+std::string g_pref_p1look;      // the lobby file's p1look ("area" or a label; "" not saved yet)
+bool g_p1_model_cfg = false;    // config p1model given: the lobby file's p1look does not replace it
+bool g_p1_look_on = false;      // P1 was built with g_p1_look_label (its constructor, this area); cleared at that P1's die
+std::string g_p1_look_label;
+unsigned char* g_p1_look_actor = nullptr;
+uint8_t g_p1_look_tag = 0;      // 1 + the look index P1 was last built with (1: the area's own), 0: none yet; sent in the lockstep packets
 std::string p2_model_arg() {   // the "model" argument for p2_spawn
     if (g_p2_model_label.empty()) return "";
     auto it = g_models.find(g_p2_model_label);
@@ -1378,6 +1856,95 @@ void p1_prims_purge(unsigned char* actor) {
     g_p1_prims.clear(); g_p1_prim_watch = 0;
 }
 
+// P1 look probe (config "p1probe 1", logging only, nothing changed): what building P1 with another
+// model would meet at P1's constructor. A model load (model_load) needs the six values
+// stage_loader_idle reads, and P1's constructor runs from the area script while game control is
+// still in state 0 ([0x15400F8]; set to 1 only after the script, 0x6A10A), so it would need a
+// relaxed check; logged here are the six values, [0x17B49C0], the area and stage, and the options'
+// "-m" (P1's model: the plain form is 55 6D 06 + a 3-byte hash). The hair constructor's lines say
+// whether Raiden's hair is built before or after P1 in an area (a P1 look would skip the hair).
+uint64_t g_p1_probe_seq = 0, g_p1_probe_frame = 0;
+char g_p1_probe_area[16] = {};
+std::string p1_probe_gate() {
+    char b[200];
+    std::snprintf(b, sizeof b, "[15400F8] %u [15400FC] %d [1659BB0] %u [17B49F8] %d [853038] %lld [AAA478] %llX (idle %s); [17B49C0] %X",
+                  at<uint32_t>(0x15400F8), static_cast<int32_t>(at<uint32_t>(0x15400FC)), at<uint32_t>(0x1659BB0), static_cast<int32_t>(at<uint32_t>(0x17B49F8)),
+                  static_cast<long long>(at<int64_t>(0x853038)), static_cast<unsigned long long>(at<uint64_t>(0xAAA478)), stage_loader_idle() ? "yes" : "no", at<uint32_t>(0x17B49C0));
+    return b;
+}
+void p1_probe_ctor(uint32_t name) {
+    char area[16], stage[16] = {}; current_area(area);
+    if (auto* blk = state_block()) std::memcpy(stage, blk + 0x1C, 15);
+    char m[96] = "no options";
+    if (g_p1_opts_ptr) {
+        std::snprintf(m, sizeof m, "no -m");
+        for (size_t i = 0; i + 5 < sizeof g_p1_opts; ++i) {
+            if (g_p1_opts[i] != 0x55 || g_p1_opts[i + 1] != 'm') continue;
+            if (g_p1_opts[i + 2] == 0x06) std::snprintf(m, sizeof m, "-m plain at +%zu: model %06X", i, g_p1_opts[i + 3] | (g_p1_opts[i + 4] << 8) | (g_p1_opts[i + 5] << 16));
+            else std::snprintf(m, sizeof m, "-m at +%zu NOT plain (type byte %02X)", i, g_p1_opts[i + 2]);
+            break;
+        }
+    }
+    ++g_p1_probe_seq; g_p1_probe_frame = g_frames; std::memcpy(g_p1_probe_area, area, sizeof area);
+    logf("p1probe: P1 ctor #%llu (name %06X) frame %llu, area %s stage %s: %s; %s", static_cast<unsigned long long>(g_p1_probe_seq), name,
+         static_cast<unsigned long long>(g_frames), area, stage, p1_probe_gate().c_str(), m);
+}
+void p1_probe_hair(uint32_t name, uint32_t owner) {
+    char area[16]; current_area(area);
+    bool same = g_p1_probe_seq && std::memcmp(area, g_p1_probe_area, sizeof area) == 0;
+    logf("p1probe: hair ctor (name %06X owner %06X) frame %llu, area %s: last P1 ctor #%llu at frame %llu in %s (%s); %s", name, owner,
+         static_cast<unsigned long long>(g_frames), area, static_cast<unsigned long long>(g_p1_probe_seq), static_cast<unsigned long long>(g_p1_probe_frame),
+         g_p1_probe_seq ? g_p1_probe_area : "-", same ? "same area name: after it, unless the area was rebuilt" : "another area: the hair comes first here", p1_probe_gate().c_str());
+}
+
+// P1's look (experimental; config "p1model <label>", the host's panel row P1 LOOK (TEST), shared as
+// "p1modellabel"). P1's body is built from the options' -m (0x55 'm' 0x06 + a 3-byte hash): the body
+// builder at 0x5332D4 reads option 'm' (0xA73F0), calls 0xA6BD0 and then 0x67DF70(work+0x290, hash,
+// flags) at 0x533332 (kms 0x0A|hash), and the player init takes the cv2 0x02|hash (0x5333D2). So, in
+// P1's constructor hook, the look is loaded into the area (model_load at_p1_ctor: private slot S, as
+// P2's looks) and the 3 bytes of the -m in the script's own option bytes are S for the constructor
+// only, then put back: g_p1_opts keeps the area's bytes, so p2_spawn's checks and P2's "SAME AS
+// PLAYER 1" (the area's model, with the hair replay) are unchanged. Only in story areas (state block
+// +0x1C "r_tnk" / "r_plt": not VR), with [0x17B49C0] 0 and the plain -m; otherwise, or when the load
+// is refused, P1 is built normally (logged). The look stays loaded for the area (counted by the look
+// budget, never unloaded by P2's switches). CONTINUE and rejoin build P1 again through here.
+// Lockstep: chosen outside the ticks, during each copy's own area load, from the shared label and
+// the loader / heap state, which are the same on both copies; if the copies still differ (a refusal
+// on one only) both screens say so (p1_look_peer) and play goes on. Bone lengths differ from Raiden's
+// by about 0.98..1.05: the per-tick fingerprint shows it if a bone-derived position ever drifts.
+// Cinematics have no player actor (their own models); scenes that build a dummy (pl_dummy) show the
+// area's model; P1's first-person hands come from option 'R' and stay the area's (cosmetic). The
+// script's Raiden hair (hooked_hair_ctor, looks without LF_RHAIR) and its close-up body (0x547370) are
+// not built for P1 (hooked_closeup_ctor).
+// Returns the -m hash's offset in the options when it was patched (saved: the 3 bytes to put back).
+size_t p1_look_begin(unsigned char* saved) {
+    g_p1_look_on = false; g_p1_look_label.clear(); g_p1_look_actor = nullptr; g_p1_look_tag = 1;
+    const std::string lab = g_p1_model_label;
+    if (lab.empty()) return 0;
+    if (!look_flag(lab, LF_P1)) { logf("P1 look %s: not a P1 look in this build: P1 is built with the area's model", lab.c_str()); return 0; }
+    char stage[16] = {};
+    if (auto* blk = state_block()) std::memcpy(stage, blk + 0x1C, 15);
+    if (std::strncmp(stage, "r_tnk", 5) != 0 && std::strncmp(stage, "r_plt", 5) != 0) { logf("P1 look %s: stage %s is not a story area: the area's model", lab.c_str(), stage); return 0; }
+    if (at<uint32_t>(0x17B49C0) != 0) { logf("P1 look %s: [17B49C0] %X: the area's model", lab.c_str(), at<uint32_t>(0x17B49C0)); return 0; }
+    size_t m_at = 0;
+    for (size_t i = 0; g_p1_opts_ptr && i + 5 < sizeof g_p1_opts; ++i)
+        if (g_p1_opts[i] == 0x55 && g_p1_opts[i + 1] == 'm') { if (g_p1_opts[i + 2] == 0x06) m_at = i + 3; break; }
+    if (!m_at) { logf("P1 look %s: no plain -m in P1's options: the area's model", lab.c_str()); return 0; }
+    std::string r = model_load(lab, true);
+    auto it = g_models.find(lab);
+    if (r != "READY" || it == g_models.end() || !it->second.ok) { logf("P1 look %s refused: %s; P1 is built with the area's model", lab.c_str(), r.c_str()); return 0; }
+    uint32_t S = it->second.S;
+    std::memcpy(saved, g_p1_opts_ptr + m_at, 3);
+    g_p1_opts_ptr[m_at] = S & 0xFF; g_p1_opts_ptr[m_at + 1] = (S >> 8) & 0xFF; g_p1_opts_ptr[m_at + 2] = (S >> 16) & 0xFF;
+    g_p1_look_on = true; g_p1_look_label = lab; g_p1_look_tag = static_cast<uint8_t>(1 + look_find(lab));
+    logf("P1 look %s on (slot %06X for the area's %06X, stage %s)", lab.c_str(), S, saved[0] | (saved[1] << 8) | (saved[2] << 16), stage);
+    return m_at;
+}
+// The P1 that was built with the look dies (area change, game over): the look's state goes with it.
+void p1_look_die(unsigned char* actor) {
+    if (!actor || actor != g_p1_look_actor) return;
+    g_p1_look_on = false; g_p1_look_label.clear(); g_p1_look_actor = nullptr;
+}
 unsigned char* hooked_player_ctor(uint32_t name, uint32_t where) {
     if (!g_spawning) {
         g_p1_cursor = at<uint64_t>(kGclArgCursorRva);
@@ -1387,10 +1954,18 @@ unsigned char* hooked_player_ctor(uint32_t name, uint32_t where) {
         for (int i = 0; i < 48 && g_p1_opts_ptr; ++i) std::snprintf(hex + i * 3, 4, "%02X ", g_p1_opts[i]);
         logf("player ctor: name %06X, GCL cursor %llX, options at %p: %s", name, static_cast<unsigned long long>(g_p1_cursor), g_p1_opts_ptr, hex);
         logf("player ctor: script procedure frame %s", proc_capture(g_p1_proc) ? "captured" : "none");
+        if (g_p1_probe) p1_probe_ctor(name);
         // P1's drawables: the constructor's and those of its first 120 updates (hooked_player_update)
         g_p1_prims.clear();
+        unsigned char m_saved[3] = {0, 0, 0};
+        size_t m_at = p1_look_begin(m_saved);
         auto before = group_snapshot();
         auto* w = g_ctor_hook.call<unsigned char*>(name, where);
+        if (m_at) {   // the script's -m bytes back as they were (g_p1_opts never changed)
+            std::memcpy(g_p1_opts_ptr + m_at, m_saved, 3);
+            g_p1_look_actor = w;
+            if (!w) { g_p1_look_on = false; g_p1_look_label.clear(); g_p1_look_tag = 1; logf("P1 look: P1's constructor failed"); }
+        }
         p1_prims_note(before);
         g_p1_prims_actor = w; g_p1_prim_watch = w ? 120 : 0;
         logf("P1 drawables: %zu registered by the constructor", g_p1_prims.size());
@@ -1606,7 +2181,8 @@ bool g_nin_visor_tanker = true;
 bool tanker_now();
 // Helmet pieces (attach actors, update 0x276530; the attached model at +0x68) only get view 0's hide
 // bit 0x1000 from their update; P2's first person hides P2's body with 0x2000 (view 1), so P2's own
-// view looked out from inside the helmet. They now copy the body's per-view hide bits.
+// view looked out from inside the helmet. They now copy the body's per-view hide bits. The same for
+// a look's accessories (p2_make_accessories: attach actors adopted as twins).
 void p2_attach_hide(unsigned char* a, uint64_t orig) {
     if (orig != reinterpret_cast<uint64_t>(g_base + 0x276530) || !g_p2) return;
     auto* obj = *reinterpret_cast<unsigned char**>(a + 0x68);
@@ -2219,7 +2795,16 @@ void hooked_player_die(unsigned char* actor) {
     if (g_view_active) {
         if (actor && actor == g_p2) {
             logf("P2 die in view (after %llu updates)", static_cast<unsigned long long>(g_p2_updates));
-            as_p2_in_view([&] { g_die_hook.call<void>(actor); });
+            // The twins first (p2_remove's order): the attach twins' die (0x2766A0) needs the body alive;
+            // g_p2h_active makes p2h_die_thunk call each twin's die directly (in view the globals are
+            // already P2's). Also clears g_p2_twins. P2's shadow slots are dropped before it is freed.
+            as_p2_in_view([&] {
+                g_p2h_active = true;
+                p2_destroy_twins();
+                p2_shadow_release(actor);
+                g_die_hook.call<void>(actor);
+                g_p2h_active = false;
+            });
             // Hand the globals back to P1 for the rest of the tick and forget P2.
             load_ptrs(g_p1_saved);
             if (g_view >= 2) std::memcpy(state_block() + kBlockPosOff, g_p1_blockpos, kBlockPosLen);
@@ -2228,6 +2813,7 @@ void hooked_player_die(unsigned char* actor) {
         } else {
             as_p1_in_view([&] { g_die_hook.call<void>(actor); });
             p1_prims_purge(actor);
+            p1_look_die(actor);
         }
         return;
     }
@@ -2251,6 +2837,7 @@ void hooked_player_die(unsigned char* actor) {
     }
     g_die_hook.call<void>(actor);
     p1_prims_purge(actor);   // P1's die: its leftovers before the next area's allocations reuse them
+    p1_look_die(actor);
 }
 
 // ---- P2's hair (stage-script actor) ------------------------------------------------------------
@@ -2286,9 +2873,68 @@ unsigned char* hooked_hair_ctor(uint32_t name, uint32_t where) {
                 g_hair_recs.push_back(r);
             }
             logf("hair ctor: name %06X owner %06X options %p (recorded %zu)", name, owner, opts, g_hair_recs.size());
+            if (g_p1_probe) { void p1_probe_hair(uint32_t, uint32_t); p1_probe_hair(name, owner); }
+            // P1 wears a look with a head of its own (not LF_RHAIR): Raiden's script hair is not built
+            // for P1 (it would float over the look); the call stays recorded for P2's hair replay. The
+            // probe found the hair constructor right after P1's, in the same frame, in every area, so
+            // g_p1_look_on is this area's. The script's chara command 0x7E930 ignores the return value
+            // (call rsi at 0x7E972, then xor eax,eax) and restores the GCL cursor [0x17B4944] itself.
+            if (owner == 0x9B1527 && g_p1_look_on && !look_flag(g_p1_look_label, LF_RHAIR)) {
+                logf("hair ctor: P1 wears %s: Raiden's hair not built for P1", g_p1_look_label.c_str());
+                return nullptr;
+            }
         }
     }
     return g_hair_ctor_hook.call<unsigned char*>(name, where);
+}
+// ---- P1's close-up body (stage-script actor) ----------------------------------------------------
+// Plant area scripts (w12a/b/c, w13a, w14a, w20b, w31a; proc 8513AE in w14a) build, right after P1 and
+// its hair, chara 0x547370 "-n #9B1527 -t 2 -m #B41E89 [#B41E89] -v .. -A ..": Raiden's close-up body
+// rai_def_sh_mt bound to the owner's skeleton (0x67DE30), built hidden. Its update 0x547010 shows it
+// while camera 0 (0x80E60(0) / 0xAF5C0) is within -A of the owner or a -v status bit is set: it hides
+// the owner's body ([body+0x58] |= 0x3000 at 0x5471BF / 0x547261), copies its pose (0x547550 + joints),
+// sets [0x15520A0] |= 0x40 and [0x17DF790] / [0x17DF788]; a level-3 actor 0x547300 from the same ctor
+// puts the body's bits back. With a P1 look it drew Raiden (no hair) over the look. While P1 wears a
+// look (any, LF_RHAIR too) it is not built for P1: P1 draws its own body at every distance, as P2
+// always does (returning null before the ctor skips both actors). The owner is read with the ctor's
+// own reader (0xA73F0('n'), 0xA6BD0, 0x74250 as at 0x547385..0x547393; 0xA73F0 and 0xA6BD0 only move
+// the value pointer [0x17DB920], put back) and is P1 when its control's +0x100 is P1's work+0x290
+// (0x73990 at 0x532EB3), whatever the -n name. Without -n it passes through. 0x7E930 ignores the
+// return value. Decided from g_p1_look_on, as the hair skip: the same on both copies (the update read
+// camera 0, so P1's hide bits and [0x15520A0] bit 0x40 could differ per copy; with the skip they don't).
+SafetyHookInline g_closeup_ctor_hook;
+unsigned char* hooked_closeup_ctor(uint32_t name, uint32_t where) {
+    if (!g_spawning && g_p1_look_on && g_p1_look_actor) {
+        uint64_t keep = at<uint64_t>(0x17DB920);
+        uint32_t owner = 0; unsigned char* ctrl = nullptr;
+        if (reinterpret_cast<void* (*)(char)>(g_base + 0x0A73F0)('n')) {
+            owner = reinterpret_cast<uint32_t (*)()>(g_base + 0x0A6BD0)();
+            ctrl = reinterpret_cast<unsigned char* (*)(uint32_t)>(g_base + 0x074250)(owner);
+        }
+        at<uint64_t>(0x17DB920) = keep;
+        bool p1 = ctrl && *reinterpret_cast<unsigned char**>(ctrl + 0x100) == g_p1_look_actor + 0x290;
+        logf("close-up body ctor (0x547370): name %06X owner %06X%s", name, owner, p1 ? "" : " (not P1: built)");
+        if (p1) { logf("close-up body: P1 wears %s: not built for P1", g_p1_look_label.c_str()); return nullptr; }
+    }
+    return g_closeup_ctor_hook.call<unsigned char*>(name, where);
+}
+// The actors a twin's constructor made (not in before) become P2's twins: update / die wrapped like
+// P2's helpers (p2h_thunk / p2h_die_thunk: they run with P2's globals) and destroyed before P2 is.
+int p2_adopt_twins(const std::vector<unsigned char*>& before, const char* tag) {
+    int adopted = 0;
+    for (auto* n : all_actors()) {
+        if (std::find(before.begin(), before.end(), n) != before.end()) continue;
+        uint64_t upd; std::memcpy(&upd, n + 8, 8);
+        if (!upd) continue;
+        g_p2h_orig[n] = upd;
+        uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(n + 8, &t, 8);
+        uint64_t die; std::memcpy(&die, n + 0x20, 8);
+        if (die) { g_p2h_die[n] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(n + 0x20, &dt, 8); }
+        g_p2_twins.push_back(n);
+        ++adopted;
+        if (tag) logf("%s: actor %p update %06X", tag, static_cast<void*>(n), static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)));
+    }
+    return adopted;
 }
 void p2_make_hair(unsigned char* p2, uint32_t p2name) {
     g_p2_twins.clear();
@@ -2314,19 +2960,7 @@ void p2_make_hair(unsigned char* p2, uint32_t p2name) {
         swap_out();
         at<uint64_t>(kGclArgCursorRva) = old_cursor;
         std::memcpy(r.opts + r.owner_at, saved, 3);
-        int adopted = 0;
-        for (auto* n : all_actors()) {
-            if (std::find(before.begin(), before.end(), n) != before.end()) continue;
-            uint64_t upd; std::memcpy(&upd, n + 8, 8);
-            if (!upd) continue;
-            g_p2h_orig[n] = upd;
-            uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(n + 8, &t, 8);
-            uint64_t die; std::memcpy(&die, n + 0x20, 8);
-            if (die) { g_p2h_die[n] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(n + 0x20, &dt, 8); }
-            g_p2_twins.push_back(n);
-            ++adopted;
-            logf("P2 hair: actor %p update %06X", static_cast<void*>(n), static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)));
-        }
+        int adopted = p2_adopt_twins(before, "P2 hair");
         { int used = 0; for (int k = 2; k < 512; ++k) if (holder[k]) used = k; logf("P2 hair: ctor -> %p, %d actors adopted; argument holder written up to slot %d", static_cast<void*>(a), adopted, used); }
         break;   // one hair
     }
@@ -2344,19 +2978,47 @@ void p2_make_wig(unsigned char* p2) {   // the brown-wig hair for P2 (0x4B6520's
     unsigned char* w = reinterpret_cast<HairCtor>(g_base + 0x0C9CC0)(h24("coop_p2wig"), SZ, 0, p2 + 0x290, 0x0C, 0, 0, 1.0f, 3, kJ, 0, 0, SB);
     g_p2h_active = false; g_spawning = false;
     swap_out();
-    int adopted = 0;
-    for (auto* n : all_actors()) {
-        if (std::find(before.begin(), before.end(), n) != before.end()) continue;
-        uint64_t upd; std::memcpy(&upd, n + 8, 8);
-        if (!upd) continue;
-        g_p2h_orig[n] = upd;
-        uint64_t t = reinterpret_cast<uint64_t>(&p2h_thunk); std::memcpy(n + 8, &t, 8);
-        uint64_t die; std::memcpy(&die, n + 0x20, 8);
-        if (die) { g_p2h_die[n] = die; uint64_t dt = reinterpret_cast<uint64_t>(&p2h_die_thunk); std::memcpy(n + 0x20, &dt, 8); }
-        g_p2_twins.push_back(n);
-        ++adopted;
-    }
+    int adopted = p2_adopt_twins(before, nullptr);
     logf("P2 wig: ctor -> %p, %d actors adopted", static_cast<void*>(w), adopted);
+}
+// ---- P2's accessories (AccDef: a look's rigid pieces on a body joint) ------------------------------
+// Built after the hair / wig (those clear g_p2_twins), for the look P2 was built with (model == the
+// look's slot S), in the table's order: the attach actor 0x276850(body = P2's work+0x290, joint,
+// kms hash, mode null, flags 0) as Emma's 0x25A2A0 / Snake's 0x52FE5A build them (0x8AD90 with
+// flags | 0x12). It allocates the actor (0xA89E0, level 8; update 0x276530, die 0x2766A0), looks the
+// kms up (0xAEA60(hash, 'k') -> 0xAEAE0) and links the model to the body (0x8A320, 0x8C680); null when
+// the kms is missing. Its update copies the joint's matrix and body+0x5C and, with mode null, sets the
+// model's hide bits 0x3000 when [0x1552098] & 0x4000 or the body has any of 0x3000 (else clears
+// them): no RNG, no allocation. It is not linked as a child (Snake's 0xA9470) but adopted as a twin:
+// its update runs with P2's globals and p2h_thunk's p2_attach_hide then copies the body's per-view bits,
+// so P2's own first person hides it as it hides the body. Its die (0x8A350(body, model), 0x893C0,
+// 0x8A3B0) needs the body alive: P2's die destroys the twins first (p2_destroy_twins), p2_remove marks
+// them with P2. The decision reads only the catalogue, the look and the cache (the same on both copies).
+void p2_make_accessories(unsigned char* p2, uint32_t model) {
+    auto it = g_models.find(g_p2_model_label);
+    if (g_p2_model_label.empty() || it == g_models.end() || !it->second.ok || it->second.acc.empty()) return;
+    auto& P = it->second;
+    if (model != P.S) { logf("P2 acc %s: P2 was built with %06X, not the look's %06X: no accessories", g_p2_model_label.c_str(), model, P.S); return; }
+    auto* body = *reinterpret_cast<unsigned char**>(p2 + 0x290);
+    if (!body) { logf("P2 acc %s: no body", g_p2_model_label.c_str()); return; }
+    using Attach = unsigned char* (*)(void*, int, uint32_t, int*, int);
+    for (size_t i = 0; i < P.acc.size(); ++i) {
+        auto& A = P.acc[i];
+        if (!cache_find(0x0A000000u | A.priv)) { logf("P2 acc %s/%zu: %06X not loaded", g_p2_model_label.c_str(), i, A.priv); continue; }
+        // the joint's matrix is the body's object A.joint (body+0x110 + joint * 0x180; count at body+0x64)
+        if (A.joint >= *reinterpret_cast<int16_t*>(body + 0x64)) { logf("P2 acc %s/%zu: the body has no joint %d", g_p2_model_label.c_str(), i, A.joint); continue; }
+        auto before = all_actors();
+        swap_in();
+        g_p2h_active = true; g_spawning = true;
+        unsigned char* a = reinterpret_cast<Attach>(g_base + 0x276850)(body, A.joint, A.priv, nullptr, 0);
+        g_p2h_active = false; g_spawning = false;
+        swap_out();
+        int adopted = p2_adopt_twins(before, nullptr);
+        uint64_t upd = 0;
+        if (a) { auto o = g_p2h_orig.find(a); if (o != g_p2h_orig.end()) upd = o->second - reinterpret_cast<uint64_t>(g_base); }
+        logf("P2 acc %s/%zu: actor %p update %06llX (%06X on joint %d), %d actors adopted", g_p2_model_label.c_str(), i, static_cast<void*>(a),
+             static_cast<unsigned long long>(upd), A.key, A.joint, adopted);
+    }
 }
 void p2_destroy_twins() {
     auto live = all_actors();
@@ -2643,11 +3305,15 @@ Value p2_spawn(const Value& p) {
             *reinterpret_cast<int*>(h + 0x238) = 1;
             logf("P2 spawn: hands actor %p drawn in view 1", static_cast<void*>(h));
         }
-    // Raiden's hair on Raiden's model and on the guard disguise (its head is bare without it)
+    // Raiden's hair on Raiden's model and on the looks with Raiden's bare head (LF_RHAIR: the guard
+    // disguise, naked Raiden); on the Tanker those wear the brown wig (LF_WIG). Then the look's
+    // accessories (after: the hair / wig start the twin list again).
     bool wig_look(const std::string& label);
+    bool look_flag(const std::string& label, uint8_t f);
     if (tanker_now() && wig_look(g_p2_model_label)) p2_make_wig(actor);
-    else if (model == p1_model || g_p2_model_label == "gbs") p2_make_hair(actor, name);
-    else logf("P2 spawn: model %06X is not P1's %06X: no hair replay", model, p1_model);
+    else if (model == p1_model || look_flag(g_p2_model_label, LF_RHAIR)) p2_make_hair(actor, name);
+    else { g_p2_twins.clear(); logf("P2 spawn: model %06X is not P1's %06X: no hair replay", model, p1_model); }
+    p2_make_accessories(actor, model);
     p2_prims_note(prims_before);
     g_p2_prim_watch = 120;
     logf("P2 drawables: %zu registered by the constructor", g_p2_prims.size());
@@ -5604,6 +6270,15 @@ uint64_t render_inner(void* a) {
     g_rv_saved.resize(nsave); nsave = 0;
     for (auto& r : g_rv_ranges) { std::memcpy(g_rv_saved.data() + nsave, data + r.first, r.second); nsave += r.second; }
     if (full) { g_rv_full.resize(kDataSize / 4); std::memcpy(g_rv_full.data(), data, g_rv_full.size() * 4); }
+    // The slot view setup with slot 0 (0x0759C0; test r15d,r15d at 0x75D51) also writes the view's
+    // camera into the state block: +0x4A4..+0x4B8 (eye and target, ints from the floats at 0x75D62..
+    // 0x75DC8) and +0x4BC / +0x4C0 (two words of the camera at 0x75DD5 / 0x75DE9). The state block is
+    // simulation memory (0x59D0D0 copies these into an actor before stepping the main RNG), and only
+    // the copy that shows P2's view runs this: the 0x20 bytes are put back after the draw, so the block
+    // is as on a copy that never drew P2's view.
+    unsigned char* sblk = state_block();
+    unsigned char camblk[0x20];
+    if (sblk) std::memcpy(camblk, sblk + 0x4A4, sizeof camblk);
     g_slotview_hook.call<uint64_t>(0, b1 + 0x990, c1, b1 + 0xAA0, *reinterpret_cast<uint64_t*>(b1 + 0xBC8));
     // changed granules: (offset in .data, saved bytes)
     std::vector<std::pair<uint32_t, const unsigned char*>> changed;
@@ -5648,8 +6323,17 @@ uint64_t render_inner(void* a) {
             int nb = *reinterpret_cast<int16_t*>(body + 0x64);
             for (int i = 0; i < nb && i < 64; ++i) fold(body + 0x1D0 + i * 0x180, 0x1000, 0x2000);
         }
-        for (auto* t : g_p2_twins)
-            if (auto* dg = *reinterpret_cast<unsigned char**>(t + 0x68)) fold(dg + 0x58, 0x100, 0x200);
+        // P2's twins: the hair's draw object (+0x68) carries the hair bits 0x100 << view; an attach
+        // twin's +0x68 is a model like the body (update 0x276530, the accessories) and is folded as the body.
+        for (auto* t : g_p2_twins) {
+            auto* dg = *reinterpret_cast<unsigned char**>(t + 0x68);
+            if (!dg) continue;
+            auto o = g_p2h_orig.find(t);
+            if (o == g_p2h_orig.end() || o->second != reinterpret_cast<uint64_t>(g_base + 0x276530)) { fold(dg + 0x58, 0x100, 0x200); continue; }
+            fold(dg + 0x58, 0x1000, 0x2000);
+            int no = *reinterpret_cast<int16_t*>(dg + 0x64);
+            for (int i = 0; i < no && i < 64; ++i) fold(dg + 0x1D0 + i * 0x180, 0x1000, 0x2000);
+        }
         if (auto* m = p2_held_item_model()) fold(m + 0x58, 0x1000, 0x2000);   // P2's held camera in P2's first person
     }
     // Rooms: the draw skips map geometry whose draw group (obj+0x5C) is not in view block 0's mask
@@ -5703,6 +6387,7 @@ uint64_t render_inner(void* a) {
     if (g_rv_learn > 0) --g_rv_learn;
     std::memcpy(dir, dsave, sizeof dsave);
     std::memcpy(c1 - 0x40, csave, sizeof csave);
+    if (sblk && sblk == state_block()) std::memcpy(sblk + 0x4A4, camblk, sizeof camblk);
     ++g_rv_frames;
     return r;
 }
@@ -5958,6 +6643,15 @@ void register_methods(coopbridge::Server& s) {
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva)));
         v.set("p2", pos_value(g_p2));
         v.set("p2Updates", static_cast<double>(g_p2_updates));
+        {   // P2's twins (hair / wig / accessories) by their real update
+            Value tw = Value::array();
+            for (auto* t : g_p2_twins) {
+                auto o = g_p2h_orig.find(t);
+                char u[16]; std::snprintf(u, sizeof u, "%06llX", o != g_p2h_orig.end() ? static_cast<unsigned long long>(o->second - reinterpret_cast<uint64_t>(g_base)) : 0ull);
+                tw.push(Value(std::string(u)));
+            }
+            v.set("twins", tw);
+        }
         if (auto* blk = state_block()) {   // health: state block +0xFA (P2's lives in its swapped copy)
             int16_t h1, h2; std::memcpy(&h1, blk + 0xFA, 2); std::memcpy(&h2, g_p2_saved.block + 0xFA, 2);
             v.set("p1Health", static_cast<double>(h1)); v.set("p2Health", static_cast<double>(h2));
@@ -6156,6 +6850,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "scenehold %d", &v) == 1) g_scene_hold = v != 0;
         else if (std::sscanf(line, "rng2probe %d", &v) == 1) g_r2_probe = v != 0;
         else if (std::sscanf(line, "rng2reseed %d", &v) == 1) { extern bool g_r2_reseed; g_r2_reseed = v != 0; }
+        else if (std::sscanf(line, "lookbudget %d", &v) == 1) g_look_budget = std::max(v, 0);   // shared (sim setting): bytes of heap 2 the mod's loads may hold per area
+        else if (std::sscanf(line, "cachereserve %d", &v) == 1) g_cache_reserve = std::max(v, 0);   // shared (sim setting): empty resource-cache slots the mod's loads leave
         else if (std::sscanf(line, "savedry %d", &v) == 1) g_save_dry = v != 0;
         else if (std::sscanf(line, "savekeep %d", &v) == 1) g_save_keep = v != 0;
         else if (std::sscanf(line, "p2rooms %d", &v) == 1) g_p2_rooms = v;
@@ -6172,11 +6868,17 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "p2hair %d", &v) == 1) g_p2_hair = v != 0;
         else if (std::sscanf(line, "p2shadow %d", &v) == 1) g_p2_shadow = v != 0;
         else if (std::sscanf(line, "p2model %63s", a) == 1) {
-            bool cat = false;
-            for (auto& c : kModelCatalogue) if (std::strcmp(a, c.label) == 0) cat = true;
-            if (cat) g_p2_model_label = a; else g_p2_model = a;
+            if (look_find(a) > 0) g_p2_model_label = a; else g_p2_model = a;
         }
-        else if (std::sscanf(line, "modelswitch %d", &v) == 1) g_model_switch = v != 0;
+        else if (std::sscanf(line, "modelswitch %d", &v) == 1) g_model_switch = std::clamp(v, 0, 2);
+        else if (int lx, ly, lr; std::sscanf(line, "lookmenu %d %d %d", &lx, &ly, &lr) == 3) { g_look_x = std::clamp(lx, 0, 600); g_look_y = std::clamp(ly, 0, 440); g_look_rows = std::clamp(lr, 3, 20); }
+        else if (std::sscanf(line, "p1probe %d", &v) == 1) g_p1_probe = v != 0;
+        else if (std::sscanf(line, "p1model %63s", a) == 1) {   // P1's look (experimental): an LF_P1 label, "area" for the area's own
+            if (!std::strcmp(a, "area")) { g_p1_model_label.clear(); g_p1_model_cfg = true; }
+            else if (look_flag(a, LF_P1)) { g_p1_model_label = a; g_p1_model_cfg = true; }
+            else logf("config: p1model %s is not a P1 look (lobby.looks: p1); ignored", a);
+            g_p1_own_label = g_p1_model_label;
+        }
         else if (std::sscanf(line, "p2hairshadow %d", &v) == 1) g_p2_hair_shadow = v != 0;
         else if (char pth[200] = {}; std::sscanf(line, "p2cv2 %x %199s", &g_p2cv2_hash, pth) == 2) g_p2cv2_path = pth;
         else if (std::sscanf(line, "p2cv2tick %d", &v) == 1) g_p2cv2_tick = v;
@@ -6592,7 +7294,9 @@ struct LsPacket {
     uint32_t my_T;            // the sender's current tick
     uint32_t need_in;         // the sender's first tick (>= max(T, delay)) without this copy's input
     uint32_t need_snd;        // guest: its first tick without the host's sound sample, + 1 (0: none / host)
-    uint8_t flags, npad_[3];  // kFlHeld | kFlWantClock0 | kFlWantRng2k | kFlInEpoch
+    uint8_t flags;            // kFlHeld | kFlWantClock0 | kFlWantRng2k | kFlInEpoch
+    uint8_t p1look;           // the sender's g_p1_look_tag (1 + the look P1 was built with in this epoch's area, 1: the area's own; 0: none / an older epoch)
+    uint8_t npad_[2];
 };
 #pragma pack(pop)
 struct InSlot { uint32_t epoch, tick; bool have; unsigned char e[kIn]; };
@@ -6650,6 +7354,22 @@ void ls_refuse(const char* peer_area, uint32_t peer_world) {
     std::snprintf(b, sizeof b, "CO-OP PAUSED: %s HAS A DIFFERENT GAME (%s, HERE %s)", g_ls_role == 1 ? "PLAYER 2" : "THE HOST", g_ls_peer_area, g_ls_area);
     g_sync_msg = b;
     g_sync_hint = g_ls_role == 2 ? "F8 OR L1+R1+SELECT: LOAD THE HOST'S SAVE" : "PLAYER 2 CAN LOAD YOUR SAVE (YOU RESTART FROM IT)";
+}
+// P1's look on the two copies (p1_look_begin): each epoch packet carries the sender's g_p1_look_tag.
+// The look is chosen during each copy's own area load, so a refusal on one copy only (or a guest with
+// another build of the table, which HELLO refuses anyway) would run P1 with different models: both
+// screens then say so once per epoch, and play goes on. Not part of the world check (ls_world): a
+// resync from the host's save would not change a refused load. Display and log only.
+uint64_t g_p1_look_warned = 0;   // the session nonce and epoch the notice was shown in
+void toast(const char* s); extern uint64_t g_toast_until; extern uint32_t g_session_nonce;
+void p1_look_peer(uint8_t peer_tag) {
+    uint64_t when = (static_cast<uint64_t>(g_session_nonce) << 32) | g_ls_epoch;
+    if (!g_p1_look_tag || peer_tag == g_p1_look_tag || g_p1_look_warned == when) return;
+    g_p1_look_warned = when;
+    auto lab = [](uint8_t t) { int i = t - 1; return i > 0 && i < kLookCount ? kLooks[i].label : "area default"; };
+    logf("P1 look: the copies differ at epoch %u: here %s, the peer %s (a load refused on one copy? see the 'P1 look' lines)", g_ls_epoch, lab(g_p1_look_tag), lab(peer_tag));
+    toast("P1 LOOK DIFFERS ON THE TWO PCS");
+    g_toast_until = GetTickCount64() + 10000;
 }
 // A new session or a new start from the title ends any pause / resync.
 void sync_reset(const char* why) {
@@ -6751,7 +7471,9 @@ SafetyHookInline g_padpost_hook;
 const unsigned char kNeutral[kIn] = {3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0x80, 0x80, 0x80, 0x80};
 
 // Fingerprint parts per tick, logged by each copy at the first desync so the two logs can be compared.
-struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, snd; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; };
+// head: the state block's first 0x200 bytes (the hashed part "block"), logged as hex for the desync
+// tick and the one before, so the two logs name the differing offset (256 KB for the ring).
+struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, snd; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; unsigned char head[0x200]; };
 void inert_update(unsigned char*);
 FpParts g_fp_parts[kRing];
 void ls_log_parts(uint32_t tick) {
@@ -6763,6 +7485,12 @@ void ls_log_parts(uint32_t tick) {
         for (int i = 0; i < 12 && n < sizeof lv - 24; ++i) n += std::snprintf(lv + n, sizeof lv - n, " L%d:%u/%08X", i, f.cnt[i], f.lv[i]);
         logf("lockstep:   levels tick %u:%s", t, lv);
         logf("lockstep:   sound tick %u: %08X", t, f.snd);
+        if (t + 1 >= tick)   // the desync tick and the one before: compare the two logs offline
+            for (int o = 0; o < 0x200; o += 16) {
+                char hx[64]; size_t k = 0;
+                for (int i = 0; i < 16; ++i) k += std::snprintf(hx + k, sizeof hx - k, "%02X", f.head[o + i]);
+                logf("lockstep:   block tick %u +%03X: %s", t, o, hx);
+            }
         if (t == tick)
             for (int i = 0; i < 12; ++i) {
                 if (f.list[i].empty() || f.list[i].size() > 40) continue;
@@ -6849,6 +7577,7 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
     if (live) {
         pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0; pk.rng2 = g_ls_rng2; pk.world = g_ls_world; std::memcpy(pk.area, g_ls_area, 16);
         pk.rng2k = g_ls_rng2k; pk.rng2k_have = g_ls_rng2k_have && g_ls_role == 1;
+        pk.p1look = g_p1_look_tag;
         if (g_ls_role == 1 && g_wp_tx.seq) { pk.wp_seq = g_wp_tx.seq; pk.wp_epoch = g_wp_tx.epoch; pk.wp_tick = g_wp_tx.tick; std::memcpy(pk.wp_area, g_wp_tx.area, sizeof pk.wp_area); pk.wp_has_pos = g_wp_tx.has_pos; std::memcpy(pk.wp_pos, g_wp_tx.pos, sizeof pk.wp_pos); }
         if (g_ls_role == 1 && g_sv_seq) { pk.sv_seq = g_sv_host.seq ? g_sv_host.seq : g_sv_seq; pk.sv_epoch = g_sv_host.epoch; pk.sv_tick = g_sv_host.tick; pk.sv_op = g_sv_host.op; pk.sv_res = g_sv_host.res; }
     } else {
@@ -6987,6 +7716,7 @@ void ls_receive() {
             logf("save: the host's op %u result %d for tick %u (epoch %u)", pk.sv_op, pk.sv_res, pk.sv_tick, pk.sv_epoch);
         }
         if (g_ls_role == 1 && pk.world && g_ls_world && pk.world != g_ls_world) { char a[16]; std::memcpy(a, pk.area, 16); a[15] = 0; ls_refuse(a, pk.world); return; }
+        if (pk.p1look) p1_look_peer(pk.p1look);
         for (int k = 0; k < pk.count; ++k) {
             uint32_t t = pk.first_tick + k;
             InSlot& x = g_ls_remote[t % kRing];
@@ -7107,6 +7837,7 @@ uint32_t hooked_stream() {
     return g_stream_hook.call<uint32_t>();
 }
 void chat_filter_input(unsigned char* e);
+void look_stamp_input(unsigned char* e); void look_take_request(const unsigned char* guest);
 void ls_pads() {
     uint32_t T = g_ls_T;
     unsigned char* pad0 = g_base + 0x167D710;
@@ -7119,6 +7850,7 @@ void ls_pads() {
     // e.g. zeroed during the VR briefing, which reads the direct pad).
     mine.epoch = g_ls_epoch; mine.tick = sched; mine.have = true; std::memcpy(mine.e, g_base + 0x167D7B0, kIn);
     chat_filter_input(mine.e);   // chat box open: neutral; quick-chat buttons removed (both copies get the result)
+    look_stamp_input(mine.e);    // bytes 8..9: this copy's look pick or none (after the filter: its neutral input clears them)
     if (g_ls_role == 2 && g_cam_twin && g_cam_view_p2 && g_p2) p2_stick_rotate(mine.e);
     if (g_snd_sync) {   // this copy's real sound state at the start of tick T (only the host's is used)
         SndSlot& x = g_snd_local[T % kRing];
@@ -7191,6 +7923,7 @@ void ls_pads() {
         reinterpret_cast<void (*)(uint32_t, uint32_t, uint32_t)>(g_base + 0x6FAF0)(0x20, 0x3F, g_snd_last);
         if (g_snd_played <= 40) logf("sound: effect %03X from %s's input at tick %u", g_snd_last, in == host ? "P1" : "P2", T);
     }
+    if (g_session) look_take_request(guest);   // the guest's look pick in this tick's input (applied at the next tick on both copies)
     ls_apply(g_base + 0x167D7B0, host, false, 0);
     if (g_pad0_injected) std::memcpy(&g_ls_prev_buttons[1], pad0 + 4, 4);
     else ls_apply(pad0, host, true, 1);
@@ -7336,21 +8069,20 @@ extern bool g_session;
 // P2 with no name of its own and another look than P1's: its bar shows the look's character
 // (g_p2_model_label is the same on both copies: the guest's pick, adopted by the host; the in-game
 // switch changes it on both).
-const std::string& look_bar_name(const std::string& label) {
-    static const std::string none, rai = "RAIDEN", sna = "SNAKE", iro = "PLISKIN", nin = "NINJA", olg = "OLGA", tng = "TENGU";
-    if (label == "dvr" || label == "gbs") return rai;
-    if (label == "sna") return sna;
-    if (label == "iro") return iro;
-    if (label == "nin") return nin;
-    if (label == "olg" || label == "olp") return olg;
-    if (label == "tng") return tng;
-    return none;
+const std::string& look_bar_name(const std::string& label) {   // the catalogue's bar column
+    static std::vector<std::string> bars;
+    if (bars.empty()) for (auto& d : kLooks) bars.emplace_back(d.bar);
+    static const std::string none;
+    int i = look_find(label);
+    return i > 0 ? bars[i] : none;
 }
 void names_apply_player(unsigned char* actor) {
     if (!actor) return;
     int i = actor == g_p2 ? 1 : 0;
     static const std::string none;
-    const std::string& want = !g_session ? none : !g_name[i].empty() ? g_name[i] : i == 1 ? look_bar_name(g_p2_model_label) : none;
+    // no name: P2's bar shows its look's character; P1's too while P1 wears a look (the same on both copies)
+    const std::string& want = !g_session ? none : !g_name[i].empty() ? g_name[i] : i == 1 ? look_bar_name(g_p2_model_label)
+                            : g_p1_look_on ? look_bar_name(g_p1_look_label) : none;
     name_apply(g_name_slot[i], actor + 0x390, want);
 }
 uint64_t g_lobby_last_rx = 0, g_lobby_last_tx = 0;
@@ -7359,15 +8091,14 @@ int g_lobby_seq = 0, g_lobby_acked = -1;
 // hand-edited mgs2coop_net.txt): MODE, the IP and port a guest last joined, its P2 LOOK. Saved when a
 // session connects, read once at startup, so a guest does not type the host's IP after every launch.
 // A bad or missing value keeps the default.
-extern const char* const kModelCycle[9];
 std::string g_pref_p2look;   // the file's p2look ("" none, "p1" P1's look, "random", or a model label)
-bool g_p2_random = false;     // P2 LOOK: RANDOM (the guest picks one of the eight other looks when it joins)
+bool g_p2_random = false;     // P2 LOOK: RANDOM (the guest picks one of the tested looks, not P1's, when it joins)
 // RANDOM: picked on this copy when it joins; the pick travels in HELLO like any chosen look
 void p2_random_pick() {
     if (!g_p2_random) return;
     static uint32_t r = static_cast<uint32_t>(GetTickCount64() * 2654435761u) | 1u;
     r ^= r << 13; r ^= r >> 17; r ^= r << 5;
-    g_p2_model_label = kModelCycle[1 + r % 8]; g_p2_model.clear();
+    g_p2_model_label = look_tested_nth(static_cast<int>(r % static_cast<uint32_t>(look_tested_count()))); g_p2_model.clear();
     logf("lobby: P2 look RANDOM -> %s", model_display_name(g_p2_model_label));
 }
 void lobby_prefs_load(const std::wstring& dir) {
@@ -7387,10 +8118,19 @@ void lobby_prefs_load(const std::wstring& dir) {
         }
         else if (std::sscanf(line, "p2look %63s", a) == 1) {
             if (!std::strcmp(a, "p1") || !std::strcmp(a, "random")) g_pref_p2look = a;   // P1's look (the empty label) / RANDOM
-            else for (int i = 1; i < 9; ++i) if (!std::strcmp(a, kModelCycle[i])) g_pref_p2look = a;
+            else if (look_find(a) > 0) g_pref_p2look = a;   // any catalogue look (a removed one keeps the default)
+        }
+        else if (std::sscanf(line, "p1look %63s", a) == 1) {   // the host's P1 LOOK (TEST): "area" or an LF_P1 label
+            if (!std::strcmp(a, "area") || look_flag(a, LF_P1)) g_pref_p1look = a;
         }
     }
     std::fclose(f);
+    // P1's look the same way: the file's unless the config set p1model (or config-mode lockstep)
+    if (!g_pref_p1look.empty() && !g_p1_model_cfg && !g_ls_role) {
+        g_p1_model_label = g_pref_p1look == "area" ? "" : g_pref_p1look;
+        g_p1_own_label = g_p1_model_label;
+        logf("lobby: P1 look (test) from the last settings: %s", g_p1_model_label.empty() ? "area default" : g_p1_model_label.c_str());
+    }
     // The remembered look is the guest's own pick: a config p2model or config-mode lockstep (no
     // settings exchange, both configs must agree) keeps the config's.
     if (!g_pref_p2look.empty() && g_p2_model_label.empty() && g_p2_model.empty() && !g_ls_role) {
@@ -7408,6 +8148,7 @@ void lobby_prefs_save(int role) {
     if (!f) { logf("lobby: cannot write the last settings"); return; }
     std::fprintf(f, "mode %s\nip %s\nport %s\n", g_lobby_mode ? "join" : "host", g_lobby_ip.c_str(), g_lobby_port.c_str());
     if (!g_pref_p2look.empty()) std::fprintf(f, "p2look %s\n", g_pref_p2look.c_str());
+    if (!g_pref_p1look.empty()) std::fprintf(f, "p1look %s\n", g_pref_p1look.c_str());
     if (!g_my_name.empty()) std::fprintf(f, "name %s\n", g_my_name.c_str());
     bool ok = std::fclose(f) == 0;
     if (ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) logf("lobby: saved the last settings (mode %s, ip %s, port %s)", g_lobby_mode ? "join" : "host", g_lobby_ip.c_str(), g_lobby_port.c_str());
@@ -7509,14 +8250,15 @@ const std::vector<SimSetting>& sim_settings() {
         {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
-        {"modelguard", 'b', &g_model_guard, false},
+        {"modelguard", 'b', &g_model_guard, false}, {"lookbudget", 'i', &g_look_budget, false}, {"cachereserve", 'i', &g_cache_reserve, false},
         {"friendlyfire", 'b', &g_friendly_fire, false}, {"ffpunch", 'i', &g_ff_punch, false}, {"collider", 'f', &g_collide_r, false},
         {"p2persist", 'b', &g_p2_persist_on, false}, {"blockswapfull", 'b', &g_block_swap_full, false}, {"hitwrap", 'b', &g_hit_wrap, false},
         {"fpsound", 'b', &g_fp_sound, false}, {"guardnear", 'b', &g_guard_near, false}, {"guardsquad", 'b', &g_guard_squad, false}, {"guardview", 'b', &g_guard_view, false}, {"guardhold", 'b', &g_guard_hold, false}, {"p2helpers", 'b', &g_p2_helpers, false},
         {"p2bit37", 'b', &g_p2_bit37, false}, {"p2hair", 'b', &g_p2_hair, false}, {"p2shadow", 'b', &g_p2_shadow, false},
-        {"modelswitch", 'b', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
+        {"modelswitch", 'i', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
         {"radarscreens", 'b', &g_radar_screens, false},
         {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false},
+        {"p1modellabel", 's', &g_p1_model_label, false},   // P1's look (experimental): the host's pick
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
         {"simhooks", 'i', &g_guest_hooks, true},   // the guest's sim_hook_mask (see sim_hooks_agree)
         {"p1name", 's', &g_name[0], false}, {"p2name", 's', &g_name[1], true},   // display only (life bar labels)
@@ -8288,8 +9030,151 @@ void sync_pump() {
     }
     if (g_ls_role == 1 && g_sync == 3 && now - g_sync_tx > 100) { g_sync_tx = now; lobby_send(LP_LOADGO); }
 }
+// ---- look pickers (the panel's P2 LOOK list, the guest's list in game) ---------------------------
+// One list of the catalogue: group headers ("- SOLDIERS -", never selected), each followed by its
+// looks; the panel's list starts with RANDOM. Up / down (d-pad or arrow keys) move one look (held:
+// again after 400 ms, then every 70 ms; the ends wrap), L1 / R1 or PageUp / PageDown a page,
+// confirm or Enter picks, cancel, Esc or Backspace go back. A look not yet seen right in game (no
+// LF_TESTED) is drawn dimmer and marked (NEW). Buttons held when a list opens (the press that
+// opened it) are ignored until released. Lines are drawn with chat_text (it skips a line when the
+// game's text buffer lacks room).
+struct PickLine { int8_t kind; int16_t look; };   // kind 0 header (look = its group), 1 RANDOM, 2 a look
+struct LookPicker {
+    bool open = false, fresh = false, ingame = false, with_random = true;
+    bool p1 = false;             // the host's P1 LOOK (TEST) list: LF_P1 looks, index 0 shown as AREA DEFAULT, no (NEW) marks
+    uint8_t mask = 0;            // only looks with all these flags (0: every look)
+    int cur = 0, top = 0, window = 10;   // the cursor line, the first line shown, lines shown
+    uint32_t block = 0;          // buttons held when it opened: ignored until released
+    int rep_dir = 0; uint64_t rep_ms = 0;
+};
+LookPicker g_lp_panel, g_lp_game;
+constexpr int kPanelPickRows = 10;   // the panel's list: y 126..270 (markers at 110 / 286), at or above the menu hint (330)
+bool g_look_release = false;     // the in-game list closed: input neutral until what was pressed in it is let go
+uint64_t g_look_closed_ms = 0;
+uint16_t g_look_req_out = 0;     // this copy's pick (0x8000 | look index), taken into the next captured entry
+bool g_look_inflight = false;    // the guest: a pick stamped into a captured entry whose tick has not run yet
+int g_look_req = -1;             // the guest's pick read from tick T's input (both copies), applied at the next tick
+uint64_t g_look_picks = 0, g_look_applied = 0, g_look_refused = 0;
+bool look_blocks_input() { return g_session && (g_lp_game.open || g_look_release); }
+std::vector<PickLine> look_lines(const LookPicker& p) {
+    std::vector<PickLine> v;
+    if (p.with_random) v.push_back({1, -1});
+    for (int g = 0; g < LG_COUNT; ++g) {
+        bool head = false;
+        for (int i = 0; i < kLookCount; ++i) {
+            if (kLooks[i].group != g || ((kLooks[i].flags & p.mask) != p.mask && !(p.p1 && i == 0))) continue;
+            if (!head) { v.push_back({0, static_cast<int16_t>(g)}); head = true; }
+            v.push_back({2, static_cast<int16_t>(i)});
+        }
+    }
+    return v;
+}
+void picker_scroll(LookPicker& p, const std::vector<PickLine>& L) {
+    int n = static_cast<int>(L.size()), c = p.cur;
+    int want_top = c > 0 && L[c - 1].kind == 0 ? c - 1 : c;   // a group's first look shows its header too
+    if (want_top < p.top) p.top = want_top;
+    if (c >= p.top + p.window) p.top = c - p.window + 1;
+    bool first = true;
+    for (int k = 0; k < c; ++k) if (L[k].kind) first = false;
+    if (first) p.top = 0;
+    p.top = std::clamp(p.top, 0, std::max(0, n - p.window));
+}
+void picker_move(LookPicker& p, int d) {   // +-1: the next / previous look (wraps); more: a page (stops at the ends)
+    auto L = look_lines(p);
+    int n = static_cast<int>(L.size()), c = p.cur;
+    if (n == 0) return;
+    if (d == 1 || d == -1) {
+        for (int k = 0; k < n; ++k) { c = (c + d + n) % n; if (L[c].kind) break; }
+    } else {
+        int step = d > 0 ? 1 : -1;
+        c = std::clamp(c + d, 0, n - 1);
+        while (c >= 0 && c < n && !L[c].kind) c += step;
+        if (c < 0 || c >= n) { c = std::clamp(c, 0, n - 1); while (c >= 0 && c < n && !L[c].kind) c -= step; }
+        if (c < 0 || c >= n) c = p.cur;
+    }
+    p.cur = c;
+    picker_scroll(p, L);
+}
+void picker_open(LookPicker& p, int look /* -1 RANDOM */, int window) {
+    auto L = look_lines(p);
+    p.open = true; p.fresh = true; p.window = std::max(3, window); p.cur = -1; p.top = 0; p.rep_dir = 0;
+    for (int k = 0; k < static_cast<int>(L.size()); ++k)
+        if ((look < 0 && L[k].kind == 1) || (L[k].kind == 2 && L[k].look == look)) p.cur = k;
+    if (p.cur < 0) for (int k = static_cast<int>(L.size()) - 1; k >= 0; --k) if (L[k].kind) p.cur = k;   // the first look
+    if (p.cur < 0) { p.open = false; return; }
+    picker_scroll(p, L);
+}
+PickLine picker_line(const LookPicker& p) {
+    auto L = look_lines(p);
+    return p.cur >= 0 && p.cur < static_cast<int>(L.size()) ? L[p.cur] : PickLine{0, 0};
+}
+std::string picker_label(const LookPicker& p) {   // the cursor's look: "random" or a catalogue label
+    PickLine e = picker_line(p);
+    return e.kind == 1 ? std::string("random") : e.kind == 2 ? std::string(kLooks[e.look].label) : std::string();
+}
+// One frame of a list's input: held / press = buttons held / newly pressed, kedge(vk) = a key went
+// down. Returns 1 pick (the cursor's line), 2 back, 0 nothing.
+template <class KeyEdge>
+int picker_input(LookPicker& p, uint32_t held, uint32_t press, const int* keys, KeyEdge kedge, uint32_t confirm, uint32_t cancel, uint32_t more_back) {
+    if (p.fresh) { p.fresh = false; p.block = held; p.rep_dir = 0; return 0; }   // the frame after it opened: what is held now is the opening press
+    p.block &= held; press &= ~p.block;
+    uint32_t live = held & ~p.block;
+    uint64_t now = GetTickCount64();
+    int dir = (live & 0x1000) || keys[0x26] ? -1 : (live & 0x4000) || keys[0x28] ? 1 : 0;
+    if ((press & 0x1000) || kedge(0x26)) { picker_move(p, -1); p.rep_ms = now + 400; }   // a key mapped to the d-pad moves one line, not two
+    else if ((press & 0x4000) || kedge(0x28)) { picker_move(p, 1); p.rep_ms = now + 400; }
+    else if (dir && dir != p.rep_dir) p.rep_ms = now + 400;
+    else if (dir && now >= p.rep_ms) { picker_move(p, dir); p.rep_ms = now + 70; }
+    p.rep_dir = dir;
+    if ((press & 0x04) || kedge(0x21)) picker_move(p, -p.window);
+    if ((press & 0x08) || kedge(0x22)) picker_move(p, p.window);
+    if ((press & confirm) || kedge(0x0D)) return 1;
+    if ((press & (cancel | more_back)) || kedge(0x1B) || kedge(0x08)) return 2;
+    return 0;
+}
+void chat_text(int x, int y, int r, int g, int b, int a, const char* s);
+// y: the "..." line above; the lines from y + 16; "..." below at y + 16 + window * 16. chosen: the
+// look in use (-1 RANDOM, -2 none), marked (NOW).
+void picker_draw(const LookPicker& p, int x, int y, int chosen) {
+    auto L = look_lines(p);
+    int n = static_cast<int>(L.size());
+    char line[64];
+    if (p.top > 0) chat_text(x, y, 0x50, 0x50, 0x50, 0x80, "  ...");
+    for (int k = p.top, row = 0; k < n && row < p.window; ++k, ++row) {
+        int ly = y + 16 + row * 16;
+        const PickLine& e = L[k];
+        if (e.kind == 0) {
+            std::snprintf(line, sizeof line, "  - %s -", kGroupName[e.look]);
+            chat_text(x, ly, 0x50, 0x70, 0x70, 0x80, line);
+            continue;
+        }
+        bool sel = k == p.cur, now = e.kind == 1 ? chosen == -1 : chosen == e.look;
+        bool fresh = e.kind == 2 && !p.p1 && !(kLooks[e.look].flags & LF_TESTED);
+        const char* nm = e.kind == 1 ? "RANDOM" : p.p1 && e.look == 0 ? "AREA DEFAULT" : kLooks[e.look].name;
+        std::snprintf(line, sizeof line, "%s %s%s%s", sel ? ">" : " ", nm, fresh ? " (NEW)" : "", now ? "  (NOW)" : "");
+        chat_text(x, ly, sel ? 0x80 : fresh ? 0x48 : 0x60, sel ? 0x80 : fresh ? 0x50 : 0x70, sel ? 0x40 : fresh ? 0x48 : 0x60, 0x80, line);
+    }
+    if (p.top + p.window < n) chat_text(x, y + 16 + p.window * 16, 0x50, 0x50, 0x50, 0x80, "  ...");
+}
+// The panel's pick (the list, the row's left / right, the bridge's lobby.pickLook): "random" or a label.
+void panel_look_pick(const std::string& lab) {
+    g_p2_random = lab == "random";
+    if (!g_p2_random) { g_p2_model_label = lab; g_p2_model.clear(); }
+    logf("lobby: P2 look -> %s", g_p2_random ? "RANDOM" : model_display_name(g_p2_model_label));
+}
+// The host's P1 LOOK (TEST) pick ("" = the area's model, else an LF_P1 label): this copy's own choice,
+// remembered in the lobby file (p1look), sent to the guest in WELCOME (p1modellabel); also solo.
+// Applied when P1 is built next (a new area, CONTINUE, a load): P1 is never rebuilt for it.
+const char* p1_look_name(const std::string& lab) { return lab.empty() ? "AREA DEFAULT" : model_display_name(lab); }
+void panel_p1_look_pick(const std::string& lab) {
+    if (!lab.empty() && !look_flag(lab, LF_P1)) return;
+    g_p1_model_label = g_p1_own_label = lab;
+    g_pref_p1look = lab.empty() ? "area" : lab;
+    logf("lobby: P1 look (test) -> %s", p1_look_name(lab));
+    lobby_prefs_save(0);
+}
+
 // Panel input (in the pad post hook, before the game's own use of the pads).
-extern const char* const kModelCycle[9];
 char chat_char(int vk, bool shift);
 extern const uint32_t kKbStateBits;
 void lobby_input() {
@@ -8330,6 +9215,23 @@ void lobby_input() {
         press = 0; g_lobby_suppress = true;
     } else if (g_lobby_open) {
         uint32_t confirm = reinterpret_cast<uint32_t (*)()>(g_base + 0xCCB0)(), cancel = reinterpret_cast<uint32_t (*)()>(g_base + 0xCC90)();
+        // the P2 LOOK list (guest, before joining): confirm / Enter on the row opens it; while open it
+        // takes the frame's input (nothing below sees it: rows, HOST / JOIN, closing the panel)
+        bool listed = false;
+        // (HOST mode: the same row is P1 LOOK (TEST), the list of LF_P1 looks with AREA DEFAULT first)
+        if (g_lp_panel.open && !(g_lobby_state == 0 && g_lobby_mode == (g_lp_panel.p1 ? 0 : 1))) g_lp_panel.open = false;
+        if (g_lp_panel.open) {
+            int act = picker_input(g_lp_panel, *reinterpret_cast<uint32_t*>(dp + 4), press, keys, edge, confirm, cancel, 0);
+            if (act == 1) { if (g_lp_panel.p1) panel_p1_look_pick(picker_label(g_lp_panel)); else panel_look_pick(picker_label(g_lp_panel)); g_lp_panel.open = false; }
+            else if (act == 2) g_lp_panel.open = false;
+            press = 0; listed = true;
+        } else if (g_lobby_state == 0 && g_lobby_row == ROW_LOOK && ((press & confirm) || edge(0x0D))) {
+            g_lp_panel.ingame = false; g_lp_panel.p1 = g_lobby_mode == 0;
+            g_lp_panel.with_random = !g_lp_panel.p1; g_lp_panel.mask = static_cast<uint8_t>(g_lp_panel.p1 ? LF_P1 : 0);
+            if (g_lp_panel.p1) picker_open(g_lp_panel, std::max(0, look_find(g_p1_model_label)), kPanelPickRows);
+            else picker_open(g_lp_panel, g_p2_random ? -1 : std::max(0, look_find(g_p2_model_label)), kPanelPickRows);
+            press = 0; listed = true;
+        }
         int rows = ROW_COUNT;   // MODE, NAME, IP, PORT, P2 LOOK, HOST/JOIN (or LEAVE)
         if (press & 0x1000) g_lobby_row = (g_lobby_row + rows - 1) % rows;
         if (press & 0x4000) g_lobby_row = (g_lobby_row + 1) % rows;
@@ -8348,16 +9250,20 @@ void lobby_input() {
                 g_p2_random = g_pref_p2look == "random";
                 if (!g_p2_random) { g_p2_model_label = g_pref_p2look == "p1" ? "" : g_pref_p2look; g_p2_model.clear(); }
             }
+            if (g_lobby_mode == 0) g_p1_model_label = g_p1_own_label;   // a guest adopted its host's P1 look: hosting uses this copy's own
         }
-        // P2 LOOK: the guest picks its model before joining (sent in HELLO, the host adopts it)
+        // P2 LOOK: the guest picks its model before joining (sent in HELLO, the host adopts it); left /
+        // right step through the catalogue, then RANDOM (the list above is the main way)
         if (editable && g_lobby_row == ROW_LOOK && g_lobby_mode == 1 && (press & 0xA000)) {
-            int n = 10, cur = 0;   // the nine looks (kModelCycle), then RANDOM (9)
-            for (int i = 0; i < 9; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
-            if (g_p2_random) cur = 9;
+            int n = kLookCount + 1, cur = g_p2_random ? kLookCount : std::max(0, look_find(g_p2_model_label));
             cur = (cur + ((press & 0x2000) ? 1 : n - 1)) % n;
-            g_p2_random = cur == 9;
-            if (!g_p2_random) { g_p2_model_label = kModelCycle[cur]; g_p2_model.clear(); }
-            logf("lobby: P2 look -> %s", g_p2_random ? "RANDOM" : model_display_name(g_p2_model_label));
+            panel_look_pick(cur == kLookCount ? std::string("random") : std::string(kLooks[cur].label));
+        }
+        // P1 LOOK (TEST), HOST mode: left / right step through AREA DEFAULT and the LF_P1 looks
+        if (editable && g_lobby_row == ROW_LOOK && g_lobby_mode == 0 && (press & 0xA000)) {
+            int cur = std::max(0, look_find(g_p1_model_label)), step = (press & 0x2000) ? 1 : kLookCount - 1;
+            do cur = (cur + step) % kLookCount; while (cur != 0 && !(kLooks[cur].flags & LF_P1));
+            panel_p1_look_pick(kLooks[cur].label);
         }
         std::string* field = g_lobby_row == ROW_IP ? &g_lobby_ip : g_lobby_row == ROW_PORT ? &g_lobby_port : nullptr;
         if (editable && field) {
@@ -8368,7 +9274,7 @@ void lobby_input() {
         }
         bool go = (press & confirm) || edge(0x0D);
         bool back = (press & cancel) || edge(0x1B);
-        if (g_name_edit) go = back = false;   // the press that began the edit
+        if (g_name_edit || listed) go = back = false;   // the press that began the edit; the look list's keys
         if (go && g_lobby_row == ROW_GO) {
             if (g_lobby_state == 0) lobby_start(g_lobby_mode == 0);
             else if (g_lobby_state <= 3) lobby_leave("LEFT THE SESSION");
@@ -8378,6 +9284,7 @@ void lobby_input() {
     for (int vk = 0; vk < 0x200; ++vk) g_lobby_prevkey[vk] = keys[vk];
     if (g_name_edit) for (int vk = 0; vk < 0x100; ++vk) g_name_prevkey[vk] = keys[vk];
     if (!g_lobby_open && g_name_edit) { g_name_edit = false; g_my_name = name_clean(g_my_name); lobby_prefs_save(0); }   // closed while typing: keep it
+    if (!g_lobby_open) g_lp_panel.open = false;   // F8 / Select closes the list with the panel
     // the menu must not see the panel's input (nor the press that closed it, until released)
     if (g_lobby_open || g_lobby_suppress) {
         for (unsigned char* pd : {dp, g_base + 0x167D710}) std::memset(pd + 4, 0, 12);
@@ -8389,7 +9296,7 @@ void lobby_tick() {   // pad post hook, every frame
     // Saving comes back on the title (every load and new game starts there; a game over's CONTINUE
     // does not, and stays in the host's world).
     if (g_nosave && main_menu_idle()) { g_nosave = false; logf("save: saving is on again (the title)"); }
-    if (g_ls_active) { if (g_lobby_state) { g_lobby_state = 0; g_lobby_msg = ""; } g_lobby_open = false; return; }
+    if (g_ls_active) { if (g_lobby_state) { g_lobby_state = 0; g_lobby_msg = ""; } g_lobby_open = false; g_lp_panel.open = false; return; }
     lobby_pump();
     lobby_apply_newgame();
     lobby_apply_load();
@@ -8420,7 +9327,7 @@ const char* menu_notice_text() {
     return nullptr;
 }
 extern std::string g_end_msg, g_end_msg2; extern uint64_t g_end_until, g_session_ends;
-bool chat_draw_wanted(uint64_t now); void chat_draw(uint64_t now);
+bool chat_draw_wanted(uint64_t now); void chat_draw(uint64_t now); void look_draw();
 bool rejoin_text(uint64_t now, const char** l1, const char** l2);
 void lobby_draw() {
     uint64_t now = GetTickCount64();
@@ -8435,7 +9342,15 @@ void lobby_draw() {
     bool chatmsg = ingame && !g_lobby_open && chat_draw_wanted(now);   // chat lines / the chat box (sessions)
     const char *rj1 = nullptr, *rj2 = nullptr;   // rejoin after a drop: "host is back", the request / prompt lines (out of a session)
     bool rjmsg = ingame && !g_lobby_open && !g_session && rejoin_text(now, &rj1, &rj2);
-    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg && !endmsg && !menumsg && !chatmsg && !rjmsg) return;
+    bool lookmsg = ingame && !g_lobby_open && g_lp_game.open;   // the guest's look list (sessions)
+    // Desync status (both screens): the fingerprints differ since g_ls_desync; "back in sync" once
+    // 120 ticks in a row match again (shown 4 s). Display only.
+    static bool desync_was = false; static uint64_t insync_until = 0;
+    bool desync_on = g_session && g_ls_active && g_ls_desync >= 0 && g_ls_match_run < 120;
+    if (desync_was && !desync_on && g_session && g_ls_active && g_ls_desync >= 0) insync_until = now + 4000;
+    desync_was = desync_on;
+    bool desyncmsg = ingame && !g_lobby_open && (desync_on || now < insync_until);
+    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg && !endmsg && !menumsg && !chatmsg && !rjmsg && !lookmsg && !desyncmsg) return;
     if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8)) return;
     // text buffer: 0x15411B0..0x15491B0 (0x8000 bytes), [0x1541140] is its end (set at 0x76FB0),
     // [0x15410D8] the write cursor ([0x15410C8] is the font-descriptor table, 0x77B77)
@@ -8445,6 +9360,13 @@ void lobby_draw() {
     reinterpret_cast<void (*)(float)>(g_base + 0x77840)(0.0f);
     ++g_lobby_draws;
     if (chatmsg) chat_draw(now);
+    if (lookmsg) look_draw();
+    if (desyncmsg) {   // y 186: the rejoin lines use it only outside a session
+        char b[64];
+        if (desync_on) std::snprintf(b, sizeof b, "OUT OF SYNC SINCE TICK %lld (%llu TICKS DIFFER)", static_cast<long long>(g_ls_desync), static_cast<unsigned long long>(g_ls_mismatches));
+        else std::snprintf(b, sizeof b, "BACK IN SYNC");
+        lobby_text(20, 186, desync_on ? 0x80 : 0x60, desync_on ? 0x50 : 0x80, desync_on ? 0x40 : 0x60, b);
+    }
     if (endmsg || menumsg || toastmsg || syncmsg || rjmsg) {   // in game: each kind on its own line
         if (rjmsg) {   // above the end message, so both can show
             if (rj1) lobby_text(20, 170, 0x60, 0x80, 0x60, rj1);
@@ -8461,6 +9383,13 @@ void lobby_draw() {
             lobby_text(20, 250, 0x80, 0x70, 0x40, g_sync_msg.c_str());
             if (!g_sync_hint.empty()) lobby_text(20, 266, 0x70, 0x80, 0x70, g_sync_hint.c_str());
         }
+    } else if (g_lobby_open && g_lp_panel.open) {   // the P2 LOOK list in place of the rows
+        int x = 300;
+        lobby_text(x, 70, 0x80, 0x80, 0x80, "CO-OP");
+        chat_text(x, 94, 0x80, 0x80, 0x40, 0x80, g_lp_panel.p1 ? "P1 LOOK (TEST)" : "P2 LOOK");
+        picker_draw(g_lp_panel, x, 110, g_lp_panel.p1 ? std::max(0, look_find(g_p1_model_label)) : g_p2_random ? -1 : look_find(g_p2_model_label));
+        chat_text(x, 302, 0x50, 0x50, 0x50, 0x80, "CONFIRM: PICK   CANCEL: BACK");
+        chat_text(x, 318, 0x50, 0x50, 0x50, 0x80, "L1/R1: PAGE   F8 / SELECT: CLOSE");
     } else if (g_lobby_open) {
         int x = 300, y = 70;   // the empty right half of the main menu (screen x ~ 2.15 * x + 47 at 1280 wide)
         lobby_text(x, y, 0x80, 0x80, 0x80, "CO-OP"); y += 24;
@@ -8478,17 +9407,24 @@ void lobby_draw() {
         if (g_lobby_mode == 1 || g_lobby_state == 3 || g_lobby_state == 4)
             std::snprintf(line, sizeof line, "%s P2 LOOK: %s%s%s", sel(ROW_LOOK), g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? "RANDOM" : g_p2_random && g_lobby_mode == 1 ? "RANDOM: " : "",
                           g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? "" : model_display_name(g_p2_model_label), g_lobby_row == ROW_LOOK && g_lobby_state == 0 && g_lobby_mode == 1 ? "  <>" : "");
-        else std::snprintf(line, sizeof line, "%s P2 LOOK: PLAYER 2 PICKS", sel(ROW_LOOK));
+        else   // HOST mode: the row is P1's look (experimental); P2's look shows under the status once connected
+            std::snprintf(line, sizeof line, "%s P1 LOOK (TEST): %s%s", sel(ROW_LOOK), p1_look_name(g_p1_model_label), g_lobby_row == ROW_LOOK && g_lobby_state == 0 ? "  <>" : "");
+        if (g_lobby_mode == 0 && (g_lobby_state == 3 || g_lobby_state == 4))
+            std::snprintf(line, sizeof line, "%s P1 LOOK (TEST): %s", sel(ROW_LOOK), p1_look_name(g_p1_model_label));
         row(ROW_LOOK, line);
         std::snprintf(line, sizeof line, "%s %s", sel(ROW_GO), g_lobby_state == 0 ? (g_lobby_mode == 0 ? "HOST GAME" : "JOIN GAME") : "LEAVE"); row(ROW_GO, line);
         y += 8;
         std::snprintf(line, sizeof line, "STATUS: %s", states[g_lobby_state]); lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
         if (!g_lobby_msg.empty()) { lobby_text(x, y, 0x80, 0x70, 0x40, g_lobby_msg.c_str()); y += 16; }
+        if (g_lobby_state == 3 || g_lobby_state == 4) {   // the other side's look: P2's on the host, P1's (test) on the guest when set
+            if (g_lobby_mode == 0) { std::snprintf(line, sizeof line, "P2 LOOK: %s", model_display_name(g_p2_model_label)); lobby_text(x, y, 0x60, 0x70, 0x70, line); y += 16; }
+            else if (!g_p1_model_label.empty()) { std::snprintf(line, sizeof line, "P1 LOOK (TEST): %s", p1_look_name(g_p1_model_label)); lobby_text(x, y, 0x60, 0x70, 0x70, line); y += 16; }
+        }
         if (g_lobby_state >= 3 && !g_rtt.empty()) {
             std::snprintf(line, sizeof line, "PING %d MS  INPUT DELAY %d%s", rtt_pct(50), g_ls_role == 1 ? auto_delay() : g_ls_delay, g_delay_explicit ? " (SET)" : g_ls_role == 1 ? " (AUTO)" : "");
             lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
         }
-        lobby_text(x, y + 8, 0x50, 0x50, 0x50, "UP/DOWN: ROW   LEFT/RIGHT: CHANGE");
+        lobby_text(x, y + 8, 0x50, 0x50, 0x50, g_lobby_row == ROW_LOOK && g_lobby_state == 0 ? "UP/DOWN: ROW   CONFIRM: LIST" : "UP/DOWN: ROW   LEFT/RIGHT: CHANGE");
         lobby_text(x, y + 24, 0x50, 0x50, 0x50, g_name_edit ? "TYPE THE NAME   ENTER: OK   ESC: UNDO" : "KEYBOARD: DIGITS . BACKSPACE");
         lobby_text(x, y + 40, 0x50, 0x50, 0x50, "F8 / SELECT: CLOSE");
     } else if (status) {
@@ -8681,6 +9617,7 @@ void chat_reset() {
     g_chat_out.clear(); g_chat_seen.clear(); g_chat_log.clear(); g_chat_tx_seq = 0;   // the log too: P1 / P2 name other people next session
     g_chat_open = false; g_chat_release = false; g_chat_draft.clear(); g_chat_key = 0; g_chat_key_picked = false;
     g_qc_prev = g_qc_prev2 = g_qc_latch = g_qc_out = g_chat_hold = 0;
+    g_lp_game.open = false; g_look_release = false; g_look_req_out = 0;   // the look list too (same input filter)
 }
 void chat_log_add(int who, const std::string& text, int kind, int preset, uint32_t sound) {
     g_chat_log.push_back({who, text, GetTickCount64(), kind, preset, sound});
@@ -8742,6 +9679,7 @@ void chat_close(bool keep_draft, const char* why) {
     g_chat_release = true; g_chat_closed_ms = GetTickCount64();
     logf("chat: box closed (%s)", why);
 }
+void look_chat_command(const std::string& arg);
 // Typing into the open box: every frame (session_tick, held frames too, and chat_input before the
 // capture), so a key pressed and released during a lockstep hold is not lost.
 void chat_type(uint64_t now) {
@@ -8773,6 +9711,10 @@ void chat_type(uint64_t now) {
                 else tb = "SOUND: AN ID 1..7FF (HEX)";
                 toast(tb.c_str());
                 chat_close(false, "sound command");
+            } else if (t == "/LOOK" || t.rfind("/LOOK ", 0) == 0) {   // the guest's look list; "/LOOK SEL": pick at once
+                std::string a = t.substr(5); while (!a.empty() && a.front() == ' ') a.erase(a.begin());
+                chat_close(false, "look command");
+                look_chat_command(a);
             } else {
                 if (!t.empty()) chat_send(t, 0, -1, kNoSound);
                 chat_close(false, t.empty() ? "empty" : "sent");
@@ -8793,7 +9735,7 @@ void chat_input() {
     if (g_chat_open && !keep) {
         chat_close(true, g_session ? "co-op paused; draft kept" : "session over");
         if (g_session) toast("CHAT CLOSED (DRAFT KEPT)");
-    } else if (!g_chat_open && can && g_chat_key && keys[g_chat_key] && !g_chat_prevpad[g_chat_key] && !keys[0x12]) {
+    } else if (!g_chat_open && can && g_chat_key && keys[g_chat_key] && !g_chat_prevpad[g_chat_key] && !keys[0x12] && !look_blocks_input()) {
         g_chat_open = true;
         if (!g_chat_release) {   // a new box: keep the buttons lockstep holds now (no release edge), no d-pad
             g_chat_hold = g_qc_out & ~0xF000u;
@@ -8808,7 +9750,7 @@ void chat_input() {
         for (int vk = 1; vk < 0x100 && !held; ++vk) if (keys[vk]) held = true;
         if (!held || now - g_chat_closed_ms > 10000) g_chat_release = false;
     }
-    if (g_chat_open || g_chat_release) {   // typed keys flip no toggle (bits 0 / 1: 0x0AE6AB / 0x0AE419) and set no held bit (4: 0x0AE72A)
+    if (g_chat_open || g_chat_release || look_blocks_input()) {   // typed keys flip no toggle (bits 0 / 1: 0x0AE6AB / 0x0AE419) and set no held bit (4: 0x0AE72A)
         g_chat_kbtoggle &= *kbstate | 0x3u;   // a held bit that dropped stays dropped
         *kbstate = (*kbstate & ~kKbStateBits) | g_chat_kbtoggle;
     }
@@ -8824,7 +9766,7 @@ void chat_filter_input(unsigned char* e) {
         std::memcpy(e + 2, &sr, 2);
     }
     uint32_t raw; std::memcpy(&raw, e + 4, 4);
-    if (g_chat_open || g_chat_release) {   // typing: stand still, no new button
+    if (g_chat_open || g_chat_release || look_blocks_input()) {   // typing (or the look list): stand still, no new button
         g_chat_hold &= raw;                              // held at open: kept until let go (the release edge then comes as it would have)
         std::memcpy(e + 4, &g_chat_hold, 4);
         std::memset(e + 8, 0, 8);                        // edges (ls_apply recomputes them)
@@ -8907,8 +9849,10 @@ void chat_draw(uint64_t now) {
 }
 
 void rejoin_input();
+void look_input();
 void hooked_padpost(void* a, void* b) {   // 0x0AB020, called by the pad actor right after the pad update
     chat_input();   // before ls_pads captures this tick's input (the frame that opens the box is already neutral)
+    look_input();   // the guest's look list, likewise
     rejoin_input();   // solo after a drop: F8 / L1+R1+Select only set a flag (rejoin_tick acts at the next frame start)
     if (g_ls_role && (g_ls_off || g_sync)) sync_pump();   // drains the socket itself only while co-op is paused in game
     if (g_ls_role && g_ls_active && g_sock != INVALID_SOCKET) { g_idle_was = false; ls_pads(); }
@@ -8938,13 +9882,13 @@ void lockstep_spawn_p2(const char* why) {
         if (g_cam_twin) cam_twin_tick();
     } catch (const std::exception& e) { logf("lockstep: P2 spawn failed at tick %u: %s", g_ls_T, e.what()); }
 }
-// Changing P2's model in play: on controller 2, hold Select and press R1 (next) or L1 (previous).
-// Pad 1 is lockstep input, so both copies see the press on the same tick. The target model is loaded
-// (model_load), P2 and its helpers are destroyed as at an area change (0x0A8CB0; the die hook saves
-// P2's life / equipment / inventory), and P2 is built again with the new model 32 ticks later (after
-// the drawable purge window) at the position it had.
-extern const char* const kModelCycle[9];
-const char* const kModelCycle[9] = {"", "dvr", "sna", "iro", "gbs", "nin", "olg", "olp", "tng"};
+// Changing P2's model in play (p2_look_apply): the target model is loaded (model_load), P2 and its
+// helpers are destroyed as at an area change (0x0A8CB0; the die hook saves P2's life / equipment /
+// inventory), and P2 is built again with the new model 32 ticks later (after the drawable purge
+// window) at the position it had. Asked for by the guest's look picker (modelswitch 2, see "the
+// guest's look picker in game") or, with modelswitch 1, on controller 2: hold Select and press R1
+// (next) or L1 (previous) to cycle the tested looks; pad 1 is lockstep input, so both copies see the
+// press on the same tick.
 int g_switch_wait = 0, g_switch_select = 0;
 float g_switch_pos[3];
 // diagnostic: who destroys actors immediately (0x0A8D40) around a model switch
@@ -9060,9 +10004,58 @@ bool scene_active();
 extern bool g_scene_held;
 bool gameover_running();
 bool p2_dying();
+std::string p2_look_apply(const std::string& target) {   // "" done, else why not (simulation state: the same on both copies)
+    if (!g_p2) return "P2 is not in play";
+    if (g_switch_wait > 0) return "a change is under way";
+    if (p2_age() < 120) return "P2 has just been built";
+    if (gameover_running() || p2_dying()) return "game over";   // removing a dying P2 hangs the game over
+    std::string r = target.empty() ? "READY" : model_load(target);
+    if (r == "READY" && tanker_now() && wig_look(target)) logf("wig for the switch: %s", wig_load().c_str());
+    if (r != "READY") return r;
+    std::memcpy(g_switch_pos, g_p2 + 0x60, 12);
+    g_p2_model_label = target;
+    int nh = p2_remove();
+    logf("model switch: P2 and %d helpers marked for removal", nh);
+    g_switch_wait = 32;
+    return "";
+}
+// The look heap at P2's rebuild (owner's choice: free the old look, so switching is unlimited): when
+// the switch's 32 ticks are over, P2's die ran long ago (the next actor pass after p2_remove, which
+// also released the hands' model through 0x67DF10), so no actor draws the old look any more. Every
+// live look other than the one P2 is about to wear and the one P1 wears (g_p1_look_label, P1's look:
+// it stays for the area; the same on both copies when both built P1 with it) is taken out of heap 2 (look_unload_record: as the
+// game's 0xA44F0, see "look heap") before P2 is built again; normally that is the previous look only,
+// but a look left by an interrupted switch (a session ended in its 32 ticks) goes too. A stale record
+// (the area changed since its load: its memory went with the heap rebuild) is only forgotten, never
+// unloaded. Runs in p2_model_switch_tick, the same tick on both copies, deciding from the records and
+// the cache (simulation state); the deferred frees drain at the game's next heap pass on both. The
+// wig and gear sets are never unloaded. If P2 still exists (its die has not run) nothing is unloaded:
+// the next switch takes it out.
+uint32_t g_heap2_after_epoch = 0, g_heap2_after_tick = 0xFFFFFFFF;   // log heap 2 again once the deferred frees drained
+void looks_unload_unused(const char* why) {
+    for (auto& [label, P] : g_models) {
+        if (!P.loaded || label == g_p2_model_label) continue;
+        if (g_p1_look_on && label == g_p1_look_label) continue;   // P1 wears it: kept for the area (P1's die clears g_p1_look_on)
+        if (!look_live(P)) {
+            look_record_clear(P);
+            logf("look heap: %s's record is from an earlier area: forgotten", label.c_str());
+            continue;
+        }
+        size_t bytes = look_unload_record(P);
+        logf("look: %s unloaded at tick %u (%zu bytes, %s)", label.c_str(), g_ls_T, bytes, why);
+        heap2_log((label + " unloaded (its frees drain in this tick's pad actor)").c_str());
+        g_heap2_after_epoch = g_ls_epoch; g_heap2_after_tick = g_ls_T + 1;
+    }
+}
+void look_req_result(int i, const std::string& why);
 void p2_model_switch_tick() {
+    if (g_ls_T == g_heap2_after_tick && g_ls_epoch == g_heap2_after_epoch) heap2_log("after the unload's heap pass");
+    int req = g_look_req; g_look_req = -1;   // the guest's pick, read from the last tick's input on both copies
     if (g_switch_wait > 0) {
+        if (req >= 0) look_req_result(req, "a change is under way");
         if (--g_switch_wait == 0) {
+            if (!g_p2) looks_unload_unused("model switch");
+            else logf("look heap: P2 still exists at the end of the switch: the old look stays loaded for now");
             if (!g_p2 && scene_active()) g_scene_held = true;   // built after the scene instead
             else if (!g_p2) {
                 lockstep_spawn_p2("model switch");
@@ -9071,24 +10064,165 @@ void p2_model_switch_tick() {
         }
         return;
     }
-    if (!g_model_switch || !g_p2) { g_switch_select = 0; return; }
+    if (req >= 0) { look_req_result(req, g_model_switch == 2 ? p2_look_apply(kLooks[req].label) : std::string("the look picker is off")); return; }
+    int ms = (g_model_switch == 2 && !g_session) ? 1 : g_model_switch;   // the picker is sessions only: 2 is the cycle in config mode
+    if (ms != 1 || !g_p2) { g_switch_select = 0; return; }
     uint32_t held = at<uint32_t>(kPad1Rva + 4), press = at<uint32_t>(kPad1Rva + 8);
     g_switch_select = (held & 0x100) ? g_switch_select + 1 : 0;
     if (p2_age() < 120 || g_switch_select < 1 || !(press & 0x0C)) return;   // Select held, P2 settled
     if (gameover_running() || p2_dying()) return;   // removing a dying P2 hangs the game over
-    int n = static_cast<int>(sizeof kModelCycle / sizeof kModelCycle[0]), cur = 0;
-    for (int i = 0; i < n; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
+    int cyc[kLookCount], n = 0, cur = 0;   // the tested looks, in the catalogue's order
+    for (int i = 0; i < kLookCount; ++i) if (kLooks[i].flags & LF_TESTED) cyc[n++] = i;
+    for (int k = 0; k < n; ++k) if (g_p2_model_label == kLooks[cyc[k]].label) cur = k;
     int next = (cur + ((press & 0x08) ? 1 : n - 1)) % n;
-    std::string target = kModelCycle[next];
-    std::string r = target.empty() ? "READY" : model_load(target);
-    if (r == "READY" && tanker_now() && wig_look(target)) logf("wig for the switch: %s", wig_load().c_str());
-    if (r != "READY") { logf("model switch to %s refused at tick %u: %s", target.empty() ? "P1's" : target.c_str(), g_ls_T, r.c_str()); return; }
-    std::memcpy(g_switch_pos, g_p2 + 0x60, 12);
-    g_p2_model_label = target;
+    std::string target = kLooks[cyc[next]].label;
+    std::string r = p2_look_apply(target);
+    if (!r.empty()) { logf("model switch to %s refused at tick %u: %s", target.empty() ? "P1's" : target.c_str(), g_ls_T, r.c_str()); return; }
     logf("model switch: P2 -> %s at tick %u", target.empty() ? "P1's model" : target.c_str(), g_ls_T);
-    int nh = p2_remove();
-    logf("model switch: P2 and %d helpers marked for removal", nh);
-    g_switch_wait = 32;
+}
+
+// ---- the guest's look picker in game (modelswitch 2, lobby sessions) -----------------------------
+// Player 2 opens the list by holding Select and pressing R1 (controller), or with the chat command
+// "/LOOK" ("/LOOK <label or the start of a name>", e.g. "/LOOK SEL", picks at once). It lists every
+// look, without RANDOM. While it is open, and after it closes until the buttons and keys pressed in
+// it are let go (10 s at most), this copy's input is made neutral where lockstep captures it, as for
+// the chat box (chat_filter_input: buttons held when it opened, Select, stay held; the R1 that opened
+// it never reaches lockstep; the keyboard handler's toggles are put back as in chat_input).
+// A pick is a request in the guest's own lockstep input entry, bytes 8..9 (0x8000 | look index; the
+// capture holds the direct pad's press word there, which ls_apply never reads: it recomputes press /
+// release from +4), written into every captured entry in a session (0 = none, on both roles). Both
+// copies read the guest's entry of tick T in ls_pads (look_take_request) and the next tick's
+// p2_model_switch_tick changes P2's look on both (p2_look_apply) or refuses it on both with the same
+// reason (its checks and model_load read simulation state), logged as "look: P2 -> <label> at tick
+// T" / "look: <label> refused at tick T: <why>" and shown on both screens. A request in an entry of
+// an epoch that ends first is dropped on both (g_look_req is reset at each epoch start). The guest
+// reads the look's files (model_prepare) when it picks, outside the tick; the host reads them inside
+// its tick on its first use of a look (a one-off stall, well under the 10 s dead limit). The previous
+// look is taken out of memory when P2 is built again (looks_unload_unused), so picks are unlimited; a
+// load that would pass the look budget is refused on both copies ("look budget for this area used
+// up", see look_budget_check), as is a full tri table. An applied pick is also kept as the
+// guest's P2 LOOK for its next session (mgs2coop_lobby.txt; a RANDOM setting stays RANDOM).
+uint32_t g_look_prev_raw = 0;     // the real buttons last frame (own edges: the direct pad's +8 is against what lockstep wrote there)
+int g_look_prevkey[0x100];
+bool look_menu_allowed() { return g_session && g_ls_active && !g_ls_off && !g_ls_dead && g_ls_role == 2 && g_model_switch == 2; }
+void look_game_open(bool from_chat) {
+    if (!from_chat) {   // as a new chat box: the buttons lockstep holds now stay held (no release edge), no d-pad
+        g_chat_hold = g_qc_out & ~0xF000u;
+        g_chat_kbtoggle = at<uint32_t>(0x167D8B0) & kKbStateBits;
+    }   // (from the chat command: the box's own, still releasing)
+    g_look_release = false;
+    g_lp_game.ingame = true; g_lp_game.p1 = false; g_lp_game.with_random = false; g_lp_game.mask = 0;
+    picker_open(g_lp_game, std::max(0, look_find(g_p2_model_label)), g_look_rows);
+    auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
+    for (int vk = 0; vk < 0x100; ++vk) g_look_prevkey[vk] = keys[vk];   // the Enter of the command is not a pick
+    logf("look: list opened (%s)", from_chat ? "chat command" : "Select + R1");
+}
+void look_game_close(const char* why) {
+    if (!g_lp_game.open) return;
+    g_lp_game.open = false;
+    g_look_release = true; g_look_closed_ms = GetTickCount64();
+    logf("look: list closed (%s)", why);
+}
+// The guest picks look i: a quick check on this copy (a hint only: the tick decides on both copies),
+// its files read now, then the request goes into the next captured entry. "" queued, else why not.
+const char* look_game_pick(int i) {
+    if (!look_menu_allowed()) return "LOOK: NOT NOW";
+    if (i < 0 || i >= kLookCount) return "LOOK: NO SUCH LOOK";
+    if (!g_p2) return "LOOK: PLAYER 2 IS NOT IN PLAY";
+    if (g_p2_model_label == kLooks[i].label) return "LOOK: ALREADY WEARING IT";
+    if (g_switch_wait > 0 || g_look_req >= 0 || g_look_req_out || g_look_inflight) return "LOOK: A CHANGE IS UNDER WAY";
+    if (p2_age() < 120) return "LOOK: WAIT A MOMENT";
+    if (gameover_running() || p2_dying()) return "LOOK: NOT NOW";
+    if (kLooks[i].stage) {
+        auto& P = model_prepare(kLooks[i].label);
+        if (!P.ok) { logf("look: %s cannot be prepared: %s", kLooks[i].label, P.error.c_str()); return "LOOK: CANNOT LOAD IT (SEE THE LOG)"; }
+    }
+    g_look_req_out = static_cast<uint16_t>(0x8000u | static_cast<uint32_t>(i));
+    ++g_look_picks;
+    logf("look: P2 asks for %s (%s)", *kLooks[i].label ? kLooks[i].label : "P1's model", kLooks[i].name);
+    toast("CHANGING LOOK...");
+    return "";
+}
+// "/LOOK", "/LOOK <label>" or "/LOOK <the start of a name>" (the chat box already closed).
+void look_chat_command(const std::string& arg) {
+    if (!look_menu_allowed()) { toast(g_ls_role != 2 ? "LOOK: PLAYER 2 ONLY" : g_model_switch != 2 ? "LOOK: OFF (MODELSWITCH)" : "LOOK: NOT NOW"); return; }
+    if (arg.empty()) { look_game_open(true); return; }
+    int i = -1;
+    if (_stricmp(arg.c_str(), "P1") == 0) i = 0;
+    for (int k = 0; k < kLookCount && i < 0; ++k) if (*kLooks[k].label && _stricmp(arg.c_str(), kLooks[k].label) == 0) i = k;
+    for (int k = 0; k < kLookCount && i < 0; ++k) if (_strnicmp(kLooks[k].name, arg.c_str(), arg.size()) == 0) i = k;
+    if (i < 0) { toast("LOOK: NO SUCH LOOK"); return; }
+    if (const char* why = look_game_pick(i); *why) toast(why);
+}
+// Pad post hook, after chat_input, before ls_pads captures this tick's input.
+void look_input() {
+    auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
+    auto* kbstate = reinterpret_cast<uint32_t*>(g_base + 0x167D8B0);
+    uint32_t raw = at<uint32_t>(0x167D7B0 + 4), press = raw & ~g_look_prev_raw;
+    g_look_prev_raw = raw;
+    auto kedge = [&](int vk) { return keys[vk] && !g_look_prevkey[vk]; };
+    uint64_t now = GetTickCount64();
+    LookPicker& p = g_lp_game;
+    if (!g_session) { p.open = false; g_look_release = false; }
+    else if (p.open && !look_menu_allowed()) look_game_close("co-op paused");
+    else if (p.open) {
+        uint32_t confirm = reinterpret_cast<uint32_t (*)()>(g_base + 0xCCB0)(), cancel = reinterpret_cast<uint32_t (*)()>(g_base + 0xCC90)();
+        int act = picker_input(p, raw, press, keys, kedge, confirm, cancel, 0x100);   // Select pressed again closes it too
+        if (act == 1) {
+            PickLine e = picker_line(p);
+            const char* why = e.kind == 2 ? look_game_pick(e.look) : "LOOK: NO SUCH LOOK";
+            if (*why) toast(why);   // refused: the list stays open
+            else look_game_close("picked");
+        } else if (act == 2) look_game_close("cancelled");
+    } else if (!g_look_release && !g_chat_open && !g_chat_release && look_menu_allowed() && (raw & 0x100) && (press & 0x08)) look_game_open(false);
+    if (g_look_release) {   // neutral until nothing pressed in the list is held (buttons held since it opened excepted)
+        bool held = (raw & ~g_chat_hold) != 0;
+        for (int vk = 1; vk < 0x100 && !held; ++vk) if (keys[vk]) held = true;
+        if (!held || now - g_look_closed_ms > 10000) g_look_release = false;
+    }
+    if (look_blocks_input()) {   // keys flip no keyboard toggle (as chat_input)
+        g_chat_kbtoggle &= *kbstate | 0x3u;
+        *kbstate = (*kbstate & ~kKbStateBits) | g_chat_kbtoggle;
+    }
+    for (int vk = 0; vk < 0x100; ++vk) g_look_prevkey[vk] = keys[vk];
+}
+// ls_pads, this copy's captured entry after chat_filter_input: bytes 8..9 always written in a session.
+void look_stamp_input(unsigned char* e) {
+    if (!g_session) return;
+    uint16_t r = g_look_req_out; g_look_req_out = 0;
+    if (r & 0x8000u) g_look_inflight = true;   // until its tick runs (look_take_request), then g_look_req
+    std::memcpy(e + 8, &r, 2);
+}
+// ls_pads step 3 (both copies, sessions): the guest's entry for this tick.
+void look_take_request(const unsigned char* guest) {
+    uint16_t r; std::memcpy(&r, guest + 8, 2);
+    if (!(r & 0x8000u)) return;
+    if (g_ls_role == 2) g_look_inflight = false;   // the guest: its own pick's tick
+    int i = r & 0x7FFF;
+    if (i < kLookCount) g_look_req = i;
+    else logf("look: request %04X out of range at tick %u", r, g_ls_T);
+}
+// p2_model_switch_tick, both copies: the result of a request ("" applied).
+void look_req_result(int i, const std::string& why) {
+    const char* lab = *kLooks[i].label ? kLooks[i].label : "P1's model";
+    if (why.empty()) {
+        ++g_look_applied;
+        logf("look: P2 -> %s at tick %u", lab, g_ls_T);
+        toast((std::string("P2 LOOK: ") + kLooks[i].name).c_str());
+        if (g_ls_role == 2) lobby_prefs_save(2);   // the guest's P2 LOOK for next time
+        return;
+    }
+    ++g_look_refused;
+    logf("look: %s refused at tick %u: %s", lab, g_ls_T, why.c_str());
+    std::string t = "P2 LOOK REFUSED: " + why;
+    for (char& c : t) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (t.size() > 48) t.resize(48);
+    toast(t.c_str());
+}
+// lobby_draw, in game while the list is open.
+void look_draw() {
+    chat_text(g_look_x, g_look_y, 0x80, 0x80, 0x40, 0x80, "P2 LOOK   CONFIRM: PICK   CANCEL: BACK");
+    picker_draw(g_lp_game, g_look_x, g_look_y + 16, look_find(g_p2_model_label));
 }
 
 // Scripted scenes (the game walks P1 for a moment, e.g. down the w12b stairs to the wall press):
@@ -9332,7 +10466,7 @@ void ls_epoch_begin() {
             g_ls_newest_in = 0; g_ls_flags = 0;
             g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;   // anything stored for the new number is stale
             ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0;
-            g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0;
+            g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0; g_look_req = -1; g_look_inflight = false;
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             door_reset();
             squad_reset();
@@ -10476,11 +11610,15 @@ void session_end(int why, bool send_bye) {
     g_ls_work = nullptr;
     g_sv_guest.have = false;
     g_ft_restore = g_fixed_time != g_fixed_time_cfg;
-    g_switch_wait = 0; g_scene_held = false;
+    g_switch_wait = 0; g_scene_held = false; g_look_req = -1; g_look_inflight = false;
     g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_entry_held = false;
     door_reset();
     g_p2_remove_pending = g_p2 != nullptr;
     g_nosave = was_guest;
+    if (was_guest && g_p1_model_label != g_p1_own_label) {   // the host's P1 look (WELCOME) was for the session: this copy's own from the next P1 build
+        logf("session: P1 look (test) back to this copy's own: %s", g_p1_own_label.empty() ? "area default" : g_p1_own_label.c_str());
+        g_p1_model_label = g_p1_own_label;
+    }
     g_rj.flight = false;
     if (g_rejoin_on && !g_net && why != SE_QUIT && why != SE_CRASH && (was_host || (was_guest && why != SE_TITLE))) rejoin_arm(was_host, old_nonce, prev_nonce, now);
     else rejoin_off("the session ended for good");
@@ -10714,6 +11852,7 @@ void ls_post_tick() {
     }
     parts.rng0 = at<uint32_t>(0x85278C); parts.rng1 = at<uint32_t>(0x16CB9C4); parts.rng2 = at<uint32_t>(0x98AE08);
     parts.block = state_block() ? fnv(state_block(), 0x200) : 0;
+    if (state_block()) std::memcpy(parts.head, state_block(), 0x200); else std::memset(parts.head, 0, 0x200);
     parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(at<unsigned char*>(kPlayerWorkRva) + 0x60, 12) : 0;
     parts.p2 = g_p2 ? fnv(g_p2 + 0x60, 12) : 0;
     if (g_squad.on) mixg(g_squad.f, sizeof g_squad.f);   // P2's squad record: sim state, made the same way on both copies
@@ -10792,7 +11931,66 @@ void register_ls_methods(coopbridge::Server& s) {
         std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(at<uint64_t>(0x1541068) - reinterpret_cast<uint64_t>(g_base))); v.set("fontUpd", std::string(b));
         std::snprintf(b, sizeof b, "%llX/%llX", static_cast<unsigned long long>(at<uint64_t>(0x15410C8)), static_cast<unsigned long long>(at<uint64_t>(0x15410D8))); v.set("fontBuf", std::string(b));
         v.set("keyF8", static_cast<double>(reinterpret_cast<int*>(g_base + 0x167D8D0)[0x77]));
+        {   // the open look list (the guest's in game, else the panel's): cursor line, first line shown, the cursor's look ("random" / label)
+            const LookPicker& lp = g_lp_game.open ? g_lp_game : g_lp_panel;
+            Value pk = Value::object();
+            pk.set("open", lp.open); pk.set("ingame", g_lp_game.open); pk.set("p1", lp.open && lp.p1); pk.set("cur", static_cast<double>(lp.cur)); pk.set("top", static_cast<double>(lp.top));
+            pk.set("window", static_cast<double>(lp.window)); pk.set("label", lp.open ? picker_label(lp) : std::string());
+            pk.set("release", g_look_release); pk.set("picks", static_cast<double>(g_look_picks)); pk.set("applied", static_cast<double>(g_look_applied)); pk.set("refused", static_cast<double>(g_look_refused));
+            if (lp.open) {   // the lines in order: "random", a label ("" = P1's look), "-GROUP" for a header
+                Value lines = Value::array();
+                for (auto& e : look_lines(lp)) lines.push(Value(e.kind == 0 ? std::string("-") + kGroupName[e.look] : e.kind == 1 ? std::string("random") : std::string(kLooks[e.look].label)));
+                pk.set("lines", lines);
+            }
+            v.set("lookPicker", pk); v.set("modelswitch", static_cast<double>(g_model_switch));
+        }
+        // P1's look (experimental): the setting ("" area default), this copy's own pick, and what P1 was
+        // last built with ("" none; p1lookTag as in the lockstep packets)
+        v.set("p1look", g_p1_model_label); v.set("p1lookOwn", g_p1_own_label);
+        v.set("p1lookOn", g_p1_look_on ? g_p1_look_label : std::string()); v.set("p1lookTag", static_cast<double>(g_p1_look_tag));
         return v;
+    });
+    // Test: the look catalogue (labels, names, groups, flags), so tests need no list of their own.
+    s.Register("lobby.looks", [](const Value&) {
+        Value list = Value::array();
+        for (int i = 0; i < kLookCount; ++i) {
+            Value e = Value::object();
+            e.set("index", static_cast<double>(i)); e.set("label", std::string(kLooks[i].label)); e.set("name", std::string(kLooks[i].name));
+            e.set("group", std::string(kGroupName[kLooks[i].group])); e.set("bar", std::string(kLooks[i].bar));
+            e.set("tested", (kLooks[i].flags & LF_TESTED) != 0); e.set("p1", (kLooks[i].flags & LF_P1) != 0);
+            e.set("rhair", (kLooks[i].flags & LF_RHAIR) != 0); e.set("wig", (kLooks[i].flags & LF_WIG) != 0); e.set("accessories", static_cast<double>(kLooks[i].nacc));
+            list.push(e);
+        }
+        Value v = Value::object(); v.set("looks", list); return v;
+    });
+    // Test: pick a look by label as the lists do: on the panel (before hosting or joining; "random" =
+    // RANDOM) it sets P2 LOOK; in game (the guest, modelswitch 2) it asks for the change like a pick
+    // in the in-game list (the same checks; the tick decides on both copies).
+    s.Register("lobby.pickLook", [](const Value& p) {
+        std::string lab = p.get("label").asString("");
+        Value v = Value::object();
+        if (look_menu_allowed()) {
+            int i = look_find(lab);
+            if (i < 0) throw coopbridge::Error(-32602, "no such look: " + lab);
+            const char* why = look_game_pick(i);
+            v.set("ingame", true); v.set("queued", !*why); v.set("why", std::string(why));
+            return v;
+        }
+        if (g_ls_active || g_lobby_state != 0) throw coopbridge::Error(-32000, "only on the panel before hosting or joining, or in game as the guest with modelswitch 2");
+        if (lab != "random" && look_find(lab) < 0) throw coopbridge::Error(-32602, "no such look: " + lab);
+        panel_look_pick(lab);
+        v.set("ingame", false); v.set("p2look", g_p2_random ? std::string("random") : g_p2_model_label);
+        return v;
+    });
+    // Test: the host's P1 LOOK (TEST) pick by label ("" or "area": the area's model), as the panel's
+    // list does (HOST mode, before hosting); applied at P1's next construction.
+    s.Register("lobby.pickP1Look", [](const Value& p) {
+        std::string lab = p.get("label").asString("");
+        if (lab == "area") lab.clear();
+        if (g_ls_active || g_lobby_state != 0 || g_lobby_mode != 0) throw coopbridge::Error(-32000, "only on the panel in HOST mode before hosting");
+        if (!lab.empty() && !look_flag(lab, LF_P1)) throw coopbridge::Error(-32602, "not a P1 look: " + lab);
+        panel_p1_look_pick(lab);
+        Value v = Value::object(); v.set("p1look", g_p1_model_label); return v;
     });
     s.Register("ls.kill", [](const Value& p) {   // test: lethal damage to P1 (who 1) or P2 (who 2) at lockstep tick 'tick' of this epoch
         g_kill_who = static_cast<int>(p.get("who").asNumber(1)); g_kill_tick = static_cast<uint32_t>(p.get("tick").asNumber(0)); g_kill_epoch = g_ls_epoch;
@@ -11782,6 +12980,8 @@ DWORD WINAPI worker(LPVOID) {
     }
     static const unsigned char hair_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20};
     logf("P2 hair: script hair ctor hook (0x0C9820) %s", hook(g_hair_ctor_hook, 0x0C9820, hair_bytes, sizeof hair_bytes, &hooked_hair_ctor));
+    static const unsigned char closeup_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10};   // MGSHDFix patterns: none overlap 0x547370
+    logf("P1 look: script close-up body ctor hook (0x547370) %s", hook(g_closeup_ctor_hook, 0x547370, closeup_bytes, sizeof closeup_bytes, &hooked_closeup_ctor));
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
