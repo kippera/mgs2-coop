@@ -50,7 +50,7 @@ class Copy:
             self.goto_row(0); self.pad("RIGHT")
 
     def type_ip(self, ip):   # the IP row, keyboard: clear the field, then digits and dots
-        self.goto_row(1)
+        self.goto_row(2)
         for _ in range(16): self.key(0x08)
         for ch in ip: self.key(0xBE if ch == "." else ord(ch))
 
@@ -74,17 +74,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chapter", default="plant", choices=sorted(CHAPTER_ROW))
     ap.add_argument("--ticks", type=int, default=600, help="lockstep ticks to watch after P2 spawns")
-    ap.add_argument("--p2look", default="", help="model label the guest picks on the P2 LOOK row (dvr sna iro gbs nin)")
+    ap.add_argument("--p2look", default="any", help="model label the guest picks on the P2 LOOK row (dvr sna iro gbs nin; empty: P1's look; "
+                    "random: the panel's RANDOM; any (default): this test picks one of the six at random, for coverage)")
     ap.add_argument("--load", action="store_true", help="the host loads its newest save (LOAD GAME) instead of NEW GAME")
     ap.add_argument("--up", type=int, default=0, help="with --load: press UP N times in the load list before the confirm (unverified direction; see the loadlist_cursor shot)")
     ap.add_argument("--area", default="", help="with --load: the area the host's save must load (e.g. w14a); fail otherwise")
     a = ap.parse_args()
+    if a.p2look == "any":
+        import random
+        a.p2look = random.choice(["", "dvr", "sna", "iro", "gbs", "nin"])
+        print(f"P2 look for this run (random): '{a.p2look}'", flush=True)
     host, guest = Copy("game"), Copy("game2")
     for c in (host, guest):
         if not c.lobby()["idle"]:
             print(f"{c.game} is not on the idle main menu"); return 1
     # host: open the panel, go to the last row (HOST GAME), confirm
-    host.key(0x77); host.set_mode(0); host.goto_row(4)
+    host.key(0x77); host.set_mode(0); host.goto_row(5)
     host.key(0x0D)
     # guest: open the panel, MODE -> JOIN, type the host's address, last row (JOIN GAME), confirm
     guest.key(0x77); guest.set_mode(1)
@@ -93,13 +98,16 @@ def main():
     print(f"guest typed ip '{typed}'", flush=True)
     if typed != "127.0.0.1":
         print("FAILED: IP entry"); return 1
-    if a.p2look:   # P2 LOOK row: right until the wanted label is set
-        guest.goto_row(3)
+    # P2 LOOK row: right until the wanted label is set (always: the guest remembers its last pick)
+    if guest.lobby().get("p2look") != a.p2look:
+        guest.goto_row(4)
         for _ in range(8):
             if guest.lobby().get("p2look") == a.p2look: break
             guest.pad("RIGHT")
-        print(f"guest P2 look '{guest.lobby().get('p2look')}'", flush=True)
-    guest.goto_row(4)
+    print(f"guest P2 look '{guest.lobby().get('p2look')}'", flush=True)
+    if guest.lobby().get("p2look") != a.p2look:
+        print("FAILED: P2 look"); return 1
+    guest.goto_row(5)
     guest.key(0x0D)
     for _ in range(20):
         if host.lobby()["state"] == 3 and guest.lobby()["state"] == 3: break

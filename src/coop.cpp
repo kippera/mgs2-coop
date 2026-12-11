@@ -1323,6 +1323,7 @@ void self_p2_removed();
 extern bool g_p2_ckpt_pending;
 void trap_relay_run(unsigned char* p1w);   // runs trap entries P2 set off, as P1 (see hooked_traprun)
 void exit_gate_after_p1(unsigned char* p1w);   // area exits that wait for both players (see hooked_traprun)
+void names_apply_player(unsigned char* actor);   // player names on the life bars (see "player names")
 extern int g_ls_role;
 unsigned char* g_p1w_cache = nullptr;   // P1's work while P2's update runs ([0x17DF780] is swapped then)
 uint32_t g_p2_own_name = 0x4E6010;
@@ -1386,6 +1387,7 @@ void p2_prims_purge() {
 }
 
 void hooked_player_update(unsigned char* actor) {
+    names_apply_player(actor);
     if (g_sh_ticks > 0 && g_p2 && !g_view_active) {
         if (actor == g_p2) {
             swap_in(); sh_snap();
@@ -3097,6 +3099,10 @@ bool g_exit_gate = true;
 bool g_spawn_wait = true;   // config "spawnwait 0|1": P2's epoch spawn waits for P1's walk-in (ls_pre_tick)
 struct ExitPend { uint64_t trap = 0, arg = 0; uint32_t hash = 0; uint64_t since = 0; char area[16] = {}; bool on = false; };
 ExitPend g_exit_pend;
+struct ExitStay { uint64_t trap = 0, tick = 0; } g_exit_stay;   // the stay exit P1 last waited in (and its last tick)
+extern uint32_t g_ls_T;
+// P1 waits at an exit: an enter held (g_exit_pend) or a stay held on this or the last tick
+bool p1_at_exit() { return g_exit_pend.on || (g_exit_stay.trap && g_ls_T <= g_exit_stay.tick + 1); }
 bool g_exit_p2_waiting = false;   // P2 stands in an exit trap that P1 is not in (hint only)
 uint64_t g_exit_waits = 0, g_exit_runs = 0;
 const unsigned char* gcl_hdr(const unsigned char* p, uint32_t* len) {
@@ -3825,7 +3831,7 @@ bool team_move_place(unsigned char* p1w, uint32_t hash) {
     if (!small(oa)) oa = nullptr;
     for (int k = 0; k < 3; ++k) b[k] += (ob ? ob[k] : 0.0f) - (oa ? oa[k] : 0.0f);   // P2's zone position, in P1's frame
     float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
-    if (g_p1_free_ticks < 20 || (at<uint64_t>(0x1552098) & 0x8000) || g_exit_pend.on) {
+    if (g_p1_free_ticks < 20 || (at<uint64_t>(0x1552098) & 0x8000) || p1_at_exit()) {
         logf("trap relay: %06X moves the player: P1 is not free (busy, dying or at a door; tick %u): not relayed, P1's own entry runs it", hash, g_ls_T);
         return false;
     }
@@ -3895,7 +3901,7 @@ void exit_gate_after_p1(unsigned char* p1w) {
 const char* exit_notice_text() {
     if (!g_session || !g_ls_active) return nullptr;
     bool host = g_ls_role != 2;
-    if (g_exit_pend.on) return host ? "WAITING FOR PLAYER 2 AT THE DOOR" : "PLAYER 1 IS WAITING AT THE DOOR";
+    if (p1_at_exit()) return host ? "WAITING FOR PLAYER 2 AT THE DOOR" : "PLAYER 1 IS WAITING AT THE DOOR";
     if (g_exit_p2_waiting) return host ? "PLAYER 2 IS WAITING AT THE DOOR" : "WAITING FOR PLAYER 1 AT THE DOOR";
     return nullptr;
 }
@@ -4086,6 +4092,25 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     if (!g_p2_updating && !g_trap_relaying && stay && g_exit_pend.on && g_exit_pend.trap == trap && exit_gate_live()) {
         auto* p1w = at<unsigned char*>(kPlayerWorkRva);
         if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180)) return;
+    }
+    // An exit that fires on stay (w13a F2C637 / F2C638 have no enter event): P1's stay is not run
+    // while P2 is outside it. Stays come every tick while P1 is inside, so the first one after P2 is
+    // in too runs as usual; nothing is held over.
+    if (!g_p2_updating && !g_trap_relaying && stay && exit_gate_live()) {
+        auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+        char area[16] = {};
+        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && !zone_has(g_p2 + 0x180, trap) && trap_gated(trap, area, *reinterpret_cast<uint32_t*>(p1w + 0x190))) {
+            if (g_exit_stay.trap != trap || g_ls_T > g_exit_stay.tick + 1) {
+                ++g_exit_waits;
+                logf("exitgate: P1 in the stay exit %06X to %s at tick %u: waiting for P2", *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF, area[0] ? area : "?", g_ls_T);
+            }
+            g_exit_stay.trap = trap; g_exit_stay.tick = g_ls_T;
+            return;
+        }
+        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && g_exit_stay.trap == trap && g_ls_T <= g_exit_stay.tick + 1) {
+            ++g_exit_runs; g_exit_stay.trap = 0;
+            logf("exitgate: stay exit %06X to %s runs at tick %u (both players at the door)", *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF, area[0] ? area : "?", g_ls_T);
+        }
     }
     // team relay, P1's side: P1's enter while the team is in through P2, P1's leave while P2 is inside
     if (!g_p2_updating && !g_trap_relaying && !g_p2h_active && (e == kEvEnter || e == kEvLeave)) {
@@ -6256,6 +6281,14 @@ void ls_pads() {
     // 3. host's input -> pad 0 (and the direct pad), guest's input -> pad 1
     const unsigned char* host = g_ls_role == 1 ? local : remote;
     const unsigned char* guest = g_ls_role == 1 ? remote : local;
+    if (g_session) for (const unsigned char* in : {host, guest}) {   // sound requests in this tick's inputs (see "sounds in a session")
+        uint16_t sr; std::memcpy(&sr, in + 2, 2);
+        if (!(sr & 0x8000u) || !(sr & 0x7FFu)) continue;
+        extern uint64_t g_snd_played; extern uint32_t g_snd_last;
+        g_snd_last = sr & 0x7FFu; ++g_snd_played;
+        reinterpret_cast<void (*)(uint32_t, uint32_t, uint32_t)>(g_base + 0x6FAF0)(0x20, 0x3F, g_snd_last);
+        if (g_snd_played <= 40) logf("sound: effect %03X from %s's input at tick %u", g_snd_last, in == host ? "P1" : "P2", T);
+    }
     ls_apply(g_base + 0x167D7B0, host, false, 0);
     if (g_pad0_injected) std::memcpy(&g_ls_prev_buttons[1], pad0 + 4, 4);
     else ls_apply(pad0, host, true, 1);
@@ -6331,7 +6364,8 @@ bool main_menu_idle() {
 constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
 // 2: session flag, automatic delay in pad_[0]; 3: session nonce, STATUS, BYE in game; 4: CHAT / CHATACK;
 // 5: rejoin RJPROBE / RJSTATE / RJGO, a resync's LOADGO carries the epoch base (blk6) and the delay (pad_[0])
-constexpr uint32_t kLobbyProto = 5;
+// 6: player names (p1name in WELCOME / RJGO, p2name in HELLO / RJPROBE settings text)
+constexpr uint32_t kLobbyProto = 6;
 enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK,
                  LP_RJPROBE, LP_RJSTATE, LP_RJGO };   // 18..20: rejoin after a drop (rejoin_handle)
 #pragma pack(push, 1)
@@ -6341,9 +6375,128 @@ uint32_t lobby_build() { static uint32_t h = h24(std::string(__DATE__ " " __TIME
 int g_lobby_state = 0;   // 0 off, 1 hosting (waiting), 2 joining, 3 connected, 4 starting (new game sent / applied)
 bool g_lobby_open = false;
 int g_lobby_row = 0, g_lobby_mode = 0;   // mode 0 host, 1 join
+enum { ROW_MODE, ROW_NAME, ROW_IP, ROW_PORT, ROW_LOOK, ROW_GO, ROW_COUNT };   // the panel's rows
 std::string g_lobby_ip = "127.0.0.1", g_lobby_port = "47011", g_lobby_msg = "";
+// ---- player names on the life bars ----
+// Each player can type a name on the panel's NAME row (kept in mgs2coop_lobby.txt). In a lobby
+// session the names travel with the other settings (HELLO: the guest's p2name, WELCOME: the host's
+// p1name, and the same in the rejoin packets) and each life bar shows its own player's name on both
+// screens. The bar (gauge, set up by 0x576F20 from the player init 0x532FE0) is embedded in the
+// player work at +0x390: its label is char[16] at +0x00 (copied from the setup's name argument, 15
+// characters at most) and is printed from there every frame by the gauge draw 0x577790; +0x5C is
+// the label box width, from the pure width function 0x577630(name). So the mod writes the two
+// fields in place; no code is patched (MGSHDFix's lifebar-name hook sits inside 0x576F20 and stays
+// as it is: its label is what shows when a player set no name, and comes back when the session
+// ends). Display only: the desync fingerprint does not read +0x390.., nor does any game logic.
+std::string g_my_name;           // this player's name ("" = keep the game's label)
+std::string g_name[2];           // the session's names: [0] P1 (the host), [1] P2 (the guest)
+constexpr size_t kNameMax = 12;  // the label holds 15; 12 keeps it inside the bar's label box
+bool g_name_edit = false;        // the NAME row is being typed
+std::string g_name_backup;
+uint64_t g_name_bs_ms = 0;
+uint32_t g_name_kb = 0;          // 0x167D8B0 & 0x13 when the edit began (typed keys toggle these; restored)
+int g_name_prevkey[0x100];
+std::string name_clean(const std::string& in) {
+    std::string out;
+    for (char c : in) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '.' || c == '\'' || c == '!';
+        if (!ok || (c == ' ' && (out.empty() || out.back() == ' '))) continue;
+        if (out.size() < kNameMax) out += c;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+struct NameSlot { unsigned char* g = nullptr; char orig[16] = {}; int orig_w = 0; char mine[16] = {}; int mine_w = 0; bool own = false; };
+NameSlot g_name_slot[2];
+uint64_t g_name_writes = 0;
+// Puts `want` on the gauge (P1's or P2's bar) or, with want empty, puts back the label the game set.
+void name_apply(NameSlot& sl, unsigned char* gauge, const std::string& want) {
+    if (!gauge || *reinterpret_cast<uint16_t*>(gauge + 0x24) != 0 || !std::memchr(gauge, 0, 16)) return;   // kind 0 = a player's LIFE bar
+    auto* w = reinterpret_cast<int*>(gauge + 0x5C);
+    // a new gauge, or the game set it up again (CONTINUE, a new area, P2 rebuilt): our label is gone
+    if (sl.g != gauge || (sl.own && std::memcmp(gauge, sl.mine, 16) != 0)) { sl.g = gauge; sl.own = false; }
+    if (want.empty()) {
+        if (sl.own) { std::memcpy(gauge, sl.orig, 16); *w = sl.orig_w; sl.own = false; ++g_name_writes; }
+        return;
+    }
+    if (!sl.own || std::strncmp(sl.mine, want.c_str(), 16) != 0) {
+        if (!sl.own) { std::memcpy(sl.orig, gauge, 16); sl.orig_w = *w; }
+        std::memset(sl.mine, 0, 16); std::strncpy(sl.mine, want.c_str(), 15);
+        sl.mine_w = reinterpret_cast<int (*)(const char*)>(g_base + 0x577630)(sl.mine);
+        sl.own = true;
+    }
+    if (std::memcmp(gauge, sl.mine, 16) != 0 || *w != sl.mine_w) { std::memcpy(gauge, sl.mine, 16); *w = sl.mine_w; ++g_name_writes; }
+}
+// From the player-update hook, for the player being updated (alive: its gauge is linked between
+// its init and its die). In a lobby session each bar gets its player's name; otherwise the game's.
+extern bool g_session;
+void names_apply_player(unsigned char* actor) {
+    if (!actor) return;
+    int i = actor == g_p2 ? 1 : 0;
+    static const std::string none;
+    name_apply(g_name_slot[i], actor + 0x390, g_session ? g_name[i] : none);
+}
 uint64_t g_lobby_last_rx = 0, g_lobby_last_tx = 0;
 int g_lobby_seq = 0, g_lobby_acked = -1;
+// The panel's last settings (plugins/mgs2coop_lobby.txt, written by the mod, separate from the
+// hand-edited mgs2coop_net.txt): MODE, the IP and port a guest last joined, its P2 LOOK. Saved when a
+// session connects, read once at startup, so a guest does not type the host's IP after every launch.
+// A bad or missing value keeps the default.
+extern const char* const kModelCycle[9];
+std::string g_pref_p2look;   // the file's p2look ("" none, "p1" P1's look, "random", or a model label)
+bool g_p2_random = false;     // P2 LOOK: RANDOM (the guest picks one of the five other looks when it joins)
+// RANDOM: picked on this copy when it joins; the pick travels in HELLO like any chosen look
+void p2_random_pick() {
+    if (!g_p2_random) return;
+    static uint32_t r = static_cast<uint32_t>(GetTickCount64() * 2654435761u) | 1u;
+    r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+    g_p2_model_label = kModelCycle[1 + r % 5]; g_p2_model.clear();
+    logf("lobby: P2 look RANDOM -> %s", model_display_name(g_p2_model_label));
+}
+void lobby_prefs_load(const std::wstring& dir) {
+    FILE* f = _wfopen((dir + L"\\mgs2coop_lobby.txt").c_str(), L"r");
+    if (!f) return;
+    char line[128], a[64];
+    while (std::fgets(line, sizeof line, f)) {
+        if (!std::strncmp(line, "name ", 5)) { std::string v(line + 5); while (!v.empty() && (v.back() == '\n' || v.back() == '\r')) v.pop_back(); g_my_name = name_clean(v); }
+        else if (std::sscanf(line, "mode %63s", a) == 1) { if (!std::strcmp(a, "host")) g_lobby_mode = 0; else if (!std::strcmp(a, "join")) g_lobby_mode = 1; }
+        else if (std::sscanf(line, "ip %63s", a) == 1) {
+            in_addr t{};
+            if (std::strlen(a) <= 15 && inet_pton(AF_INET, a, &t) == 1) g_lobby_ip = a;
+        }
+        else if (std::sscanf(line, "port %63s", a) == 1) {
+            int v = std::atoi(a);
+            if (std::strlen(a) <= 5 && std::strspn(a, "0123456789") == std::strlen(a) && v > 0 && v <= 65535) g_lobby_port = a;
+        }
+        else if (std::sscanf(line, "p2look %63s", a) == 1) {
+            if (!std::strcmp(a, "p1") || !std::strcmp(a, "random")) g_pref_p2look = a;   // P1's look (the empty label) / RANDOM
+            else for (int i = 1; i < 6; ++i) if (!std::strcmp(a, kModelCycle[i])) g_pref_p2look = a;
+        }
+    }
+    std::fclose(f);
+    // The remembered look is the guest's own pick: a config p2model or config-mode lockstep (no
+    // settings exchange, both configs must agree) keeps the config's.
+    if (!g_pref_p2look.empty() && g_p2_model_label.empty() && g_p2_model.empty() && !g_ls_role) {
+        g_p2_random = g_pref_p2look == "random";
+        if (!g_p2_random) g_p2_model_label = g_pref_p2look == "p1" ? "" : g_pref_p2look;
+    }
+    logf("lobby: last settings: name '%s', mode %s, ip %s, port %s, P2 look %s (now %s)", g_my_name.c_str(), g_lobby_mode ? "join" : "host", g_lobby_ip.c_str(), g_lobby_port.c_str(), g_pref_p2look.empty() ? "-" : g_pref_p2look.c_str(), g_p2_model_label.empty() ? "p1" : g_p2_model_label.c_str());
+}
+void lobby_prefs_save(int role) {
+    if (g_plugin_dir.empty()) return;
+    // Only a guest picks P2 LOOK; a host's label is the guest's (from HELLO) and must not replace its own pick.
+    if (role == 2) g_pref_p2look = g_p2_random ? "random" : g_p2_model_label.empty() ? "p1" : g_p2_model_label;
+    std::wstring path = g_plugin_dir + L"\\mgs2coop_lobby.txt", tmp = path + L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"w");
+    if (!f) { logf("lobby: cannot write the last settings"); return; }
+    std::fprintf(f, "mode %s\nip %s\nport %s\n", g_lobby_mode ? "join" : "host", g_lobby_ip.c_str(), g_lobby_port.c_str());
+    if (!g_pref_p2look.empty()) std::fprintf(f, "p2look %s\n", g_pref_p2look.c_str());
+    if (!g_my_name.empty()) std::fprintf(f, "name %s\n", g_my_name.c_str());
+    bool ok = std::fclose(f) == 0;
+    if (ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) logf("lobby: saved the last settings (mode %s, ip %s, port %s)", g_lobby_mode ? "join" : "host", g_lobby_ip.c_str(), g_lobby_port.c_str());
+    else { DeleteFileW(tmp.c_str()); logf("lobby: cannot write the last settings"); }
+}
 // Round trip to the peer, from the lobby's PING / PONG (every 250 ms while connected; the PONG echoes
 // the PING's seq). When the host starts a game it picks the input delay from it (unless the config
 // set "delay N"): with sound sync the copies absorb about `delay` ticks of round trip, so the delay
@@ -6402,6 +6555,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"p2bit37", 'b', &g_p2_bit37, false}, {"p2hair", 'b', &g_p2_hair, false}, {"p2shadow", 'b', &g_p2_shadow, false},
         {"modelswitch", 'b', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
+        {"p1name", 's', &g_name[0], false}, {"p2name", 's', &g_name[1], true},   // display only (life bar labels)
     };
     return v;
 }
@@ -6439,6 +6593,7 @@ void sim_settings_apply(const char* text, size_t n, bool guest_owned) {
             if (diff) changed += " " + line;
         }
     }
+    g_name[0] = name_clean(g_name[0]); g_name[1] = name_clean(g_name[1]);
     logf("lobby: adopted the %s's settings%s", guest_owned ? "guest" : "host", changed.empty() ? " (all the same)" : (", changed:" + changed).c_str());
 }
 // Handshake trace: NEWGAME / LOADGO / ACK / BYE sent and received, the first of each (type, seq) and
@@ -6530,6 +6685,8 @@ void lobby_start(bool host) {
     rejoin_off("a new lobby");   // the panel owns the socket from here
     session_disconnect();   // an earlier session's peer must not filter this one's HELLO
     g_refused_since = 0; g_bye_left = 0;   // nor may its last BYEs reach the new peer
+    g_name[host ? 0 : 1] = g_my_name; g_name[host ? 1 : 0].clear();   // this player's name goes out in HELLO / WELCOME
+    if (!host) { extern void p2_random_pick(); p2_random_pick(); }
     int port = std::atoi(g_lobby_port.c_str());
     if (port <= 0 || port > 65535) { g_lobby_msg = "BAD PORT"; return; }
     bool loop = !host && g_lobby_ip == "127.0.0.1";
@@ -6563,6 +6720,7 @@ void lobby_connected(int role) {
     { void chat_reset(); chat_reset(); }   // sequence numbers, the outbox and the chat log are per session
     { extern bool g_ft_restore; g_ft_restore = false; }   // an earlier session's pending fixedtime restore must not turn it off in this one
     if (role == 1) session_connect();
+    lobby_prefs_save(role);   // a connected session's MODE / IP / port: next launch starts from them
     g_lobby_msg = role == 1 ? "PLAYER 2 JOINED" : "WAITING FOR THE HOST";
     logf("lobby: connected as %s", role == 1 ? "host (P1)" : "guest (P2)");
 }
@@ -7165,30 +7323,76 @@ void sync_pump() {
 }
 // Panel input (in the pad post hook, before the game's own use of the pads).
 extern const char* const kModelCycle[9];
+char chat_char(int vk, bool shift);
+extern const uint32_t kKbStateBits;
 void lobby_input() {
     auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
     auto edge = [&](int vk) { return keys[vk] && !g_lobby_prevkey[vk]; };
     unsigned char* dp = g_base + 0x167D7B0;
     uint32_t press = *reinterpret_cast<uint32_t*>(dp + 8);
     bool toggle = edge(0x77) || ((press & 0x100) && !g_lobby_open && main_menu_idle());
-    if (g_lobby_open && ((press & 0x100) || edge(0x77))) toggle = true;
+    if (g_lobby_open && !g_name_edit && ((press & 0x100) || edge(0x77))) toggle = true;
     if (toggle && (g_lobby_open || main_menu_idle()) && !g_ls_active) { g_lobby_open = !g_lobby_open; g_lobby_suppress = true; press = 0; }
-    if (g_lobby_open) {
+    if (g_lobby_open && g_name_edit) {
+        // typing the NAME: keys only (keyboard-mapped pad buttons must not move rows or start a game);
+        // Enter keeps it, Esc puts the old one back, F8 keeps it and closes the panel
+        bool shift = keys[0x10] || keys[0xA0] || keys[0xA1];
+        uint64_t now = GetTickCount64();
+        auto nedge = [&](int vk) { return keys[vk] && !g_name_prevkey[vk]; };
+        for (int vk = 0x20; vk < 0x100; ++vk) {
+            if (!nedge(vk) || vk == 0x0D || vk == 0x1B || vk == 0x77) continue;
+            if (vk == 0x20 && g_my_name.empty()) continue;
+            char c = chat_char(vk, shift);
+            if (c == ' ' ? (g_my_name.empty() || g_my_name.back() == ' ') : name_clean(std::string(1, c)).empty()) continue;   // the name's characters only
+            if (g_my_name.size() < kNameMax) g_my_name += c;
+        }
+        if (nedge(0x08)) { if (!g_my_name.empty()) g_my_name.pop_back(); g_name_bs_ms = now + 400; }
+        else if (keys[0x08] && now >= g_name_bs_ms) { if (!g_my_name.empty()) g_my_name.pop_back(); g_name_bs_ms = now + 60; }
+        bool done = nedge(0x0D) || nedge(0x77), undo = nedge(0x1B);
+        if (done || undo) {
+            if (undo) g_my_name = g_name_backup;
+            g_my_name = name_clean(g_my_name);
+            g_name_edit = false;
+            logf("lobby: name %s'%s'", undo ? "kept as " : "set to ", g_my_name.c_str());
+            if (!undo) lobby_prefs_save(0);
+            if (nedge(0x77)) g_lobby_open = false;
+        }
+        auto* kb = reinterpret_cast<uint32_t*>(g_base + 0x167D8B0);
+        g_name_kb &= *kb | 0x3u;   // a held bit (4) that dropped stays dropped, as in chat_input
+        *kb = (*kb & ~kKbStateBits) | g_name_kb;   // typed keys must not flip the keyboard state toggles
+        press = 0; g_lobby_suppress = true;
+    } else if (g_lobby_open) {
         uint32_t confirm = reinterpret_cast<uint32_t (*)()>(g_base + 0xCCB0)(), cancel = reinterpret_cast<uint32_t (*)()>(g_base + 0xCC90)();
-        int rows = 5;   // MODE, IP, PORT, P2 LOOK, HOST/JOIN (or LEAVE)
+        int rows = ROW_COUNT;   // MODE, NAME, IP, PORT, P2 LOOK, HOST/JOIN (or LEAVE)
         if (press & 0x1000) g_lobby_row = (g_lobby_row + rows - 1) % rows;
         if (press & 0x4000) g_lobby_row = (g_lobby_row + 1) % rows;
         bool editable = g_lobby_state == 0;
-        if (editable && g_lobby_row == 0 && (press & 0xA000)) g_lobby_mode ^= 1;
-        // P2 LOOK: the guest picks its model before joining (sent in HELLO, the host adopts it)
-        if (editable && g_lobby_row == 3 && g_lobby_mode == 1 && (press & 0xA000)) {
-            int n = 6, cur = 0;
-            for (int i = 0; i < n; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
-            cur = (cur + ((press & 0x2000) ? 1 : n - 1)) % n;
-            g_p2_model_label = kModelCycle[cur]; g_p2_model.clear();
-            logf("lobby: P2 look -> %s", model_display_name(g_p2_model_label));
+        if (editable && g_lobby_row == ROW_NAME && edge(0x0D)) {   // the Enter key only: the edit ends by keys (Steam Deck: Steam + X)
+            g_name_edit = true; g_name_backup = g_my_name; g_name_bs_ms = 0;
+            g_name_kb = *reinterpret_cast<uint32_t*>(g_base + 0x167D8B0) & kKbStateBits;
+            for (int vk = 0; vk < 0x100; ++vk) g_name_prevkey[vk] = keys[vk];   // the Enter that opened it is not typed
+            press = 0;
         }
-        std::string* field = g_lobby_row == 1 ? &g_lobby_ip : g_lobby_row == 2 ? &g_lobby_port : nullptr;
+        if (editable && g_lobby_row == ROW_MODE && (press & 0xA000)) {
+            g_lobby_mode ^= 1;
+            // a host adopted its guest's look from HELLO: joining starts again from this copy's own remembered pick
+            extern std::string g_pref_p2look;
+            if (g_lobby_mode == 1 && !g_pref_p2look.empty()) {
+                g_p2_random = g_pref_p2look == "random";
+                if (!g_p2_random) { g_p2_model_label = g_pref_p2look == "p1" ? "" : g_pref_p2look; g_p2_model.clear(); }
+            }
+        }
+        // P2 LOOK: the guest picks its model before joining (sent in HELLO, the host adopts it)
+        if (editable && g_lobby_row == ROW_LOOK && g_lobby_mode == 1 && (press & 0xA000)) {
+            int n = 7, cur = 0;   // the six looks, then RANDOM (6)
+            for (int i = 0; i < 6; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
+            if (g_p2_random) cur = 6;
+            cur = (cur + ((press & 0x2000) ? 1 : n - 1)) % n;
+            g_p2_random = cur == 6;
+            if (!g_p2_random) { g_p2_model_label = kModelCycle[cur]; g_p2_model.clear(); }
+            logf("lobby: P2 look -> %s", g_p2_random ? "RANDOM" : model_display_name(g_p2_model_label));
+        }
+        std::string* field = g_lobby_row == ROW_IP ? &g_lobby_ip : g_lobby_row == ROW_PORT ? &g_lobby_port : nullptr;
         if (editable && field) {
             for (int vk = 0x30; vk <= 0x39; ++vk) if (edge(vk) && field->size() < 15) *field += static_cast<char>(vk);
             for (int vk = 0x60; vk <= 0x69; ++vk) if (edge(vk) && field->size() < 15) *field += static_cast<char>('0' + vk - 0x60);
@@ -7197,13 +7401,16 @@ void lobby_input() {
         }
         bool go = (press & confirm) || edge(0x0D);
         bool back = (press & cancel) || edge(0x1B);
-        if (go && g_lobby_row == 4) {
+        if (g_name_edit) go = back = false;   // the press that began the edit
+        if (go && g_lobby_row == ROW_GO) {
             if (g_lobby_state == 0) lobby_start(g_lobby_mode == 0);
             else if (g_lobby_state <= 3) lobby_leave("LEFT THE SESSION");
         }
         if (back) { if (g_lobby_state == 0 || g_lobby_state == 3) g_lobby_open = false; else lobby_leave("CANCELLED"); }
     }
     for (int vk = 0; vk < 0x200; ++vk) g_lobby_prevkey[vk] = keys[vk];
+    if (g_name_edit) for (int vk = 0; vk < 0x100; ++vk) g_name_prevkey[vk] = keys[vk];
+    if (!g_lobby_open && g_name_edit) { g_name_edit = false; g_my_name = name_clean(g_my_name); lobby_prefs_save(0); }   // closed while typing: keep it
     // the menu must not see the panel's input (nor the press that closed it, until released)
     if (g_lobby_open || g_lobby_suppress) {
         for (unsigned char* pd : {dp, g_base + 0x167D710}) std::memset(pd + 4, 0, 12);
@@ -7296,14 +7503,17 @@ void lobby_draw() {
             bool sel = g_lobby_row == i;
             lobby_text(x, y, sel ? 0x80 : 0x50, sel ? 0x80 : 0x60, sel ? 0x40 : 0x50, text); y += 16;
         };
-        std::snprintf(line, sizeof line, "%s MODE: %s", g_lobby_row == 0 ? ">" : " ", g_lobby_mode == 0 ? "HOST" : "JOIN"); row(0, line);
-        std::snprintf(line, sizeof line, "%s IP:   %s%s", g_lobby_row == 1 ? ">" : " ", g_lobby_mode == 0 ? "(any)" : g_lobby_ip.c_str(), g_lobby_row == 1 && g_lobby_state == 0 ? "_" : ""); row(1, line);
-        std::snprintf(line, sizeof line, "%s PORT: %s%s", g_lobby_row == 2 ? ">" : " ", g_lobby_port.c_str(), g_lobby_row == 2 && g_lobby_state == 0 ? "_" : ""); row(2, line);
+        auto sel = [&](int r) { return g_lobby_row == r ? ">" : " "; };
+        std::snprintf(line, sizeof line, "%s MODE: %s", sel(ROW_MODE), g_lobby_mode == 0 ? "HOST" : "JOIN"); row(ROW_MODE, line);
+        std::snprintf(line, sizeof line, "%s NAME: %s%s", sel(ROW_NAME), g_my_name.empty() && !g_name_edit ? "-" : g_my_name.c_str(), g_name_edit ? "_" : (g_lobby_row == ROW_NAME && g_lobby_state == 0 ? "  (ENTER)" : "")); row(ROW_NAME, line);
+        std::snprintf(line, sizeof line, "%s IP:   %s%s", sel(ROW_IP), g_lobby_mode == 0 ? "(any)" : g_lobby_ip.c_str(), g_lobby_row == ROW_IP && g_lobby_state == 0 ? "_" : ""); row(ROW_IP, line);
+        std::snprintf(line, sizeof line, "%s PORT: %s%s", sel(ROW_PORT), g_lobby_port.c_str(), g_lobby_row == ROW_PORT && g_lobby_state == 0 ? "_" : ""); row(ROW_PORT, line);
         if (g_lobby_mode == 1 || g_lobby_state == 3 || g_lobby_state == 4)
-            std::snprintf(line, sizeof line, "%s P2 LOOK: %s%s", g_lobby_row == 3 ? ">" : " ", model_display_name(g_p2_model_label), g_lobby_row == 3 && g_lobby_state == 0 && g_lobby_mode == 1 ? "  <>" : "");
-        else std::snprintf(line, sizeof line, "%s P2 LOOK: PLAYER 2 PICKS", g_lobby_row == 3 ? ">" : " ");
-        row(3, line);
-        std::snprintf(line, sizeof line, "%s %s", g_lobby_row == 4 ? ">" : " ", g_lobby_state == 0 ? (g_lobby_mode == 0 ? "HOST GAME" : "JOIN GAME") : "LEAVE"); row(4, line);
+            std::snprintf(line, sizeof line, "%s P2 LOOK: %s%s%s", sel(ROW_LOOK), g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? "RANDOM" : g_p2_random && g_lobby_mode == 1 ? "RANDOM: " : "",
+                          g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? "" : model_display_name(g_p2_model_label), g_lobby_row == ROW_LOOK && g_lobby_state == 0 && g_lobby_mode == 1 ? "  <>" : "");
+        else std::snprintf(line, sizeof line, "%s P2 LOOK: PLAYER 2 PICKS", sel(ROW_LOOK));
+        row(ROW_LOOK, line);
+        std::snprintf(line, sizeof line, "%s %s", sel(ROW_GO), g_lobby_state == 0 ? (g_lobby_mode == 0 ? "HOST GAME" : "JOIN GAME") : "LEAVE"); row(ROW_GO, line);
         y += 8;
         std::snprintf(line, sizeof line, "STATUS: %s", states[g_lobby_state]); lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
         if (!g_lobby_msg.empty()) { lobby_text(x, y, 0x80, 0x70, 0x40, g_lobby_msg.c_str()); y += 16; }
@@ -7312,7 +7522,7 @@ void lobby_draw() {
             lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
         }
         lobby_text(x, y + 8, 0x50, 0x50, 0x50, "UP/DOWN: ROW   LEFT/RIGHT: CHANGE");
-        lobby_text(x, y + 24, 0x50, 0x50, 0x50, "KEYBOARD: DIGITS . BACKSPACE");
+        lobby_text(x, y + 24, 0x50, 0x50, 0x50, g_name_edit ? "TYPE THE NAME   ENTER: OK   ESC: UNDO" : "KEYBOARD: DIGITS . BACKSPACE");
         lobby_text(x, y + 40, 0x50, 0x50, 0x50, "F8 / SELECT: CLOSE");
     } else if (status) {
         lobby_text(300, 330, 0x60, 0x80, 0x60, (std::string("CO-OP: ") + g_lobby_msg).c_str());
@@ -7354,7 +7564,7 @@ void lobby_draw() {
 // between epochs (a load) keeps it open, and it closes (keeping the draft, with a toast) only when
 // co-op stops for this session.
 // Quick chat (controllers): hold the modifier (R3, 0x400; config "chatmod") and press a d-pad
-// direction: up FOLLOW ME, right OK, down WAIT, left ENEMY HERE (config "chatpreset"). While the
+// direction: up FOLLOW ME, right OK, down WAIT, left HELP (config "chatpreset"). While the
 // modifier is held, it and the d-pad bits are removed from the captured input, and a direction
 // the d-pad made is reset (the parser 0x0AC520 takes the direction from the d-pad bits when any is
 // set, else from the left stick with +0x12 bit 4), so while a d-pad direction is held the player
@@ -7380,7 +7590,16 @@ constexpr uint32_t kNoSound = 0xFFFFFFFFu;
 struct ChatLine { int who; std::string text; uint64_t at; int kind, preset; uint32_t sound; };
 std::vector<ChatLine> g_chat_log;     // the newest 16 (the screen shows the last kChatLines)
 struct ChatPreset { const char* dir; std::string text; uint32_t sound; };
-ChatPreset g_chat_presets[4] = {{"up", "FOLLOW ME", kNoSound}, {"right", "OK", kNoSound}, {"down", "WAIT", kNoSound}, {"left", "ENEMY HERE", kNoSound}};
+// default sounds (resident effects, every area): codec ring, menu confirm, codec close, the "!" stinger
+ChatPreset g_chat_presets[4] = {{"up", "FOLLOW ME", 0x58}, {"right", "OK", 0xFA}, {"down", "WAIT", 0x5A}, {"left", "HELP", 0x53}};
+// Sounds in a session (quick-chat presets, "/sound ID", bridge snd.play): the request rides in the
+// sender's own lockstep input entry, bytes 2..3 (0x8000 | id; ls_apply copies only bytes 0..1 of that
+// word into the pad), so both copies see it in the same tick's input and start the effect at the same
+// point of that tick (ls_pads, after the agreed sound state is in place): 0x6FAF0(pan 0x20, volume
+// 0x3F, id), the game's flat (non-positional) effect start; ids 0x001..0x0FF are the resident
+// effects (every area), 0x100.. the area's own bank (silent on both copies where it has none).
+uint16_t g_snd_req = 0;          // this copy's next request (0 none), taken into the next captured entry
+uint64_t g_snd_played = 0; uint32_t g_snd_last = 0;
 struct ChatOut { LobbyPacket p; uint64_t first, last; };
 std::vector<ChatOut> g_chat_out;      // sent, not yet acknowledged
 std::vector<int32_t> g_chat_seen;     // the peer's latest message numbers (repeats are dropped)
@@ -7399,7 +7618,7 @@ uint32_t g_qc_latch = 0;                  // d-pad bits held under the modifier:
 uint32_t g_qc_out = 0;                    // the button word last put into lockstep (after the filter)
 uint32_t g_chat_hold = 0;                 // buttons held when the box opened: kept until released
 uint32_t g_chat_kbtoggle = 0;             // 0x167D8B0 bits 0, 1, 4 when the box opened (restored while open)
-constexpr uint32_t kKbStateBits = 0x13;
+extern const uint32_t kKbStateBits = 0x13;
 int g_chat_prevkey[0x100];                // key array as chat_type last saw it (typing edges)
 int g_chat_prevpad[0x100];                // key array as chat_input last saw it (the open key)
 
@@ -7580,6 +7799,13 @@ void chat_type(uint64_t now) {
                 const char* why = warp_request(a, got == 4 ? xyz : nullptr);
                 if (*why) toast(why); else { static char b[40]; std::snprintf(b, sizeof b, "WARPING TO %s", a.c_str()); toast(b); }
                 chat_close(false, "warp command");
+            } else if (t.rfind("/SOUND ", 0) == 0 || t.rfind("/sound ", 0) == 0) {   // "/sound 53": effect id in hex
+                unsigned long id = std::strtoul(t.c_str() + 7, nullptr, 16);
+                static std::string tb;
+                if (id >= 1 && id <= 0x7FF) { g_snd_req = static_cast<uint16_t>(id); char b[32]; std::snprintf(b, sizeof b, "SOUND %03lX", id); tb = b; }
+                else tb = "SOUND: AN ID 1..7FF (HEX)";
+                toast(tb.c_str());
+                chat_close(false, "sound command");
             } else {
                 if (!t.empty()) chat_send(t, 0, -1, kNoSound);
                 chat_close(false, t.empty() ? "empty" : "sent");
@@ -7625,6 +7851,11 @@ void chat_input() {
 // scheduled and sent: what both copies will run for this player.
 void chat_filter_input(unsigned char* e) {
     if (!g_session) return;
+    {   // bytes 2..3: a sound request (or none); the pad's own bytes there are not input
+        uint16_t sr = g_snd_req ? static_cast<uint16_t>(0x8000u | (g_snd_req & 0x7FFu)) : 0;
+        g_snd_req = 0;
+        std::memcpy(e + 2, &sr, 2);
+    }
     uint32_t raw; std::memcpy(&raw, e + 4, 4);
     if (g_chat_open || g_chat_release) {   // typing: stand still, no new button
         g_chat_hold &= raw;                              // held at open: kept until let go (the release edge then comes as it would have)
@@ -7649,6 +7880,10 @@ void chat_filter_input(unsigned char* e) {
             int i = (press & 0x1000) ? 0 : (press & 0x2000) ? 1 : (press & 0x4000) ? 2 : 3;
             g_qc_last = now;
             if (chat_send(g_chat_presets[i].text, 1, i, g_chat_presets[i].sound)) ++g_chat_quick;
+            if (g_chat_presets[i].sound != kNoSound && g_chat_presets[i].sound >= 1 && g_chat_presets[i].sound <= 0x7FF) {
+                uint16_t sr = static_cast<uint16_t>(0x8000u | g_chat_presets[i].sound);
+                std::memcpy(e + 2, &sr, 2);   // played on both copies at this entry's tick
+            }
         }
         g_qc_latch = raw & 0xF000u;   // these stay removed until released, even after the modifier
         uint32_t b = raw & ~(g_chat_mod | 0xF000u);
@@ -8131,7 +8366,7 @@ void ls_epoch_begin() {
             g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;   // anything stored for the new number is stale
             ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0;
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0;
-            g_exit_pend.on = false; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
+            g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
@@ -8871,6 +9106,7 @@ void rj_send_go() { rj_tx(g_rj.go, g_rj.go_extra); g_rj.go_tx_ms = GetTickCount6
 // which ends the host's new session at once (PEER LEFT) instead of after its 15 s wait.
 void rj_send_bye(uint32_t nonce) { uint32_t keep = g_session_nonce; g_session_nonce = nonce; session_send_bye(); g_session_nonce = keep; }
 void rj_send_probe(uint64_t now) {
+    g_name[1] = g_my_name;   // the guest's name rides with its settings
     LobbyPacket p = rj_packet(LP_RJPROBE);
     p.proc = static_cast<int32_t>(g_rj.nonce); p.seq = ++g_rj.probe_seq;
     p.arg[0] = g_rj.asking ? g_rj.req_id : 0;
@@ -8946,6 +9182,7 @@ const char* rejoin_host_accept(uint64_t now) {
     size_t samples = g_rtt.size();
     if (samples >= 4) host_pick_delay(go); else go.pad_[0] = static_cast<uint8_t>(g_ls_delay);   // too few fresh samples: the last session's delay
     uint32_t n = session_new_nonce(); go.blk6 = n;
+    g_name[0] = g_my_name;
     g_rj.go = go; g_rj.go_extra = sim_settings_text(false);   // after the delay: the text carries it
     rejoin_begin_session(1, n, now);
     rj_send_go(); g_rj.req_state = 3; ++g_rjs.accepts;
@@ -9256,7 +9493,7 @@ void session_end(int why, bool send_bye) {
     g_sv_guest.have = false;
     g_ft_restore = g_fixed_time != g_fixed_time_cfg;
     g_switch_wait = 0; g_scene_held = false;
-    g_exit_pend.on = false; g_entry_held = false;
+    g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_entry_held = false;
     g_p2_remove_pending = g_p2 != nullptr;
     g_nosave = was_guest;
     g_rj.flight = false;
@@ -9498,6 +9735,49 @@ void ls_post_tick() {
 extern unsigned char* g_menu_drv; extern uint64_t g_menu_drv_frame; extern int g_lobby_state, g_lobby_row, g_lobby_mode; extern bool g_lobby_open, g_lobby_suppress;
 extern std::string g_lobby_ip, g_lobby_port, g_lobby_msg; bool main_menu_idle(); extern uint64_t g_lobby_draws;
 void register_ls_methods(coopbridge::Server& s) {
+    // Sound audition: play effect `id` on both copies (through this copy's next lockstep input; a
+    // session with lockstep running). `label`: a toast on this copy.
+    s.Register("snd.play", [](const Value& p) {
+        extern uint16_t g_snd_req; extern uint64_t g_snd_played; extern uint32_t g_snd_last;
+        int id = static_cast<int>(p.get("id").asNumber(0));
+        if (!g_session || !g_ls_active) throw coopbridge::Error(-32000, "needs a co-op session with lockstep running");
+        if (id < 1 || id > 0x7FF) throw coopbridge::Error(-32602, "id 1..0x7FF");
+        g_snd_req = static_cast<uint16_t>(id);
+        static std::string lb; lb = p.get("label").asString(""); if (!lb.empty()) toast(lb.c_str());
+        Value v = Value::object(); v.set("queued", true); v.set("played", static_cast<double>(g_snd_played)); v.set("last", static_cast<double>(g_snd_last)); return v;
+    });
+    s.Register("ui.toast", [](const Value& p) {
+        static std::string tb; tb = p.get("text").asString(""); toast(tb.c_str());
+        return Value::object();
+    });
+    // Test: set this player's name as the panel's NAME row does (kept in mgs2coop_lobby.txt).
+    s.Register("lobby.name", [](const Value& p) {
+        if (g_lobby_state != 0) throw coopbridge::Error(-32000, "only on the panel, before hosting or joining");
+        g_my_name = name_clean(p.get("name").asString("")); lobby_prefs_save(0);
+        Value v = Value::object(); v.set("name", g_my_name); return v;
+    });
+    // Test / diagnostic: the life bars (gauge list [0x16E9B20], next at +0x40): label, width, owner.
+    s.Register("hud.gauges", [](const Value&) {
+        Value v = Value::object(), list = Value::array();
+        auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+        auto* g = at<unsigned char*>(0x16E9B20);
+        int n = std::min(at<int>(0x16E9B18), 32);
+        for (int i = 0; g && i < n; ++i) {
+            if (readable_span(g, 0x70) < 0x70) break;
+            Value e = Value::object(); char b[24];
+            std::snprintf(b, sizeof b, "%p", static_cast<void*>(g)); e.set("at", std::string(b));
+            e.set("owner", std::string(p1w && g == p1w + 0x390 ? "p1" : g_p2 && g == g_p2 + 0x390 ? "p2" : "other"));
+            char nm[16]; std::memcpy(nm, g, 16); nm[15] = 0; e.set("name", std::string(nm));
+            e.set("kind", static_cast<double>(*reinterpret_cast<uint16_t*>(g + 0x24))); e.set("flags", static_cast<double>(*reinterpret_cast<uint16_t*>(g + 0x26)));
+            e.set("width", static_cast<double>(*reinterpret_cast<int*>(g + 0x5C)));
+            e.set("widthExpected", static_cast<double>(reinterpret_cast<int (*)(const char*)>(g_base + 0x577630)(nm)));
+            list.push(e);
+            g = *reinterpret_cast<unsigned char**>(g + 0x40);
+        }
+        v.set("gauges", list); v.set("p1name", g_name[0]); v.set("p2name", g_name[1]); v.set("name", g_my_name); v.set("session", g_session);
+        v.set("writes", static_cast<double>(g_name_writes));
+        return v;
+    });
     s.Register("lobby.state", [](const Value&) {
         Value v = Value::object();
         char b[32];
@@ -9506,7 +9786,8 @@ void register_ls_methods(coopbridge::Server& s) {
         if (g_menu_drv) { v.set("drv78", static_cast<double>(*reinterpret_cast<int*>(g_menu_drv + 0x78))); v.set("drv7C", static_cast<double>(*reinterpret_cast<int*>(g_menu_drv + 0x7C))); }
         v.set("idle", main_menu_idle()); v.set("open", g_lobby_open); v.set("suppress", g_lobby_suppress);
         v.set("state", static_cast<double>(g_lobby_state)); v.set("row", static_cast<double>(g_lobby_row)); v.set("mode", static_cast<double>(g_lobby_mode));
-        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_model_label); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay)); v.set("session", g_session);
+        v.set("name", g_my_name); v.set("nameEdit", g_name_edit); v.set("p1name", g_name[0]); v.set("p2name", g_name[1]);
+        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? std::string("random") : g_p2_model_label); v.set("p2lookNow", g_p2_model_label); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay)); v.set("session", g_session);
         v.set("role", static_cast<double>(g_ls_role)); v.set("active", g_ls_active); v.set("draws", static_cast<double>(g_lobby_draws));
         v.set("nonce", static_cast<double>(g_session_nonce)); v.set("sockConnected", g_sock_connected); v.set("sockOpen", g_sock != INVALID_SOCKET);
         { extern std::string g_end_reason; v.set("endReason", g_end_reason); }
@@ -10180,6 +10461,7 @@ DWORD WINAPI worker(LPVOID) {
     register_net_methods(server);
     register_ls_methods(server);
     net_load_config(dir);
+    { void lobby_prefs_load(const std::wstring&); lobby_prefs_load(dir); }
     if (g_ls_role) g_fixed_time = true;   // lockstep needs one clock step per tick
     logf("net: %s; lockstep %s, delay %d, P2 spawn tick %d", g_net_info.c_str(), g_ls_role == 1 ? "host" : g_ls_role == 2 ? "guest" : "off", g_ls_delay, g_ls_spawn_tick);
     static const unsigned char padpost_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x45, 0x33, 0xDB};
