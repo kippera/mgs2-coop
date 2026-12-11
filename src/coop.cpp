@@ -1641,10 +1641,11 @@ void hb_out() {
     auto& b = *reinterpret_cast<uint32_t*>(g_base + 0x17DF7D0); g_wb_p2 = b & kWeaponBitsPerPlayer; b = (b & ~kWeaponBitsPerPlayer) | g_wb_p1;
 }
 // A guard update aimed at P2 runs with P2's view exchanged into the live globals (guard_update, see
-// "guards see the nearer player"); P2's saved copy then holds P1's values. A swap nested inside such
-// an update first undoes that exchange (so the swap saves and loads true P1 / P2 values) and redoes
-// it after. None is known: the hit callbacks and menus run at level 10, outside the guards.
-bool g_guard_x = false, g_guard_x_full = false;   // a guard update runs with P2's view (full: guardview 1)
+// "guards see the nearer player"; a sensor update that chose P2 the same, always full: sensor_update);
+// P2's saved copy then holds P1's values. A swap nested inside such an update first undoes that
+// exchange (so the swap saves and loads true P1 / P2 values) and redoes it after. None is known: the
+// hit callbacks and menus run at level 10, outside the guards.
+bool g_guard_x = false, g_guard_x_full = false;   // a guard (or sensor) update runs with P2's view (full: guardview 1)
 unsigned char* g_guard_p1w = nullptr;             // P1's work while the full view is exchanged
 uint64_t g_guard_nested = 0;
 void guard_view_xchg(bool full);
@@ -2102,20 +2103,11 @@ void p2_prims_purge() {
 
 void hooked_player_update(unsigned char* actor) {
     names_apply_player(actor);
-    if (g_sh_ticks > 0 && g_p2 && !g_view_active) {
-        if (actor == g_p2) {
-            swap_in(); sh_snap();
-            g_update_hook.call<void>(actor);
-            sh_collect(g_sh_p2); swap_out();
-            ++g_p2_updates;
-            if (--g_sh_ticks == 0) sh_report();
-        } else {
-            sh_snap();
-            g_update_hook.call<void>(actor);
-            sh_collect(g_sh_p1);
-        }
-        return;
-    }
+    // diag.shared / diag.p1update only snapshot .data around the update call; the update's flow
+    // must be the same with and without them (they used to take their own path, which skipped the
+    // lent name, the P2 pass and the trap relay: armed on one copy, they desynced lockstep, w12b
+    // epoch 4).
+    const bool sh = g_sh_ticks > 0 && g_p2 && !g_view_active;
     if (g_view_active) {
         if (actor && actor == g_p2) { as_p2_in_view([&] { g_update_hook.call<void>(actor); }); ++g_p2_updates; }
         else as_p1_in_view([&] { g_update_hook.call<void>(actor); });
@@ -2138,9 +2130,11 @@ void hooked_player_update(unsigned char* actor) {
         g_p1w_cache = at<unsigned char*>(kPlayerWorkRva);
         swap_in();
         at<uint32_t>(0x16E9944) = 0;   // P2's item-change flag (the item menu clears only P1's)
+        if (sh) sh_snap();             // diag
         g_p2_updating = true;
         g_update_hook.call<void>(actor);
         g_p2_updating = false;
+        if (sh) sh_collect(g_sh_p2);   // diag
         p2_adopt_equipment(actor);
         { size_t n0 = g_p2_prims.size(); p2_prims_note(pb); if (g_p2_prim_watch > 0) --g_p2_prim_watch; if (g_p2_prims.size() != n0) logf("P2 drawables: %zu so far", g_p2_prims.size()); }
         // the player writes its camera target into slot 0's entry of the per-slot table 0x15401A0
@@ -2155,17 +2149,13 @@ void hooked_player_update(unsigned char* actor) {
         *reinterpret_cast<uint32_t*>(actor + 0x190) = p2_name;
         trap_relay_run(at<unsigned char*>(kPlayerWorkRva));
         ++g_p2_updates;
+        if (sh && --g_sh_ticks == 0) sh_report();   // diag
         if (diag) { --g_p2_diag_updates; logf("P2 update %llu diff:", static_cast<unsigned long long>(g_p2_updates)); log_data_diff("p2upd", 120); }
         return;
     }
-    if (g_p1_diag_updates > 0 && actor == at<unsigned char*>(kPlayerWorkRva)) {
-        snap_data();
-        g_update_hook.call<void>(actor);
-        --g_p1_diag_updates;
-        logf("P1 update diff:");
-        log_data_diff("p1upd", 120);
-        return;
-    }
+    const bool p1diag = g_p1_diag_updates > 0 && actor && actor == at<unsigned char*>(kPlayerWorkRva);
+    if (p1diag) snap_data();   // diag (g_snap; sh_snap uses g_sh_before)
+    if (sh) sh_snap();         // diag
     if (g_p1_prim_watch > 0 && actor && actor == g_p1_prims_actor) {   // P1's first updates (see P1's leftover drawables)
         auto before = group_snapshot();
         g_update_hook.call<void>(actor);
@@ -2173,6 +2163,8 @@ void hooked_player_update(unsigned char* actor) {
         p1_prims_note(before);
         if (--g_p1_prim_watch == 0 || g_p1_prims.size() != n0) logf("P1 drawables: %zu so far", g_p1_prims.size());
     } else g_update_hook.call<void>(actor);
+    if (sh) sh_collect(g_sh_p1);   // diag
+    if (p1diag) { --g_p1_diag_updates; logf("P1 update diff:"); log_data_diff("p1upd", 120); }
     if (g_ls_role && actor && actor == at<unsigned char*>(kPlayerWorkRva)) exit_gate_after_p1(actor);
 }
 
@@ -4741,6 +4733,39 @@ const float* zone_off(const unsigned char* w) {
     auto* o = *reinterpret_cast<float* const*>(w + 0x150);
     return (o && !*reinterpret_cast<const uint64_t*>(w + 0x158) && readable_span(reinterpret_cast<unsigned char*>(o), 12) >= 12) ? o : nullptr;
 }
+// Teleport a player (ls.place, TEAM_MOVE relay): position work+0x60 and the init's copies +0x620 /
+// +0x630 (as P2's spawn writes them), plus what the spawn's 0x738C0 call (0x52F22B) recomputes from
+// the absolute position: the collision map bits control+0xC4 (work+0x124), the area code +0xCC
+// (+0x12C) and the map id +0xC0 / +0xC8 (+0x120 / +0x128, via 0x6D650). Without them the floor and
+// wall queries (0x72710 / 0xB8C80) search only the old map and its neighbours (0x16883A0): a spot in
+// another map has no floor and the player falls forever (w14a, P1: map 0 area 42 -> map 1 area 4).
+// The map changes otherwise only through link crossings (0xB3ED0 with the link area +0xF8 =
+// work+0x158, cleared here; a teleport crosses none). y: the control update rebuilds it as
+// control+0x38 + control+0x3C (0x73244, 0x727D9) while +0x38 is not the -32767 sentinel, so +0x3C
+// (work+0x9C) is set to y - control+0x38 (work+0x98), or the placed y is lost. 0x738C0 reads only the
+// stage's collision data, the map table 0x1540220 and the position (the same on both copies) and
+// writes the control object and [0x17B4944] (the current map; put back: every control update and
+// the chara command set it again). A spot in no area box of a loaded map (strict 0xB48B0 = 0) is
+// still placed (0xB48A0 falls back to the nearest area) and logged: the player may fall there.
+// false: collision not loaded, or no map in its loaded mask [0x168839C] (nothing written: with an
+// empty mask 0xB48A0 returns map bits 0 and 0x738C0 would leave the player in no map at all).
+bool place_player(unsigned char* w, const float p[3]) {
+    if (!w || !at<void*>(0x1688390) || !at<uint32_t>(0x168839C)) return false;
+    alignas(16) float v[4]; std::memcpy(v, w + 0x60, 16); v[0] = p[0]; v[1] = p[1]; v[2] = p[2];
+    std::memcpy(w + 0x60, v, 16); std::memcpy(w + 0x620, v, 16); std::memcpy(w + 0x630, v, 16);
+    float base; std::memcpy(&base, w + 0x98, 4);
+    float foot = p[1] - base; std::memcpy(w + 0x9C, &foot, 4);
+    std::memset(w + 0x158, 0, 8);
+    uint32_t area = 0xFF;
+    uint32_t strict = reinterpret_cast<uint32_t (*)(uint32_t, const float*, uint32_t*, int)>(g_base + 0xB48B0)(0, v, &area, 0);
+    uint32_t cm = at<uint32_t>(0x17B4944);
+    reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x738C0)(w + 0x60);
+    at<uint32_t>(0x17B4944) = cm;
+    logf("place: %s at %.0f %.0f %.0f: map bits %08X area %08X map id %08X%s", w == g_p2 ? "P2" : "P1", p[0], p[1], p[2],
+         *reinterpret_cast<uint32_t*>(w + 0x124), *reinterpret_cast<uint32_t*>(w + 0x12C), *reinterpret_cast<uint32_t*>(w + 0x120),
+         strict ? "" : " (in no area box: nearest area used)");
+    return true;
+}
 bool team_move_place(unsigned char* p1w, uint32_t hash) {
     if (!g_p2 || p2_dying() || !p1w) return true;
     float a[3], b[3]; std::memcpy(a, p1w + 0x60, 12); std::memcpy(b, g_p2 + 0x60, 12);
@@ -4757,7 +4782,7 @@ bool team_move_place(unsigned char* p1w, uint32_t hash) {
         return false;
     }
     if (dx * dx + dy * dy + dz * dz <= 1500.0f * 1500.0f) return true;
-    std::memcpy(p1w + 0x60, b, 12); std::memcpy(p1w + 0x620, b, 12); std::memcpy(p1w + 0x630, b, 12);
+    place_player(p1w, b);
     logf("trap relay: %06X moves the player: P1 placed on P2's spot %.0f %.0f %.0f (was %.0f %.0f %.0f, tick %u)", hash, b[0], b[1], b[2], a[0], a[1], a[2], g_ls_T);
     return true;
 }
@@ -5582,7 +5607,10 @@ int missile_pick(unsigned char* actor, unsigned char* w) {
 // 0x3A6F40(cone, &[0x16E9990]) == 1 and the ray 0xBB720([[0x1552088]+0xC4], [cone], pos, 0xF, 0x10000,
 // 0x10000) == 0 set cone +0x4C |= 0x80000000. Right after (0x3A880A / 0x3AAEE1, where all paths meet)
 // the same test runs on P2's missile with P2's control's map, when the bit is still clear. The ray
-// writes its scratch in the live slot, as the game's own does. INFERRED: cameras see only P1 the player.
+// writes its scratch in the live slot, as the game's own does. The player the sensor sees: see
+// "Sensors see the chosen player" below. Inside a P2-chosen sensor update (guard view exchanged, full)
+// the live control is P2's and the saved copy holds P1's, so P2's map is the live one there; the
+// game's own P1-missile test then uses P2's map (differs only when the two are in different rooms).
 bool g_cam_missile = true;                           // sim setting "cammissile"
 SafetyHookMid g_cammsl_mid[2];
 uint64_t g_cam_missile_hits = 0;
@@ -5592,6 +5620,7 @@ void cam_missile(unsigned char* cone) {
     if (!sp || !pp || !cp) return;
     uint32_t s2; unsigned char* ctl;
     std::memcpy(&s2, sp, 4); std::memcpy(&ctl, cp, 8);
+    if (g_guard_x_full) ctl = at<unsigned char*>(0x1552088);   // a P2-chosen sensor update (sensornear): P2's control is live
     if (s2 != 1 || !ctl || (*reinterpret_cast<uint32_t*>(cone + 0x4C) & 0x80000000u)) return;
     alignas(16) float pos[4]; std::memcpy(pos, pp, 16);
     if (reinterpret_cast<int (*)(unsigned char*, float*)>(g_base + 0x3A6F40)(cone, pos) != 1) return;
@@ -5602,6 +5631,172 @@ void cam_missile(unsigned char* cone) {
 }
 void cammsl_rsi_mid(SafetyHookContext& c) { cam_missile(reinterpret_cast<unsigned char*>(c.rsi)); }   // 0x3A880A
 void cammsl_r14_mid(SafetyHookContext& c) { cam_missile(reinterpret_cast<unsigned char*>(c.r14)); }   // 0x3AAEE1
+
+// ---- sensors see the chosen player (sensornear 1, default on; acts with guardnear and guardview) ---
+// The camera update 0x3A8720 (ctors 0x3A77F0 #577FB3, 0x3A78A0 #522DB5, 0x3A7950 #F63B18; cone at
+// actor+0x450) and the #9B3FD5 update 0x3AADF0 (INFERRED the Cypher, ctor 0x3AD110; cone at
+// actor+0x1160) see "the player" through 0x3A6910 (called at 0x3A879E / 0x3AAE71). Everything it reads
+// is in kGuardView / kGuardViewFull: status [0x1552098] (bits 2, 0x44000, 1, 0x10000000000000, 0x420),
+// the item / weapon getters 0x576240 / 0x576260 (the work), the cone test 0x3A6F40(cone, &0x16E9B00),
+// the ray 0xBB720([cone+0x48], [cone], &0x16E9B00, 0xF, 0x10000, 0x10000), [[0x1552088]+0xC4] with the
+// nav address [0x17DF7F0], and the byte 0x17DF7CC. So only P1 was ever seen. The cone: +0 eye pointer,
+// +8 target pointer (&0x16E9B00, set at 0x3A7364 / 0x3A8036 / 0x3ABF42), +0x10 / +0x12 pitch / yaw,
+// +0x18 / +0x1A half-angles, +0x20 range, +0x48 map, +0x4C seen bits (cleared each tick at 0x3A6937:
+// 1 player seen, 2 with weapon 6, 4 main-view facing, 0x20 status 0x420, 0x40, 0x80 the 0x211660 actor,
+// 0x80000000 missile). A sensor that spots writes the alert origin 0x135A60(&0x16E9B00, nav([0x17DF7EC]))
+// (0x3A88EE / 0x3AAF20: squad block +0x480 / +0x490), so with P2's view exchanged that lands on P2.
+// Around each sensor update, sensor_pick chooses the player (stateless, sim values only, the game's
+// own pure helpers as hold_score): a player the sight could see (in the cone and not hidden: item not 8
+// (stealth) as 0x3A699B, status bit 2 clear as 0x3A69B8, and not in the box (status & 0x80000044000 ==
+// 0x4000) unless [0x16C9594] & 1 or [[0x949340]+0x11A] == 1 as 0x3A69C0..0x3A69ED) beats one it could
+// not, so a hidden player never hides the other; when both are in the cone, the one in clear sight
+// (the ray) beats one behind a wall; otherwise the nearer to the eye. P2 chosen: the full guard view is exchanged as
+// in guard_update_inner (g_guard_x / g_guard_x_full, so swap_in / swap_out undo and redo it and
+// p1_work() gives P1's work). The picks' rays write their scratch in the live slot, as cam_missile; they
+// run on both copies at the same point of the tick. No record: nothing to clear. The fingerprint mixes
+// each sensor's seen bits (bit 4 left out: 0x3A6AF5 computes it from the main view 0x1552340..58, which
+// may differ per copy; no reader of it was found) and the camera's state byte +0x9F5.
+struct SensorType { uint32_t rva, cone; unsigned char b[16]; size_t n; const char* name; };
+constexpr SensorType kSensorTypes[] = {
+    // update    cone     prologue (checked before hooking): push rdi; sub rsp,x                     ctors
+    {0x3A8720, 0x450, {0x40, 0x57, 0x48, 0x81, 0xEC, 0xB0, 0x00, 0x00, 0x00}, 9, "camera"},   // 0x3A77F0 / 0x3A78A0 / 0x3A7950
+    {0x3AADF0, 0x1160, {0x40, 0x57, 0x48, 0x83, 0xEC, 0x60}, 6, "cypher"},                    // 0x3AD110
+};
+constexpr int kSensorTypeCount = sizeof kSensorTypes / sizeof kSensorTypes[0];
+bool g_sensor_near = true;                           // sim setting "sensornear"
+SafetyHookInline g_sensor_hooks[kSensorTypeCount];
+uint64_t g_sensor_calls[kSensorTypeCount], g_sensor_p2[kSensorTypeCount], g_sensor_seen[kSensorTypeCount][3];
+bool g_sensor_logged[kSensorTypeCount];
+std::map<unsigned char*, uint8_t> g_sensor_last;     // log only (never read by the simulation): actor -> who | seen << 2
+int g_sensor_logs = 0;
+int sensor_type(uint32_t upd) { for (int i = 0; i < kSensorTypeCount; ++i) if (kSensorTypes[i].rva == upd) return i; return -1; }
+bool sensor_hooked() { for (auto& h : g_sensor_hooks) if (!h) return false; return true; }
+// 1: the update keeps P1's view, 2: P2's
+int sensor_pick(unsigned char* cone) {
+    auto* eye = *reinterpret_cast<float**>(cone);
+    if (reinterpret_cast<uintptr_t>(eye) < 0x10000) return 1;
+    bool p1_out = (at<uint32_t>(0x1552098) & 0x8000) != 0, p2_out = p2_dying();
+    if (p2_out) return 1;
+    if (p1_out) return 2;
+    auto* pb = p2_saved_global(0x16E9B00); auto* ps = p2_saved_global(0x1552098);
+    if (!pb || !ps) return 1;
+    alignas(16) float a[4], b[4];
+    std::memcpy(a, g_base + 0x16E9B00, 16); std::memcpy(b, pb, 16);
+    uint64_t s1 = at<uint64_t>(0x1552098), s2; std::memcpy(&s2, ps, 8);
+    // each player's work (item read straight from it, as 0x576240: nothing exchanged); the box gate's
+    // [0x16C9594] (0x133FC0) and the state block are shared. The game reads [0x949340] unchecked.
+    unsigned char* w1 = at<unsigned char*>(0x17DF780); unsigned char* w2 = nullptr;
+    if (auto* pw = p2_saved_global(0x17DF780)) std::memcpy(&w2, pw, 8);
+    auto* g = at<unsigned char*>(0x949340);
+    bool box_ok = (at<uint32_t>(0x16C9594) & 1) || (g && *reinterpret_cast<uint16_t*>(g + 0x11A) == 1);
+    auto hidden = [&](uint64_t s, unsigned char* w) {
+        if (w && *reinterpret_cast<uint32_t*>(w + 0xBB4) == 8) return true;   // 0x3A699B: item 8 (stealth)
+        if (s & 2) return true;                                               // 0x3A69B8
+        return (s & 0x80000044000ULL) == 0x4000 && !box_ok;                   // 0x3A69C0..0x3A69ED: box
+    };
+    auto in_cone = reinterpret_cast<int (*)(unsigned char*, float*)>(g_base + 0x3A6F40);
+    bool i1 = !hidden(s1, w1) && in_cone(cone, a) != 0, i2 = !hidden(s2, w2) && in_cone(cone, b) != 0;
+    if (i1 && i2) {   // both in the cone: line of sight decides (0x3A6A2C)
+        auto ray = reinterpret_cast<int (*)(uint32_t, void*, float*, int, int, int)>(g_base + 0xBB720);
+        uint32_t map = *reinterpret_cast<uint32_t*>(cone + 0x48);
+        bool v1 = ray(map, eye, a, 0xF, 0x10000, 0x10000) == 0, v2 = ray(map, eye, b, 0xF, 0x10000, 0x10000) == 0;
+        if (v1 != v2) { i1 = v1; i2 = v2; }
+    }
+    if (i1 != i2) return i2 ? 2 : 1;
+    float e[3]; std::memcpy(e, eye, 12);
+    auto d2 = [&](const float* q) { float x = q[0] - e[0], y = q[1] - e[1], z = q[2] - e[2]; return x * x + y * y + z * z; };
+    return d2(b) < d2(a) ? 2 : 1;
+}
+// sim values only (tick, sensor position, chosen player, seen bit), so host and guest logs diff clean
+void sensor_log(int i, unsigned char* actor, unsigned char* cone, int who, bool seen) {
+    uint8_t now = static_cast<uint8_t>(who | (seen ? 4 : 0));
+    auto it = g_sensor_last.find(actor);
+    if (it != g_sensor_last.end() && it->second == now) return;
+    g_sensor_last[actor] = now;
+    if (g_sensor_logs >= 300) return;
+    ++g_sensor_logs;
+    float e[3] = {0, 0, 0};
+    if (auto* eye = *reinterpret_cast<float**>(cone); reinterpret_cast<uintptr_t>(eye) >= 0x10000) std::memcpy(e, eye, 12);
+    logf("guards: sensor %s (%06X) at (%d %d %d): P%d chosen, %s, tick %u", kSensorTypes[i].name, kSensorTypes[i].rva, static_cast<int>(e[0]),
+         static_cast<int>(e[1]), static_cast<int>(e[2]), who, seen ? "sees the player" : "sees no player", g_ls_T);
+}
+void sensor_update(int i, unsigned char* actor) {
+    auto& h = g_sensor_hooks[i];
+    if (!g_sensor_near || !g_guard_near || !g_guard_view || !g_p2 || g_p2_updating || g_p2h_active || g_p2_swapped || g_guard_x || g_missile_x) {
+        h.call<void>(actor);
+        return;
+    }
+    ++g_sensor_calls[i];
+    unsigned char* cone = actor + kSensorTypes[i].cone;
+    if (!g_sensor_logged[i]) {   // once per type: the eye, the target the ctor set, the map
+        g_sensor_logged[i] = true;
+        auto* eye = *reinterpret_cast<float**>(cone);
+        float e[3] = {0, 0, 0}; if (reinterpret_cast<uintptr_t>(eye) >= 0x10000) std::memcpy(e, eye, 12);
+        logf("guards: sensor %s (%06X) first update: eye actor%+lld (%.0f %.0f %.0f), target %s, map %X, tick %u", kSensorTypes[i].name, kSensorTypes[i].rva,
+             eye ? static_cast<long long>(reinterpret_cast<unsigned char*>(eye) - actor) : 0LL, e[0], e[1], e[2],
+             *reinterpret_cast<unsigned char**>(cone + 8) == g_base + 0x16E9B00 ? "0x16E9B00" : "other", *reinterpret_cast<uint32_t*>(cone + 0x48), g_ls_T);
+    }
+    int who = sensor_pick(cone);
+    if (who == 2) {
+        ++g_sensor_p2[i];
+        g_guard_p1w = at<unsigned char*>(kPlayerWorkRva);
+        guard_view_xchg(true); g_guard_x = true; g_guard_x_full = true;
+    }
+    h.call<void>(actor);
+    if (who == 2) { g_guard_x = false; guard_view_xchg(true); g_guard_x_full = false; }
+    // INFERRED: an actor is not freed inside its own update (as the guards' records)
+    bool seen = (*reinterpret_cast<uint32_t*>(cone + 0x4C) & 1) != 0;
+    if (seen) ++g_sensor_seen[i][who];
+    sensor_log(i, actor, cone, who, seen);
+}
+template <int I> void hooked_sensor(unsigned char* actor) { sensor_update(I, actor); }
+template <int... I> constexpr std::array<void (*)(unsigned char*), sizeof...(I)> sensor_fns(std::integer_sequence<int, I...>) { return {&hooked_sensor<I>...}; }
+constexpr auto kSensorFns = sensor_fns(std::make_integer_sequence<int, kSensorTypeCount>{});
+
+// ---- claymores: the other player's contact handled like the live player's (claymorep2 1, default on)
+// The claymore (#78D685, update 0x4B7420) contact callback 0x4B7E00 (registered at 0x4B866D by
+// 0x4B8520) tests the collider's id [rdx+0xE8] against the live control's [[0x1552088]+0x50]; for that
+// player it ignores the contact (0x4B7E76: clears the hit masks) when [[0x949340]+0x102] != 0 or status
+// [0x1552098] & 0x2000 (INFERRED crawling), else (and for anything else) it takes 0x4B7EB5: a ray toward
+// the collider, then the trigger. P2's control never matched, so P2 always took the "anything else" path.
+// A mid hook at 0x4B7E4D (rax = the live control, rdx = the collider) sends the other player's control
+// down the same branch the live player's takes, with the other player's status. "The other": P2's saved
+// copy outside the swaps, P1's (g_p1_saved) inside P2's update, and the saved copy inside a guard or
+// sensor exchange (it holds P1's then; with guardview 0 only the status is exchanged, so P2's is live).
+// Pointer and id values of sim state only; the two branch targets do not read rax.
+bool g_clay_p2 = true;                               // sim setting "claymorep2"
+SafetyHookMid g_clay_mid;
+uint64_t g_clay_hits = 0, g_clay_skips = 0;
+int g_clay_logs = 0;
+void clay_mid(SafetyHookContext& c) {
+    if (!g_clay_p2 || !g_p2 || !c.rax || !c.rdx) return;
+    uint32_t id = *reinterpret_cast<uint32_t*>(c.rdx + 0xE8);
+    if (id == *reinterpret_cast<uint32_t*>(c.rax + 0x50)) return;   // the live player: the game's own path
+    size_t oc = saved_offset(0x1552088), os = saved_offset(0x1552098);
+    if (oc == SIZE_MAX || os == SIZE_MAX) return;
+    const Saved& o = g_p2_swapped ? g_p1_saved : g_p2_saved;
+    unsigned char* ctl; uint64_t st;
+    std::memcpy(&ctl, o.globals + oc, 8); std::memcpy(&st, o.globals + os, 8);
+    if (g_guard_x && !g_guard_x_full) st = at<uint64_t>(0x1552098);   // guardview 0 exchange: the control stays, the status is P2's live
+    if (reinterpret_cast<uintptr_t>(ctl) < 0x10000 || id != *reinterpret_cast<uint32_t*>(ctl + 0x50)) return;
+    auto* sb = at<unsigned char*>(0x949340);
+    bool skip = (sb && *reinterpret_cast<int16_t*>(sb + 0x102) != 0) || (st & 0x2000);
+    ++g_clay_hits; if (skip) ++g_clay_skips;
+    if (g_clay_logs < 100) {
+        ++g_clay_logs;
+        float p[3]; std::memcpy(p, reinterpret_cast<unsigned char*>(c.rdx) + 0x60, 12);
+        logf("claymore: other player's contact at (%d %d %d), status %llX: %s, tick %u", static_cast<int>(p[0]), static_cast<int>(p[1]), static_cast<int>(p[2]),
+             static_cast<unsigned long long>(st), skip ? "ignored (0x4B7E76)" : "ray and trigger (0x4B7EB5)", g_ls_T);
+    }
+    c.rip = reinterpret_cast<uintptr_t>(g_base + (skip ? 0x4B7E76 : 0x4B7EB5));
+}
+Value claymore_value() {
+    Value v = Value::object();
+    v.set("p2", g_clay_p2); v.set("hooked", static_cast<bool>(g_clay_mid));
+    v.set("hits", static_cast<double>(g_clay_hits)); v.set("ignored", static_cast<double>(g_clay_skips));
+    v.set("triggered", static_cast<double>(g_clay_hits - g_clay_skips));
+    return v;
+}
 
 // Hold-ups (guardhold 1, default on; acts with guardnear). Raising a gun makes a type-3 noise at the
 // player (0x6B500 from 0x51ECE3 / 0x51BD2D / 0x51D52C; shared globals 0x17B4998 -> 0x17B4994 -> squad
@@ -5883,6 +6078,22 @@ Value guards_value() {
         t.push(e);
     }
     v.set("types", t);
+    // sensornear: per sensor update type, calls (with P2 present), P2 chosen, updates ending with the
+    // player seen (cone +0x4C bit 1) while P1 / P2 was chosen
+    v.set("sensorNear", g_sensor_near); v.set("sensorHooked", sensor_hooked());
+    uint64_t sc = 0, sp = 0;
+    Value st = Value::array();
+    for (int i = 0; i < kSensorTypeCount; ++i) {
+        Value e = Value::object();
+        char b[16]; std::snprintf(b, sizeof b, "%06X", kSensorTypes[i].rva); e.set("update", std::string(b)); e.set("name", std::string(kSensorTypes[i].name));
+        e.set("hooked", static_cast<bool>(g_sensor_hooks[i]));
+        e.set("calls", static_cast<double>(g_sensor_calls[i])); e.set("p2", static_cast<double>(g_sensor_p2[i]));
+        e.set("p1Seen", static_cast<double>(g_sensor_seen[i][1])); e.set("p2Seen", static_cast<double>(g_sensor_seen[i][2]));
+        sc += g_sensor_calls[i]; sp += g_sensor_p2[i];
+        st.push(e);
+    }
+    v.set("sensorCalls", static_cast<double>(sc)); v.set("sensorP2", static_cast<double>(sp));
+    v.set("sensors", st);
     return v;
 }
 
@@ -6885,7 +7096,10 @@ void register_methods(coopbridge::Server& s) {
         g_p2_pad_left.store(static_cast<int>(p.get("frames").asNumber(30)));
         Value v = Value::object(); v.set("ok", true); return v;
     });
+    // p2.poke / p2.view / p2.swapextra / mem.w32 change the simulation on the copy they are sent to
+    // only, so they are refused while lockstep runs (p2.view 0 is allowed: it only turns the view off)
     s.Register("p2.poke", [](const Value& p) {   // test aid: write a u32 into P2's work at an offset
+        if (g_ls_active) throw coopbridge::Error(-32000, "refused while lockstep runs (one copy only: desync)");
         if (!g_p2) throw coopbridge::Error(-32000, "no P2");
         uint32_t off = static_cast<uint32_t>(std::stoul(p.get("off").asString("0"), nullptr, 16));
         if (off + 4 > 0x14D0) throw coopbridge::Error(-32602, "offset outside the player work");
@@ -6894,10 +7108,12 @@ void register_methods(coopbridge::Server& s) {
         Value v = Value::object(); char b[16]; std::snprintf(b, sizeof b, "%08X", old); v.set("old", b); return v;
     });
     s.Register("p2.view", [](const Value& p) {   // 0 off, 1 P2 every frame, 2 also block position, 3 P2 on odd frames
+        if (g_ls_active && p.get("mode").asNumber(0) != 0) throw coopbridge::Error(-32000, "refused while lockstep runs (one copy only: desync)");
         g_view = static_cast<int>(p.get("mode").asNumber(0));
         Value v = Value::object(); v.set("mode", static_cast<double>(g_view)); return v;
     });
     s.Register("p2.swapextra", [](const Value& p) {   // {"list": [["rva hex", size], ...]} -> extra per-player globals
+        if (g_ls_active) throw coopbridge::Error(-32000, "refused while lockstep runs (one copy only: desync)");
         const Value& l = p.get("list");
         g_xglobals.clear();
         size_t total = 0;
@@ -6919,6 +7135,7 @@ void register_methods(coopbridge::Server& s) {
         return v;
     });
     s.Register("mem.w32", [](const Value& p) {   // debug: write a u32 at an rva (runs on the game thread, in Pump)
+        if (g_ls_active) throw coopbridge::Error(-32000, "refused while lockstep runs (one copy only: desync)");
         uint32_t rva = static_cast<uint32_t>(std::stoul(p.get("rva").asString("0"), nullptr, 16));
         uint32_t val = static_cast<uint32_t>(std::stoul(p.get("u32").asString("0"), nullptr, 16));
         if (rva < kDataRva || rva + 4 > kDataRva + kDataSize) throw coopbridge::Error(-32602, "rva outside .data");
@@ -6928,10 +7145,13 @@ void register_methods(coopbridge::Server& s) {
     s.Register("diag.shared", [](const Value& p) {
         g_sh_p1.clear(); g_sh_p2.clear();
         g_sh_ticks = static_cast<int>(p.get("ticks").asNumber(8));
+        // logged: armed on one copy only it must be visible in that copy's log (it only observes now)
+        logf("diag.shared: armed for %d P2 updates (lockstep %d, tick %u)", g_sh_ticks, g_ls_active ? 1 : 0, g_ls_T);
         Value v = Value::object(); v.set("ok", true); return v;
     });
     s.Register("diag.p1update", [](const Value& p) {
         g_p1_diag_updates = static_cast<int>(p.get("count").asNumber(1));
+        logf("diag.p1update: armed for %d P1 updates (lockstep %d, tick %u)", g_p1_diag_updates, g_ls_active ? 1 : 0, g_ls_T);
         Value v = Value::object(); v.set("ok", true); return v;
     });
 }
@@ -7106,6 +7326,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "guardhold %d", &v) == 1) g_guard_hold = v != 0;
         else if (std::sscanf(line, "guardmissile %d", &v) == 1) g_guard_missile = v != 0;   // shared (sim setting): guards notice P2's Nikita missile
         else if (std::sscanf(line, "cammissile %d", &v) == 1) g_cam_missile = v != 0;       // shared (sim setting): cameras notice P2's Nikita missile
+        else if (std::sscanf(line, "sensornear %d", &v) == 1) g_sensor_near = v != 0;       // shared (sim setting): cameras and the Cypher see the chosen player
+        else if (std::sscanf(line, "claymorep2 %d", &v) == 1) g_clay_p2 = v != 0;           // shared (sim setting): P2's claymore contact handled like P1's
         else if (std::sscanf(line, "nikmouse %d", &v) == 1) g_nik_mouse_on = v != 0;        // shared (sim setting): the Nikita mouse throttle goes through lockstep
         else if (std::sscanf(line, "p2helpers %d", &v) == 1) g_p2_helpers = v != 0;
         else if (std::sscanf(line, "p1drawables %d", &v) == 1) g_p1_prims_mode = v != 0;   // each copy its own (drawing only)
@@ -8988,8 +9210,10 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // send hook (0x0AF910): with p2lockers on, hooked_gcldisp lets every mesg of P2's pass through and only
 // locker_msg_filter there drops the ones that are not a locker action. The door brake runs in the
 // collide mid hook (0x521593). cammissile needs both camera hooks (0x3A880A, 0x3AAEE1); guardmissile
-// acts only with guardnear (it runs in the guard update hooks).
-enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32 };
+// acts only with guardnear (it runs in the guard update hooks). sensornear needs both sensor update
+// hooks (0x3A8720, 0x3AADF0) and acts only with guardnear and guardview; claymorep2 needs the claymore
+// contact hook (0x4B7E4D).
+enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128 };
 int g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: not sent)
 int sim_hook_mask() {
     int m = 0;
@@ -9001,13 +9225,16 @@ int sim_hook_mask() {
     if (g_squad_hook) m |= SH_GUARDSQUAD;
     if (g_collide_mid) m |= SH_DOORBRAKE;
     if (g_cammsl_mid[0] && g_cammsl_mid[1]) m |= SH_CAMMISSILE;
+    if (sensor_hooked()) m |= SH_SENSORNEAR;
+    if (g_clay_mid) m |= SH_CLAYP2;
     return m;
 }
 void sim_hooks_agree() {
     struct Feat { int bit; const char* name; bool* on; bool cfg; };
     static Feat feats[] = {{SH_RADAR, "radarscreens", &g_radar_screens, false}, {SH_LOCKERS, "p2lockers", &g_p2_lockers, false},
                            {SH_GUARDNEAR, "guardnear", &g_guard_near, false}, {SH_GUARDSQUAD, "guardsquad", &g_guard_squad, false},
-                           {SH_DOORBRAKE, "doorbrake", &g_door_brake, false}, {SH_CAMMISSILE, "cammissile", &g_cam_missile, false}};
+                           {SH_DOORBRAKE, "doorbrake", &g_door_brake, false}, {SH_CAMMISSILE, "cammissile", &g_cam_missile, false},
+                           {SH_SENSORNEAR, "sensornear", &g_sensor_near, false}, {SH_CLAYP2, "claymorep2", &g_clay_p2, false}};
     static bool have_cfg = false;
     for (auto& f : feats) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
     have_cfg = true;
@@ -9020,8 +9247,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d", mine, g_guest_hooks,
-         g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0);
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d", mine, g_guest_hooks,
+         g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -9041,6 +9269,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"modelswitch", 'i', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
         {"radarscreens", 'b', &g_radar_screens, false},
         {"nikmouse", 'b', &g_nik_mouse_on, false}, {"guardmissile", 'b', &g_guard_missile, false}, {"cammissile", 'b', &g_cam_missile, false},
+        {"sensornear", 'b', &g_sensor_near, false}, {"claymorep2", 'b', &g_clay_p2, false},
         {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false},
         {"p1modellabel", 's', &g_p1_model_label, false},   // P1's look (experimental): the host's pick
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
@@ -11085,7 +11314,7 @@ int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
 struct GiveReq { int who, kind, id, count; uint32_t epoch, tick; bool force; };
 std::vector<GiveReq> g_gives;
 // Test: place a player (bridge ls.place {who 1|2, x, y, z, tick}, called on both copies with the same
-// tick): its work position +0x60 and the copies +0x620 / +0x630 (as P2's spawn writes them).
+// tick) with place_player (position, collision map, area code, y kept).
 struct PlaceReq { int who; float x, y, z; uint32_t epoch, tick; };
 std::vector<PlaceReq> g_places;
 void ls_apply_places() {
@@ -11096,8 +11325,10 @@ void ls_apply_places() {
         unsigned char* w = r.who == 2 ? g_p2 : at<unsigned char*>(kPlayerWorkRva);
         if (w) {
             float v[3] = {r.x, r.y, r.z};
-            std::memcpy(w + 0x60, v, 12); std::memcpy(w + 0x620, v, 12); std::memcpy(w + 0x630, v, 12);
-            logf("test: P%d placed at %.0f %.0f %.0f at tick %u", r.who, r.x, r.y, r.z, g_ls_T);
+            bool ok = place_player(w, v);
+            // a copy that got the request after its tick places it later than the other copy: a desync
+            logf("test: P%d %s at %.0f %.0f %.0f at tick %u%s", r.who, ok ? "placed" : "not placed (no collision loaded)", r.x, r.y, r.z, g_ls_T,
+                 g_ls_T == r.tick ? "" : " (LATE: the copies may differ)");
         }
         g_places.erase(g_places.begin() + static_cast<long>(i));
     }
@@ -12591,8 +12822,9 @@ void ls_post_tick() {
     // glyph buffers that legitimately differ between copies): which actors exist per level, both
     // RNG seeds, the state block's first 0x200 bytes, and the positions of both players and of
     // every actor running one of the nine guard updates (kGuardTypes, position at +0x60), plus P2's
-    // squad record (guardsquad) while it exists. The guards also make the logged part "guard". The
-    // Nikita and Stinger missiles' positions too (a throttle desync showed nowhere else).
+    // squad record (guardsquad) while it exists. The guards also make the logged part "guard", as do
+    // the sensors' seen bits (sensornear). The Nikita and Stinger missiles' positions too (a throttle
+    // desync showed nowhere else).
     uint32_t h = 2166136261u;
     auto mix = [&h](const void* p, size_t n) { auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 16777619u; } };
     uint32_t gh = 2166136261u;
@@ -12644,6 +12876,13 @@ void ls_post_tick() {
                 // the Stinger's position (+0x60; INFERRED: 0x4A89AA lea rsi,[rcx+0x60])
                 if (u == 0x4EA050) { mix(p + 0x40, 12); mix(p + 0x6A, 2); }
                 else if (u == 0x4A88E0) mix(p + 0x60, 12);
+                // sensors (sensornear): the cone's seen bits without bit 4 (from the main view, may differ
+                // per copy) and the camera's state byte +0x9F5; a sensor that chose differently shows here
+                if (int t = g_sensor_near ? sensor_type(u) : -1; t >= 0) {
+                    uint32_t seen = *reinterpret_cast<uint32_t*>(p + kSensorTypes[t].cone + 0x4C) & ~0x4u;
+                    mixg(&seen, 4);
+                    if (u == 0x3A8720) mixg(p + 0x9F5, 1);
+                }
             }
             p = *reinterpret_cast<unsigned char**>(p);
         }
@@ -13132,7 +13371,8 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("selfCandidates", static_cast<double>(g_self_cands)); v.set("selfCamBlocks", static_cast<double>(g_cam_blocks)); v.set("selfSparksP2", static_cast<double>(g_sparks_p2));
         v.set("selfCbPending", g_p2_self_cb.sc != nullptr);
         v.set("cam6Shown", static_cast<double>(g_c6_shown)); v.set("cam6Changed", static_cast<double>(g_c6_changed.size()));
-        v.set("guards", guards_value());   // guardnear / guardsquad counters per guard update type
+        v.set("guards", guards_value());   // guardnear / guardsquad counters per guard update type, sensornear per sensor type
+        v.set("claymore", claymore_value());   // claymorep2: the other player's claymore contacts
         v.set("radar", radar_value());     // radarscreens / radarfollow
         v.set("lockers", lockers_value()); // p2lockers: counters, each player's locker, the stage's lockers
         session_state(v);
@@ -13923,6 +14163,32 @@ DWORD WINAPI worker(LPVOID) {
         logf("guards: camera missile hooks (0x3A880A, 0x3AAEE1) %s, P2's missile seen by cameras %s", g_cammsl_mid[0] ? "ok" : ok ? "failed" : "not installed (bytes differ)", g_cam_missile ? "on" : "off");
     }
     {
+        // sensors see the chosen player (see "sensors see the chosen player"): both updates or none
+        // (MGSHDFix patterns: none overlap 0x3A8720+16 / 0x3AADF0+16; no branch into the relocated bytes)
+        int ok = 0;
+        for (int i = 0; i < kSensorTypeCount; ++i) {
+            const char* r = hook(g_sensor_hooks[i], kSensorTypes[i].rva, kSensorTypes[i].b, kSensorTypes[i].n, kSensorFns[i]);
+            if (g_sensor_hooks[i]) ++ok;
+            logf("guards: sensor update hook %s (0x%06X) %s", kSensorTypes[i].name, kSensorTypes[i].rva, r);
+        }
+        if (ok != kSensorTypeCount) for (auto& h : g_sensor_hooks) h = {};
+        logf("guards: sensor hooks %d/%d (0x3A8720, 0x3AADF0)%s, chosen player %s (acts with guardnear and guardview)", ok, kSensorTypeCount,
+             ok != kSensorTypeCount ? " removed" : "", g_sensor_near ? "on" : "off");
+    }
+    {
+        // claymores: the other player's contact (see "claymores"). The whole decision block 0x4B7E41..0x4B7E7C
+        // is checked (MGSHDFix: only the generic any-call pattern matches, on the E8 of cmp [rdx+0xE8] at 0x4B7E52)
+        static const unsigned char cb[] = {0x48, 0x8B, 0x05, 0x40, 0xA2, 0x09, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x68,   // mov rax,[0x1552088]; test; je 0x4B7EB5
+                                           0x8B, 0x40, 0x50, 0x39, 0x82, 0xE8, 0x00, 0x00, 0x00, 0x75, 0x5D,         // 0x4B7E4D mov eax,[rax+0x50]; cmp [rdx+0xE8],eax; jne 0x4B7EB5
+                                           0x48, 0x8B, 0x05, 0xE1, 0x14, 0x49, 0x00, 0x66, 0x83, 0xB8, 0x02, 0x01, 0x00, 0x00, 0x00, 0x75, 0x0D,   // [[0x949340]+0x102] != 0 -> 0x4B7E76
+                                           0x48, 0xF7, 0x05, 0x24, 0xA2, 0x09, 0x01, 0x00, 0x20, 0x00, 0x00, 0x74, 0x3F,   // status & 0x2000 == 0 -> 0x4B7EB5
+                                           0x48, 0x8B, 0x81, 0xA0, 0x00, 0x00, 0x00};                                // 0x4B7E76 mov rax,[rcx+0xA0]
+        static const unsigned char ray[] = {0x8B, 0x0D, 0xE1, 0x04, 0x1D, 0x01};                                     // 0x4B7EB5 mov ecx,[0x168839C]
+        bool ok = std::memcmp(g_base + 0x4B7E41, cb, sizeof cb) == 0 && std::memcmp(g_base + 0x4B7EB5, ray, sizeof ray) == 0;
+        if (ok) g_clay_mid = safetyhook::create_mid(g_base + 0x4B7E4D, clay_mid);
+        logf("claymore: other-player contact hook (0x4B7E4D) %s, P2's contact like P1's %s", g_clay_mid ? "ok" : ok ? "failed" : "not installed (bytes differ)", g_clay_p2 ? "on" : "off");
+    }
+    {
         struct { uint32_t rva; unsigned char b[7]; } sites[3] = {
             {0x535679, {0x0F, 0xBF, 0x88, 0x60, 0x0A, 0x00, 0x00}},
             {0x535693, {0x0F, 0xBF, 0x88, 0x62, 0x0A, 0x00, 0x00}},
@@ -13939,7 +14205,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
