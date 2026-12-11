@@ -182,6 +182,26 @@ constexpr Global kPlayerGlobals[] = {
     // other's. Left shared: the manager pointer 0x16E9410, the script-set 0x16E9418 / 0x16E9434
     // (0x54EC70 / 0x54EC50) and the ctor's pair table 0x16E941C / 0x16E9438.
     {0x16E9428, 0xC}, {0x16E9458, 0x24},
+    // Cardboard box statics (see "a guard lifts P2's box"), written and read only inside the box code
+    // 0x4D7A00..0x4DA600 (box item, lift actor 0x4DA400): the lift's swing arrays 0x16E85A0..0x16E85CF
+    // (0x4D9436.., 0x4D87C1.., 0x4D9AF8..), the box model [0x16E85D0] (set 0x4D9119, cleared 0x4D8C84,
+    // tested by the lift init 0x4D94C7) and its id 0x16E85D8, the lifted state [0x16E85DC] (1 at the lift
+    // init 0x4D964F, 2 at 0x4D848F, cleared by its die 0x4D8D0A; the box item tests it at 0x4D7B82 /
+    // 0x4D7E87), 0x16E85E0..0x16E85EC. The marks object [0x17DF638] (made 0x4D9226 / 0x4D930C, used
+    // 0x4D7FEF and by the lift init 0x4D951F, freed by the box die 0x4D8BF2) and the box item [0x17DF678]
+    // (set 0x4D9371, cleared 0x4D8C76 and by the stage reset 0x576498; read by world actors 0x355076..
+    // 0x3FA8CB and the player 0x56702F / 0x5674B9 / 0x5674FD). Shared, each player's box overwrote the
+    // other's, and P1's box die freed the marks object P2's box still used. Outside the swaps every
+    // reader (0x2EF177 too) sees P1's box. P2's copies start empty (p2_spawn).
+    {0x16E85A0, 0x50}, {0x17DF638, 8}, {0x17DF678, 8},
+    // Ladder statics (Tanker ladders, see "P2 climbs ladders"), read and written only by the ladder code
+    // 0x548780..0x549E10 and its chara-call 0x549AA0: the ladder's start / end point and angle (-s:
+    // 0x16E9390, 0x16E93C8, 0x16E93D4; -e: 0x16E93A0, 0x16E93CA, 0x16E93D5), the climb scratch
+    // 0x16E93B0..BC / 0x16E93E0..F8, the range -l 0x16E93C0 / C4, the motion ids -b 0x16E93D0..DB, and
+    // the climbing flag [0x16E93CC] (tested by the start handler 0x549CF0, set 0x549E04, zeroed by the
+    // stage setup 0x549A70). Shared, P2's ladder trap would have overwritten the ladder P1 climbs. The
+    // handler node 0x16E9370..0x16E938F (list [0x17DF778], registered by 0x549A70) stays shared.
+    {0x16E9390, 0x6C},
 };
 
 HMODULE g_self = nullptr;
@@ -402,6 +422,64 @@ InvConf g_p2_conf{}, g_p2_conf_ckpt{};
 void p2_ckpt_take() {
     g_p2_conf_ckpt = g_p2_conf;
     if (g_p2_persist_ok) { std::memcpy(g_p2_ckpt, g_p2_persist, kBlockSaveSize); g_p2_ckpt_ok = true; }
+    else g_p2_ckpt_ok = false;   // P2 at this checkpoint is built fresh (drops a seed from an earlier one, see p2ckpt)
+}
+// ---- checkpoint commits made as P2 (p2ckpt 1, default on)
+// 0xA61A0(ptr, n) commits n bytes of the live state block to the in-memory checkpoint copy at the same
+// offset: memcpy([0x949328] + (ptr - [0x949340]), ptr, n) (a leaf, no unwind entry, ending in a tail jmp
+// to memcpy 0x646182; 55 callers, none reads the result). CONTINUE rebuilds the stage from that copy
+// (0xA6120). A commit made while P2's ranges are swapped in (g_p2_swapped) copied P2's per-player
+// fields into P1's checkpoint. The dog tag GCL command (0x45CFA0 -> 0x45D1A0, run by the tag's pickup
+// proc 0x6A670 / 0x6A650 at 0x2B7B57 / 0x2B7B76 inside the pickup update, so in hooked_pickup's P2
+// branch) sets the tag's bit in +0x3C.. (team: the tag cannot be taken again) and commits it, then
+// commits the tag counts +0x22E (Snake's item 33) and +0x37E (Raiden's): after a game over P1 had P2's
+// tag count and P2 came back without the tag. GM_GameOver's stat commits (0x6A829..0x6A964) from P2's
+// update hold +0x146 (damage stat, per player) the same way. Now, while swapped (ranges, not blockswap
+// full), each byte of a commit inside kBlockPlayerRanges (the swapped ones, block_range_on) goes to P2's
+// checkpoint g_p2_ckpt at the same offset and P1's checkpoint keeps its own; the rest (tag bits,
+// counters, world fields) commits as before (orig, per contiguous run). With no P2 checkpoint since
+// the load (g_p2_ckpt_ok false: CONTINUE would build P2 fresh from P1's values), g_p2_ckpt is first
+// seeded from the checkpoint copy's first 0x400 bytes (what that fresh P2 gets), so the commit
+// survives a CONTINUE; p2_ckpt_take drops a seed when the next checkpoint has no persisted P2.
+// blockswap full is left alone (hooked_pickup never runs as P2 there, and the whole 0x200 is swapped).
+// Sim state only: the commits run at fixed points of the tick on both copies; g_p2_ckpt is not hashed.
+bool g_p2_ckpt_on = true;   // sim setting "p2ckpt"
+extern uint32_t g_ls_T;
+SafetyHookInline g_ckpt_commit_hook;
+uint64_t g_ckpt_p2_commits = 0, g_ckpt_p2_bytes = 0, g_ckpt_p2_seeds = 0, g_ckpt_p2_passed = 0;
+int g_ckpt_logs = 0;
+bool ckpt_p2_byte(size_t off) {
+    for (auto& r : kBlockPlayerRanges) if (block_range_on(r) && off >= r.off && off < r.off + r.size) return true;
+    return false;
+}
+void* hooked_ckpt_commit(unsigned char* p, int n) {
+    unsigned char* live = state_block();
+    if (!g_p2_ckpt_on || !g_p2_swapped || g_block_swap_full || !live || n <= 0 || p < live || p >= live + kBlockSaveSize)
+        return g_ckpt_commit_hook.call<void*>(p, n);
+    size_t o = static_cast<size_t>(p - live);
+    bool any = false;
+    for (int i = 0; i < n && !any; ++i) any = o + i < kBlockSaveSize && ckpt_p2_byte(o + i);
+    if (!any) { ++g_ckpt_p2_passed; return g_ckpt_commit_hook.call<void*>(p, n); }
+    unsigned char* copy = at<unsigned char*>(0x949328);
+    bool seeded = !g_p2_ckpt_ok && copy;
+    if (seeded) { std::memcpy(g_p2_ckpt, copy, kBlockSaveSize); g_p2_ckpt_ok = true; ++g_ckpt_p2_seeds; }
+    int kept = 0;
+    for (int i = 0; i < n;) {
+        bool mine = o + i < kBlockSaveSize && ckpt_p2_byte(o + i);
+        int j = i + 1;
+        while (j < n && (o + j < kBlockSaveSize && ckpt_p2_byte(o + j)) == mine) ++j;
+        if (!mine) g_ckpt_commit_hook.call<void*>(p + i, j - i);
+        else if (g_p2_ckpt_ok) { std::memcpy(g_p2_ckpt + o + i, p + i, static_cast<size_t>(j - i)); kept += j - i; }
+        i = j;
+    }
+    ++g_ckpt_p2_commits; g_ckpt_p2_bytes += static_cast<uint64_t>(kept);
+    if (g_ckpt_logs < 60) {
+        ++g_ckpt_logs;
+        int16_t v = 0; if (n >= 2) std::memcpy(&v, p, 2);
+        logf("p2ckpt: commit +%zX (%d bytes, first word %d) made as P2: %d bytes to P2's checkpoint%s, tick %u", o, n, v, kept,
+             seeded ? " (seeded from the checkpoint copy)" : "", g_ls_T);
+    }
+    return copy ? copy + o : nullptr;
 }
 void p2_ckpt_restore() {   // no snapshot since the load: the checkpoint is the loaded save, P2 is built fresh as at the load
     g_p2_conf = g_p2_conf_ckpt;
@@ -2728,16 +2806,76 @@ uint64_t hit_cb1(uint64_t a, uint64_t b, uint64_t c) { return hit_call(1, a, b, 
 // Pickups (update 0x2B7190; box test of the pickup at +0x260 against the player position 0x16E9AE0,
 // then grant 0x074930 into the current inventory): run with P2's globals when P2 is nearer, so the
 // item goes to whoever picks it up.
+// pickupbox 1 (default on): the choice uses the game's own box test (0x2B74E5..0x2B757C: per axis
+// p - h < q && p + h > q, strict, in float; h = [0x96AA50] / [0x96AA54] / [0x96AA58] for x / y / z,
+// 300 / 1500 / 300 as shipped, the GCL setter 0x2B9DA4..0x2B9DD1 writes them; q = the pickup +0x260 /
+// +0x264 + bob +0xE4 / +0x268; p = the player position 0x16E9AE0). By distance alone a P2 nearer but
+// outside the box (dz 301) ran the update as P2 and blocked P1 inside it (290, 290): the item stalled.
+// Now P2 runs it only when P2 is in the box and P1 is not, or both are and P2 is nearer (a tie stays
+// P1's). The test reads the values before the update; the update may move the bob (0x2B76B9,
+// 0x2B77E9) or a falling pickup's +0x264 (0x2B7303) first, so a player on a box edge can differ by one
+// tick's movement (both copies alike). Sim values only. pickupbox 0: the distance rule.
+bool g_pickup_box = true;   // sim setting "pickupbox"
+uint64_t g_pickup_taken[2] = {}, g_pickup_box_p1 = 0;
+int g_pickup_logs = 0;
+bool pickup_in_box(const unsigned char* a, const float* p) {
+    const float* h = reinterpret_cast<const float*>(g_base + 0x96AA50);
+    float q[3]; std::memcpy(q, a + 0x260, 12);
+    q[1] = *reinterpret_cast<const float*>(a + 0xE4) + q[1];
+    for (int k = 0; k < 3; ++k) {
+        float lo = p[k] - h[k], hi = p[k] + h[k];
+        if (!(q[k] > lo) || !(hi > q[k])) return false;
+    }
+    return true;
+}
 SafetyHookInline g_pickup_hook;
 void hooked_pickup(unsigned char* a) {
     if (!g_p2 || !g_inv_per_player || g_block_swap_full || g_p2_updating || g_p2h_active) { g_pickup_hook.call<void>(a); return; }
     auto* p2pos = reinterpret_cast<float*>(p2_saved_global(0x16E9AE0));
+    auto* p1pos = reinterpret_cast<float*>(g_base + 0x16E9AE0);
     float pk[3]; std::memcpy(pk, a + 0x260, 12);
     auto d2 = [&](const float* q) { float dx = q[0] - pk[0], dy = q[1] - pk[1], dz = q[2] - pk[2]; return dx * dx + dy * dy + dz * dz; };
-    if (!p2pos || d2(p2pos) >= d2(reinterpret_cast<float*>(g_base + 0x16E9AE0))) { g_pickup_hook.call<void>(a); return; }
-    swap_in(); g_p2h_active = true;
-    g_pickup_hook.call<void>(a);
-    g_p2h_active = false; swap_out();
+    bool in1 = false, in2 = false, as_p2 = false;
+    if (p2pos) {
+        bool nearer = d2(p2pos) < d2(p1pos);
+        if (!g_pickup_box) as_p2 = nearer;
+        else {
+            in1 = pickup_in_box(a, p1pos); in2 = pickup_in_box(a, p2pos);
+            as_p2 = in2 && (!in1 || nearer);
+            if (nearer && !as_p2 && in1) ++g_pickup_box_p1;   // the distance rule would have blocked P1
+        }
+    }
+    bool was_taken = *reinterpret_cast<int32_t*>(a + 0x88) != 0;   // set to 1 at 0x2B7B5C / 0x2B7B7B once the grant returned 0
+    if (!as_p2) g_pickup_hook.call<void>(a);
+    else {
+        swap_in(); g_p2h_active = true;
+        g_pickup_hook.call<void>(a);
+        g_p2h_active = false; swap_out();
+    }
+    if (!was_taken && *reinterpret_cast<int32_t*>(a + 0x88) != 0) {
+        ++g_pickup_taken[as_p2 ? 1 : 0];
+        if (g_pickup_logs < 100) {
+            ++g_pickup_logs;
+            logf("pickups: %s takes the pickup %p (grant %d %d %d) at (%d %d %d); in the box P1 %d P2 %d, tick %u", as_p2 ? "P2" : "P1", static_cast<void*>(a),
+                 *reinterpret_cast<int32_t*>(a + 0x58), *reinterpret_cast<int32_t*>(a + 0x5C), *reinterpret_cast<int32_t*>(a + 0x60),
+                 static_cast<int>(pk[0]), static_cast<int>(pk[1]), static_cast<int>(pk[2]), in1 ? 1 : 0, in2 ? 1 : 0, g_ls_T);
+        }
+    }
+}
+Value pickups_value() {
+    Value v = Value::object();
+    v.set("box", g_pickup_box); v.set("takenP1", static_cast<double>(g_pickup_taken[0])); v.set("takenP2", static_cast<double>(g_pickup_taken[1]));
+    v.set("boxP1Ticks", static_cast<double>(g_pickup_box_p1));   // updates the box rule gave P1 where distance chose P2
+    v.set("ckpt", g_p2_ckpt_on); v.set("ckptHooked", static_cast<bool>(g_ckpt_commit_hook)); v.set("ckptOk", g_p2_ckpt_ok);
+    v.set("ckptCommitsP2", static_cast<double>(g_ckpt_p2_commits)); v.set("ckptBytesP2", static_cast<double>(g_ckpt_p2_bytes));
+    v.set("ckptSeeds", static_cast<double>(g_ckpt_p2_seeds)); v.set("ckptPassedP2", static_cast<double>(g_ckpt_p2_passed));
+    // dog tag counts (item 33: +0x22E Snake's set, +0x37E Raiden's) in each player's checkpoint (-1: none)
+    auto tags = [](const unsigned char* b, uint32_t off) { int16_t c = 0; if (b) std::memcpy(&c, b + off, 2); return b ? static_cast<double>(c) : -1.0; };
+    const unsigned char* c1 = at<unsigned char*>(0x949328);
+    const unsigned char* c2 = g_p2_ckpt_ok ? g_p2_ckpt : nullptr;
+    v.set("ckptTagsP1Snake", tags(c1, 0x22E)); v.set("ckptTagsP1Raiden", tags(c1, 0x37E));
+    v.set("ckptTagsP2Snake", tags(c2, 0x22E)); v.set("ckptTagsP2Raiden", tags(c2, 0x37E));
+    return v;
 }
 
 // Weapon / item menus (menu manager 0x1E2FC0 builds them on pad 0 only: +0x38 = pad 0; they run
@@ -2880,6 +3018,76 @@ void p2_adopt_helpers(const std::vector<unsigned char*>& before, unsigned char* 
     }
 }
 
+// ---- bodies: P2 removed while holding or dragging a guard (p2unlink 1, default on)
+// A hold (choke, drag) links two records {+0 control, +8 body, +0x10 partner record, +0x18 flags}
+// (init 0x7A1B0): the player's at work+0xA10 (0x53A4AB: control work+0x60, body work+0x290) and the
+// guard's, which the player keeps at work+0xA20; the guard's partner field ([rec+0x10], the guard's
+// +0x110) then points at the player's record. The game's release 0x5351E0(work) sets the guard's
+// rec+0x18 bit 1 (the guard sees the hold end), clears work+0xA20 / +0xA28, +0x878 bit 1 and +0xA4 bit
+// 0x40, and reads no globals. The player's die 0x52B370 does not release, so a P2 removed mid-hold
+// (scene hold, model switch, disconnect: p2_remove) left the guard pointing into freed memory: it reads
+// [[+0x110]] as the holder's position (0x164EEB), [[+0x110]]+0x22 as its facing (0x1672E0, 0x16AF57) and
+// writes [+0x110]+0x18 (0x165C4B |= 0x20001; 0x1634EC, 0x163955, 0x164839 |= 1) with no null test at
+// 0x164EEB / 0x165C4B. p2_unlink points the guard's partner field at a static dummy record (control
+// and body: a static block holding P2's last position and facing) and then releases with the game's own
+// 0x5351E0. Called at the top of p2_remove (before marking) and in both P2 branches of the player die
+// hook (before the die); idempotent (after the release work+0xA20 is 0). Sim state only, on the same
+// tick on both copies; the dummy's address is never hashed (the fingerprint mixes positions).
+bool g_p2_unlink = true;   // sim setting "p2unlink"
+alignas(16) unsigned char g_unlink_block[0x200];
+alignas(16) unsigned char g_unlink_rec[0x20];
+uint64_t g_unlinks = 0, g_unlink_redirects = 0;
+void p2_unlink(const char* why) {
+    if (!g_p2_unlink || !g_p2) return;
+    auto* rec = *reinterpret_cast<unsigned char**>(g_p2 + 0xA20);
+    if (!rec) return;
+    bool redirect = *reinterpret_cast<unsigned char**>(rec + 0x10) == g_p2 + 0xA10;
+    if (redirect) {
+        std::memset(g_unlink_block, 0, sizeof g_unlink_block);
+        std::memcpy(g_unlink_block, g_p2 + 0x60, 0x10);                  // control +0: position
+        std::memcpy(g_unlink_block + 0x20, g_p2 + 0x60 + 0x20, 0x10);    // control +0x20: rotation (+0x22 facing)
+        std::memset(g_unlink_rec, 0, sizeof g_unlink_rec);
+        auto* blk = g_unlink_block;
+        std::memcpy(g_unlink_rec, &blk, 8); std::memcpy(g_unlink_rec + 8, &blk, 8);
+        auto* dr = g_unlink_rec;
+        std::memcpy(rec + 0x10, &dr, 8);
+        ++g_unlink_redirects;
+    }
+    uint32_t flags = *reinterpret_cast<uint32_t*>(g_p2 + 0xA28);
+    reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x5351E0)(g_p2);
+    ++g_unlinks;
+    float p[3]; std::memcpy(p, g_p2 + 0x60, 12);
+    logf("bodies: P2 %s while holding (record %p, flags %X): %s, released (0x5351E0) at (%d %d %d), tick %u", why, static_cast<void*>(rec), flags,
+         redirect ? "the guard's link moved to the dummy record" : "the partner did not point at P2 (left alone)",
+         static_cast<int>(p[0]), static_cast<int>(p[1]), static_cast<int>(p[2]), g_ls_T);
+}
+// P2 left mid-climb (see "P2 climbs ladders"): the climb's exits (0x548C91 / 0x548EA0 / 0x54954B)
+// clear the shared menu word [0x1540050] bits 0|1 set at 0x549DEE / 0x549E8C, and they run only in
+// P2's update, so a P2 removed or killed on a ladder left P1's menus blocked. Called next to p2_unlink
+// (top of p2_remove, both P2 branches of the player die hook, before the die). Outside the view the
+// live globals are P1's and P2's are in its saved copy; in the view (g_view_active) the live ones are
+// P2's and P1's are in g_p1_saved. Idempotent (P2's climbing flag is cleared); sim state only.
+uint64_t g_ladder_releases = 0;
+void p2_ladder_release(const char* why) {
+    auto* q = p2_saved_global(0x16E93CC);   // P2's climbing flag (bit 0: 0x549E04 / 0x548C85 / 0x548EA7)
+    if (!q) return;
+    auto* q1 = g_p1_saved.globals + (q - g_p2_saved.globals);
+    auto* p2f = reinterpret_cast<uint32_t*>(g_view_active ? g_base + 0x16E93CC : q);
+    auto* p1f = reinterpret_cast<uint32_t*>(g_view_active ? q1 : g_base + 0x16E93CC);
+    if (!(*p2f & 1)) return;
+    *p2f &= ~1u;
+    bool keep = (*p1f & 1) != 0;   // P1 climbs too: its own exit clears the bits
+    if (!keep) at<uint32_t>(0x1540050) &= ~3u;
+    ++g_ladder_releases;
+    logf("p2ladder: P2 %s mid-climb, menu bits 0|1 of [0x1540050] %s, tick %u", why, keep ? "kept (P1 climbs)" : "cleared", g_ls_T);
+}
+Value bodies_value() {
+    Value v = Value::object();
+    v.set("unlink", g_p2_unlink); v.set("unlinks", static_cast<double>(g_unlinks)); v.set("redirects", static_cast<double>(g_unlink_redirects));
+    v.set("p2Holding", g_p2 && *reinterpret_cast<unsigned char**>(g_p2 + 0xA20) != nullptr);
+    return v;
+}
+
 void p2_destroy_twins();
 void p2_shadow_release(unsigned char* p2);
 void p2_doors_release();
@@ -2888,6 +3096,8 @@ void hooked_player_die(unsigned char* actor) {
     if (g_view_active) {
         if (actor && actor == g_p2) {
             logf("P2 die in view (after %llu updates)", static_cast<unsigned long long>(g_p2_updates));
+            p2_unlink("removed");   // a guard it holds lets go (see "bodies"); reads no globals
+            p2_ladder_release("died");   // before as_p2_in_view and the die (see p2_ladder_release)
             // The twins first (p2_remove's order): the attach twins' die (0x2766A0) needs the body alive;
             // g_p2h_active makes p2h_die_thunk call each twin's die directly (in view the globals are
             // already P2's). Also clears g_p2_twins. P2's shadow slots are dropped before it is freed.
@@ -2914,6 +3124,8 @@ void hooked_player_die(unsigned char* actor) {
         logf("P2 die (after %llu updates, %llu helper dies so far)", static_cast<unsigned long long>(g_p2_updates), static_cast<unsigned long long>(g_p2h_dies));
         p2_doors_release();
         p2_team_release();   // queues the team's leaves; they run after P1's update, not in here
+        p2_unlink("removed");   // a guard it holds lets go (see "bodies"); reads no globals
+        p2_ladder_release("died");   // P1's globals live, P2's in its saved copy (see p2_ladder_release)
         swap_in();
         g_p2h_active = true;   // helpers destroyed from inside run without a second swap
         self_p2_removed();     // selftrap: P2's script values and callback go, its self helpers are removed
@@ -3178,6 +3390,136 @@ void p2_shadow_release(unsigned char* p2) {   // before P2 is freed: drop its sl
     g_shadow_mgrs.clear();
 }
 
+// ---- P2's water splash (p2splash 1, default on; host's value) -------------------------------------
+// The water-plane actor (update 0x2D0F00, ctor 0x2D1320) walks the control registry (0x17B3D00,
+// count [0x17B4900], `add rdi,8` at 0x2D1191) and, for a control whose height crosses the water level
+// [0x17B497C] this frame (ctrl+4 < level < ctrl+4 - ctrl+0x14), draws the splash (0x325CA0 / 0x326910 /
+// 0x3273D0 / 0x3296D0), plays its sound (0x2D1240, cooldown [0x16D6A30]) and makes a level-9 noise
+// (0x6B500 at 0x2D1182: ecx 9, the splash position, r8d = [ctrl+0xC0]). P2's control is in the
+// registry only during its own update (slot 0, swapped with the globals), so P2 made no splash and no
+// noise. Now the actor runs with P2's control appended after the registered ones, as the shadow hook
+// does: P2 comes last, and a same-level tie keeps P1's noise (0x6B500 replaces only on a strict `>`).
+// Also while P2 is dying (P1's entry does not depend on its status either: a fall off the Big Shell
+// into the sea, w12a's water plane 4BAAFE, is the likely case); P2's work lives until its die hook.
+// Sim state only (the registry, P2's control, the swap flags); the count and the slot are put back after.
+bool g_p2_splash = true;   // sim setting "p2splash"
+SafetyHookInline g_splash_hook;
+uint64_t g_splash_runs = 0, g_splash_p2 = 0;
+void hooked_splash(unsigned char* a) {
+    int& count = at<int>(0x17B4900);
+    auto** reg = reinterpret_cast<unsigned char**>(g_base + 0x17B3D00);
+    if (!g_p2_splash || !g_p2 || g_p2_updating || g_p2h_active || g_p2_swapped || count < 0 || count >= 0x100) {
+        g_splash_hook.call<void>(a); return;
+    }
+    unsigned char* c = g_p2 + 0x60;
+    for (int i = 0; i < count; ++i) if (reg[i] == c) { g_splash_hook.call<void>(a); return; }   // already there
+    ++g_splash_runs;
+    float lvl = at<float>(0x17B497C), y = *reinterpret_cast<float*>(c + 4), dy = *reinterpret_cast<float*>(c + 0x14);
+    if (lvl > y && y - dy > lvl && g_splash_p2++ < 20) logf("p2splash: P2 crosses the water level %.0f (tick %u)", lvl, g_ls_T);
+    reg[count] = c; ++count;
+    g_splash_hook.call<void>(a);
+    --count; reg[count] = nullptr;
+}
+Value splash_value() {
+    Value v = Value::object();
+    v.set("on", g_p2_splash); v.set("hooked", static_cast<bool>(g_splash_hook));
+    v.set("runs", static_cast<double>(g_splash_runs)); v.set("p2Splashes", static_cast<double>(g_splash_p2));
+    return v;
+}
+
+// ---- lifts: the elevators stay open for P2 and wait for P2 (p2lift 1, default on; host's value) ------
+// Both lift actors test only P1: the control [0x1552088] against a zone id with the game's zone test
+// 0x73710(control, ids, 1, 0) (a pure read of the control's zone list +0x13C / +0x140, which the zone
+// check 0x0B2C10 fills through the zone state control+0x120 for every control, P2's in P2's update).
+// (1) Shell core elevator (#30E9CC, ctor 0x557220, update 0x556010, close state 0x5568C0; w24a-d, w31a-d;
+// -t zone +0x84 #01A1F6). Open (state 4): a non-player actor in the zone (0x556270), flag [0x16E96C8] & 1
+// or P1 in the zone (0x55608C) reset the hold timer +0x98, else it runs out and the doors close. P2 in
+// the car did not hold them: they closed on P2. A mid hook at 0x55608C also holds them for P2
+// (-> 0x5560B7, the game's own "held" path; rdi is still 0 there as the path expects). (2) Departure: P1's
+// floor panel (proc -p #859618) sends the car mesg 4 (0x5565C9: [0x16E96C8] |= 2), the close state then
+// skips its occupancy tests (0x5568EA) and closes, rides (state 8) and runs the load callback +0xAC
+// (0x6A670), leaving P2 outside behind (the load then brought P2 along). A mid hook at the close state's
+// head 0x5568E4 (before xor r14d,r14d; mov rbx,rcx: no rip-relative operand, no branch) leaves the
+// update (-> 0x556AEF, its epilogue: the cookie at [rsp+0x70] is stored, nothing else pushed) while the
+// car is departing, P1 is in its zone and P2 lives and is not: the doors stay open and the ride waits
+// for P2. The plan's sites 0x5568FA / 0x55695F are not used: the departure flag skips both, and for a
+// close without it the game does not reopen for P1 either. 0x5566FD (the call's mesg 0xF to P1) and
+// 0x556AB7 (the ride sound) are left: P2 does not call the car (the call puts [0x1552088]'s player into
+// the panel state 0x5574C0). (3) Strut lift (#D90540, update 0x1FFD10; w11a/b, w12a, w12c; -t zones
+// +0xC4 / +0xC8): bit 10 of +0x15C = P1 on board (0x1FFD4C), and at rest (+0x15C & 0x1B0 clear) with P1
+// on board, [[0x949340]+0x11A] != 1 and no non-player actor in zone +0xC8 it starts (0x201B80 /
+// 0x201BE0), leaving P2 behind. A mid hook at 0x1FFF09 (mov rax,[rip -> 0x949340], after the bit test)
+// takes the "actor in the zone" exit (-> 0x1FFF69) while P2 lives, is not on board and stands at the
+// lift's level (|P2 y - platform y [[+0x88]+0x34]| below half the travel |[+0x74] - [+0x64]|): a P2 at the
+// other stop does not hold P1, so P1 can bring the lift to P2. Bit 10 itself stays P1's (the indicator
+// 0x20C573 reads it through 0x201890), and so does the chime box bit 13 (0x1FFDA2, sounds only).
+// Not done: P2 alone on the Strut lift does not start it (P1 must be on board, as before).
+// Sim state only (the controls' zone lists and positions, the actors' fields, P2's status).
+bool g_p2_lift = true;                // sim setting "p2lift"
+SafetyHookMid g_lift_mid[3];          // 0x55608C hold open, 0x5568E4 departure wait, 0x1FFF09 Strut lift start
+uint64_t g_lift_holds = 0, g_lift_waits = 0, g_strut_waits = 0;   // ticks
+bool g_lift_waiting[2] = {};          // the departure / Strut wait was on last time (for the log)
+int g_lift_logs = 0;
+bool p2_dying();
+bool lift_hooked() { return g_lift_mid[0] && g_lift_mid[1] && g_lift_mid[2]; }
+// P2's control (work+0x60, P2's [0x1552088]) for a world actor's update; nullptr if P2 does not count
+unsigned char* lift_p2_ctl() {
+    if (!g_p2_lift || !g_p2 || g_p2_updating || g_p2h_active || g_p2_swapped || p2_dying()) return nullptr;
+    return g_p2 + 0x60;
+}
+bool ctl_in_zone(unsigned char* ctl, unsigned char* ids) {
+    return ctl && reinterpret_cast<int (*)(unsigned char*, unsigned char*, int, int)>(g_base + 0x073710)(ctl, ids, 1, 0) != 0;
+}
+void lift_log(int k, bool on, const char* what) {
+    if (g_lift_waiting[k] == on) return;
+    g_lift_waiting[k] = on;
+    if (g_lift_logs < 60) { ++g_lift_logs; logf("p2lift: %s %s (tick %u)", what, on ? "waits for P2" : "goes on", g_ls_T); }
+}
+void lift_hold_mid(SafetyHookContext& c) {   // 0x55608C: rbx = the elevator
+    unsigned char* p2c = lift_p2_ctl();
+    if (!p2c || !ctl_in_zone(p2c, reinterpret_cast<unsigned char*>(c.rbx) + 0x84)) return;
+    ++g_lift_holds;
+    c.rip = reinterpret_cast<uintptr_t>(g_base + 0x5560B7);
+}
+void lift_depart_mid(SafetyHookContext& c) {   // 0x5568E4: rcx = the elevator
+    auto* e = reinterpret_cast<unsigned char*>(c.rcx);
+    unsigned char* p2c = lift_p2_ctl();
+    bool wait = false;
+    if (p2c && e && (at<uint32_t>(0x16E96C8) & 2)) {
+        auto* p1c = at<unsigned char*>(0x1552088);
+        wait = ctl_in_zone(p1c, e + 0x84) && !ctl_in_zone(p2c, e + 0x84);
+    }
+    lift_log(0, wait, "elevator departure");
+    if (!wait) return;
+    ++g_lift_waits;
+    c.rip = reinterpret_cast<uintptr_t>(g_base + 0x556AEF);
+}
+void lift_strut_mid(SafetyHookContext& c) {   // 0x1FFF09: rdi = the lift, P1 on board, at rest
+    auto* l = reinterpret_cast<unsigned char*>(c.rdi);
+    unsigned char* p2c = lift_p2_ctl();
+    bool wait = false;
+    if (p2c && l && !ctl_in_zone(p2c, l + 0xC4)) {
+        auto* m = *reinterpret_cast<unsigned char**>(l + 0x88);
+        if (m) {
+            float py = *reinterpret_cast<float*>(m + 0x34), y = *reinterpret_cast<float*>(p2c + 4);
+            float half = std::fabs(*reinterpret_cast<float*>(l + 0x74) - *reinterpret_cast<float*>(l + 0x64)) * 0.5f;
+            wait = std::fabs(y - py) < half;
+        }
+    }
+    lift_log(1, wait, "Strut lift start");
+    if (!wait) return;
+    ++g_strut_waits;
+    c.rip = reinterpret_cast<uintptr_t>(g_base + 0x1FFF69);
+}
+Value lift_value() {
+    Value v = Value::object();
+    v.set("on", g_p2_lift); v.set("hooked", lift_hooked());
+    v.set("p2HoldOpen", static_cast<double>(g_lift_holds)); v.set("departWaits", static_cast<double>(g_lift_waits));
+    v.set("strutWaits", static_cast<double>(g_strut_waits));
+    v.set("lastWait", static_cast<double>((g_lift_waiting[0] ? 1 : 0) | (g_lift_waiting[1] ? 2 : 0)));   // 1 elevator, 2 Strut lift (as last tested)
+    return v;
+}
+
 Value p2_spawn(const Value& p) {
     if (g_p2) throw coopbridge::Error(-32000, "P2 already exists");
     if (!at<unsigned char*>(kPlayerWorkRva)) throw coopbridge::Error(-32000, "no player 1 in this stage");
@@ -3373,6 +3715,14 @@ Value p2_spawn(const Value& p) {
     if (auto* q = p2_saved_global(0x16E83F0)) std::memset(q, 0, 8);   // nor P1's Stinger spawn gate / count
     if (auto* q = p2_saved_global(0x16E9428)) std::memset(q, 0, 0xC);    // nor P1's locker target point
     if (auto* q = p2_saved_global(0x16E9458)) std::memset(q, 0, 0x24);   // nor P1's current locker (P2 is in none)
+    if (auto* q = p2_saved_global(0x16E85D0)) std::memset(q, 0, 8);      // nor P1's box model (P2's box item sets its own)
+    if (auto* q = p2_saved_global(0x16E85DC)) std::memset(q, 0, 4);      // nor P1's lifted state
+    if (auto* q = p2_saved_global(0x17DF638)) std::memset(q, 0, 8);      // nor P1's box marks object (P1's box die frees it)
+    if (auto* q = p2_saved_global(0x17DF678)) std::memset(q, 0, 8);      // nor P1's box item
+    // nor P1's climbing flag (as the stage setup 0x549A70 leaves it). The rest of P2's ladder statics keep
+    // P1's values: the stage setup's -l / -b (w00c 8707, w04a 807E: range and motion ids) are set once,
+    // before P2's spawn, and P2's own ladder trap sets -s / -e before its climb starts
+    if (auto* q = p2_saved_global(0x16E93CC)) std::memset(q, 0, 4);
     {
         size_t o98 = 0, o = 0;
         for (auto& gl : kPlayerGlobals) { if (gl.rva == 0x1552098) o98 = o; o += gl.size; }
@@ -3920,6 +4270,7 @@ void install_should_pause_hook() {
 // zone camera E1E294). P2's control name reads as P1's for the zone check only (lent for the whole
 // update, P2 would also take P1's script messages).
 SafetyHookInline g_zonecheck_hook;
+extern bool g_p2_hang;   // p2hang (see "Player-action traps")
 // (During P2's update [0x17DF780] already holds P2's work, so the lent name is the trap name P2
 // borrows for its update, work+0x190. With the names equal the trap code treats P2 as "the player"
 // (0x0B13E0: isPlayer = zs+0x10 == [[0x1552088]+0x50]) and checks P2's own facing, stance and
@@ -3934,9 +4285,11 @@ uint64_t hooked_zonecheck(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     // on P1's press, never on P2's. With p2lockers, P2's check sees P2's pad (slot 1) in pad 0's
     // held / press / release words (lockstep pad state on both copies), put back right after.
     unsigned char pad0[12], *p0 = g_base + 0x167D710 + 4, *p1 = g_base + 0x167D738 + 4;
-    if (g_p2_lockers) { std::memcpy(pad0, p0, 12); std::memcpy(p0, p1, 12); }
+    // p2hang needs it too (the railing / ledge traps' -b 3 3: P1's press would hang P2).
+    bool pad = g_p2_lockers || g_p2_hang;
+    if (pad) { std::memcpy(pad0, p0, 12); std::memcpy(p0, p1, 12); }
     uint64_t r = g_zonecheck_hook.call<uint64_t>(a, b, c, d);
-    if (g_p2_lockers) std::memcpy(p0, pad0, 12);
+    if (pad) std::memcpy(p0, pad0, 12);
     *reinterpret_cast<uint32_t*>(g_p2 + 0xB0) = own;
     return r;
 }
@@ -3963,10 +4316,36 @@ const char* pass_name();
 // only to live door actors and only types 1/2; the player-only doorway walls (0x547670 actors,
 // driven by traps for P1's name) never get P2's messages. A per-door ledger keeps P2's enters and
 // leaves paired; P2's open enters are closed when P2 dies (area change, cutscene cut).
+// The door's own count (doorledger 1, default on; host's value): the door update reads its mail with
+// 0xAF7E0 (name [door+0xB8], 0x5C4C22) in this order: type 6 locks (+0xF4 = 9999, 0x5C4C4F), type 8
+// sets +0xF0 bit 0x20 (0x5C4CA8), then the enters (type 1) and leaves (type 2): the player's (word 1
+// == [[0x1552088]+0x50]) has its own rules (flag bits 1 / 4, re-checked at 0x5C5011), any other
+// actor's count (+0xC8 += at 0x5C4DE4, -= at 0x5C4E72)
+// only when `+0xF4 <= the card level (0x74A10(0x12) = [[0x1540C30]+0x24]) || +0xF0 & 0x20` (enter
+// 0x5C4DB8, leave 0x5C4E43); type 9 (+0xF4 = word 2, 0x5C4F0D) comes after. The check is made anew
+// at each leave, so an enter not counted (card level too low) and a leave counted after the level rose
+// or a type 8 / 9 took the count to -1 (the door no longer opened for anyone), and an enter counted
+// and a leave not counted after a lock left it +1 (open but solid: w43a 8E2C96, w45a BC2650). Now
+// P2's mesg always carries words {type, P2's trap name}, and a door update hook (0x5C4B50) reads the
+// door's batch as 0xAF7E0 will (read only: buffer 0x1681280 + [0x16862B0] * 0x2818, count +0x2000,
+// 0x40-byte entries {+0 name, +4 group count, +8 words, +0x3C word count}; none while [0x17DBC7C]),
+// evaluates the check as the update will (a type 6 or 8 in the same batch included) and keeps per door
+// how many of P2's enters the door counted. A leave beyond those becomes type 0 in the batch (no door
+// message); a leave the check would not count while P2 has counted enters runs that one update with
+// +0xF0 |= 0x20 (cleared after; another actor's enter or leave in that same update counts too).
+// Sim state only (the mailbox, the door, the inventory, the ledger, cleared at each epoch start).
+// Not done: an enter not counted is not counted later when the level rises (the game re-checks only
+// the player's, 0x5C5011; a guard's stays uncounted too).
 bool g_p2_doors = true;
 int g_p2_trap_wild = 0;
-std::map<uint32_t, int> g_p2_door_net;
+struct DoorLedger { int inside = 0, counted = 0; uint32_t tag = 0; };   // P2's forwarded enters - leaves, enters the door counted, P2's name word
+std::map<uint32_t, DoorLedger> g_p2_door_net;
 char g_p2_door_area[16] = {};
+bool g_door_ledger = true;   // sim setting "doorledger"
+SafetyHookInline g_doorupd_hook;
+uint64_t g_dledg_counted = 0, g_dledg_uncounted = 0, g_dledg_forced = 0, g_dledg_dropped = 0;
+int g_dledg_logs = 0;
+bool door_ledger_live() { return g_door_ledger && static_cast<bool>(g_doorupd_hook); }
 // ---- Team relay (traprelay 1, default on; host's value) -------------------------------------------
 // P2 borrows P1's trap name, so P2's zone checks set off the stage's player traps too, but P2's pass
 // runs only their camera commands (the script filter above, the variable sandbox below). Story and
@@ -4337,8 +4716,48 @@ struct TrapScan : GclWalker {
 // vibration 0x6F120}; every chara-call in {0x516670, 0x516560, 0x5582E0, 0x6FE20} or a pure player
 // query (p2_query_chara); mesg only to the player, to a name a chara of the closure makes, or to a
 // cosmetic follower (ctor 0x0C9820); only built-ins otherwise (no load / prefetch); the walk complete.
+// Player-action traps (p2hang 1, default on; host's value): the railings, ledges and pipes are stay
+// traps on the player's name with a button condition (w12a proc E6AC48: `trap <id> <player> -m stay
+// -a -b 3 3 -s 0 4`) whose procs (w12a / w14a 70F369, 719369, 711569, 702569) read the player's state
+// ($SB+E8.., the status test 0x516720 -f), send the player a forced move (mesg <player> 0 ..), set the
+// hang table and range ([0x17DF8E8], per player: 0x516830 -v, 0x516930 -x -z), the hang start
+// (mesg <player> 4 <id>) and the script values $HV+ADE, $HV+B18 and $HV+17A (the floor / action state,
+// 8516B3). P2's pass ran only their camera commands, so P2 never hung. Such a trap now runs as a
+// self-effect run for P2 (the same machinery: P2's globals, mesg to the lent name -> P2's control name,
+// its write-set copied per player), classified by its own rule, with no allow table: trap for the
+// player's name (not 0x14C9); every chara the camera 0x6C4F0; every chara-call a pure query
+// (p2_query_chara), pure math (0x5C3ED0 abs, 0x5C3F10 atan2, 0x5C3F60 / 0x5C4150 sin / cos, 0x5C3FC0
+// angle difference: they only read their arguments), 0x516830, 0x516930, 0x5167B0 or 0x516670
+// (with p2ladder also 0x549AA0); every mesg to the player with a literal code 0 (forced move), 2
+// (clamp), 4 (hang) or 0xE (facing) (with p2ladder also 7 / 8, the ladder start and top flag); at
+// least one action marker (0x516830 / 0x516930 / 0x549AA0 or a mesg 2 / 4 / 7 / 8 / 0xE); only built-ins otherwise;
+// the walk complete. The variables of these write-sets also hold P2's values in P2's other (sandboxed)
+// traps of the area (the hang cameras choose by $HV+17A: 850AB3 2), and P2's changes there are kept.
+// INFERRED, untested live: P2's hang states after the start (they run in P2's own update).
+// P2 climbs ladders (p2ladder 1, default on; host's value; acts with p2hang). The Tanker ladders (w00c,
+// w04a, w04b, w04c) are traps on the player's name with a button condition (w04a 29474A: `-m enter -b 3
+// -s 0 9`; w00c F14636: `-m stay -b 3 -s 0 9`) whose block sets the ladder up with chara-call 0x549AA0
+// (#F7E492: -l range, -b motion ids, -s start point and angle, -e end point; it writes only the
+// ladder statics 0x16E9390..0x16E93FB) and sends the player mesg 7, which the player's dispatch
+// (0x52DFF4: codes 5..7 and 9..0xD go to list [0x17DF778]) hands to the ladder's start handler
+// 0x549CF0 (node 0x16E9370, registered by the stage setup 0x549A70) on the player it runs in; some
+// also set the ladder side $HV+D90 (w04a 8258), which the ladder cameras test. The ladder top / foot
+// stay traps send mesg 8 0 / 8 1 (w04a 896D / 899B), the player's own code (0x52DF5C: sets / clears
+// bit 42 of [0x17DF780]+0xC90 with 0x57BBC0 / 0x57BFC0). P2's pass ran only their cameras. Now
+// 0x549AA0 is an action chara-call and mesg 7 / 8 are action codes (markers too), so these traps
+// run as P2's own action runs: P2's globals are live there, so 0x549AA0 fills P2's copy of the
+// ladder statics (kPlayerGlobals), the mesg goes to P2's control name and 0x549CF0 starts P2's
+// climb with P2's work. The ladder's pad lock (stay traps: `ccall 0x6F2C0`, then 0x6F3C0 -p 16, pad 0)
+// has no marker and stays sandboxed: P2's climb runs without it. INFERRED, untested live: P2's climb
+// after the start (the state routines 0x5493B0 / 0x548BC0 in P2's update). Known, left: the climb
+// sets the shared menu word [0x1540050] |= 3 (0x549DEE / 0x549E8C; cleared at 0x548C91 / 0x548EA0 /
+// 0x54954B), so whatever its bits 1 / 2 block (INFERRED: the weapon / item menus) is blocked for P1
+// too while P2 climbs (the same on both copies). A P2 removed or killed mid-climb never ran those
+// exits: p2_ladder_release clears the bits then (unless P1 climbs too).
 bool g_selftrap = true;
-struct SelfClass { uint64_t trap, key; uint32_t hash, player; std::vector<uint32_t> wr, names; };
+bool g_p2_hang = true;                       // sim setting "p2hang"
+bool g_p2_ladder = true;                     // sim setting "p2ladder"
+struct SelfClass { uint64_t trap, key; uint32_t hash, player; std::vector<uint32_t> wr, names; bool action = false; };
 std::deque<SelfClass> g_self_cls;            // enabled self-effect traps of this epoch (stable addresses)
 const SelfClass* g_p2_self = nullptr;
 std::map<uint32_t, uint32_t> g_p2_vars;      // P2's values of the write-set variables, by variable code
@@ -4348,7 +4767,11 @@ std::map<unsigned char*, const SelfClass*> g_p2_self_helpers;   // actors a self
 std::vector<unsigned char> g_self_a0[3];     // the variable areas at the epoch start (P2's first values)
 bool g_self_a0_have = false;
 uint64_t g_self_runs = 0, g_self_cbs = 0, g_self_helper_runs = 0, g_self_cands = 0, g_cam_blocks = 0, g_sparks_p2 = 0;
-int g_self_logs = 0;
+uint64_t g_act_runs = 0, g_act_sandbox = 0;  // p2hang: action-trap runs for P2; P2 sandboxed traps run with P2's action values
+size_t g_act_classes = 0;                    // p2hang: action traps classified this epoch
+size_t g_act_ladders = 0;                    // p2ladder: those of them that set up a ladder (0x549AA0 / mesg 7, 8)
+std::vector<uint32_t> g_p2_act_wr;           // p2hang: the union of this epoch's action write-sets
+int g_self_logs = 0, g_act_logs = 0;
 struct SelfAllow { uint32_t hash; const char* areas[3]; };
 constexpr SelfAllow kSelfAllow[] = {
     {0x8BC657, {"w31a", "a31a", "ta31a"}},   // the electrified floor (Shell 2 Core 1F, air purification room)
@@ -4359,7 +4782,17 @@ bool self_chara_ok(void* f) {
 bool self_ccall_ok(void* f) {
     return f == g_base + 0x516670 || f == g_base + 0x516560 || f == g_base + 0x5582E0 || f == g_base + 0x06FE20 || p2_query_chara(f);
 }
-bool self_fn_ok(void* f) { return f && (self_chara_ok(f) || self_ccall_ok(f)); }
+// p2hang: pure math chara-calls (read their arguments only) and the player-action handlers
+bool act_math(void* f) {
+    return f == g_base + 0x5C3ED0 || f == g_base + 0x5C3F10 || f == g_base + 0x5C3F60 || f == g_base + 0x5C3FC0 || f == g_base + 0x5C4150;
+}
+bool act_ccall_ok(void* f) {
+    return act_math(f) || f == g_base + 0x516830 || f == g_base + 0x516930 || f == g_base + 0x5167B0 || f == g_base + 0x516670 || p2_query_chara(f)
+        || (g_p2_ladder && f == g_base + 0x549AA0);   // p2ladder: the ladder setup (writes only the per-player ladder statics)
+}
+// p2ladder: player mesg codes of the ladder traps (7 start the climb, 8 the ladder-top flag bit 42)
+bool act_ladder_code(uint32_t c) { return g_p2_ladder && (c == 7 || c == 8); }
+bool self_fn_ok(void* f) { return f && (self_chara_ok(f) || self_ccall_ok(f) || (g_p2_self && g_p2_self->action && act_ccall_ok(f))); }
 // GCL command table (dispatcher 0xA8090): list [0x1674998] of {+0 next, +8 count, +0x10 entries {u32 hash, fn at +8}}
 void* gcl_cmd_fn(uint32_t h) {
     auto* node = at<unsigned char*>(0x1674998);
@@ -4467,6 +4900,40 @@ struct SelfScan : GclWalker {
     }
 };
 constexpr int kSelfDepth = 4;   // proc levels (trap -> DF0C01; trap -> -p 65E3BC -> -p 04E904)
+constexpr int kActDepth = 6;    // p2hang: proc levels (w12a trap -> 262017 -> 719369 / 8516B3)
+constexpr size_t kSelfMax = 128;   // self-effect and player-action traps per epoch
+// p2hang: the player-action rule (see "Player-action traps"); the write-set as for self-effect traps
+struct ActScan : SelfScan {
+    bool mark = false, ladder = false;
+    void on_cmd(uint32_t h, const GclArg* a, int n) override {
+        auto lit = [&](int k) { return k < n && (a[k].kind == GA_STR || a[k].kind == GA_INT); };
+        if (h == 0x37C884 || h == 0x8B3DF5) { no("load / prefetch", h); return; }
+        if (h == 0x6592A7 || h == 0x082BC9) {   // chara / chara-call
+            if (!lit(0)) { no("chara with a computed hash", h); return; }
+            uint32_t ch = a[0].v & 0xFFFFFF;
+            void* f = chara_fn(ch);
+            if (!f) return;   // not in the stage: the vanilla command does nothing
+            if (h == 0x6592A7) { if (f != g_base + 0x06C4F0) no("chara", ch); return; }
+            if (!act_ccall_ok(f)) { no("chara-call", ch); return; }
+            if (f == g_base + 0x516670) cbstore = true;
+            if (f == g_base + 0x516830 || f == g_base + 0x516930 || f == g_base + 0x549AA0) mark = true;
+            if (f == g_base + 0x549AA0) ladder = true;
+            return;
+        }
+        if (h == 0x3822C7) {   // mesg <name> <code> ...
+            if (!lit(0) || !lit(1)) { no("mesg with a computed name or code", h); return; }
+            if ((a[0].v & 0xFFFFFF) != player) { no("mesg not to the player", a[0].v); return; }
+            uint32_t c = a[1].v;
+            if (c != 0 && c != 2 && c != 4 && c != 0xE && !act_ladder_code(c)) { no("player mesg code", c); return; }
+            if (act_ladder_code(c)) ladder = true;
+            if (c) mark = true;
+            return;
+        }
+        void* f = gcl_cmd_fn(h);
+        if (f && f >= g_base + 0x0A8000 && f < g_base + 0x0A8400) return;   // the interpreter's built-ins (if, return, print, ...)
+        no("command", h);
+    }
+};
 enum : uint8_t { TC_KEEP = 0, TC_TEAM = 1, TC_TEAM_MOVE = 2 };
 // self: 0 no, 1 matches the self-effect rule (candidate), 2 enabled (allow table); cbstore: the closure
 // stores a player callback (0x516670; selftrap phase 0 blocks its camera in P2's sandboxed pass)
@@ -4479,6 +4946,33 @@ uint64_t trap_key(const unsigned char* t) {
          ^ (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(t + 4) & 0xFFFFFF) << 8) ^ (static_cast<uint64_t>(*reinterpret_cast<const uint16_t*>(t + 0x10)) << 32);
 }
 void current_area(char* out);
+// p2hang: a player-action trap runs for P2 like an enabled self-effect trap (no allow table)
+void act_classify(const unsigned char* t, TrapInfo* e, uint32_t hash, uint32_t name, const char* area) {
+    ActScan s; s.follow_literals = true; s.descend_expr = true; s.player = name;
+    s.trap_script(t, kActDepth);
+    if (s.unparsed || s.missed || s.fail || !s.mark) return;
+    uint64_t key = trap_key(t);
+    const SelfClass* sc = nullptr;
+    for (auto& c : g_self_cls) if (c.trap == reinterpret_cast<uint64_t>(t) && c.key == key) sc = &c;
+    if (!sc) {
+        if (g_self_cls.size() >= kSelfMax) { logf("p2hang: trap %06X: too many self-effect / action traps this epoch: not enabled", hash); return; }
+        SelfClass c{reinterpret_cast<uint64_t>(t), key, hash, name, s.wr, {}};
+        c.action = true;
+        g_self_cls.push_back(std::move(c));
+        sc = &g_self_cls.back();
+        ++g_act_classes;
+        if (s.ladder) ++g_act_ladders;
+        for (uint32_t v : sc->wr) if (std::find(g_p2_act_wr.begin(), g_p2_act_wr.end(), v) == g_p2_act_wr.end()) g_p2_act_wr.push_back(v);
+        if (g_act_logs < 60) {
+            ++g_act_logs;
+            char ws[160] = {}; size_t wl = 0;
+            for (uint32_t c2 : sc->wr) if (wl + 10 < sizeof ws) wl += std::snprintf(ws + wl, sizeof ws - wl, " %08X", c2);
+            logf("p2hang: trap %06X (name %06X) in %s is a player-action trap%s: P2 runs it for itself (write-set:%s)", hash, name, area,
+                 s.ladder ? " (p2ladder: a ladder)" : "", ws[0] ? ws : " none");
+        }
+    }
+    e->self = 2; e->sc = sc;
+}
 // Classifies trap t for selftrap (fills e->self / cbstore / sc; logs enabled traps and candidates).
 void self_classify(const unsigned char* t, TrapInfo* e) {
     uint32_t hash = *reinterpret_cast<const uint32_t*>(t) & 0xFFFFFF, name = *reinterpret_cast<const uint32_t*>(t + 4) & 0xFFFFFF;
@@ -4499,6 +4993,7 @@ void self_classify(const unsigned char* t, TrapInfo* e) {
         if (al.hash == hash) for (const char* ar : al.areas) if (ar && std::strcmp(area, ar) == 0) listed = true;
     if (why[0]) {
         if (listed) logf("selftrap: trap %06X in %s is in the allow table but fails the rule (%s): not enabled", hash, area, why);
+        else act_classify(t, e, hash, name, area);   // p2hang
         return;
     }
     char ws[160] = {}; size_t wl = 0;
@@ -4512,7 +5007,7 @@ void self_classify(const unsigned char* t, TrapInfo* e) {
     const SelfClass* sc = nullptr;
     for (auto& c : g_self_cls) if (c.trap == reinterpret_cast<uint64_t>(t) && c.key == key) sc = &c;
     if (!sc) {
-        if (g_self_cls.size() >= 64) { logf("selftrap: trap %06X: too many self-effect traps this epoch: not enabled", hash); return; }
+        if (g_self_cls.size() >= kSelfMax) { logf("selftrap: trap %06X: too many self-effect traps this epoch: not enabled", hash); return; }
         SelfClass c{reinterpret_cast<uint64_t>(t), key, hash, name, s.wr, s.made};
         std::sort(c.names.begin(), c.names.end()); c.names.erase(std::unique(c.names.begin(), c.names.end()), c.names.end());
         g_self_cls.push_back(std::move(c));
@@ -4939,14 +5434,30 @@ void door_brake(unsigned char* w, unsigned char* p1w) {
     std::memcpy(L.zone, zs + 0x50, L.n * 8);
 }
 // ---- selftrap: running a self-effect trap for P2 -----------------------------------------------------
-bool self_live() { return g_selftrap && g_cam_twin && g_p2 && !p2_dying(); }
-// P2's zone check set off trap `trap` (zone state zs, P1's lent name at +0x10): its class, if it runs as a self-effect
+bool self_live() { return (g_selftrap || g_p2_hang) && g_cam_twin && g_p2 && !p2_dying(); }
+// P2's zone check set off trap `trap` (zone state zs, P1's lent name at +0x10): its class, if it runs as a
+// self-effect (selftrap) or player-action (p2hang) trap
 const SelfClass* self_for_p2(uint64_t trap, uint64_t zs) {
     if (!self_live() || g_p2_self) return nullptr;
     uint32_t name = *reinterpret_cast<uint32_t*>(trap + 4) & 0xFFFFFF;
     if (name == 0x14C9 || !trap_for(trap, *reinterpret_cast<uint32_t*>(zs + 0x10))) return nullptr;
     TrapInfo* i = trap_info(trap);
-    return i && i->self == 2 ? i->sc : nullptr;
+    if (!i || i->self != 2 || !i->sc) return nullptr;
+    return (i->sc->action ? g_p2_hang : g_selftrap) ? i->sc : nullptr;
+}
+// P2's values of the write-set variables in / out of the live areas (P2's first values: the epoch start's)
+void self_vars_in(const std::vector<uint32_t>& wr, const VarBases& live) {
+    VarBases a0 = var_a0();
+    for (uint32_t c : wr) {
+        uint32_t v = 0;
+        auto it = g_p2_vars.find(c);
+        if (it != g_p2_vars.end()) v = it->second;
+        else if (!(g_self_a0_have && var_get(a0, c, &v)) && !var_get(live, c, &v)) continue;
+        var_set(live, c, v);
+    }
+}
+void self_vars_out(const std::vector<uint32_t>& wr, const VarBases& live) {
+    for (uint32_t c : wr) { uint32_t v; if (var_get(live, c, &v)) g_p2_vars[c] = v; }
 }
 // Runs fn (a trap, a callback, a self helper's update) as P2's self-effect run: P2's globals are
 // already loaded (P2's update or swap_in); the write-set variables hold P2's values meanwhile, the
@@ -4959,18 +5470,11 @@ template <class F> void self_run(const SelfClass* sc, F&& fn) {
     const size_t from[3] = {0x200, 0, 0};   // the state block's per-player head is swapped with the globals
     std::vector<unsigned char> save[3];
     for (int i = 0; i < 3; ++i) if (live.n[i] > from[i]) save[i].assign(live.p[i] + from[i], live.p[i] + live.n[i]);
-    VarBases a0 = var_a0();
-    for (uint32_t c : sc->wr) {
-        uint32_t v = 0;
-        auto it = g_p2_vars.find(c);
-        if (it != g_p2_vars.end()) v = it->second;
-        else if (!(g_self_a0_have && var_get(a0, c, &v)) && !var_get(live, c, &v)) continue;
-        var_set(live, c, v);
-    }
+    self_vars_in(sc->wr, live);
     g_p2_self = sc;
     fn();
     g_p2_self = nullptr;
-    for (uint32_t c : sc->wr) { uint32_t v; if (var_get(live, c, &v)) g_p2_vars[c] = v; }
+    self_vars_out(sc->wr, live);
     for (int i = 0; i < 3; ++i) if (!save[i].empty()) std::memcpy(live.p[i] + from[i], save[i].data(), save[i].size());
     for (auto* a : all_actors()) {
         if (a == g_p2 || std::binary_search(before.begin(), before.end(), a) || g_p2h_orig.count(a)) continue;
@@ -4984,7 +5488,9 @@ template <class F> void self_run(const SelfClass* sc, F&& fn) {
     }
     if (auto* cs = at<unsigned char*>(0x17DF8E0)) {   // P2's action-callback slot (P2's globals are loaded)
         uint32_t id = *reinterpret_cast<uint32_t*>(cs + 0x1C);
-        if (id) g_p2_self_cb = {id, sc}; else g_p2_self_cb = {};
+        // a callback already pending keeps the class that stored it (another trap's run in between)
+        if (!id) g_p2_self_cb = {};
+        else if (!g_p2_self_cb.sc || g_p2_self_cb.id != id) g_p2_self_cb = {id, sc};
     }
 }
 // The game's deferred destroy (0x0A8CB0: the next actor pass unlinks it and runs its die)
@@ -5031,9 +5537,29 @@ void self_epoch_reset() {
         for (auto* a : hs) if (std::find(live.begin(), live.end(), a) != live.end()) self_helper_remove(a);
     }
     g_p2_vars.clear(); g_p2_self_cb = {}; g_p2_self_helpers.clear(); g_self_cls.clear();
+    g_p2_act_wr.clear(); g_act_classes = 0; g_act_ladders = 0;
     VarBases b = var_live();
     g_self_a0_have = b.n[0] && b.n[2];
     for (int i = 0; i < 3; ++i) g_self_a0[i].assign(b.p[i], b.p[i] + b.n[i]);
+}
+Value hang_value() {   // p2hang (ls.state "hang")
+    Value v = Value::object();
+    v.set("on", g_p2_hang); v.set("actionTraps", static_cast<double>(g_act_classes));
+    v.set("runs", static_cast<double>(g_act_runs)); v.set("sandboxRuns", static_cast<double>(g_act_sandbox));
+    Value vars = Value::object();
+    char k[16], b[16];
+    for (uint32_t c : g_p2_act_wr) {
+        auto it = g_p2_vars.find(c);
+        if (it == g_p2_vars.end()) continue;
+        std::snprintf(k, sizeof k, "%08X", c); std::snprintf(b, sizeof b, "%X", it->second);
+        vars.set(k, std::string(b));
+    }
+    v.set("p2Values", vars);   // P2's copies of the action variables (e.g. $HV+17A: 1 hanging)
+    v.set("ladder", g_p2_ladder); v.set("ladderTraps", static_cast<double>(g_act_ladders));
+    v.set("ladderReleases", static_cast<double>(g_ladder_releases));   // P2 removed / killed mid-climb (p2_ladder_release)
+    if (auto* q = g_p2 && !g_p2_swapped ? p2_saved_global(0x16E93CC) : nullptr)   // P2's ladder flag (bit 0: climbing, set by 0x549E04)
+        v.set("p2LadderFlags", static_cast<double>(*reinterpret_cast<uint32_t*>(q)));
+    return v;
 }
 // P2's action callback: 0x535220 (the player's action code, inside P2's update) clears the slot
 // [[0x17DF8E0]+0x1C] when the forced action ends and calls 0x6A670(id, argv) at 0x5353D7 (return
@@ -5154,6 +5680,7 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     // selftrap: a self-effect trap P2 sets off runs for P2, with P2's globals and script values
     if (p2_pass) if (const SelfClass* sc = self_for_p2(trap, zs)) {
         ++g_self_runs;
+        if (sc->action) ++g_act_runs;
         if (g_self_logs < 80) { ++g_self_logs; logf("selftrap: P2 runs %06X (%s, tick %u)", sc->hash, ev_name(e), g_ls_T); }
         uint32_t prev = g_cur_trap; g_cur_trap = sc->hash;
         self_run(sc, [&] { g_traprun_hook.call<void>(trap, zs, ev, arg); });
@@ -5187,7 +5714,13 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
         g_p2_cam_block = true; ++g_cam_blocks;
         if (!(ti->logged & 0x20)) { ti->logged |= 0x20; logf("selftrap: trap %06X stores a player callback: no camera commands for P2 in it", g_cur_trap); }
     }
+    // p2hang: the player-action write-set variables hold P2's values here too (the hang cameras read
+    // $HV+17A), and P2's changes to them are kept (put in before the run, taken out before the put-back)
+    bool act_vars = p2_pass && g_p2_hang && !g_p2_act_wr.empty();
+    VarBases act_live;
+    if (act_vars) { act_live = var_live(); self_vars_in(g_p2_act_wr, act_live); ++g_act_sandbox; }
     g_traprun_hook.call<void>(trap, zs, ev, arg);
+    if (act_vars) self_vars_out(g_p2_act_wr, act_live);
     g_p2_cam_block = prev_block;
     g_cur_trap = prev_trap;
     if (wild) --g_p2_trap_wild;
@@ -5233,26 +5766,121 @@ int64_t door_msg_filter(unsigned char* m) {   // P2's mesg from an "any actor" t
     if (std::strncmp(area, g_p2_door_area, 15) != 0) { g_p2_door_net.clear(); std::memcpy(g_p2_door_area, area, 16); }
     bool ok = w && (n == 1 || n == 2) && (w[0] == 1 || w[0] == 2) && is_live_door(addr);
     if (!ok) { note_blocked(0x3000000 | addr, 0); return 0; }
-    if (n == 2 && static_cast<uint32_t>(w[1] & 0xFFFFFF) == (*reinterpret_cast<uint32_t*>(g_p2 + 0x190) & 0xFFFFFF)) w[1] = static_cast<int32_t>(g_p2_own_name);
-    int& net = g_p2_door_net[addr];
-    if (w[0] == 2) { if (net <= 0) return 0; --net; } else ++net;
-    if (g_door_logs++ < 40) logf("p2doors: P2 %s door %06X (P2 inside %d, frame %llu)", w[0] == 1 ? "enters" : "leaves", addr, net, static_cast<unsigned long long>(g_frames));
-    return -2;
+    bool ledger = door_ledger_live();
+    if (!ledger && n == 2 && static_cast<uint32_t>(w[1] & 0xFFFFFF) == (*reinterpret_cast<uint32_t*>(g_p2 + 0x190) & 0xFFFFFF)) w[1] = static_cast<int32_t>(g_p2_own_name);
+    DoorLedger& d = g_p2_door_net[addr];
+    if (w[0] == 2) { if (d.inside <= 0) return 0; --d.inside; } else ++d.inside;
+    if (g_door_logs++ < 40) logf("p2doors: P2 %s door %06X (P2 inside %d, counted %d, frame %llu)", w[0] == 1 ? "enters" : "leaves", addr, d.inside, d.counted, static_cast<unsigned long long>(g_frames));
+    if (!ledger) return -2;
+    // doorledger: a copy with words {type, P2's trap name} (the send copies the words; the door reads
+    // any name but P1's control name as "another actor"), so the door update hook finds P2's mail
+    d.tag = g_p2_own_name;
+    alignas(16) unsigned char msg[0x40]; std::memcpy(msg, m, sizeof msg);
+    int32_t words[2] = {w[0], static_cast<int32_t>(d.tag)};
+    *reinterpret_cast<int32_t**>(msg + 8) = words;
+    *reinterpret_cast<int*>(msg + 0x3C) = 2;
+    return g_msgsend_hook.call<int64_t>(msg);
 }
 void p2_doors_release() {
     char area[16]; current_area(area);
-    if (std::strncmp(area, g_p2_door_area, 15) == 0)
-        for (auto& [addr, net] : g_p2_door_net)
-            for (; net > 0; --net) {
+    bool ledger = door_ledger_live(), same = std::strncmp(area, g_p2_door_area, 15) == 0;
+    if (same)
+        for (auto& [addr, d] : g_p2_door_net)
+            for (; d.inside > 0; --d.inside) {
                 if (!is_live_door(addr)) break;
-                alignas(16) unsigned char msg[0x40] = {}; int32_t word = 2;
+                alignas(16) unsigned char msg[0x40] = {}; int32_t words[2] = {2, static_cast<int32_t>(d.tag ? d.tag : g_p2_own_name)};
                 *reinterpret_cast<uint32_t*>(msg) = addr;
-                *reinterpret_cast<int32_t**>(msg + 8) = &word;
-                *reinterpret_cast<int*>(msg + 0x3C) = 1;
+                *reinterpret_cast<int32_t**>(msg + 8) = words;
+                *reinterpret_cast<int*>(msg + 0x3C) = ledger ? 2 : 1;
                 g_msgsend_hook.call<int64_t>(msg);
                 logf("p2doors: P2 removed inside door %06X: leave sent", addr);
             }
-    g_p2_door_net.clear();
+    if (!same || !ledger) { g_p2_door_net.clear(); return; }
+    // doorledger: the doors read those leaves next frame; the counted enters stay until then
+    for (auto it = g_p2_door_net.begin(); it != g_p2_door_net.end();) {
+        it->second.inside = 0;
+        if (it->second.counted <= 0) it = g_p2_door_net.erase(it); else ++it;
+    }
+}
+// The door's mail as 0xAF7E0 hands it to the update (read only; see "The door's own count")
+template <class F> void door_mail(uint32_t name, F&& fn) {
+    if (at<int>(0x17DBC7C) != 0) return;
+    int idx = at<int>(0x16862B0);
+    if (idx != 0 && idx != 1) return;
+    unsigned char* buf = g_base + 0x1681280 + idx * 0x2818;
+    int cnt = std::min(*reinterpret_cast<int*>(buf + 0x2000), 0x80);
+    auto group = [&](unsigned char* e, int g) {
+        for (int j = 0; j < g; ++j) fn(*reinterpret_cast<int32_t**>(e + j * 0x40 + 8), *reinterpret_cast<int*>(e + j * 0x40 + 0x3C));
+    };
+    if (!(name & 0xFF000000u)) {   // the first entry with the name, and its group (0xAF834)
+        for (int i = 0; i < cnt; ++i)
+            if (*reinterpret_cast<uint32_t*>(buf + i * 0x40) == name) { group(buf + i * 0x40, std::min<int>(*reinterpret_cast<int16_t*>(buf + i * 0x40 + 4), cnt - i)); return; }
+        return;
+    }
+    for (int i = 0; i < cnt;) {   // every matching group (0xAF880)
+        unsigned char* e = buf + i * 0x40;
+        uint32_t en = *reinterpret_cast<uint32_t*>(e);
+        int g = *reinterpret_cast<int16_t*>(e + 4);
+        if (g <= 0) return;
+        if ((en & 0xFF000000u) ? en == name : en == (name & 0xFFFFFF)) group(e, std::min(g, cnt - i));
+        i += g;
+    }
+}
+void hooked_doorupd(unsigned char* door) {
+    if (!g_door_ledger || g_p2_door_net.empty()) { g_doorupd_hook.call<void>(door); return; }
+    uint32_t name = *reinterpret_cast<uint32_t*>(door + 0xB8);
+    auto it = g_p2_door_net.find(name & 0xFFFFFF);
+    if (it == g_p2_door_net.end() || !it->second.tag) { g_doorupd_hook.call<void>(door); return; }
+    char area[16]; current_area(area);
+    if (std::strncmp(area, g_p2_door_area, 15) != 0) { g_doorupd_hook.call<void>(door); return; }
+    DoorLedger& d = it->second;
+    int E = 0; bool has6 = false, has8 = false;
+    int32_t* leaves[0x80]; int L = 0;
+    door_mail(name, [&](int32_t* w, int n) {
+        if (!w || n < 1) return;
+        if (w[0] == 6) has6 = true;
+        else if (w[0] == 8) has8 = true;
+        else if ((w[0] == 1 || w[0] == 2) && n >= 2 && static_cast<uint32_t>(w[1]) == d.tag) { if (w[0] == 1) ++E; else if (L < 0x80) leaves[L++] = w; }
+    });
+    if (!E && !L) { g_doorupd_hook.call<void>(door); return; }
+    uint32_t f0 = *reinterpret_cast<uint32_t*>(door + 0xF0);
+    int f4 = has6 ? 9999 : *reinterpret_cast<int32_t*>(door + 0xF4);
+    auto* cnts = at<unsigned char*>(0x1540C30);
+    int lvl = cnts ? *reinterpret_cast<int16_t*>(cnts + 0x24) : 0;
+    bool check = f4 <= lvl || ((f0 | (has8 ? 0x20u : 0u)) & 0x20u);
+    bool force = !check && L > 0 && d.counted > 0;   // P2 leaves with counted enters the check would not undo
+    bool eff = check || force;
+    int c = d.counted + (eff ? E : 0);
+    int want = eff ? std::min(L, c) : 0, drop = eff ? L - want : 0;
+    for (int i = 0; i < drop; ++i) leaves[L - 1 - i][0] = 0;   // type 0: no door message
+    (eff ? g_dledg_counted : g_dledg_uncounted) += E;
+    g_dledg_dropped += drop;
+    if (force) ++g_dledg_forced;
+    if (g_dledg_logs < 40 && (force || drop || (E && !eff))) {
+        ++g_dledg_logs;
+        logf("doorledger: door %06X: P2 %d enters %s, %d leaves (%d counted, %d turned off%s); P2's counted enters %d -> %d (tick %u)", name & 0xFFFFFF, E,
+             eff ? "counted" : "not counted (card level)", L, want, drop, force ? ", bit 0x20 forced for this update" : "", d.counted, c - want, g_ls_T);
+    }
+    d.counted = c - want;
+    if (force) *reinterpret_cast<uint32_t*>(door + 0xF0) |= 0x20u;
+    g_doorupd_hook.call<void>(door);
+    if (force) *reinterpret_cast<uint32_t*>(door + 0xF0) &= ~0x20u;   // not set before (no check) and no type 8 came
+}
+Value doorledger_value() {
+    Value v = Value::object();
+    v.set("on", g_door_ledger); v.set("hooked", static_cast<bool>(g_doorupd_hook));
+    v.set("enterCounted", static_cast<double>(g_dledg_counted)); v.set("enterNotCounted", static_cast<double>(g_dledg_uncounted));
+    v.set("forced", static_cast<double>(g_dledg_forced)); v.set("leavesOff", static_cast<double>(g_dledg_dropped));
+    Value doors = Value::array();
+    char b[16];
+    for (auto& [addr, d] : g_p2_door_net) {
+        Value e = Value::object();
+        std::snprintf(b, sizeof b, "%06X", addr); e.set("door", std::string(b));
+        e.set("inside", static_cast<double>(d.inside)); e.set("counted", static_cast<double>(d.counted));
+        doors.push(e);
+    }
+    v.set("doors", doors);
+    return v;
 }
 // ---- P2 uses lockers (p2lockers 1, default on) ----------------------------------------------------
 // The lockers (locker2.c, 0x549EE0..0x54F798): one manager actor per stage (ctor 0x54D910, level 8,
@@ -5465,7 +6093,10 @@ bool p2_query_chara(void* fn) {
         || fn == g_base + 0x06A5A0 || fn == g_base + 0x1C7110 || fn == g_base + 0x5C4300
         // the locker state query 0x54EBF0 (ccall #8B976D: a read of [0x16E9410]'s records): its result
         // is the state word the locker trap's mesg carries (see "P2 uses lockers")
-        || (g_p2_lockers && fn == g_base + 0x54EBF0);
+        || (g_p2_lockers && fn == g_base + 0x54EBF0)
+        // p2hang: the status-flag test 0x516720 (-f <bit>...: [0x1552098] & the table 0x9499B0 bits; a pure
+        // read, team_deny_fn agrees), which the railing / ledge procs ask first (see "Player-action traps")
+        || (g_p2_hang && fn == g_base + 0x516720);
 }
 int64_t chara_query_noop() { return 0; }
 void* hooked_charaid(uint32_t h) {
@@ -5795,6 +6426,67 @@ Value claymore_value() {
     v.set("p2", g_clay_p2); v.set("hooked", static_cast<bool>(g_clay_mid));
     v.set("hits", static_cast<double>(g_clay_hits)); v.set("ignored", static_cast<double>(g_clay_skips));
     v.set("triggered", static_cast<double>(g_clay_hits - g_clay_skips));
+    return v;
+}
+
+// ---- cardboard box: a guard lifts P2's box (boxp2 1, default on; acts with guardnear and guardview)
+// A guard that finds the player in a box lifts it (guard update 0x196E73..0x196F0B: on frame 0x96 of
+// its look, when the current item 0x576240 ([0x17DF780]+0xBB4) has flag 0x8 in the item table 0x947620
+// and status [0x1552098] bit 51 is clear) by building the lift actor 0x4DA400 (only caller 0x196F06;
+// 0xA89E0 L5 0x280 bytes, update 0x4D8300, die 0x4D8CC0, init 0x4D9400). The lift is "the player's":
+// the init reads the box model [0x16E85D0] / 0x16E85D8, the body [0x1552090], the item count 0x74A10
+// (state block inventory) and the marks object [0x17DF638]; the ctor sets status bit 51 (0x4DA4F6);
+// the update sets bits 30|51 (0x4D8331), tests 0x4000 (0x4D845C), unequips with 0x74A80 (0x4D8487)
+// and sets the lifted state [0x16E85DC] = 2 (0x4D848F); the die clears bit 51 (0x4D8CF7) and
+// [0x16E85DC] (0x4D8D0A). With guardview 1 a guard aimed at P2 tests P2's item and status
+// (kGuardViewFull / kGuardView) but the lift then ran with P1's globals: P1 lost its box and P2's bit
+// 51 stayed set, so no guard lifted P2 again (INFERRED: P2 dropped into the lifted state 0x5248B0 at
+// every box use). Now, in a guard update with P2's full view (g_guard_x_full), the ctor runs as P2
+// (swap_in undoes and redoes the guard view exchange and loads P2's block ranges: the item count)
+// and the lift is adopted at once (p2_adopt_one, tag 0x6000), so its update and die run with P2's
+// globals (p2h_thunk / p2h_die_thunk) and p2_remove removes it with P2's helpers. A failed init
+// marks the lift dead (0xA8B30 at 0x4DA4E3: update -> 0xA8800) and the ctor returns 0; its die
+// 0x4D8CC0 runs in a later actor pass, so the dead lift is found by its die and adopted too (else that
+// die would clear P1's bit 51 and [0x16E85DC]). The box statics
+// are per player (kPlayerGlobals). With guardview 0 the game's behavior stays (the guard tests P1's
+// item there). Sim state only: g_guard_x_full is the guard update's deterministic choice.
+// INFERRED, not done: the lift's children (0x4D9711 / 0x4D9946: 0xA9470) keep running unadopted, and the
+// first-person camera at 0x4D7EF6 (cosmetic).
+bool g_box_p2 = true;   // sim setting "boxp2"
+SafetyHookInline g_boxlift_hook;
+uint64_t g_box_lifts_p1 = 0, g_box_lifts_p2 = 0, g_box_lifts_none = 0;
+int g_box_logs = 0;
+unsigned char* hooked_boxlift(unsigned char* a, unsigned char* b, int c, unsigned char* d, unsigned char* e) {
+    if (!g_box_p2 || !g_p2 || !g_guard_x || !g_guard_x_full || g_p2_swapped || g_p2_updating || g_p2h_active) {
+        ++g_box_lifts_p1;
+        return g_boxlift_hook.call<unsigned char*>(a, b, c, d, e);
+    }
+    auto pb = prim_snapshot();   // the init registers the box model (0x4D9506): one of P2's drawables, as p2h_thunk notes them
+    auto before = all_actors(); std::sort(before.begin(), before.end());   // a failed init leaves a new dead lift (found below)
+    swap_in(); g_p2h_active = true;
+    unsigned char* l = g_boxlift_hook.call<unsigned char*>(a, b, c, d, e);
+    g_p2h_active = false; swap_out();
+    p2_prims_note(pb);
+    if (l) { p2_adopt_one(l, 0x6000); ++g_box_lifts_p2; }
+    else {
+        ++g_box_lifts_none;
+        // the lift 0xA8B30 marked dead (update 0xA8800, still linked): its die 0x4D8CC0 runs as P2
+        for (auto* x : all_actors())
+            if (*reinterpret_cast<uint64_t*>(x + 0x20) == reinterpret_cast<uint64_t>(g_base + 0x4D8CC0)
+                && !std::binary_search(before.begin(), before.end(), x))
+                p2_adopt_one(x, 0x6000);
+    }
+    if (g_box_logs < 50) {
+        ++g_box_logs;
+        logf("box: a guard lifts P2's box: lift actor %p%s, tick %u", static_cast<void*>(l), l ? " adopted (runs as P2)" : " (none: no box model or a failed init)", g_ls_T);
+    }
+    return l;
+}
+Value box_value() {
+    Value v = Value::object();
+    v.set("p2", g_box_p2); v.set("hooked", static_cast<bool>(g_boxlift_hook));
+    v.set("liftsP1", static_cast<double>(g_box_lifts_p1)); v.set("liftsP2", static_cast<double>(g_box_lifts_p2));
+    v.set("liftsP2None", static_cast<double>(g_box_lifts_none));
     return v;
 }
 
@@ -7328,6 +8020,15 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "cammissile %d", &v) == 1) g_cam_missile = v != 0;       // shared (sim setting): cameras notice P2's Nikita missile
         else if (std::sscanf(line, "sensornear %d", &v) == 1) g_sensor_near = v != 0;       // shared (sim setting): cameras and the Cypher see the chosen player
         else if (std::sscanf(line, "claymorep2 %d", &v) == 1) g_clay_p2 = v != 0;           // shared (sim setting): P2's claymore contact handled like P1's
+        else if (std::sscanf(line, "boxp2 %d", &v) == 1) g_box_p2 = v != 0;                 // shared (sim setting): a guard's box lift aimed at P2 acts on P2
+        else if (std::sscanf(line, "p2unlink %d", &v) == 1) g_p2_unlink = v != 0;           // shared (sim setting): a guard P2 holds lets go when P2 is removed
+        else if (std::sscanf(line, "pickupbox %d", &v) == 1) g_pickup_box = v != 0;         // shared (sim setting): a pickup goes to a player in the game's pickup box
+        else if (std::sscanf(line, "p2ckpt %d", &v) == 1) g_p2_ckpt_on = v != 0;            // shared (sim setting): checkpoint commits made as P2 go to P2's checkpoint
+        else if (std::sscanf(line, "p2splash %d", &v) == 1) g_p2_splash = v != 0;           // shared (sim setting): P2 falling into water splashes and makes the level-9 noise
+        else if (std::sscanf(line, "doorledger %d", &v) == 1) g_door_ledger = v != 0;       // shared (sim setting): card doors keep P2's enters and leaves paired by the door's own count
+        else if (std::sscanf(line, "p2hang %d", &v) == 1) g_p2_hang = v != 0;               // shared (sim setting): P2 runs the player-action traps (railings, ledges, pipes) for itself
+        else if (std::sscanf(line, "p2ladder %d", &v) == 1) g_p2_ladder = v != 0;           // shared (sim setting): P2 climbs the Tanker ladders (acts with p2hang)
+        else if (std::sscanf(line, "p2lift %d", &v) == 1) g_p2_lift = v != 0;               // shared (sim setting): elevators and the Strut lift wait for P2 / stay open for P2
         else if (std::sscanf(line, "nikmouse %d", &v) == 1) g_nik_mouse_on = v != 0;        // shared (sim setting): the Nikita mouse throttle goes through lockstep
         else if (std::sscanf(line, "p2helpers %d", &v) == 1) g_p2_helpers = v != 0;
         else if (std::sscanf(line, "p1drawables %d", &v) == 1) g_p1_prims_mode = v != 0;   // each copy its own (drawing only)
@@ -9212,8 +9913,15 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // collide mid hook (0x521593). cammissile needs both camera hooks (0x3A880A, 0x3AAEE1); guardmissile
 // acts only with guardnear (it runs in the guard update hooks). sensornear needs both sensor update
 // hooks (0x3A8720, 0x3AADF0) and acts only with guardnear and guardview; claymorep2 needs the claymore
-// contact hook (0x4B7E4D).
-enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128 };
+// contact hook (0x4B7E4D); boxp2 needs the box lift hook (0x4DA400) and acts only with guardnear and
+// guardview. p2unlink adds no hook (it runs in p2_remove and the player die hook); pickupbox neither
+// (it only changes the choice the existing pickup hook 0x2B7190 makes). p2ckpt needs the checkpoint
+// commit hook (0x0A61A0). p2splash needs the water-plane update hook (0x2D0F00); doorledger the door
+// update hook (0x5C4B50) and the message send hook (P2's door mesg goes out from there). p2hang adds
+// no hook (the trap runner, script dispatch and message send hooks the self-effect traps use), nor does
+// p2ladder (it widens p2hang's rule). p2lift needs all three lift mid hooks (0x55608C, 0x5568E4, 0x1FFF09).
+enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
+             SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096 };
 int g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: not sent)
 int sim_hook_mask() {
     int m = 0;
@@ -9227,6 +9935,11 @@ int sim_hook_mask() {
     if (g_cammsl_mid[0] && g_cammsl_mid[1]) m |= SH_CAMMISSILE;
     if (sensor_hooked()) m |= SH_SENSORNEAR;
     if (g_clay_mid) m |= SH_CLAYP2;
+    if (g_boxlift_hook) m |= SH_BOXP2;
+    if (g_ckpt_commit_hook) m |= SH_P2CKPT;
+    if (g_splash_hook) m |= SH_P2SPLASH;
+    if (g_doorupd_hook && g_msgsend_hook) m |= SH_DOORLEDGER;
+    if (lift_hooked()) m |= SH_P2LIFT;
     return m;
 }
 void sim_hooks_agree() {
@@ -9234,7 +9947,10 @@ void sim_hooks_agree() {
     static Feat feats[] = {{SH_RADAR, "radarscreens", &g_radar_screens, false}, {SH_LOCKERS, "p2lockers", &g_p2_lockers, false},
                            {SH_GUARDNEAR, "guardnear", &g_guard_near, false}, {SH_GUARDSQUAD, "guardsquad", &g_guard_squad, false},
                            {SH_DOORBRAKE, "doorbrake", &g_door_brake, false}, {SH_CAMMISSILE, "cammissile", &g_cam_missile, false},
-                           {SH_SENSORNEAR, "sensornear", &g_sensor_near, false}, {SH_CLAYP2, "claymorep2", &g_clay_p2, false}};
+                           {SH_SENSORNEAR, "sensornear", &g_sensor_near, false}, {SH_CLAYP2, "claymorep2", &g_clay_p2, false},
+                           {SH_BOXP2, "boxp2", &g_box_p2, false}, {SH_P2CKPT, "p2ckpt", &g_p2_ckpt_on, false},
+                           {SH_P2SPLASH, "p2splash", &g_p2_splash, false}, {SH_DOORLEDGER, "doorledger", &g_door_ledger, false},
+                           {SH_P2LIFT, "p2lift", &g_p2_lift, false}};
     static bool have_cfg = false;
     for (auto& f : feats) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
     have_cfg = true;
@@ -9247,9 +9963,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -9270,6 +9986,10 @@ const std::vector<SimSetting>& sim_settings() {
         {"radarscreens", 'b', &g_radar_screens, false},
         {"nikmouse", 'b', &g_nik_mouse_on, false}, {"guardmissile", 'b', &g_guard_missile, false}, {"cammissile", 'b', &g_cam_missile, false},
         {"sensornear", 'b', &g_sensor_near, false}, {"claymorep2", 'b', &g_clay_p2, false},
+        {"boxp2", 'b', &g_box_p2, false}, {"p2unlink", 'b', &g_p2_unlink, false},
+        {"pickupbox", 'b', &g_pickup_box, false}, {"p2ckpt", 'b', &g_p2_ckpt_on, false},
+        {"p2splash", 'b', &g_p2_splash, false}, {"doorledger", 'b', &g_door_ledger, false}, {"p2hang", 'b', &g_p2_hang, false},
+        {"p2ladder", 'b', &g_p2_ladder, false}, {"p2lift", 'b', &g_p2_lift, false},
         {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false},
         {"p1modellabel", 's', &g_p1_model_label, false},   // P1's look (experimental): the host's pick
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
@@ -10958,6 +11678,9 @@ int p2_remove() {
     // one (flag +0x10 |= 0x200 "being removed", 0x1C83A0, 0x0A8850, clear the skip bits 0xF0000,
     // update = 0x0A8800) and let the next actor pass unlink them, run their die and free them. Every
     // direct destroy tried before left a helper half-unlinked (crash at 0x0A8810).
+    // A guard P2 holds or drags lets go first (see "bodies"): marked, P2 no longer updates its hold.
+    p2_unlink("removed (p2_remove)");
+    p2_ladder_release("removed");   // P1's menu bits a climb set (see p2_ladder_release)
     std::vector<unsigned char*> owners{g_p2};
     for (auto& kv : g_p2h_orig) owners.push_back(kv.first);
     for (auto* t : g_p2_twins) owners.push_back(t);
@@ -11489,6 +12212,7 @@ void ls_epoch_begin() {
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0; g_look_req = -1; g_look_inflight = false;
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             door_reset();
+            g_p2_door_net.clear();   // doorledger: the doors of the last load are gone (an area reload keeps its name)
             squad_reset();
             std::memset(g_nik_mouse, 0, sizeof g_nik_mouse); std::memset(g_nik_moved, 0, sizeof g_nik_moved);
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
@@ -13373,6 +14097,13 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("cam6Shown", static_cast<double>(g_c6_shown)); v.set("cam6Changed", static_cast<double>(g_c6_changed.size()));
         v.set("guards", guards_value());   // guardnear / guardsquad counters per guard update type, sensornear per sensor type
         v.set("claymore", claymore_value());   // claymorep2: the other player's claymore contacts
+        v.set("box", box_value());             // boxp2: guards' box lifts (P2's run as P2)
+        v.set("bodies", bodies_value());       // p2unlink: guards let go when P2 is removed mid-hold
+        v.set("pickups", pickups_value());     // pickupbox / p2ckpt: who takes pickups, P2's checkpoint commits
+        v.set("splash", splash_value());       // p2splash: water-plane updates with P2's control appended, P2's crossings
+        v.set("doorLedger", doorledger_value());   // doorledger: P2's enters the card doors counted, leaves turned off, forced updates
+        v.set("hang", hang_value());           // p2hang: player-action traps run for P2 (p2ladder: the ladder traps among them)
+        v.set("lifts", lift_value());          // p2lift: elevator ticks held open for P2, departure / Strut lift ticks waiting for P2
         v.set("radar", radar_value());     // radarscreens / radarfollow
         v.set("lockers", lockers_value()); // p2lockers: counters, each player's locker, the stage's lockers
         session_state(v);
@@ -14189,6 +14920,27 @@ DWORD WINAPI worker(LPVOID) {
         logf("claymore: other-player contact hook (0x4B7E4D) %s, P2's contact like P1's %s", g_clay_mid ? "ok" : ok ? "failed" : "not installed (bytes differ)", g_clay_p2 ? "on" : "off");
     }
     {
+        // cardboard box: the lift ctor (see "a guard lifts P2's box"). Prologue through push r14 checked
+        // (mov [rsp+8],rbx; mov [rsp+0x10],rbp; mov [rsp+0x18],rsi; mov [rsp+0x20],rdi; push r14);
+        // MGSHDFix patterns: none overlap 0x4DA400
+        static const unsigned char lift_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18,
+                                                   0x48, 0x89, 0x7C, 0x24, 0x20, 0x41, 0x56};
+        logf("box: lift ctor hook (0x4DA400) %s, a lift aimed at P2 runs as P2 %s (acts with guardnear and guardview); P2 removed mid-hold: guard let go %s",
+             hook(g_boxlift_hook, 0x4DA400, lift_bytes, sizeof lift_bytes, &hooked_boxlift), g_box_p2 ? "on" : "off", g_p2_unlink ? "on" : "off");
+    }
+    {
+        // checkpoint commit 0xA61A0 (see "checkpoint commits made as P2"): a leaf with no unwind entry, so
+        // its whole body is checked (mov rax,rcx; movsxd r8,edx; mov rcx,[0x949328]; mov rdx,rax;
+        // sub rcx,[0x949340]; add rcx,rax; jmp 0x646182). MGSHDFix patterns: none overlap 0xA61A0..0xA61BF.
+        static const unsigned char commit_bytes[] = {0x48, 0x8B, 0xC1, 0x4C, 0x63, 0xC2, 0x48, 0x8B, 0x0D, 0x7B, 0x31, 0x8A, 0x00, 0x48, 0x8B, 0xD0,
+                                                     0x48, 0x2B, 0x0D, 0x89, 0x31, 0x8A, 0x00, 0x48, 0x03, 0xC8, 0xE9, 0xC3, 0xFF, 0x59, 0x00};
+        if (std::memcmp(g_base + 0x0A61A0, commit_bytes, sizeof commit_bytes) == 0)
+            g_ckpt_commit_hook = safetyhook::create_inline(g_base + 0x0A61A0, reinterpret_cast<void*>(&hooked_ckpt_commit));
+        logf("p2ckpt: checkpoint commit hook (0x0A61A0) %s, commits made as P2 go to P2's checkpoint %s; pickupbox %s",
+             g_ckpt_commit_hook ? "ok" : std::memcmp(g_base + 0x0A61A0, commit_bytes, sizeof commit_bytes) == 0 ? "failed" : "bytes differ; not hooked",
+             g_p2_ckpt_on ? "on" : "off", g_pickup_box ? "on" : "off");
+    }
+    {
         struct { uint32_t rva; unsigned char b[7]; } sites[3] = {
             {0x535679, {0x0F, 0xBF, 0x88, 0x60, 0x0A, 0x00, 0x00}},
             {0x535693, {0x0F, 0xBF, 0x88, 0x62, 0x0A, 0x00, 0x00}},
@@ -14202,10 +14954,61 @@ DWORD WINAPI worker(LPVOID) {
     logf("P2 hair: script hair ctor hook (0x0C9820) %s", hook(g_hair_ctor_hook, 0x0C9820, hair_bytes, sizeof hair_bytes, &hooked_hair_ctor));
     static const unsigned char closeup_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10};   // MGSHDFix patterns: none overlap 0x547370
     logf("P1 look: script close-up body ctor hook (0x547370) %s", hook(g_closeup_ctor_hook, 0x547370, closeup_bytes, sizeof closeup_bytes, &hooked_closeup_ctor));
+    {
+        // P2's water splash (see "P2's water splash"): push rbx; sub rsp,0x100; mov rax,[rip+0x6B95A8]
+        // (the stack cookie; only the first 9 bytes are relocated). MGSHDFix patterns: none overlap 0x2D0F00..0x2D0F1F
+        static const unsigned char splash_bytes[] = {0x40, 0x53, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xA8, 0x95, 0x6B, 0x00};
+        logf("p2splash: water-plane update hook (0x2D0F00) %s, P2 splashes %s",
+             hook(g_splash_hook, 0x2D0F00, splash_bytes, sizeof splash_bytes, &hooked_splash), g_p2_splash ? "on" : "off");
+        // card doors (see "The door's own count"): mov [rsp+10],rbx; mov [rsp+18],rsi; mov [rsp+20],rdi;
+        // push rbp; push r12..r15. MGSHDFix patterns: none overlap 0x5C4B50..0x5C4B77
+        static const unsigned char doorupd_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20,
+                                                      0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57};
+        logf("doorledger: door update hook (0x5C4B50) %s, P2's enters and leaves paired by the door's count %s; P2 runs the player-action traps (p2hang) %s",
+             hook(g_doorupd_hook, 0x5C4B50, doorupd_bytes, sizeof doorupd_bytes, &hooked_doorupd), g_door_ledger ? "on" : "off", g_p2_hang ? "on" : "off");
+        logf("p2ladder: P2 climbs the ladders (action traps with 0x549AA0 / mesg 7, 8) %s", g_p2_ladder ? "on" : "off");
+    }
+    {
+        // lifts (see "lifts: the elevators stay open for P2"): all three mid hooks or none. Checked: the
+        // elevator's hold test 0x55608C..0x5560BC (mov rcx,[rip -> 0x1552088]; test; je; lea rdx,[rbx+0x84];
+        // xor r9d; lea r8d,[rdi+1]; call 0x73710; test; jne 0x5560B7; dec [rbx+0x98]; jmp; 0x5560B7 mov
+        // eax,[rbx+0xA0]), the close state 0x5568C0..0x556900 (prologue, cookie at [rsp+0x70], 0x5568E4 xor
+        // r14d,r14d; mov rbx,rcx; the departure test; mov rcx,[rip -> 0x1552088]) and its epilogue
+        // 0x556AEF..0x556B13, the Strut lift's start test 0x1FFEFB..0x1FFF19 (test ecx,0x1B0; jne; bt ecx,10;
+        // jae; 0x1FFF09 mov rax,[rip -> 0x949340]; cmp word [rax+0x11A],1; je) and 0x1FFF69, and the zone
+        // test 0x73710's head. No branch lands inside the replaced bytes. MGSHDFix patterns (both trees):
+        // none overlap the three sites; only generic ones touch the checked ranges (the DrawStoryText
+        // prologue, used as a pointer to its first match 0x197F0, and the any-call E8 at 0x556AF7).
+        static const unsigned char hold_b[] = {0x48, 0x8B, 0x0D, 0xF5, 0xBF, 0xFF, 0x00, 0x48, 0x85, 0xC9, 0x74, 0x17, 0x48, 0x8D, 0x93, 0x84, 0x00, 0x00, 0x00,
+                                               0x45, 0x33, 0xC9, 0x44, 0x8D, 0x47, 0x01, 0xE8, 0x65, 0xD6, 0xB1, 0xFF, 0x85, 0xC0, 0x75, 0x08,
+                                               0xFF, 0x8B, 0x98, 0x00, 0x00, 0x00, 0xEB, 0x43, 0x8B, 0x83, 0xA0, 0x00, 0x00, 0x00};
+        static const unsigned char close_b[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00,
+                                                0x48, 0x8B, 0x05, 0xDC, 0x3B, 0x43, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x44, 0x24, 0x70,
+                                                0x45, 0x33, 0xF6, 0x48, 0x8B, 0xD9, 0xF6, 0x05, 0xD7, 0x2D, 0x19, 0x01, 0x02, 0x41, 0x8B, 0xF6,
+                                                0x0F, 0x85, 0xC2, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x0D, 0x87, 0xB7, 0xFF, 0x00};
+        static const unsigned char epi_b[] = {0x48, 0x8B, 0x4C, 0x24, 0x70, 0x48, 0x33, 0xCC, 0xE8, 0xD4, 0xE4, 0x0E, 0x00, 0x4C, 0x8D, 0x9C, 0x24, 0x80, 0x00, 0x00, 0x00,
+                                              0x49, 0x8B, 0x5B, 0x28, 0x49, 0x8B, 0x6B, 0x30, 0x49, 0x8B, 0xE3, 0x41, 0x5E, 0x5F, 0x5E, 0xC3};
+        static const unsigned char strut_b[] = {0xF7, 0xC1, 0xB0, 0x01, 0x00, 0x00, 0x75, 0x66, 0x0F, 0xBA, 0xE1, 0x0A, 0x73, 0x60,
+                                                0x48, 0x8B, 0x05, 0x30, 0x94, 0x74, 0x00, 0x66, 0x83, 0xB8, 0x1A, 0x01, 0x00, 0x00, 0x01, 0x74, 0x4F};
+        static const unsigned char skip_b[] = {0x8B, 0x87, 0x5C, 0x01, 0x00, 0x00};
+        static const unsigned char zone_b[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20,
+                                               0x41, 0x56, 0x0F, 0xB7, 0xB1, 0x3C, 0x01, 0x00, 0x00};
+        bool ok = std::memcmp(g_base + 0x55608C, hold_b, sizeof hold_b) == 0 && std::memcmp(g_base + 0x5568C0, close_b, sizeof close_b) == 0
+               && std::memcmp(g_base + 0x556AEF, epi_b, sizeof epi_b) == 0 && std::memcmp(g_base + 0x1FFEFB, strut_b, sizeof strut_b) == 0
+               && std::memcmp(g_base + 0x1FFF69, skip_b, sizeof skip_b) == 0 && std::memcmp(g_base + 0x073710, zone_b, sizeof zone_b) == 0;
+        if (ok) {
+            g_lift_mid[0] = safetyhook::create_mid(g_base + 0x55608C, lift_hold_mid);
+            g_lift_mid[1] = safetyhook::create_mid(g_base + 0x5568E4, lift_depart_mid);
+            g_lift_mid[2] = safetyhook::create_mid(g_base + 0x1FFF09, lift_strut_mid);
+        }
+        if (!lift_hooked()) for (auto& h : g_lift_mid) h = {};
+        logf("p2lift: lift hooks (0x55608C, 0x5568E4, 0x1FFF09) %s, elevators and the Strut lift wait for P2 %s",
+             lift_hooked() ? "ok" : ok ? "failed" : "not installed (bytes differ)", g_p2_lift ? "on" : "off");
+    }
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
