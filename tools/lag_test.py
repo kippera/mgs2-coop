@@ -20,13 +20,32 @@ run and clears it after; --compare runs a clean case first and then the --sim ca
 The host delay (shared setting hostdelay) and holdspin are config settings: one launch per value
 (COOP_EXTRA="hostdelay 3" local/scripts/play_lobby.sh, for example). Close both copies afterwards
 (local/scripts/stop_coop.sh): they block the owner's other Steam games.
-Usage: python3 -I lag_test.py [--trials 40] [--button 40] [--presses 2] [--sim 30 10 [--compare]] [--side both|host|guest] [--json]"""
+--loss P adds P % loss to every simulated condition (--sim, --steps, --phases, --adapt).
+Adaptive guest delay (see "adaptive guest delay" in coop.cpp):
+--steps "3,7,6,5,4,3,2,1,5,1,3": the host's controller off (ls.adapt), then per value: the host
+  announces it (ls.delay, at least 30 ticks ahead) while the guest taps a train across that tick (the
+  filled / carried slots), the change is waited for on both copies, and --step-trials press trials
+  per player run at it (with --sim: under the simulator). Pass: no mismatch, alive, identical change
+  history on both copies, every press matched exactly once (unmatched 0, as many peer events as
+  presses), the guest's filled = the sum of the raises and merged = the number of lowerings, no
+  INPUT hold over 1 s.
+--phases "D,J,SECS ...": net.sim delay D / jitter J ms for SECS s per phase (0,0 = clear), ls.state
+  sampled every 0.5 s on both copies; per phase the ticks/s (all, first 5 s, after), delay range,
+  INPUT holds and changes, then a per-second timeline with --timeline.
+--adapt: --phases "0,0,20 D,J,60 0,0,90" with D,J from --adapt-sim (default 40 15) and the
+  timeline: the delay over time, ticks/s per second, holds and mismatches.
+Every mode ends with both copies' change histories (they must be identical).
+Usage: python3 -I lag_test.py [--trials 40] [--button 40] [--presses 2] [--sim 30 10 [--compare]] [--side both|host|guest] [--json]
+       python3 -I lag_test.py --steps "3,7,6,5,4,3,2,1,5,1,3" [--sim 30 10 --loss 10]
+       python3 -I lag_test.py --phases "0,0,20 60,60,40 0,0,90" [--timeline]
+       python3 -I lag_test.py --adapt [--adapt-sim 40 15]"""
 import argparse
 import json
 import os
 import random
 import statistics
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -83,7 +102,7 @@ def run_case(name, H, G, a):
     copies = {"host": H, "guest": G}
     sim = None
     if name != "clean":
-        sim = {"delay": a.sim[0], "jitter": a.sim[1]}
+        sim = {"delay": a.sim[0], "jitter": a.sim[1], "loss": a.loss}
         for side, c in copies.items():
             if a.side in ("both", side): c.mod.call("net.sim", dict(CLEAR, **sim))
         time.sleep(2)   # the simulator settles (queued packets, holds)
@@ -114,24 +133,7 @@ def run_case(name, H, G, a):
     finally:
         if sim:
             for c in copies.values(): c.mod.call("net.sim", CLEAR)
-    peer_of = {"host": "guest", "guest": "host"}
-    res = {"case": name, "sim": sim, "secs": round(dt, 1), "per": {}, "run": {}}
-    for who in ("host", "guest"):
-        peer = peer_of[who]
-        remote = {}
-        for e in ev[peer].remote.values():
-            if int(e["bits"], 16) & a.button: remote.setdefault((e["epoch"], e["tick"]), e)
-        own, own1, pr, pr1, unmatched = [], [], [], [], 0
-        for e in ev[who].local.values():
-            if not int(e["bits"], 16) & a.button or not e["capMs"]: continue
-            if e["ranMs"]: own.append(e["ranMs"] - e["capMs"])
-            if e["nextMs"]: own1.append(e["nextMs"] - e["capMs"])
-            r = remote.get((e["epoch"], e["tick"]))
-            if not r: unmatched += 1; continue
-            if r["ranMs"]: pr.append(r["ranMs"] - e["capMs"])
-            if r["nextMs"]: pr1.append(r["nextMs"] - e["capMs"])
-        res["per"][who] = {"presses": presses[who], "own": own, "own1": own1, "peer": pr, "peer1": pr1, "unmatched": unmatched,
-                           "myDelay": end[who].get("myDelay"), "peerDelay": end[who].get("peerDelay")}
+    res = {"case": name, "sim": sim, "secs": round(dt, 1), "per": per_side(ev, presses, end, a), "run": {}}
     for n in copies:
         b, e = base[n], end[n]
         ticks = e["tick"] - b["tick"] if e["epoch"] == b["epoch"] else None
@@ -146,6 +148,33 @@ def run_case(name, H, G, a):
     return res
 
 
+def per_side(ev, presses, end, a):
+    """Each presser's local events matched with the peer's remote events of the same (epoch, tick)."""
+    peer_of = {"host": "guest", "guest": "host"}
+    out = {}
+    for who in ("host", "guest"):
+        peer = peer_of[who]
+        remote, nremote = {}, 0
+        for e in ev[peer].remote.values():
+            if int(e["bits"], 16) & a.button:
+                nremote += 1
+                remote.setdefault((e["epoch"], e["tick"]), e)
+        own, own1, pr, pr1, unmatched, nlocal = [], [], [], [], 0, 0
+        for e in ev[who].local.values():
+            if not int(e["bits"], 16) & a.button or not e["capMs"]: continue
+            nlocal += 1
+            if e["ranMs"]: own.append(e["ranMs"] - e["capMs"])
+            if e["nextMs"]: own1.append(e["nextMs"] - e["capMs"])
+            r = remote.get((e["epoch"], e["tick"]))
+            if not r: unmatched += 1; continue
+            if r["ranMs"]: pr.append(r["ranMs"] - e["capMs"])
+            if r["nextMs"]: pr1.append(r["nextMs"] - e["capMs"])
+        out[who] = {"presses": presses[who], "own": own, "own1": own1, "peer": pr, "peer1": pr1, "unmatched": unmatched,
+                    "localEvents": nlocal, "peerEvents": nremote,   # a press seen twice by the peer (a repeated slot with an edge) would show here
+                    "myDelay": end[who].get("myDelay"), "peerDelay": end[who].get("peerDelay")}
+    return out
+
+
 def show(res):
     sim = res["sim"]
     print(f"\n== {res['case']}" + (f" (net.sim delay {sim['delay']} jitter {sim['jitter']} ms)" if sim else "") + f", {res['secs']} s", flush=True)
@@ -154,7 +183,8 @@ def show(res):
           f"holdspin {rh['holdspin']} ms; soundsync {rh['soundSync']}")
     for who in ("host", "guest"):
         p = res["per"][who]
-        print(f"   {who} presses ({p['presses']}, own delay {p['myDelay']} ticks = {(p['myDelay'] or 0) * TICK_MS:.0f} ms, unmatched {p['unmatched']}):")
+        print(f"   {who} presses ({p['presses']}, own delay {p['myDelay']} ticks = {(p['myDelay'] or 0) * TICK_MS:.0f} ms, unmatched {p['unmatched']}, "
+              f"events {p['localEvents']} local / {p['peerEvents']} at the peer):")
         for k, label in (("own", "own    (ran - capture)"), ("own1", "own+1  (next pass)  "), ("peer", "peer   (ran - capture)"), ("peer1", "peer+1 (next pass)  ")):
             print(f"     {label}: {fmt(p[k])}")
     for n in ("host", "guest"):
@@ -165,6 +195,208 @@ def show(res):
               f"mismatches +{r['mismatches']} desyncTick {r['desyncTick']} dead {r['dead']}")
         print(f"          pass ms avg {ps.get('avg', 0):.2f} p50 {ps.get('p50', 0):.2f} p90 {ps.get('p90', 0):.2f} max {ps.get('maxAll', 0):.2f}; "
               f"slack input [{f(si)}] sound [{f(ss)}]")
+
+
+# ---- adaptive guest delay ------------------------------------------------------------------------
+def adapt(st):
+    return st.get("adapt") or {}
+
+
+def history(st):
+    return [(h["epoch"], h["tick"], h["from"], h["to"]) for h in adapt(st).get("history") or []]
+
+
+def show_histories(H, G):
+    hh, hg = history(H.mod.call("ls.state")), history(G.mod.call("ls.state"))
+    print(f"\nadapt history (epoch, tick, from, to)\n   host  {hh}\n   guest {hg}\n   {'identical' if hh == hg else 'DIFFER'}", flush=True)
+    return hh == hg
+
+
+def set_sim(copies, a, d, j):
+    sim = dict(CLEAR, delay=d, jitter=j, loss=a.loss if (d or j) else 0)   # 0,0: CLEAR (no loss in clear phases or after the run)
+    for side, c in copies.items():
+        c.mod.call("net.sim", sim if a.side in ("both", side) else CLEAR)
+
+
+def slim(st):
+    ad = adapt(st)
+    return {"tick": st.get("tick"), "epoch": st.get("epoch"), "delay": st.get("delay"), "mismatches": st.get("mismatches"), "dead": st.get("dead"),
+            "input": (st.get("holdsBy") or {}).get("INPUT", 0), "held": st.get("held"), "holdReason": st.get("holdReason"), "holdMs": st.get("holdMs"),
+            "ups": ad.get("ups", 0), "downs": ad.get("downs", 0), "filled": ad.get("filled", 0), "merged": ad.get("merged", 0),
+            "pending": ad.get("pending"), "window": ad.get("window")}
+
+
+def sample(H, G):
+    return {"t": time.time(), "host": slim(H.mod.call("ls.state")), "guest": slim(G.mod.call("ls.state"))}
+
+
+def rate(s0, s1, side="host"):
+    a, b = s0[side], s1[side]
+    if a["epoch"] != b["epoch"] or s1["t"] <= s0["t"]: return None
+    return (b["tick"] - a["tick"]) / (s1["t"] - s0["t"])
+
+
+def announce(H, value, timeout=15, in_ticks=0):
+    """ls.delay until it is scheduled (a change in flight or the epoch's first second: retried).
+    in_ticks: the change's tick S at least that far ahead (only ever later)."""
+    t0 = time.time()
+    while True:
+        r = H.mod.call("ls.delay", {"value": value, "inTicks": in_ticks})
+        if r.get("ok") or r.get("why") == "no change": return r
+        if time.time() - t0 > timeout: return r
+        time.sleep(0.1)
+
+
+def wait_applied(H, G, value, n0, timeout=15):
+    """Both copies have applied one more change (ups + downs) and run at value; the samples taken."""
+    samples, t0 = [], time.time()
+    while time.time() - t0 < timeout:
+        s = sample(H, G); samples.append(s)
+        if all(s[k]["delay"] == value and not s[k]["pending"] and s[k]["ups"] + s[k]["downs"] >= n0[k] + 1 for k in ("host", "guest")):
+            return True, samples
+        time.sleep(0.1)
+    return False, samples
+
+
+def max_input_hold(samples):
+    return max([s[k]["holdMs"] or 0 for s in samples for k in ("host", "guest") if s[k]["held"] and s[k]["holdReason"] == "INPUT"] or [0])
+
+
+def run_steps(H, G, a):
+    copies = {"host": H, "guest": G}
+    steps = [int(x) for x in a.steps.replace(",", " ").split()]
+    H.mod.call("ls.adapt", {"on": False})
+    if a.sim: set_sim(copies, a, a.sim[0], a.sim[1]); time.sleep(2)
+    bad = []
+    try:
+        base = {n: lat(c, reset=True) for n, c in copies.items()}
+        b0 = sample(H, G)
+        ev = {n: Events(base[n]["seq"]) for n in copies}
+        presses = {"host": 0, "guest": 0}
+        raises = lowers = 0
+        worst_hold = 0
+        t0 = time.time()
+        for v in steps:
+            st = sample(H, G)
+            cur = st["host"]["delay"]
+            if v == cur:
+                print(f"step {v}: already at {v}", flush=True)
+            else:
+                n0 = {k: st[k]["ups"] + st[k]["downs"] for k in ("host", "guest")}
+                r = announce(H, v, in_ticks=30)   # S far enough out for the guest's tap train to start before it
+                if not r.get("ok"):
+                    print(f"step {v}: not announced ({r.get('why')})", flush=True); bad.append(f"step {v} not announced"); continue
+                # Guest taps across S (1 frame held, 3 released: a merge never folds a release into the next
+                # tap), from before S to past S + the new delay: some land in the filled slots of a raise or
+                # the carried capture of a lowering, and per_side checks them (unmatched 0, seen once).
+                taps = max(1, int((r["tick"] - r["now"]) / 4) + 6)
+                lseq = max(ev["guest"].local or [0])
+                def train():
+                    for _ in range(taps): press(G, a.button, 1, 3)
+                th = threading.Thread(target=train); th.start()
+                ok, ss = wait_applied(H, G, v, n0)
+                th.join()
+                presses["guest"] += taps
+                for n, c in copies.items(): ev[n].take(lat(c))
+                hold = max_input_hold(ss); worst_hold = max(worst_hold, hold)
+                S, lo_t, hi_t = r["tick"], r["tick"] + min(cur, v) - 1, r["tick"] + max(cur, v) + 1
+                near = sum(1 for q, e in ev["guest"].local.items() if q > lseq and int(e["bits"], 16) & a.button and lo_t <= e["tick"] <= hi_t)
+                print(f"step {cur} -> {v}: announced for tick {S} (at {r.get('now')}); applied on both: {ok}; longest INPUT hold seen {hold} ms; "
+                      f"guest taps {taps}, {near} with a tick in [{lo_t}, {hi_t}]", flush=True)
+                if not ok: bad.append(f"step {v} not applied on both copies")
+                if v > cur: raises += v - cur
+                else: lowers += 1
+            for who in ("host", "guest") * a.step_trials:
+                time.sleep(random.uniform(0, 0.3))
+                for _ in range(a.presses): press(copies[who], a.button, a.frames, a.gap)
+                presses[who] += a.presses
+                for n, c in copies.items(): ev[n].take(lat(c))
+        time.sleep(1)
+        end = {n: lat(c) for n, c in copies.items()}
+        for n in copies: ev[n].take(end[n])
+        e1 = sample(H, G)
+        dt = time.time() - t0
+    finally:
+        if a.sim: set_sim(copies, a, 0, 0)
+        H.mod.call("ls.adapt", {"on": None})
+    per = per_side(ev, presses, end, a)
+    print(f"\n== steps {steps}" + (f" under net.sim {a.sim[0]}+-{a.sim[1]} ms loss {a.loss} %" if a.sim else "") + f", {dt:.0f} s")
+    for who in ("host", "guest"):
+        p = per[who]
+        print(f"   {who}: presses {p['presses']}, local events {p['localEvents']}, peer events {p['peerEvents']}, unmatched {p['unmatched']}; "
+              f"peer ms {fmt(p['peer'])}")
+        if p["unmatched"] or p["peerEvents"] != p["localEvents"]: bad.append(f"{who} presses unmatched or seen twice")
+    g0, g1 = b0["guest"], e1["guest"]
+    filled, merged = g1["filled"] - g0["filled"], g1["merged"] - g0["merged"]
+    print(f"   guest filled +{filled} (raises sum {raises}), merged +{merged} (lowerings {lowers}); longest INPUT hold at a transition {worst_hold} ms")
+    if filled != raises or merged != lowers: bad.append("filled / merged do not match the steps")
+    if worst_hold > 1000: bad.append("INPUT hold over 1 s")
+    for k in ("host", "guest"):
+        mm = e1[k]["mismatches"] - b0[k]["mismatches"]
+        print(f"   {k}: mismatches +{mm} dead {e1[k]['dead']}")
+        if mm or e1[k]["dead"]: bad.append(f"{k} mismatches / dead")
+    if not show_histories(H, G): bad.append("histories differ")
+    print("\nresult: " + ("FAIL: " + "; ".join(bad) if bad else "pass"), flush=True)
+    return 1 if bad else 0
+
+
+def run_phases(H, G, a, phases):
+    copies = {"host": H, "guest": G}
+    samples, marks = [], []
+    try:
+        for i, (d, j, secs) in enumerate(phases):
+            set_sim(copies, a, d, j)
+            marks.append((len(samples), d, j, secs))
+            t_end = time.time() + secs
+            while time.time() < t_end:
+                samples.append(dict(sample(H, G), phase=i))
+                time.sleep(max(0.0, 0.5 - (time.time() - samples[-1]["t"])))
+    finally:
+        set_sim(copies, a, 0, 0)
+    bad = []
+    print(f"\n== phases" + (f" (loss {a.loss} % while simulated)" if a.loss else ""))
+    for i, (start, d, j, secs) in enumerate(marks):
+        ss = [s for s in samples if s["phase"] == i]
+        if len(ss) < 2: continue
+        r_all = rate(ss[0], ss[-1])
+        first = [s for s in ss if s["t"] - ss[0]["t"] <= 5]
+        after = [s for s in ss if s["t"] - ss[0]["t"] >= 5]
+        r5 = rate(first[0], first[-1]) if len(first) >= 2 else None
+        ra = rate(after[0], after[-1]) if len(after) >= 2 else None
+        dels = [s["host"]["delay"] for s in ss]
+        h0, h1 = ss[0]["host"], ss[-1]["host"]
+        steps = [b["host"]["delay"] - a_["host"]["delay"] for a_, b in zip(ss, ss[1:]) if b["host"]["delay"] != a_["host"]["delay"]]
+        f = lambda x: f"{x:.1f}" if x is not None else "-"
+        print(f"   phase {i}: sim {d}+-{j} ms, {secs} s: ticks/s {f(r_all)} (first 5 s {f(r5)}, after {f(ra)}); delay {dels[0]} -> {dels[-1]} "
+              f"(min {min(dels)} max {max(dels)}, steps {steps}); INPUT holds +{h1['input'] - h0['input']}; ups +{h1['ups'] - h0['ups']} downs +{h1['downs'] - h0['downs']}; "
+              f"mismatches +{h1['mismatches'] - h0['mismatches']}/+{ss[-1]['guest']['mismatches'] - ss[0]['guest']['mismatches']}", flush=True)
+        # raises go straight to the delay that covers the measured lateness: a few at most per condition
+        if sum(1 for s in steps if s > 0) > 3: bad.append(f"phase {i}: more than 3 raises")
+    if a.timeline:
+        print("\n   t(s)  phase  ticks/s  delay  INPUT holds  held  window p10/held60/rate60")
+        t0, last = samples[0]["t"] if samples else 0, None
+        for s in samples:
+            if last is not None and s["t"] - last["t"] < 0.95: continue
+            r = rate(last, s) if last else None
+            w = s["host"]["window"] or {}
+            print(f"   {s['t'] - t0:5.1f}  {s['phase']:5d}  {r if r is None else round(r, 1)!s:>7}  {s['host']['delay']!s:>5}  {s['host']['input']:>11}  "
+                  f"{(s['host']['holdReason'] or '-') if s['host']['held'] else '-':>4}  {w.get('p10_60', 0):.1f}/{w.get('held60', 0):.0f}/{w.get('rate60', 0):.1f}")
+            last = s
+    if samples:
+        for k in ("host", "guest"):
+            mm = samples[-1][k]["mismatches"] - samples[0][k]["mismatches"]
+            if mm or samples[-1][k]["dead"]: bad.append(f"{k} mismatches +{mm} / dead {samples[-1][k]['dead']}")
+    if not show_histories(H, G): bad.append("histories differ")
+    print("\nresult: " + ("FAIL: " + "; ".join(bad) if bad else "no mismatches, link alive (check the ticks/s and delay figures against the plan)"), flush=True)
+    return 1 if bad else 0
+
+
+def parse_phases(text):
+    out = []
+    for part in text.split():
+        d, j, secs = (int(x) for x in part.split(","))
+        out.append((d, j, secs))
+    return out
 
 
 def main():
@@ -179,6 +411,13 @@ def main():
     ap.add_argument("--side", default="both", choices=("both", "host", "guest"), help="which copy's sends the simulator delays")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--json", action="store_true", help="also print the results as JSON")
+    ap.add_argument("--loss", type=int, default=0, help="net.sim loss %% added to every simulated condition")
+    ap.add_argument("--steps", help="adaptive delay: forced guest delays in order, e.g. \"3,7,6,5,4,3,2,1,5,1,3\"")
+    ap.add_argument("--step-trials", type=int, default=3, help="--steps: press trials per player at each delay")
+    ap.add_argument("--phases", help="adaptive delay: \"D,J,SECS ...\" net.sim phases (0,0 = clear)")
+    ap.add_argument("--adapt", action="store_true", help="adaptive delay: clear 20 s, --adapt-sim 60 s, clear 90 s, with the timeline")
+    ap.add_argument("--adapt-sim", type=int, nargs=2, default=(40, 15), metavar=("DELAY", "JITTER"))
+    ap.add_argument("--timeline", action="store_true", help="--phases: a line per second")
     a = ap.parse_args()
     random.seed(a.seed)
     H, G = Copy("game"), Copy("game2")
@@ -186,6 +425,13 @@ def main():
     if not ok:
         print("lockstep is not running on both copies in one epoch: start a session first (lobby_test.py --load --up 1)")
         return 2
+    if a.steps:
+        return run_steps(H, G, a)
+    if a.adapt:
+        a.timeline = True
+        return run_phases(H, G, a, [(0, 0, 20), (a.adapt_sim[0], a.adapt_sim[1], 60), (0, 0, 90)])
+    if a.phases:
+        return run_phases(H, G, a, parse_phases(a.phases))
     cases = (["clean"] if not a.sim or a.compare else []) + (["sim"] if a.sim else [])
     results = []
     for name in cases:
@@ -200,6 +446,7 @@ def main():
     print("\nresult: " + ("fingerprint mismatches or a dead link in " + ", ".join(bad) if bad else "no mismatches, link alive"), flush=True)
     if a.json:
         print(json.dumps(results, indent=1))
+    if not show_histories(H, G): bad.append("adapt histories")
     return 1 if bad else 0
 
 

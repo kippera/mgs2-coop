@@ -7013,6 +7013,14 @@ int guest_delay() { return std::max(1, g_ls_delay); }
 int host_delay() { return std::clamp(g_ls_delay_host, 0, 30); }
 int my_delay() { return g_ls_role == 1 ? host_delay() : guest_delay(); }     // this copy's own input
 int peer_delay() { return g_ls_role == 1 ? guest_delay() : host_delay(); }   // the peer's input
+// The guest delay can change inside an epoch (see "adaptive guest delay"); the guest's first slot of
+// the epoch stays the delay the epoch started with (g_ls_gd0, set in ls_epoch_begin, the host's
+// adopted by the guest before its tick 0). "The input exists from tick D on" uses these.
+int g_ls_gd0 = 3;
+int my_first() { return g_ls_role == 1 ? host_delay() : std::max(1, g_ls_gd0); }
+int peer_first() { return g_ls_role == 1 ? std::max(1, g_ls_gd0) : host_delay(); }
+// adaptive guest delay (host): config "adaptdelay 0|1", "adaptmin N", "adaptmax N", "adaptlo MS"
+bool g_dl_adapt_cfg = true; int g_dl_min = 1, g_dl_max = 15, g_dl_lo_ms = 25;
 bool g_fixed_time_cfg = false;   // the config's fixedtime (lobby sessions force it on; restored when one ends)
 bool g_delay_explicit = false;   // config "delay N": no automatic choice in lobby sessions
 std::wstring g_plugin_dir;
@@ -7049,6 +7057,10 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "lockstep %63s", a) == 1) g_ls_role = std::strcmp(a, "host") == 0 ? 1 : std::strcmp(a, "guest") == 0 ? 2 : 0;
         else if (std::sscanf(line, "delay %d", &v) == 1) { g_ls_delay = std::max(1, v); g_delay_explicit = true; }   // >= 1: a held tick 0 cannot wait for an input made inside its own pass
         else if (std::sscanf(line, "hostdelay %d", &v) == 1) g_ls_delay_host = std::clamp(v, 0, 30);   // the host's own input delay (shared setting; 0 default, 3 = the old even split)
+        else if (std::sscanf(line, "adaptdelay %d", &v) == 1) g_dl_adapt_cfg = v != 0;   // host: adapt the guest delay to the measured slack (off with an explicit "delay N")
+        else if (std::sscanf(line, "adaptmin %d", &v) == 1) g_dl_min = std::clamp(v, 1, 15);
+        else if (std::sscanf(line, "adaptmax %d", &v) == 1) g_dl_max = std::clamp(v, 1, 15);
+        else if (std::sscanf(line, "adaptlo %d", &v) == 1) g_dl_lo_ms = std::clamp(v, 0, 200);
         else if (std::sscanf(line, "spawntick %d", &v) == 1) g_ls_spawn_tick = v;
         else if (std::sscanf(line, "camtwin %d", &v) == 1) g_cam_twin = v != 0;
         else if (std::sscanf(line, "followhost %d", &v) == 1) g_follow_host = v != 0;
@@ -7500,7 +7512,7 @@ void autostart_pre_tick() {
 // own pad flags at +0x24 are kept). If the peer's input for T has not arrived, the game thread
 // waits for it. P2 is spawned on the same tick in both copies. After each tick both copies hash
 // all actors (minus the two clock actors) and compare hashes: the first mismatch is a desync.
-constexpr uint32_t kLsMagic = 0x334C324D;   // 'M2L3' (2: need fields; 3: need_in as tick + 1, delay1)
+constexpr uint32_t kLsMagic = 0x344C324D;   // 'M2L4' (2: need fields; 3: need_in as tick + 1, delay1; 4: gd0_1, dl_*)
 constexpr int kRing = 512;
 constexpr size_t kIn = 0x24;                // pad entry input fields
 #pragma pack(push, 1)
@@ -7530,7 +7542,11 @@ struct LsPacket {
     uint8_t flags;            // kFlHeld | kFlWantClock0 | kFlWantRng2k | kFlInEpoch
     uint8_t p1look;           // the sender's g_p1_look_tag (1 + the look P1 was built with in this epoch's area, 1: the area's own; 0: none / an older epoch)
     uint8_t delay1;           // the sender's own input delay (my_delay) + 1 (0: not sent); the guest adopts the host's before its tick 0
-    uint8_t npad_[1];
+    uint8_t gd0_1;            // host: the guest delay this epoch started with + 1 (0: not sent); the guest adopts it before its tick 0
+    uint32_t dl_seq, dl_epoch, dl_tick;   // host: the latest guest delay change (dl_announce), applied at dl_tick on both copies
+    uint8_t dl_value;
+    uint8_t gpass1;           // guest: the mean cost of its last 60 passes in ms + 1 (dl_guest_pass1; 0: not sent), for the host's controller
+    uint8_t dlpad_[2];
 };
 #pragma pack(pop)
 struct InSlot { uint32_t epoch, tick; bool have; unsigned char e[kIn]; };
@@ -7705,6 +7721,272 @@ LsPacket g_ls_last{};
 SafetyHookInline g_padpost_hook;
 const unsigned char kNeutral[kIn] = {3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0x80, 0x80, 0x80, 0x80};
 
+// ---- adaptive guest delay ----------------------------------------------------------------------------
+// The guest delay (g_ls_delay, the guest's input for T + delay) is chosen once per session from the
+// lobby's pings; a slower or jittery link then ran held (60+-60 ms at delay 3: 33 ticks/s). The host
+// measures the slack of the guest's inputs (lat_ready -> dl_observe) and raises the delay quickly when
+// ticks wait for them, lowers it slowly when they arrive well ahead (dl_control). A change is announced
+// like a warp: the host picks a tick S past every input in flight (dl_announce) and sends it in every
+// lockstep packet; both copies switch g_ls_delay at the start of S (ls_pre_tick -> dl_apply).
+// Tick T still uses slot T on both copies (the guest's g_ls_local[T], the host's g_ls_remote[T]); only
+// the guest's schedule moves, and the guest settles it before a slot is written and sent
+// (ls_place_capture): every slot from the epoch's first guest tick on is written exactly once, in
+// order, and never rewritten after it was sent. Raising by n leaves n slots without a capture: they
+// repeat the slot before (one-shot fields cleared, so no new press, sound or look pick). Lowering by
+// k gives k captures no slot of their own: each is carried and merged into the next written slot
+// (presses kept). So a late switch on one copy costs holds, never a desync. Off with an explicit
+// "delay N" or "hold 0" (slack is measured at the hold decision); bridge ls.adapt overrides it, and
+// ls.delay announces a change by hand. The guest follows announcements whatever its own settings.
+struct DelayChange { uint32_t seq = 0, epoch = 0, tick = 0; int value = 0; bool have = false; };
+DelayChange g_dl, g_dl_tx;   // g_dl: to apply on this copy; g_dl_tx: the host's latest, sent in every packet
+uint32_t g_dl_seq = 0, g_dl_done = 0, g_dl_done_epoch = 0;
+uint32_t g_dl_seen = 0;      // guest: the newest change seq taken (the host's seq only grows; reset with the numbering)
+int g_dl_prev = 0;           // the guest delay before the last applied change (the guest's packets from before S carry it)
+unsigned char g_dl_carry[kIn]; bool g_dl_carry_have = false; int64_t g_dl_carry_qpc = 0;   // guest: a capture whose slot already went out
+uint64_t g_dl_filled = 0, g_dl_merged = 0, g_dl_carried = 0, g_dl_ups = 0, g_dl_downs = 0, g_dl_dropped = 0, g_dl_late = 0;
+struct DlHist { uint32_t epoch, tick; int from, to; };
+DlHist g_dl_hist[16]; uint32_t g_dl_hist_n = 0;
+int g_dl_override = -1;      // bridge ls.adapt {on}: -1 none, 0 off, 1 on (even with an explicit delay)
+bool dl_adapt_on() { return g_hold_on && (g_dl_override >= 0 ? g_dl_override == 1 : g_dl_adapt_cfg && !g_delay_explicit); }
+// Controller state (host). Observations: one per tick that passed the hold decision with the guest's
+// input in hand (slack ms, held for INPUT, its first hold check's QPC). The window restarts at each
+// epoch, at each applied change's settle tick (S + new delay + 30: its first slot plus half a
+// second) and during an outage.
+struct DlObs { float slack; bool held; int64_t q; };
+constexpr uint32_t kDlObsN = 600;
+DlObs g_dl_obs[kDlObsN]; uint32_t g_dl_obs_n = 0;
+uint32_t g_dl_settle = 0, g_dl_settle_epoch = 0;
+ULONGLONG g_dl_outage_ms = 0, g_dl_last_raise_ms = 0, g_dl_frozen_until = 0;   // frozen: ~0 = until the late ticks clear, a lowering or a new epoch
+int g_dl_raise_run = 0, g_dl_noimp = 0;   // raises in the current run; windows after the last raise that showed no gain
+int g_dl_base_late = 0; float g_dl_base_p5 = 0; double g_dl_base_rate = 0;   // the window that triggered the last raise
+bool g_dl_slow_logged = false;
+uint32_t g_dl_ctl_seq = 0;   // the controller's latest change (dl_apply notes it as this session's adapted delay)
+// The guest's own pass cost (its packets' gpass1, the mean of its last 60 passes in ms): at
+// kDlSlowPassMs or more it cannot keep 60 ticks/s itself (a vsync-bound pass, about 17 ms, still
+// can), and when the ticks also run near what that pass allows (rate * pass >= 900: within 10 % of
+// 1000 / pass) the guest is the limit and no delay helps. Ticks well below it are latency-limited
+// (a slow guest on a slow link): raises go on.
+int g_dl_gpass = -1; ULONGLONG g_dl_gpass_ms = 0;
+constexpr int kDlSlowPassMs = 18;
+bool dl_guest_report(ULONGLONG now) { return g_dl_gpass >= 0 && g_dl_gpass_ms && now - g_dl_gpass_ms < 2000; }
+bool dl_guest_slow(ULONGLONG now, double rate) { return dl_guest_report(now) && g_dl_gpass >= kDlSlowPassMs && rate * g_dl_gpass >= 900.0; }
+// The largest single raise: a raise by n writes n + 1 slots in the guest's pass S, and an ordinary
+// packet carries the newest 8 inputs; past 7 the oldest filled slots reach the host only through a
+// held host's need reply (a hold of a round trip at the switch).
+constexpr int kDlRaiseStepMax = 7;
+// This session's adapted delay (host): the controller's last raise (noted when announced, so one an
+// epoch end dropped still counts) or its last applied lowering. An epoch start (ls_epoch_begin) and
+// the next game's pick (host_pick_delay) start from it when it is higher.
+int g_dl_sess_val = 0; uint32_t g_dl_sess_nonce = 0;
+void dl_sess_note(int v) { g_dl_sess_val = v; g_dl_sess_nonce = g_session_nonce; }
+int dl_sess_value() { return g_dl_sess_val > 0 && g_dl_sess_nonce == g_session_nonce ? g_dl_sess_val : 0; }
+int64_t qpc_now(); int64_t qpc_freq();
+void dl_ctl_reset() {
+    g_dl_obs_n = 0; g_dl_settle = 0; g_dl_settle_epoch = 0; g_dl_outage_ms = 0;
+    g_dl_raise_run = g_dl_noimp = 0; g_dl_frozen_until = 0; g_dl_slow_logged = false;
+}
+// Lobby start, resync restart, rejoin: nothing pending survives a new numbering.
+void dl_reset() {
+    g_dl = DelayChange{}; g_dl_tx = DelayChange{}; g_dl_done = g_dl_done_epoch = 0; g_dl_seen = 0;
+    g_dl_carry_have = false; dl_ctl_reset(); g_dl_frozen_until = 0; g_dl_last_raise_ms = 0;
+    g_dl_gpass = -1; g_dl_gpass_ms = 0;   // (g_dl_sess_val stays: it belongs to the session, see dl_sess_value)
+}
+// "" when scheduled, else why not. min_ticks (test tool ls.delay): S at least that far ahead.
+const char* dl_announce(int value, const char* why, uint32_t min_ticks = 0) {
+    if (g_ls_role != 1) return "only the host announces";
+    if (!g_ls_active || g_ls_off || g_ls_dead) return "lockstep is not running";
+    if (g_dl.have) return "a change is already on its way";
+    if (g_ls_T < 60) return "too early in the epoch";
+    // One change at a time, and the next only once the guest has surely run past the last one's tick
+    // (this copy's tick T needs the guest's slot T, written in a guest pass >= T - the larger delay):
+    // packets carry only the latest change, so one built after a new announcement must not be the
+    // first to reach a guest that has not applied the previous change yet.
+    if (g_dl_tx.seq && g_dl_tx.epoch == g_ls_epoch && g_ls_T < g_dl_tx.tick + static_cast<uint32_t>(std::max(guest_delay(), g_dl_prev)) + 2) return "the last change is still in flight";
+    value = std::clamp(value, 1, 15);
+    if (value == guest_delay()) return "no change";
+    DelayChange c; c.seq = ++g_dl_seq; c.epoch = g_ls_epoch; c.value = value; c.have = true;
+    c.tick = g_ls_T + static_cast<uint32_t>(std::max(guest_delay(), host_delay())) + 3;   // as warps / saves: the guest has it before it can run that tick
+    c.tick = std::max(c.tick, g_ls_T + min_ticks);
+    g_dl_tx = c; g_dl = c;
+    logf("delay: host announces guest delay %d -> %d at epoch %u tick %u (now %u; %s)", guest_delay(), value, c.epoch, c.tick, g_ls_T, why);
+    return "";
+}
+// ls_pre_tick, both copies: the announced change reaches its tick (or its epoch ended).
+void dl_apply() {
+    if (g_dl.epoch != g_ls_epoch) { ++g_dl_dropped; logf("delay: change %d for epoch %u tick %u dropped (now epoch %u)", g_dl.value, g_dl.epoch, g_dl.tick, g_ls_epoch); }
+    else {
+        if (g_ls_T != g_dl.tick) { ++g_dl_late; logf("delay: late (tick %u, wanted %u)", g_ls_T, g_dl.tick); }
+        int from = guest_delay();
+        g_dl_prev = from; g_ls_delay = std::max(1, g_dl.value);
+        g_dl_hist[g_dl_hist_n++ % 16] = DlHist{g_ls_epoch, g_ls_T, from, g_ls_delay};
+        if (g_ls_delay > from) ++g_dl_ups; else if (g_ls_delay < from) ++g_dl_downs;
+        if (g_ls_role == 1 && g_ls_delay < from) g_dl_frozen_until = 0;   // a lowering: raises may resume
+        if (g_ls_role == 1 && g_dl.seq == g_dl_ctl_seq) dl_sess_note(g_ls_delay);
+        logf("delay: guest delay %d -> %d at epoch %u tick %u", from, g_ls_delay, g_ls_epoch, g_ls_T);
+        if (g_ls_role == 1) { g_dl_settle = g_ls_T + static_cast<uint32_t>(g_ls_delay) + 30; g_dl_settle_epoch = g_ls_epoch; g_dl_obs_n = 0; }
+    }
+    g_dl_done = g_dl.seq; g_dl_done_epoch = g_dl.epoch; g_dl.have = false;
+}
+// lat_ready (host): the slack of the guest's input for tick T.
+void dl_observe(uint32_t T, float slack, bool held) {
+    if (g_ls_role != 1) return;
+    if (g_dl_settle_epoch == g_ls_epoch && T < g_dl_settle) return;
+    g_dl_obs[g_dl_obs_n++ % kDlObsN] = DlObs{slack, held, qpc_now()};
+}
+// lo2: the second-smallest slack; p5: the 5th percentile (with 60: the third-smallest); rate_t: ticks/s
+// without the two longest gaps (a single stall does not read as a hold-limited rate).
+struct DlWin { uint32_t n = 0; int held = 0, late = 0; float p10 = 0, p5 = 0, lo2 = 0; double rate = 0, rate_t = 0; };
+DlWin dl_window(uint32_t last) {
+    DlWin w; w.n = std::min({last, g_dl_obs_n, kDlObsN});
+    if (!w.n) return w;
+    std::vector<float> s; s.reserve(w.n);
+    int64_t q0 = 0, q1 = 0, prev = 0, gap1 = 0, gap2 = 0;   // the two longest gaps between observations
+    for (uint32_t i = g_dl_obs_n - w.n; i < g_dl_obs_n; ++i) {
+        const DlObs& o = g_dl_obs[i % kDlObsN];
+        s.push_back(o.slack); if (o.held) ++w.held; if (o.slack < 0) ++w.late;
+        if (i == g_dl_obs_n - w.n) q0 = o.q;
+        else { int64_t g = o.q - prev; if (g > gap1) { gap2 = gap1; gap1 = g; } else if (g > gap2) gap2 = g; }
+        prev = o.q; q1 = o.q;
+    }
+    std::sort(s.begin(), s.end());
+    w.p10 = s[std::min<size_t>(s.size() - 1, s.size() / 10)];
+    w.p5 = s[std::min<size_t>(s.size() - 1, s.size() / 20)];
+    w.lo2 = s[std::min<size_t>(s.size() - 1, 1)];
+    if (w.n >= 2 && q1 > q0) w.rate = (w.n - 1) * static_cast<double>(qpc_freq()) / static_cast<double>(q1 - q0);
+    if (w.n >= 6 && q1 - q0 > gap1 + gap2) w.rate_t = (w.n - 3) * static_cast<double>(qpc_freq()) / static_cast<double>(q1 - q0 - gap1 - gap2);
+    else w.rate_t = w.rate;
+    return w;
+}
+// ls_post_tick (host, after ++g_ls_T): raise fast, lower slowly.
+// Raise: in the last 60 observations >= 6 late (an INPUT-held tick counts: its slack is negative; a
+// 2-3 frame guest stutter is not latency), straight to the delay that covers the lateness, capped at
+// adaptmax: the current delay + ticks of the 5th-percentile slack + 1; when INPUT holds limited the
+// ticks (>= 6 held, under 56 ticks/s), at least what a hold-limited lockstep needs: it runs about
+// delay ticks per round trip (the guest runs tick T after the host's sample of T arrives, and its
+// input for T + delay reaches the host a trip later), so the round trip is delay / rate and 60/s
+// needs delay * 60 / rate + 1 (the slack alone understates it: it is measured against ticks the
+// holds already slowed). The next window (from the settle tick) may raise again while still late.
+// No raise while the guest reports its own pass at kDlSlowPassMs or more and the ticks run near what
+// that pass allows (a slow guest: no delay helps; dl_guest_slow). Each raise is at most
+// kDlRaiseStepMax. Without that report (an older guest): when the first window after a raise shows
+// no gain over the window that triggered it (late count down by a quarter, the 5th percentile up by
+// 12 ms, or the rate up by 15 %), one more window is waited for; no gain there either: no raise until
+// the late ticks clear (under 3 of 60), a lowering, a new epoch or a report. The delay is never
+// lowered for it.
+// Lower: 600 observations (10 s) with no INPUT hold, p10 >= adaptlo and the second-smallest slack >=
+// one tick + 5 ms, 20 s after the last raise, by 1. No cycling: the lowering moves the slack by 16.7
+// ms, so at most one observation in 600 can turn late (about 1 late tick per 10 s), far below the
+// raise trigger's 6 in 60.
+// Outage (no packet for 150 ms, or one INPUT hold past 750 ms): silence, not latency; the window is
+// cleared until 3 s after it.
+void dl_control() {
+    if (g_ls_role != 1 || !g_ls_active || g_ls_dead || g_ls_off || !g_ls_remote_any || !dl_adapt_on()) return;
+    uint32_t T = g_ls_T;
+    if (T < 120 || g_dl.have) return;
+    if (g_dl_settle_epoch == g_ls_epoch && T < g_dl_settle) return;
+    ULONGLONG now = GetTickCount64();
+    if (g_dl_outage_ms && now - g_dl_outage_ms < 3000) { g_dl_obs_n = 0; return; }
+    int d = guest_delay();
+    if (g_dl_obs_n >= 60) {
+        DlWin w = dl_window(60);
+        if (g_dl_frozen_until && w.late < 3) {
+            logf("delay: the late ticks cleared (%d of 60 at delay %d): raises allowed again", w.late, d);
+            g_dl_frozen_until = 0; g_dl_raise_run = g_dl_noimp = 0;
+        }
+        bool report = dl_guest_report(now);   // the guest reports its pass cost: the no-gain fallback is not needed
+        if (report && g_dl_frozen_until == ~0ULL) {
+            logf("delay: the guest reports its pass at %d ms (not a slow guest): raises allowed again", g_dl_gpass);
+            g_dl_frozen_until = 0; g_dl_raise_run = g_dl_noimp = 0;
+        }
+        if (w.late >= 6) {
+            if (dl_guest_slow(now, w.rate_t)) {
+                if (!g_dl_slow_logged) { g_dl_slow_logged = true; logf("delay: %d of 60 late at delay %d, but the guest's own pass takes %d ms (it cannot keep 60 ticks/s): no raise while it does", w.late, d, g_dl_gpass); }
+                g_dl_raise_run = g_dl_noimp = 0;   // a later raise is not judged against windows from before
+                return;
+            }
+            if (g_dl_slow_logged) { g_dl_slow_logged = false; logf("delay: the guest's pass is down to %d ms: raises allowed again", g_dl_gpass); }
+            if (now < g_dl_frozen_until || d >= g_dl_max) return;
+            if (g_dl_raise_run > 0 && !report) {   // no report from the guest: a window after the last raise, still late: did the raise help?
+                bool gain = w.late * 4 <= g_dl_base_late * 3 || w.p5 >= g_dl_base_p5 + 12.0f || w.rate_t >= g_dl_base_rate * 1.15;
+                if (!gain) {
+                    if (++g_dl_noimp >= 2) {
+                        g_dl_frozen_until = ~0ULL; g_dl_noimp = 0; g_dl_raise_run = 0;
+                        logf("delay: the raise to %d did not lower the late ticks (%d of 60 late, p5 %.1f ms, %.1f ticks/s; before it %d, %.1f ms, %.1f ticks/s), twice: a slow guest, not latency? No raise until they clear, a lowering or a new epoch (delay stays %d)",
+                             d, w.late, w.p5, w.rate_t, g_dl_base_late, g_dl_base_p5, g_dl_base_rate, d);
+                        return;
+                    }
+                    logf("delay: no gain yet from the raise to %d (%d of 60 late, p5 %.1f ms; before it %d, %.1f ms): one more window before the next raise", d, w.late, w.p5, g_dl_base_late, g_dl_base_p5);
+                    g_dl_obs_n = 0;   // a fresh window
+                    return;
+                }
+                g_dl_noimp = 0;
+            }
+            int by_slack = d + static_cast<int>(std::ceil(-std::min(w.p5, 0.0f) / (1000.0f / 60.0f))) + 1;
+            int by_rate = w.held >= 6 && w.rate_t > 0 && w.rate_t < 56 ? static_cast<int>(std::ceil(d * 60.0 / w.rate_t)) + 1 : 0;
+            int to = std::clamp(std::max(by_slack, by_rate), d + 1, std::min(g_dl_max, d + kDlRaiseStepMax));
+            char why[160]; std::snprintf(why, sizeof why, "raise: %d held, %d late of 60, p5 %.1f p10 %.1f ms, %.1f ticks/s; covers: slack %d, rate %d", w.held, w.late, w.p5, w.p10, w.rate_t, by_slack, by_rate);
+            if (!*dl_announce(to, why)) {
+                g_dl_ctl_seq = g_dl.seq; dl_sess_note(to);
+                g_dl_base_late = w.late; g_dl_base_p5 = w.p5; g_dl_base_rate = w.rate_t;
+                ++g_dl_raise_run; g_dl_noimp = 0; g_dl_last_raise_ms = now;
+            }
+            return;
+        }
+        if (g_dl_slow_logged) { g_dl_slow_logged = false; logf("delay: the late ticks cleared (guest pass %d ms)", g_dl_gpass); }
+        g_dl_raise_run = 0; g_dl_noimp = 0;
+    }
+    if (g_dl_obs_n >= kDlObsN && d > std::max(1, g_dl_min) && (!g_dl_last_raise_ms || now - g_dl_last_raise_ms >= 20000)) {
+        DlWin w = dl_window(kDlObsN);
+        if (w.held == 0 && w.p10 >= static_cast<float>(g_dl_lo_ms) && w.lo2 >= 1000.0f / 60 + 5) {
+            // Lower in proportion to the headroom: after k ticks less, the second-smallest slack of the
+            // last 600 must still be >= 5 ms, with one more tick kept in hand (jitter); 1..4 per step.
+            int k = std::clamp(static_cast<int>(std::floor((w.lo2 - 5.0f) / (1000.0f / 60.0f))) - 1, 1, 4);
+            int to = std::max(std::max(1, g_dl_min), d - k);
+            char why[112]; std::snprintf(why, sizeof why, "lower: no hold in 600, p10 %.1f lo2 %.1f ms, %.1f ticks/s; by %d", w.p10, w.lo2, w.rate, d - to);
+            if (!*dl_announce(to, why)) g_dl_ctl_seq = g_dl.seq;
+        }
+    }
+}
+Value dl_value() {
+    Value o = Value::object();
+    ULONGLONG now = GetTickCount64();
+    o.set("on", dl_adapt_on()); o.set("cfg", g_dl_adapt_cfg); o.set("override", static_cast<double>(g_dl_override)); o.set("explicit", g_delay_explicit);
+    o.set("min", static_cast<double>(g_dl_min)); o.set("max", static_cast<double>(g_dl_max)); o.set("loMs", static_cast<double>(g_dl_lo_ms));
+    o.set("delay", static_cast<double>(guest_delay())); o.set("gd0", static_cast<double>(g_ls_gd0)); o.set("prev", static_cast<double>(g_dl_prev));
+    if (g_dl.have) {
+        Value p = Value::object();
+        p.set("seq", static_cast<double>(g_dl.seq)); p.set("epoch", static_cast<double>(g_dl.epoch)); p.set("tick", static_cast<double>(g_dl.tick)); p.set("value", static_cast<double>(g_dl.value));
+        o.set("pending", p);
+    } else o.set("pending", Value());
+    o.set("ups", static_cast<double>(g_dl_ups)); o.set("downs", static_cast<double>(g_dl_downs));
+    o.set("filled", static_cast<double>(g_dl_filled)); o.set("merged", static_cast<double>(g_dl_merged)); o.set("carried", static_cast<double>(g_dl_carried));
+    o.set("dropped", static_cast<double>(g_dl_dropped)); o.set("late", static_cast<double>(g_dl_late));
+    Value h = Value::array();
+    for (uint32_t i = g_dl_hist_n > 16 ? g_dl_hist_n - 16 : 0; i < g_dl_hist_n; ++i) {
+        const DlHist& e = g_dl_hist[i % 16];
+        Value x = Value::object();
+        x.set("epoch", static_cast<double>(e.epoch)); x.set("tick", static_cast<double>(e.tick)); x.set("from", static_cast<double>(e.from)); x.set("to", static_cast<double>(e.to));
+        h.push(x);
+    }
+    o.set("history", h);
+    if (g_ls_role == 1) {
+        DlWin w60 = dl_window(60), w600 = dl_window(kDlObsN);
+        Value w = Value::object();
+        w.set("n", static_cast<double>(std::min(g_dl_obs_n, kDlObsN)));
+        w.set("p10", static_cast<double>(w600.p10)); w.set("lo2", static_cast<double>(w600.lo2)); w.set("held", static_cast<double>(w600.held));
+        w.set("p10_60", static_cast<double>(w60.p10)); w.set("p5_60", static_cast<double>(w60.p5)); w.set("rateT60", w60.rate_t); w.set("held60", static_cast<double>(w60.held)); w.set("late60", static_cast<double>(w60.late)); w.set("rate60", w60.rate);
+        o.set("window", w);
+        o.set("settleTick", static_cast<double>(g_dl_settle));
+        o.set("frozenMs", g_dl_frozen_until == ~0ULL ? -1.0 : static_cast<double>(g_dl_frozen_until > now ? g_dl_frozen_until - now : 0));   // -1: until the late ticks clear, a lowering or a new epoch
+        o.set("outageAgoMs", g_dl_outage_ms ? static_cast<double>(now - g_dl_outage_ms) : -1.0);
+        o.set("lastRaiseAgoMs", g_dl_last_raise_ms ? static_cast<double>(now - g_dl_last_raise_ms) : -1.0);
+        o.set("raiseRun", static_cast<double>(g_dl_raise_run)); o.set("noGain", static_cast<double>(g_dl_noimp));
+        o.set("guestPassMs", g_dl_gpass_ms ? static_cast<double>(g_dl_gpass) : -1.0); o.set("slowGuest", dl_guest_slow(now, w60.rate_t));
+        o.set("sessionDelay", static_cast<double>(dl_sess_value()));
+    }
+    return o;
+}
+
 // Fingerprint parts per tick, logged by each copy at the first desync so the two logs can be compared.
 // head: the state block's first 0x200 bytes (the hashed part "block"), logged as hex for the desync
 // tick and the one before, so the two logs name the differing offset (256 KB for the ring).
@@ -7813,6 +8095,19 @@ struct LatStat {
     }
 };
 LatStat g_lat_pass, g_lat_slack_in, g_lat_slack_snd;
+// guest (ls_fill): the mean cost of its last 60 passes, ms + 1 (0: none yet), for the host's adaptive
+// guest delay (dl_guest_slow); refreshed every 250 ms.
+uint8_t dl_guest_pass1() {
+    static ULONGLONG last = 0; static uint8_t v = 0;
+    ULONGLONG now = GetTickCount64();
+    if (last && now - last < 250) return v;
+    last = now;
+    size_t k = static_cast<size_t>(std::min<uint64_t>(g_lat_pass.n, 60));
+    if (!k) return v = 0;
+    double sum = 0;
+    for (size_t i = 0; i < k; ++i) sum += g_lat_pass.v[(g_lat_pass.n - 1 - i) % kLatKeep];
+    return v = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(sum / static_cast<double>(k))), 0, 253) + 1);
+}
 enum { HR_INPUT, HR_SOUND, HR_CLOCK0, HR_RNG2K, HR_TEST, HR_OTHER, HR_N };
 const char* const kHrName[HR_N] = {"INPUT", "SOUND", "CLOCK0", "RNG2K", "TEST", "other"};
 uint64_t g_holds_by[HR_N], g_hold_frames_by[HR_N];
@@ -7832,12 +8127,13 @@ void lat_pads_start() {
             if (e.seq && e.ran && !e.next && e.epoch == g_ls_epoch) { if (!now) now = qpc_now(); e.next = now; }
         }
 }
-// ls_pads, after the capture (filters applied): a newly pressed button in this copy's input for 'sched'.
-void lat_capture(uint32_t sched, const unsigned char* e) {
+// ls_pads, after the capture (filters applied): a newly pressed button in this copy's input for 'sched'
+// (ls_place_capture: the written slot; cap: a carried capture's own time, 0 = now).
+void lat_capture(uint32_t sched, const unsigned char* e, int64_t cap = 0) {
     uint32_t b; std::memcpy(&b, e + 4, 4);
     uint32_t nw = b & ~g_lat_prev_cap; g_lat_prev_cap = b;
     if (!nw) return;
-    g_lat_local[g_lat_nl++ % kLatN] = LatEv{++g_lat_seq, g_ls_epoch, sched, nw, qpc_now(), 0, 0};
+    g_lat_local[g_lat_nl++ % kLatN] = LatEv{++g_lat_seq, g_ls_epoch, sched, nw, cap ? cap : qpc_now(), 0, 0};
 }
 // ls_pads, once tick T's inputs are chosen: local events of T ran now; a newly pressed button in the
 // peer's input for T is a remote event.
@@ -7858,9 +8154,14 @@ void lat_ready() {
     uint32_t T = g_ls_T;
     if (!g_ls_active || g_ls_dead || g_ls_off || g_lat_want_tick != T || g_lat_want_epoch != g_ls_epoch || g_lat_done_tick == T) return;
     g_lat_done_tick = T;
-    if (T >= static_cast<uint32_t>(peer_delay())) {
+    if (T >= static_cast<uint32_t>(peer_first())) {
         const InSlot& r = g_ls_remote[T % kRing];
-        if (r.have && r.epoch == g_ls_epoch && r.tick == T && g_ls_remote_rx[T % kRing]) g_lat_slack_in.add(static_cast<float>(qpc_ms(g_lat_want_qpc - g_ls_remote_rx[T % kRing])));
+        if (r.have && r.epoch == g_ls_epoch && r.tick == T && g_ls_remote_rx[T % kRing]) {
+            float sl = static_cast<float>(qpc_ms(g_lat_want_qpc - g_ls_remote_rx[T % kRing]));
+            g_lat_slack_in.add(sl);
+            extern ULONGLONG g_hold_since; extern const char* g_hold_reason;   // runs before hold_end: the hold this tick had, if any
+            dl_observe(T, sl, g_hold_since != 0 && std::strcmp(g_hold_reason, "INPUT") == 0);
+        }
     }
     if (g_ls_role == 2 && g_snd_sync) {
         const SndSlot& x = g_snd_remote[T % kRing];
@@ -7893,8 +8194,9 @@ void lat_minute() {
         if (g_holds_by[i] != holds0[i] || g_hold_frames_by[i] != frames0[i])
             n += std::snprintf(hb + n, sizeof hb - n, " %s %llu/%llu", kHrName[i], static_cast<unsigned long long>(g_holds_by[i] - holds0[i]), static_cast<unsigned long long>(g_hold_frames_by[i] - frames0[i]));
     if (!n) std::snprintf(hb, sizeof hb, " none");
-    logf("latency: %.0f s, %s ticks; delays host %d guest %d; pass ms p10/p50/p90/max %s; holds/frames%s; slack ms p10/p50/p90/min input %s sound %s",
-         (now - last) / 1000.0, epoch0 == g_ls_epoch ? std::to_string(g_ls_T - tick0).c_str() : "(new epoch)", host_delay(), guest_delay(), pass, hb, sin, ssnd);
+    logf("latency: %.0f s, %s ticks; delays host %d guest %d (changes up %llu down %llu); pass ms p10/p50/p90/max %s; holds/frames%s; slack ms p10/p50/p90/min input %s sound %s",
+         (now - last) / 1000.0, epoch0 == g_ls_epoch ? std::to_string(g_ls_T - tick0).c_str() : "(new epoch)", host_delay(), guest_delay(),
+         static_cast<unsigned long long>(g_dl_ups), static_cast<unsigned long long>(g_dl_downs), pass, hb, sin, ssnd);
     last = now; std::memcpy(holds0, g_holds_by, sizeof holds0); std::memcpy(frames0, g_hold_frames_by, sizeof frames0); tick0 = g_ls_T; epoch0 = g_ls_epoch; pass0 = g_lat_pass.n; sin0 = g_lat_slack_in.n; ssnd0 = g_lat_slack_snd.n;
 }
 
@@ -7955,6 +8257,11 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
         pk.rng2k = g_ls_rng2k; pk.rng2k_have = g_ls_rng2k_have && g_ls_role == 1;
         pk.p1look = g_p1_look_tag;
         if (g_ls_role == 1 && g_wp_tx.seq) { pk.wp_seq = g_wp_tx.seq; pk.wp_epoch = g_wp_tx.epoch; pk.wp_tick = g_wp_tx.tick; std::memcpy(pk.wp_area, g_wp_tx.area, sizeof pk.wp_area); pk.wp_has_pos = g_wp_tx.has_pos; std::memcpy(pk.wp_pos, g_wp_tx.pos, sizeof pk.wp_pos); }
+        if (g_ls_role == 1) {   // the guest delay this epoch started with, and the latest guest delay change
+            pk.gd0_1 = static_cast<uint8_t>(std::clamp(g_ls_gd0, 1, 30) + 1);
+            if (g_dl_tx.seq) { pk.dl_seq = g_dl_tx.seq; pk.dl_epoch = g_dl_tx.epoch; pk.dl_tick = g_dl_tx.tick; pk.dl_value = static_cast<uint8_t>(g_dl_tx.value); }
+        }
+        if (g_ls_role == 2) pk.gpass1 = dl_guest_pass1();   // the guest's own pass cost, for the host's controller
         if (g_ls_role == 1 && g_sv_seq) { pk.sv_seq = g_sv_host.seq ? g_sv_host.seq : g_sv_seq; pk.sv_epoch = g_sv_host.epoch; pk.sv_tick = g_sv_host.tick; pk.sv_op = g_sv_host.op; pk.sv_res = g_sv_host.res; }
     } else {
         pk.clock0 = pv.clock0; pk.frame0 = pv.frame0; pk.rng2 = pv.rng2; pk.world = pv.world; std::memcpy(pk.area, pv.area, 16);
@@ -7993,8 +8300,8 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
     pk.delay1 = static_cast<uint8_t>(my_delay() + 1);
     pk.flags = g_ls_flags | (g_ls_active ? kFlInEpoch : 0);
     if (g_ls_active) {
-        uint32_t pd = static_cast<uint32_t>(peer_delay());   // the peer's input exists from its delay on (0: tick 0; the window is then just T)
-        uint32_t lo = std::max(g_ls_T, pd);
+        uint32_t pd = static_cast<uint32_t>(peer_delay());   // the peer's input exists from its first slot on (0: tick 0; the window is then just T)
+        uint32_t lo = std::max(g_ls_T, static_cast<uint32_t>(peer_first()));
         pk.need_in = lo + pd + 1 + 1;   // tick + 1
         for (uint32_t t = lo; t <= lo + pd; ++t) {
             const InSlot& r = g_ls_remote[t % kRing];
@@ -8053,6 +8360,7 @@ void ls_forget_prev() {
     std::memset(g_prev_in, 0, sizeof g_prev_in); std::memset(g_prev_snd, 0, sizeof g_prev_snd);
     g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;
     g_tail_q.clear();
+    dl_reset();   // a pending guest delay change belongs to the old numbering
 }
 void ls_receive() {
     // A datagram-sized buffer (save chunks are larger than a lockstep packet) and the sender's
@@ -8084,16 +8392,32 @@ void ls_receive() {
             if (asks || (!g_ls_active && (pk.flags & kFlInEpoch))) ls_reply(-1, pk);
         }
         if (pk.epoch != g_ls_epoch || !g_ls_active) continue;
+        if (g_ls_role == 1 && pk.gpass1) { g_dl_gpass = pk.gpass1 - 1; g_dl_gpass_ms = GetTickCount64(); }   // the guest's own pass cost (dl_guest_slow)
         if (pk.delay1 && pk.delay1 - 1 != peer_delay()) {   // the peer's own input delay differs from what this copy expects
             static uint32_t warned_epoch = 0; extern bool g_clock0_gaveup;
             if (g_ls_role == 2 && !g_ls_have_clock0 && !g_clock0_gaveup && g_ls_T == 0) {   // before the guest's tick 0 (its CLOCK0 hold): take the host's
                 logf("lockstep: host delay %d from the host's packets (was %d)", pk.delay1 - 1, g_ls_delay_host);
                 g_ls_delay_host = pk.delay1 - 1;
+            } else if (g_ls_role == 1 && (pk.delay1 - 1 == g_dl_prev || (g_dl.have && pk.delay1 - 1 == g_dl.value) || pk.my_T == 0)) {
+                // a guest delay change in flight (the guest switches up to the host delay ticks before or after
+                // this copy), or the guest before its tick 0 (it adopts gd0_1 there)
             } else if (warned_epoch != g_ls_epoch) {
                 warned_epoch = g_ls_epoch;
                 logf("lockstep: the %s's input delay is %d, this copy expects %d (epoch %u tick %u): set delay / hostdelay alike on both copies",
                      g_ls_role == 1 ? "guest" : "host", pk.delay1 - 1, peer_delay(), g_ls_epoch, g_ls_T);
             }
+        }
+        extern bool g_clock0_gaveup;
+        if (g_ls_role == 2 && pk.gd0_1 >= 2 && pk.gd0_1 - 1 != g_ls_gd0 && !g_ls_have_clock0 && !g_clock0_gaveup && g_ls_T == 0) {
+            // the epoch's first guest slot must be the same on both copies (else one waits for a slot the
+            // other never writes): before the guest's tick 0 it takes the host's (config-mode lockstep
+            // with different "delay" lines, or a change one copy dropped)
+            logf("lockstep: guest delay %d from the host's packets at the start of epoch %u (was %d)", pk.gd0_1 - 1, g_ls_epoch, g_ls_gd0);
+            g_ls_gd0 = g_ls_delay = pk.gd0_1 - 1;
+        }
+        if (g_ls_role == 2 && pk.dl_seq > g_dl_seen && pk.dl_epoch == g_ls_epoch && pk.dl_tick) {   // newer only: a late resend of an applied change must not come back
+            g_dl = DelayChange{pk.dl_seq, pk.dl_epoch, pk.dl_tick, pk.dl_value, true}; g_dl_seen = pk.dl_seq;
+            logf("delay: the host's guest delay change %d -> %d at epoch %u tick %u (now %u)", guest_delay(), g_dl.value, g_dl.epoch, g_dl.tick, g_ls_T);
         }
         if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_peer_world = pk.world; std::memcpy(g_ls_peer_area, pk.area, 16); g_ls_peer_area[15] = 0; g_ls_have_clock0 = true; }
         if (g_ls_role == 2 && pk.rng2k_have && !g_ls_rng2k_have) { g_ls_rng2k = pk.rng2k; g_ls_rng2k_have = true; }
@@ -8233,6 +8557,63 @@ uint32_t hooked_stream() {
 }
 void chat_filter_input(unsigned char* e);
 void look_stamp_input(unsigned char* e); void look_take_request(const unsigned char* guest);
+// Adaptive guest delay (see there): the one-shot fields of an input entry, which a repeated entry must
+// not deliver twice: bytes 2..3 (a sound request, 0x8000 = set), 8..9 (a look pick, 0x8000 = set),
+// 0xA (Nikita moved) and the float at 0xC (the Nikita mouse term of one capture).
+void dl_clear_oneshots(unsigned char* e) {
+    std::memset(e + 2, 0, 2); std::memset(e + 8, 0, 2); e[0xA] = 0;
+    float z = 0.0f; std::memcpy(e + 0xC, &z, 4);
+}
+// Two captures for one slot (lowering): the newer one's input, plus a press seen only in the older one
+// (against prevb, the buttons of the slot before: held for this tick, released in the next), its
+// pressure the larger of the two; a one-shot request of either (the newer's when both); both Nikita
+// mouse terms. Computed on the guest only and sent, so both copies run the same bytes.
+void dl_merge(unsigned char* out, const unsigned char* older, const unsigned char* newer, uint32_t prevb) {
+    std::memcpy(out, newer, kIn);
+    uint32_t bo, bn; std::memcpy(&bo, older + 4, 4); std::memcpy(&bn, newer + 4, 4);
+    uint32_t added = bo & ~prevb & ~bn, b = bn | (bo & ~prevb);
+    std::memcpy(out + 4, &b, 4);
+    if (added) for (size_t i = 0x18; i < kIn; ++i) out[i] = std::max(older[i], newer[i]);
+    for (size_t o : {size_t{2}, size_t{8}}) {
+        uint16_t vn; std::memcpy(&vn, newer + o, 2);
+        if (!(vn & 0x8000u)) std::memcpy(out + o, older + o, 2);
+    }
+    out[0xA] = static_cast<unsigned char>(older[0xA] | newer[0xA]);
+    float fo, fn; std::memcpy(&fo, older + 0xC, 4); std::memcpy(&fn, newer + 0xC, 4);
+    fo += fn; std::memcpy(out + 0xC, &fo, 4);
+}
+// ls_pads step 1: this copy's capture goes to slot 'sched' (T + its delay now). Slots are written in
+// order, each once: when the delay went up, the slots between the newest written one and sched repeat
+// the newest (one-shots cleared); when it went down, sched is at or below the newest (already sent):
+// the capture is carried and merged into the next written slot. The epoch's first capture writes its
+// slot (rings cleared: nothing written yet). The host's delay is constant in an epoch: never either.
+void ls_place_capture(uint32_t sched, const unsigned char* cap) {
+    uint32_t newest = g_ls_newest_in;
+    const InSlot& last = g_ls_local[newest % kRing];
+    bool valid = last.have && last.epoch == g_ls_epoch && last.tick == newest;
+    uint32_t prevb = 0;
+    unsigned char prev[kIn];
+    if (valid) { std::memcpy(prev, last.e, kIn); std::memcpy(&prevb, prev + 4, 4); }
+    if (valid && sched <= newest) {   // carry
+        if (g_dl_carry_have) { unsigned char m[kIn]; dl_merge(m, g_dl_carry, cap, prevb); std::memcpy(g_dl_carry, m, kIn); }
+        else { std::memcpy(g_dl_carry, cap, kIn); g_dl_carry_have = true; g_dl_carry_qpc = qpc_now(); }
+        ++g_dl_carried;
+        return;
+    }
+    if (valid)
+        for (uint32_t t = newest + 1; t < sched; ++t) {   // fill
+            InSlot& f = g_ls_local[t % kRing];
+            f.epoch = g_ls_epoch; f.tick = t; f.have = true; std::memcpy(f.e, prev, kIn); dl_clear_oneshots(f.e);
+            ++g_dl_filled;
+        }
+    InSlot& mine = g_ls_local[sched % kRing];
+    int64_t cap_qpc = 0;
+    if (g_dl_carry_have) { dl_merge(mine.e, g_dl_carry, cap, prevb); g_dl_carry_have = false; cap_qpc = g_dl_carry_qpc; ++g_dl_merged; }
+    else std::memcpy(mine.e, cap, kIn);
+    mine.epoch = g_ls_epoch; mine.tick = sched; mine.have = true;
+    lat_capture(sched, mine.e, cap_qpc);
+    ls_build_packet(sched);
+}
 void ls_pads() {
     uint32_t T = g_ls_T;
     unsigned char* pad0 = g_base + 0x167D710;
@@ -8241,15 +8622,14 @@ void ls_pads() {
     ls_receive();
     // 1. capture local input for T + this copy's delay (the host's may be 0: used in this very tick), send
     uint32_t sched = T + static_cast<uint32_t>(my_delay());
-    InSlot& mine = g_ls_local[sched % kRing];
     // The input is the unfiltered direct pad (pad 0 is already filtered by the game's pad flags,
     // e.g. zeroed during the VR briefing, which reads the direct pad).
-    mine.epoch = g_ls_epoch; mine.tick = sched; mine.have = true; std::memcpy(mine.e, g_base + 0x167D7B0, kIn);
-    nik_mouse_capture(mine.e);   // bytes 0xA..0xF: this player's Nikita mouse throttle (before the filter: its neutral input clears them)
-    chat_filter_input(mine.e);   // chat box open: neutral; quick-chat buttons removed (both copies get the result)
-    look_stamp_input(mine.e);    // bytes 8..9: this copy's look pick or none (after the filter: its neutral input clears them)
-    if (g_ls_role == 2 && g_cam_twin && g_cam_view_p2 && g_p2) p2_stick_rotate(mine.e);
-    lat_capture(sched, mine.e);
+    unsigned char cap[kIn]; std::memcpy(cap, g_base + 0x167D7B0, kIn);
+    nik_mouse_capture(cap);   // bytes 0xA..0xF: this player's Nikita mouse throttle (before the filter: its neutral input clears them)
+    chat_filter_input(cap);   // chat box open: neutral; quick-chat buttons removed (both copies get the result)
+    look_stamp_input(cap);    // bytes 8..9: this copy's look pick or none (after the filter: its neutral input clears them)
+    if (g_ls_role == 2 && g_cam_twin && g_cam_view_p2 && g_p2) p2_stick_rotate(cap);
+    ls_place_capture(sched, cap);   // slot sched (filling / carrying across a guest delay change); lat_capture; the packets' newest tick
     if (g_snd_sync) {   // this copy's real sound state at the start of tick T (only the host's is used)
         SndSlot& x = g_snd_local[T % kRing];
         x.epoch = g_ls_epoch; x.tick = T; x.have = true;
@@ -8257,17 +8637,16 @@ void ls_pads() {
         for (int ch = 0; ch < 8; ++ch) x.s.ch[ch] = at<uint32_t>(0x16EB054 + ch * 0x74);
         x.s.stream = stream_state_real();
     }
-    ls_build_packet(sched);
     ls_send();
     // 2. inputs for T: local (neutral before this copy's delay has passed), remote (neutral before the
     // peer's delay has passed, then wait for it)
     const unsigned char* local = kNeutral;
-    if (T >= static_cast<uint32_t>(my_delay())) {
+    if (T >= static_cast<uint32_t>(my_first())) {
         const InSlot& l = g_ls_local[T % kRing];
         if (l.have && l.epoch == g_ls_epoch && l.tick == T) local = l.e;
     }
     const unsigned char* remote = kNeutral;
-    if (T >= static_cast<uint32_t>(peer_delay()) && !g_ls_dead) {
+    if (T >= static_cast<uint32_t>(peer_first()) && !g_ls_dead) {
         ULONGLONG t0 = GetTickCount64(), last_send = t0;
         bool waited = false;
         g_ls_flags |= kFlHeld;
@@ -8587,6 +8966,7 @@ void host_pick_delay(LobbyPacket& ng) {
     if (!g_delay_explicit && !g_rtt.empty()) {
         int d = auto_delay();
         logf("lobby: round trip median %d ms, 90%% %d ms (%zu samples): input delay %d (host delay %d)", rtt_pct(50), rtt_pct(90), g_rtt.size(), d, host_delay());
+        if (int sv = std::min(dl_sess_value(), g_dl_max); dl_adapt_on() && sv > d) { logf("lobby: input delay %d, this session's adapted delay (higher than the pick)", sv); d = sv; }
         g_ls_delay = d;
     }
     ng.pad_[0] = static_cast<uint8_t>(g_ls_delay);
@@ -10870,7 +11250,11 @@ void ls_epoch_begin() {
             ls_keep_prev();
             g_ls_newest_in = 0; g_ls_flags = 0;
             g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;   // anything stored for the new number is stale
-            ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0; g_ls_remote_any = false; lat_epoch_reset();
+            if (int sv = std::min(dl_sess_value(), g_dl_max); g_ls_role == 1 && dl_adapt_on() && sv > guest_delay()) {   // the session's adapted delay (a raise the epoch end dropped); the guest adopts gd0_1 before its tick 0
+                logf("delay: epoch %u starts at this session's adapted guest delay %d (was %d)", g_ls_epoch + 1, sv, guest_delay());
+                g_ls_delay = sv;
+            }
+            ++g_ls_epoch; g_ls_gd0 = guest_delay(); g_dl_carry_have = false; dl_ctl_reset(); g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0; g_ls_remote_any = false; lat_epoch_reset();
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0; g_look_req = -1; g_look_inflight = false;
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             door_reset();
@@ -10958,6 +11342,7 @@ void ls_pre_tick() {
         }
         g_wp_done = g_wp.seq; g_wp.have = false;
     }
+    if (g_ls_active && g_dl.have && (g_dl.epoch != g_ls_epoch || g_ls_T >= g_dl.tick)) dl_apply();   // before the pad actor: this tick's capture already uses the new delay
     if (g_ls_active && !g_equips.empty()) ls_apply_equips();
     if (g_ls_active && g_ls_T == kRng2Tick) {
         if (g_ls_role == 1) { g_ls_rng2k = at<uint32_t>(0x98AE08); g_ls_rng2k_have = true; }
@@ -11036,7 +11421,7 @@ bool ls_ready(const char** why) {
     if (g_holdtest_left > 0) { *why = "TEST"; return false; }
     if (g_ls_role == 2 && !g_ls_have_clock0 && !g_clock0_gaveup) { *why = "CLOCK0"; return false; }
     if (g_ls_role == 2 && T == kRng2Tick && !g_ls_rng2k_have && !g_rng2k_gaveup) { *why = "RNG2K"; return false; }
-    if (T >= static_cast<uint32_t>(peer_delay())) {   // the guest with host delay 0: from tick 0 (the host's tick-T input comes with its tick-T sound sample)
+    if (T >= static_cast<uint32_t>(peer_first())) {   // the guest with host delay 0: from tick 0 (the host's tick-T input comes with its tick-T sound sample)
         const InSlot& r = g_ls_remote[T % kRing];
         if (!(r.have && r.epoch == g_ls_epoch && r.tick == T)) { *why = "INPUT"; return false; }
     }
@@ -11076,6 +11461,9 @@ bool ls_hold_frame() {
     }
     ULONGLONG now = GetTickCount64();
     if (!g_hold_since) { g_hold_since = now; ++g_hold_count; ++g_holds_by[hold_reason_idx(why)]; }
+    // adaptive guest delay: an INPUT hold with the peer silent for 150 ms, or one longer than 750 ms, is an
+    // outage (or a stalled peer), not latency a bigger delay would cover
+    if (std::strcmp(why, "INPUT") == 0 && ((g_peer_last_rx && now > g_peer_last_rx && now - g_peer_last_rx > 150) || now - g_hold_since > 750)) g_dl_outage_ms = now;
     if (!g_reason_since || std::strcmp(why, g_hold_reason) != 0) g_reason_since = now;   // a new reason gets its own budget
     g_hold_reason = why;
     ++g_hold_frames; ++g_hold_frames_by[hold_reason_idx(why)];
@@ -11655,6 +12043,7 @@ void rejoin_begin_session(int role, uint32_t nonce, uint64_t now) {
     if (role == 1) g_sv_host = SaveRes{};
     else { g_sv_guest = SaveRes{}; g_nosave = false; }   // a role-2 guest refuses saves while !g_ls_active; by the first epoch both must return the same
     g_p2_ckpt_pending = false;
+    dl_reset();   // no guest delay change of the dropped session carries over (g_ls_delay is the one RJGO carried)
     g_ls_active = false; g_snd_active = false; g_ls_dead = false; g_ls_flags = 0; g_hold_since = 0; g_reason_since = 0; g_idle_was = false;
     g_ls_work = at<unsigned char*>(kPlayerWorkRva);   // non-null (rejoin_safe): ls_epoch_begin starts no epoch this frame
     g_ls_epoch = std::max(g_ls_epoch, 1u);              // hooked_frame's ls_receive keeps reading while the area loads
@@ -12285,6 +12674,7 @@ void ls_post_tick() {
     f.epoch = g_ls_epoch; f.tick = g_ls_T; f.have = true; f.fp = h;
     ls_check_fp(g_ls_T);
     ++g_ls_T;
+    dl_control();   // host: adapt the guest delay (announces a change for a later tick)
 }
 
 extern unsigned char* g_menu_drv; extern uint64_t g_menu_drv_frame; extern int g_lobby_state, g_lobby_row, g_lobby_mode; extern bool g_lobby_open, g_lobby_suppress;
@@ -12660,6 +13050,22 @@ void register_ls_methods(coopbridge::Server& s) {
         const char* why = warp_request(p.get("area").asString(""), pos ? xyz : nullptr);
         Value v = Value::object(); v.set("ok", !*why); v.set("why", why); v.set("tick", static_cast<double>(g_wp.tick)); return v;
     });
+    s.Register("ls.delay", [](const Value& p) {   // test (host): {value[, inTicks]}: announce a guest delay change (inTicks: not before T + inTicks)
+        int value = static_cast<int>(p.get("value").asNumber(0));
+        uint32_t in = static_cast<uint32_t>(std::clamp(static_cast<int>(p.get("inTicks").asNumber(0)), 0, 100000));
+        const char* why = dl_announce(value, "bridge ls.delay", in);
+        Value v = Value::object(); v.set("ok", !*why); v.set("why", why); v.set("seq", static_cast<double>(g_dl.seq)); v.set("tick", static_cast<double>(g_dl.tick));
+        v.set("value", static_cast<double>(g_dl.value)); v.set("now", static_cast<double>(g_ls_T)); v.set("delay", static_cast<double>(guest_delay()));
+        return v;
+    });
+    s.Register("ls.adapt", [](const Value& p) {   // {on: true|false|null (null: back to the config), min, max, lo}: the host's controller; returns ls.state's "adapt"
+        if (p.find("on")) g_dl_override = p.get("on").isNull() ? -1 : p.get("on").asBool(false) ? 1 : 0;
+        if (!p.get("min").isNull()) g_dl_min = std::clamp(static_cast<int>(p.get("min").asNumber(1)), 1, 15);
+        if (!p.get("max").isNull()) g_dl_max = std::clamp(static_cast<int>(p.get("max").asNumber(15)), 1, 15);
+        if (!p.get("lo").isNull()) g_dl_lo_ms = std::clamp(static_cast<int>(p.get("lo").asNumber(25)), 0, 200);
+        if (p.get("unfreeze").asBool(false)) g_dl_frozen_until = 0;
+        return dl_value();
+    });
     s.Register("sync.force", [](const Value&) {   // test: pause co-op as if the games differed (the next F8 restarts both)
         ls_refuse("TEST", 1);
         Value v = Value::object(); v.set("off", g_ls_off); return v;
@@ -12700,6 +13106,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("remoteMaxTick", static_cast<double>(g_ls_remote_max)); v.set("remoteAny", g_ls_remote_any);
         v.set("delay", static_cast<double>(guest_delay())); v.set("hostDelay", static_cast<double>(host_delay()));
         v.set("myDelay", static_cast<double>(my_delay())); v.set("peerDelay", static_cast<double>(peer_delay()));
+        v.set("adapt", dl_value());   // adaptive guest delay: settings, pending change, counters, history, the host's window
         v.set("passMs", g_lat_pass.value()); v.set("slackInMs", g_lat_slack_in.value()); v.set("slackSndMs", g_lat_slack_snd.value());
         v.set("holdsBy", lat_holds_value(g_holds_by)); v.set("holdFramesBy", lat_holds_value(g_hold_frames_by));
         v.set("stalls", static_cast<double>(g_ls_stalls)); v.set("stallMs", static_cast<double>(g_ls_stall_ms));
@@ -12744,6 +13151,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("delay", static_cast<double>(guest_delay())); v.set("hostDelay", static_cast<double>(host_delay()));
         v.set("myDelay", static_cast<double>(my_delay())); v.set("peerDelay", static_cast<double>(peer_delay()));
         v.set("holdspin", static_cast<double>(g_holdspin_ms)); v.set("soundSync", g_snd_sync);
+        v.set("adapt", dl_value());
         v.set("frames", static_cast<double>(g_frames)); v.set("holdFrames", static_cast<double>(g_hold_frames)); v.set("holds", static_cast<double>(g_hold_count));
         v.set("stalls", static_cast<double>(g_ls_stalls)); v.set("stallMs", static_cast<double>(g_ls_stall_ms));
         v.set("mismatches", static_cast<double>(g_ls_mismatches)); v.set("fpChecked", static_cast<double>(g_ls_fp_checked)); v.set("desyncTick", static_cast<double>(g_ls_desync));
