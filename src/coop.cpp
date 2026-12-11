@@ -6429,6 +6429,113 @@ Value claymore_value() {
     return v;
 }
 
+// ---- IR beams (Semtex): P2 trips them too (irbeamp2 1, default on; 2 = count and log only) -------
+// The beam actor (ctor 0x4F7D40, level 6, 0x650 bytes; update 0x4F60F0, die 0x4F6800) calls its trip
+// test 0x4F7F00 first in its update (0x4F6107, the only caller; the result is not used). The test,
+// with +0x634 == 0 (not fired) and P1's body [0x1552090] set, puts a box round the beam: centre
+// +0x560, half +0x570 (x and z +200.0 [0x7301EC] when P1's item [[0x949340]+0x106] is 16 or 22..24,
+// the box items); with the -d flag (+0x628) the lower y bound rises by 500.0 [0x731260]. It trips on
+// (1) any control in the registry 0x17B3D00 ([0x17B4900] entries, position at +0) inside the box,
+// (2) the foot position 0x16E9B00 inside it (with [0x1552088] set), or (3) the line test
+// 0x4F61C0(&0x16E9AE0 now, beam+0x610 = 0x16E9AE0 at the end of the last update, centre (y +500 with
+// -d), half). A trip runs the -e proc (+0x638) with 0xA7920(proc, 0) unless an event runs (0x6A5A0
+// != 0: retried next tick) and sets +0x634 = 1. Then the display 0x4F7620 runs (0x4F81EE).
+// P2 never tripped a beam: its control is in the registry only around the shadow manager call, and
+// 0x16E9AE0 / 0x16E9B00 are P1's in the actor pass. An inline detour on 0x4F7F00 runs the same three
+// tests with P2's saved globals before the original: on a P2 trip it runs the proc and sets +0x634,
+// so the original then skips P1's tests (as after any trip) and runs the display, once per tick.
+// The line test's last position is one global two-slot snapshot of P2's saved 0x16E9AE0, taken at the
+// first beam call of each lockstep tick; it is used only when it is from tick T-1 of the same epoch
+// with the same P2, so a new epoch, a sync restart or a P2 respawn only seeds it (the point tests run).
+// Epoch numbers start again at 1 in each lobby session, so ls_epoch_begin and session_end clear the
+// snapshot (irb_reset): a host left open must not reuse the last session's P2 position. Outside
+// lockstep (g_ls_active false: session end while P2 lingers, ls_refuse) g_ls_T stands still, so no
+// snapshot is taken and the line test does not run.
+// Lockstep: the detour runs at the same point of the tick on both copies and reads only sim state:
+// the beam's fields, P2's saved per-player globals (all in kPlayerGlobals), P2's state block +0x106,
+// p2_dying(), the epoch / tick and g_p2. 0x4F61C0 writes only its stack; 0x6A5A0 reads the shared
+// event words; 0xA7920 is the proc run a P1 trip makes. The box maths repeats the game's float
+// operations in the same order. Skipped while any player globals are exchanged (P2's update or
+// helpers, guard / sensor / missile view exchanges, the enemy-view experiment).
+// Not covered: the -e proc runs with P1's globals (as a P1 trip runs it), so its explosion chain
+// happens around P1 even when P2 tripped the beam (game over follows either way).
+int g_irbeam_p2 = 1;                       // sim setting "irbeamp2": 0 off, 1 on, 2 count and log only
+SafetyHookInline g_irbeam_hook;
+struct IrbSnap { uint32_t epoch = 0, tick = 0; unsigned char* p2 = nullptr; float pos[4]{}; bool ok = false; };
+IrbSnap g_irb_cur, g_irb_prev;             // P2's 0x16E9AE0 at the beam pass of this / the last tick
+void irb_reset() { g_irb_cur = g_irb_prev = IrbSnap{}; }   // epoch start (both copies) and session end
+uint64_t g_irb_hits[4]{}, g_irb_fired = 0, g_irb_held = 0, g_irb_noproc = 0, g_irb_logonly = 0, g_irb_lines = 0;
+int g_irb_logs = 0;
+unsigned char* g_irb_log_beam = nullptr; uint32_t g_irb_log_tick = 0;
+bool irb_in(const float* p, const float* mn, const float* mx) {   // as 0x4F806B..0x4F80B9: 0 > (max-p)*(min-p) per axis
+    for (int i = 0; i < 3; ++i) if (!(0.0f > (mx[i] - p[i]) * (mn[i] - p[i]))) return false;
+    return true;
+}
+// 0: no trip; 1 P2's control (registry check), 2 P2's foot position, 3 the line test.
+int irb_p2_check(unsigned char* b) {
+    unsigned char *ctl = nullptr, *body = nullptr;
+    if (auto* q = p2_saved_global(0x1552088)) std::memcpy(&ctl, q, 8);
+    if (auto* q = p2_saved_global(0x1552090)) std::memcpy(&body, q, 8);
+    auto* foot = reinterpret_cast<const float*>(p2_saved_global(0x16E9B00));
+    auto* now = reinterpret_cast<const float*>(p2_saved_global(0x16E9AE0));
+    if (!body || !foot || !now) return 0;                             // P2's own [0x1552090] gate (0x4F7FB3)
+    auto F = [&](uint32_t o) { float v; std::memcpy(&v, b + o, 4); return v; };
+    int16_t item; std::memcpy(&item, g_p2_saved.block + 0x106, 2);    // P2's item (P1's: [[0x949340]+0x106], 0x4F7F1C)
+    const bool boxed = item == 16 || static_cast<uint16_t>(item - 22) <= 2;
+    alignas(16) float h[4] = {F(0x570), F(0x574), F(0x578), F(0x57C)};
+    if (boxed) { h[0] += at<float>(0x7301EC); h[1] += 0.0f; h[2] += at<float>(0x7301EC); }   // 0x4F7F6D..0x4F7F7F
+    int32_t dflag; std::memcpy(&dflag, b + 0x628, 4);
+    const float c[4] = {F(0x560), F(0x564), F(0x568), F(0x56C)};
+    float mn[3] = {c[0] - h[0], c[1] - h[1], c[2] - h[2]}, mx[3] = {c[0] + h[0], c[1] + h[1], c[2] + h[2]};
+    if (dflag) mn[1] += at<float>(0x731260);                          // 0x4F8039
+    if (reinterpret_cast<uintptr_t>(ctl) >= 0x10000) {
+        if (irb_in(reinterpret_cast<const float*>(ctl), mn, mx)) return 1;   // registry check: P2's control (+0 = position)
+        if (irb_in(foot, mn, mx)) return 2;                                  // 0x16E9B00 check, gated on [0x1552088]
+    }
+    if (g_ls_active && g_irb_prev.ok && g_irb_prev.epoch == g_ls_epoch && g_irb_prev.tick + 1 == g_ls_T && g_irb_prev.p2 == g_p2) {
+        alignas(16) float cc[4] = {c[0], c[1], c[2], c[3]}, n[4], l[4];
+        if (dflag) cc[1] += at<float>(0x731260);                      // 0x4F8157
+        std::memcpy(n, now, 16); std::memcpy(l, g_irb_prev.pos, 16);
+        ++g_irb_lines;
+        if (reinterpret_cast<int (*)(float*, float*, float*, float*)>(g_base + 0x4F61C0)(n, l, cc, h)) return 3;
+    }
+    return 0;
+}
+int hooked_irbeam(unsigned char* b) {
+    if (g_irbeam_p2 > 0 && g_p2 && b && !(g_p2_swapped || g_p2_updating || g_p2h_active || g_guard_x || g_missile_x || g_view_active)) {
+        if (g_ls_active && (!g_irb_cur.ok || g_irb_cur.tick != g_ls_T || g_irb_cur.epoch != g_ls_epoch)) {   // the first beam this tick
+            g_irb_prev = g_irb_cur;
+            g_irb_cur = IrbSnap{g_ls_epoch, g_ls_T, g_p2, {}, false};
+            if (auto* q = p2_saved_global(0x16E9AE0)) { std::memcpy(g_irb_cur.pos, q, 16); g_irb_cur.ok = true; }
+        }
+        int32_t fired; std::memcpy(&fired, b + 0x634, 4);
+        if (fired == 0 && !p2_dying())
+            if (int k = irb_p2_check(b)) {
+                ++g_irb_hits[k];
+                uint64_t proc; std::memcpy(&proc, b + 0x638, 8);
+                const char* what;
+                if (g_irbeam_p2 != 1) { ++g_irb_logonly; what = "log only (irbeamp2 2)"; }
+                else if (!proc) { ++g_irb_noproc; what = "no proc"; }
+                else if (reinterpret_cast<int (*)()>(g_base + 0x6A5A0)() != 0) { ++g_irb_held; what = "an event runs: retried next tick"; }
+                else {
+                    reinterpret_cast<void (*)(uint32_t, int)>(g_base + 0xA7920)(static_cast<uint32_t>(proc), 0);
+                    const int32_t one = 1; std::memcpy(b + 0x634, &one, 4);
+                    ++g_irb_fired; what = "proc run, beam fired";
+                }
+                // sim values only, so the host's and the guest's logs compare line by line
+                if (g_irb_logs < 200 && !(b == g_irb_log_beam && g_ls_T == g_irb_log_tick + 1)) {
+                    ++g_irb_logs;
+                    float c[3], p[3]; std::memcpy(c, b + 0x560, 12); std::memcpy(p, p2_saved_global(0x16E9AE0), 12);
+                    logf("irbeam: P2 in the beam at (%d %d %d) by %s, P2 at (%d %d %d), proc %X: %s, epoch %u tick %u",
+                         static_cast<int>(c[0]), static_cast<int>(c[1]), static_cast<int>(c[2]), k == 1 ? "control" : k == 2 ? "foot" : "line",
+                         static_cast<int>(p[0]), static_cast<int>(p[1]), static_cast<int>(p[2]), static_cast<unsigned>(proc), what, g_ls_epoch, g_ls_T);
+                }
+                g_irb_log_beam = b; g_irb_log_tick = g_ls_T;
+            }
+    }
+    return g_irbeam_hook.call<int>(b);
+}
+
 // ---- cardboard box: a guard lifts P2's box (boxp2 1, default on; acts with guardnear and guardview)
 // A guard that finds the player in a box lifts it (guard update 0x196E73..0x196F0B: on frame 0x96 of
 // its look, when the current item 0x576240 ([0x17DF780]+0xBB4) has flag 0x8 in the item table 0x947620
@@ -7481,6 +7588,114 @@ Value pickup_value() {
     return v;
 }
 
+// ---- IR beams per screen (display only, each copy its own: config "irbeamscreens 0|1", default 1) --
+// What shows a beam is decided by its display 0x4F7620 (only caller 0x4F81EE, the last call of the
+// trip test 0x4F7F00 on every path, i.e. in the sim update), from P1's state only: the distance from
+// beam +0x3C0 to 0x16E9AE0, the item 0x576240 ([[0x17DF780]+0xBB4]: 17 cigarettes, counted within
+// 5000.0 [0x7352A8] and with +0x640 "off" clear; 13 thermal goggles) and the cigarette ramp +0x62C
+// (0..60, +1 while P1 smokes near, else -1; message 4 divides it by 6 at 0x4F7EA7), plus the shared
+// reveal timer +0x460 and hit counter +0x630. It writes the brightness +0x46C (255 with thermal, else
+// max(hit, max(reveal fade, (5000-dist)/5000 * cig))), the prim flags [prim+0xA8] (thermal: &= ~0x20000
+// at 0x4F78B4, else |= 0x130001 at 0x4F78CA) and bytes +0, +2, +4 of the 20 vertices (stride 0x10) of
+// the prim's colour buffer [prim+0xD0+8*[prim+0xB8]]. Nothing in the simulation reads these; the
+// effect RNG draws and the message reads in it do not depend on the item or the distance.
+// The beam prim (0x96E00 type 1, 10 packets x 2 vertices, flags 0x130001|0xC000) gets |0xE000 at
+// 0x4F7606: it shows in view 0 only. The guest's P2 draw runs as view 1 (viewfold), so the guest never
+// drew a beam, and with viewfold off it showed P1's look.
+// Record (both copies): an inline hook on 0x4F7620 runs the game's display unchanged, then works out
+// P2's look the same way (P2's item from its work +0xBB4, P2's saved 0x16E9AE0, its own ramp per beam)
+// into g_irvis (mod memory only; calls no game function). The shared +0x460 / +0x630 read after the
+// call are the values the display just used. Apply (the guest drawing P2's camera, render_inner's
+// camview branch): each live beam's prim gets P2's thermal flag choice, its view-0-only hide folded
+// into the draw view as P2's body is, and P2's brightness in its colour bytes; all put back right after
+// the draw (the draw copies the colours into the vertex buffer at 0x1EEC0 and the flags into the
+// command at 0x96CEC while it builds). The host, and a guest drawing P1's camera, keep the game's look.
+// No RNG, no message queue, no sim memory left changed: the frame after is the same on both copies.
+bool g_irbeam_screens = true;
+SafetyHookInline g_irdisp_hook;
+struct IrVis { unsigned char* prim = nullptr; uint32_t id = 0; int ramp = 0; bool off = false, therm = false; float alpha = 0; uint64_t seen = 0; };
+std::map<unsigned char*, IrVis> g_irvis;
+uint64_t g_irvis_calls = 0, g_irvis_applied = 0;
+void hooked_irdisp(unsigned char* b) {
+    g_irdisp_hook.call<void>(b);   // the game's display, unchanged on both copies
+    if (!g_irbeam_screens || !g_p2 || !b) { if (!g_p2) g_irvis.clear(); return; }
+    if (g_p2_swapped || g_p2_updating || g_p2h_active || g_view_active || g_guard_x || g_missile_x) return;   // live globals not P1's
+    auto* pos2 = reinterpret_cast<const float*>(p2_saved_global(0x16E9AE0));
+    unsigned char* work2 = nullptr;
+    if (auto* q = p2_saved_global(kPlayerWorkRva)) std::memcpy(&work2, q, 8);
+    unsigned char* prim; std::memcpy(&prim, b + 0x400, 8);
+    if (!pos2 || !work2 || !prim) return;
+    auto I = [&](uint32_t o) { int32_t v; std::memcpy(&v, b + o, 4); return v; };
+    auto F = [&](uint32_t o) { float v; std::memcpy(&v, b + o, 4); return v; };
+    IrVis& r = g_irvis[b];
+    if (r.prim != prim || r.id != static_cast<uint32_t>(I(0x620))) r = IrVis{prim, static_cast<uint32_t>(I(0x620))};   // a new beam here
+    const bool off = I(0x640) != 0;
+    if (off && !r.off) r.ramp /= 6;                                   // message 4 (0x4F7EA7)
+    r.off = off;
+    int32_t item2; std::memcpy(&item2, work2 + 0xBB4, 4);             // 0x576240 for P2
+    const float dx = F(0x3C0) - pos2[0], dy = F(0x3C4) - pos2[1], dz = F(0x3C8) - pos2[2];
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const float R = at<float>(0x7352A8), M = at<float>(0x7301E8), T60 = at<float>(0x724AF0), T300 = at<float>(0x7262D8);
+    r.ramp = (!off && R > dist && item2 == 17) ? std::min(r.ramp + 1, 60) : std::max(r.ramp - 1, 0);   // 0x4F76C7..0x4F7802
+    r.therm = item2 == 13 && !off;                                    // 0x4F7808..0x4F7819
+    if (r.therm) r.alpha = 255.0f;                                    // 0x4F78BE
+    else {
+        const int v = I(0x460);
+        float msg = 0.0f;                                             // 0x4F7779..0x4F77CA
+        if (v > 0) msg = v < 60 ? static_cast<float>(v) * M / T60 : v > 0xCE4 ? static_cast<float>(0xE10 - v) * M / T300 : M;
+        const int hit = I(0x630);
+        const float hitf = hit ? static_cast<float>(hit) : 0.0f;
+        const float cig = r.ramp < 60 ? static_cast<float>(r.ramp) * M / T60 : M;
+        const float prox = (R - dist) / R * cig;                      // 0x4F7851..0x4F7863
+        const float m1 = msg > prox ? msg : prox;                     // maxss
+        r.alpha = hitf > m1 ? hitf : m1;
+    }
+    r.seen = g_frames; ++g_irvis_calls;
+}
+std::vector<std::pair<uint32_t*, uint32_t>> irbeam_screen_fix(int draw_view) {
+    std::vector<std::pair<uint32_t*, uint32_t>> out;
+    if (!g_irbeam_screens || !g_irdisp_hook || !g_p2 || g_irvis.empty()) return out;
+    auto put = [&](uint32_t* p, uint32_t v) { if (*p != v) { out.emplace_back(p, *p); *p = v; } };
+    for (auto* a : all_actors()) {
+        if (!is_upd(a, 0x4F60F0)) continue;
+        auto it = g_irvis.find(a);
+        unsigned char* prim; std::memcpy(&prim, a + 0x400, 8);
+        if (it == g_irvis.end() || !prim || it->second.prim != prim) continue;
+        if (*reinterpret_cast<int16_t*>(prim + 0xB2) != 1 || *reinterpret_cast<int16_t*>(prim + 0xB4) != 10 || *reinterpret_cast<int16_t*>(prim + 0xB6) != 2) continue;
+        const int idx = *reinterpret_cast<int32_t*>(prim + 0xB8);
+        unsigned char* col = nullptr;
+        if (idx == 0 || idx == 1) std::memcpy(&col, prim + 0xD0 + idx * 8, 8);
+        if (!col) continue;
+        auto* fl = reinterpret_cast<uint32_t*>(prim + 0xA8);
+        uint32_t f = it->second.therm ? (*fl & ~0x20000u) : (*fl | 0x130001u);           // 0x4F78B4 / 0x4F78CA, for P2
+        if (draw_view > 0 && draw_view < 4 && !(f & 0x1000u)) f &= ~(0x1000u << draw_view); // the 0xE000 of 0x4F7606
+        put(fl, f);
+        const uint32_t a8 = static_cast<uint32_t>(static_cast<int>(it->second.alpha)) & 0xFFu;   // cvttss2si + byte store
+        for (int v = 0; v < 20; ++v) {
+            auto* w = reinterpret_cast<uint32_t*>(col + v * 0x10);
+            put(w, (w[0] & 0xFF00FF00u) | a8 | (a8 << 16));   // bytes +0, +2
+            put(w + 1, (w[1] & 0xFFFFFF00u) | a8);            // byte +4 (+6 keeps the template's 0x80)
+        }
+        ++g_irvis_applied;
+    }
+    if (g_irvis.size() > 64)
+        for (auto i = g_irvis.begin(); i != g_irvis.end();) i = i->second.seen + 600 < g_frames ? g_irvis.erase(i) : std::next(i);
+    return out;
+}
+Value irbeam_value() {
+    Value v = Value::object();
+    v.set("p2", static_cast<double>(g_irbeam_p2)); v.set("hooked", static_cast<bool>(g_irbeam_hook));
+    v.set("control", static_cast<double>(g_irb_hits[1])); v.set("foot", static_cast<double>(g_irb_hits[2])); v.set("line", static_cast<double>(g_irb_hits[3]));
+    v.set("lineTests", static_cast<double>(g_irb_lines));
+    v.set("fired", static_cast<double>(g_irb_fired)); v.set("held", static_cast<double>(g_irb_held));
+    v.set("noProc", static_cast<double>(g_irb_noproc)); v.set("logOnly", static_cast<double>(g_irb_logonly));
+    Value s = Value::object();   // display only (this copy): irbeamscreens
+    s.set("on", g_irbeam_screens); s.set("hooked", static_cast<bool>(g_irdisp_hook));
+    s.set("records", static_cast<double>(g_irvis.size())); s.set("calls", static_cast<double>(g_irvis_calls)); s.set("applied", static_cast<double>(g_irvis_applied));
+    v.set("screens", s);
+    return v;
+}
+
 uint64_t render_inner(void* a);
 uint64_t hooked_render(void* a) {
     uint32_t r2 = at<uint32_t>(0x98AE08);
@@ -7612,10 +7827,12 @@ uint64_t render_inner(void* a) {
     }
     auto vfh = vf_hide_other();
     auto ish = item_screen_fix(g_view_fold ? 1 : 0, 2);   // the guest's screen shows P2's slot-1 camera
+    auto irb = irbeam_screen_fix(g_view_fold ? 1 : 0);    // IR beams as P2's goggles / cigarette show them
     RadarHold rh = radar_enter(true, true);   // the radar's draw centred on P2, P1 and P2 listed
     if (rh.linked) ++g_radar.draw_links;
     uint64_t r = g_render_hook.call<uint64_t>(a);
     radar_leave(rh);
+    for (auto it = irb.rbegin(); it != irb.rend(); ++it) *it->first = it->second;
     for (auto it = ish.rbegin(); it != ish.rend(); ++it) *it->first = it->second;
     for (auto& [f, old] : vfh) *f = old;
     if (rmask) {   // as the host's draw leaves it: +0x308 of the last enabled view block (0x089CD0's order)
@@ -8120,6 +8337,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
         else if (std::sscanf(line, "itemscreens %d", &v) == 1) g_item_screens = v != 0;   // render only: each copy its own
         else if (std::sscanf(line, "pickupscreens %d", &v) == 1) g_pickup_screens = v != 0;   // display only: each copy its own
+        else if (std::sscanf(line, "irbeamscreens %d", &v) == 1) g_irbeam_screens = v != 0;   // display only: each copy its own (IR beams as this screen's player sees them)
         else if (std::sscanf(line, "radarscreens %d", &v) == 1) g_radar_screens = v != 0;   // shared (sim setting)
         else if (std::sscanf(line, "radarfollow %d", &v) == 1) g_radar_follow = v != 0;     // display only: each copy its own
         else if (std::sscanf(line, "invswap %d", &v) == 1) g_inv_per_player = v != 0;
@@ -8162,6 +8380,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "p2hang %d", &v) == 1) g_p2_hang = v != 0;               // shared (sim setting): P2 runs the player-action traps (railings, ledges, pipes) for itself
         else if (std::sscanf(line, "p2ladder %d", &v) == 1) g_p2_ladder = v != 0;           // shared (sim setting): P2 climbs the Tanker ladders (acts with p2hang)
         else if (std::sscanf(line, "p2lift %d", &v) == 1) g_p2_lift = v != 0;               // shared (sim setting): elevators and the Strut lift wait for P2 / stay open for P2
+        else if (std::sscanf(line, "irbeamp2 %d", &v) == 1) g_irbeam_p2 = std::clamp(v, 0, 2);   // shared (sim setting): P2 trips the IR beams (2: count and log only)
         else if (std::sscanf(line, "nikmouse %d", &v) == 1) g_nik_mouse_on = v != 0;        // shared (sim setting): the Nikita mouse throttle goes through lockstep
         else if (std::sscanf(line, "p2helpers %d", &v) == 1) g_p2_helpers = v != 0;
         else if (std::sscanf(line, "p1drawables %d", &v) == 1) g_p1_prims_mode = v != 0;   // each copy its own (drawing only)
@@ -10053,8 +10272,9 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // update hook (0x5C4B50) and the message send hook (P2's door mesg goes out from there). p2hang adds
 // no hook (the trap runner, script dispatch and message send hooks the self-effect traps use), nor does
 // p2ladder (it widens p2hang's rule). p2lift needs all three lift mid hooks (0x55608C, 0x5568E4, 0x1FFF09).
+// irbeamp2 (0 / 1 / 2, an int: turned off means 0) needs the IR beam trip test detour (0x4F7F00).
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
-             SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096 };
+             SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192 };
 int g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: not sent)
 int sim_hook_mask() {
     int m = 0;
@@ -10073,32 +10293,36 @@ int sim_hook_mask() {
     if (g_splash_hook) m |= SH_P2SPLASH;
     if (g_doorupd_hook && g_msgsend_hook) m |= SH_DOORLEDGER;
     if (lift_hooked()) m |= SH_P2LIFT;
+    if (g_irbeam_hook) m |= SH_IRBEAMP2;
     return m;
 }
 void sim_hooks_agree() {
-    struct Feat { int bit; const char* name; bool* on; bool cfg; };
+    struct Feat { int bit; const char* name; bool* on; bool cfg; int* ion = nullptr; int icfg = 0; };   // ion: an int setting (on when != 0)
     static Feat feats[] = {{SH_RADAR, "radarscreens", &g_radar_screens, false}, {SH_LOCKERS, "p2lockers", &g_p2_lockers, false},
                            {SH_GUARDNEAR, "guardnear", &g_guard_near, false}, {SH_GUARDSQUAD, "guardsquad", &g_guard_squad, false},
                            {SH_DOORBRAKE, "doorbrake", &g_door_brake, false}, {SH_CAMMISSILE, "cammissile", &g_cam_missile, false},
                            {SH_SENSORNEAR, "sensornear", &g_sensor_near, false}, {SH_CLAYP2, "claymorep2", &g_clay_p2, false},
                            {SH_BOXP2, "boxp2", &g_box_p2, false}, {SH_P2CKPT, "p2ckpt", &g_p2_ckpt_on, false},
                            {SH_P2SPLASH, "p2splash", &g_p2_splash, false}, {SH_DOORLEDGER, "doorledger", &g_door_ledger, false},
-                           {SH_P2LIFT, "p2lift", &g_p2_lift, false}};
+                           {SH_P2LIFT, "p2lift", &g_p2_lift, false}, {SH_IRBEAMP2, "irbeamp2", nullptr, false, &g_irbeam_p2}};
     static bool have_cfg = false;
-    for (auto& f : feats) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
+    for (auto& f : feats) {
+        if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
+        else { if (!have_cfg) f.icfg = *f.ion; else *f.ion = f.icfg; }
+    }
     have_cfg = true;
     int mine = sim_hook_mask();
     int theirs = g_guest_hooks;
     if (theirs < 0) { theirs = 0; logf("sim hooks: the guest sent no hook mask: its hooked features count as missing"); }
     for (auto& f : feats) {
-        if (!*f.on || ((mine & theirs) & f.bit)) continue;
-        *f.on = false;
+        if (!(f.on ? *f.on : *f.ion != 0) || ((mine & theirs) & f.bit)) continue;
+        if (f.on) *f.on = false; else *f.ion = 0;
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -10122,7 +10346,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"boxp2", 'b', &g_box_p2, false}, {"p2unlink", 'b', &g_p2_unlink, false},
         {"pickupbox", 'b', &g_pickup_box, false}, {"p2ckpt", 'b', &g_p2_ckpt_on, false},
         {"p2splash", 'b', &g_p2_splash, false}, {"doorledger", 'b', &g_door_ledger, false}, {"p2hang", 'b', &g_p2_hang, false},
-        {"p2ladder", 'b', &g_p2_ladder, false}, {"p2lift", 'b', &g_p2_lift, false},
+        {"p2ladder", 'b', &g_p2_ladder, false}, {"p2lift", 'b', &g_p2_lift, false}, {"irbeamp2", 'i', &g_irbeam_p2, false},
         {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false},
         {"p1modellabel", 's', &g_p1_model_label, false},   // P1's look (experimental): the host's pick
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
@@ -12345,6 +12569,7 @@ void ls_epoch_begin() {
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0; g_look_req = -1; g_look_inflight = false;
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             door_reset();
+            irb_reset();   // IR beam line test: epoch numbers repeat across lobby sessions
             g_p2_door_net.clear();   // doorledger: the doors of the last load are gone (an area reload keeps its name)
             squad_reset();
             std::memset(g_nik_mouse, 0, sizeof g_nik_mouse); std::memset(g_nik_moved, 0, sizeof g_nik_moved);
@@ -13497,6 +13722,7 @@ void session_end(int why, bool send_bye) {
     g_switch_wait = 0; g_scene_held = false; g_look_req = -1; g_look_inflight = false;
     g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_entry_held = false;
     door_reset();
+    irb_reset();
     g_p2_remove_pending = g_p2 != nullptr;
     g_nosave = was_guest;
     if (was_guest && g_p1_model_label != g_p1_own_label) {   // the host's P1 look (WELCOME) was for the session: this copy's own from the next P1 build
@@ -13733,6 +13959,8 @@ void ls_post_tick() {
                 // the Stinger's position (+0x60; INFERRED: 0x4A89AA lea rsi,[rcx+0x60])
                 if (u == 0x4EA050) { mix(p + 0x40, 12); mix(p + 0x6A, 2); }
                 else if (u == 0x4A88E0) mix(p + 0x60, 12);
+                // IR beams: the fired flag +0x634 (sim state set by a trip or message 4), so a trip made on one copy only shows here
+                else if (u == 0x4F60F0) mix(p + 0x634, 4);
                 // sensors (sensornear): the cone's seen bits without bit 4 (from the main view, may differ
                 // per copy) and the camera's state byte +0x9F5; a sensor that chose differently shows here
                 if (int t = g_sensor_near ? sensor_type(u) : -1; t >= 0) {
@@ -14170,6 +14398,10 @@ void register_ls_methods(coopbridge::Server& s) {
         if (!p.get("on").isNull()) { g_pickup_screens = p.get("on").asBool(true); if (!g_pickup_screens) g_pt_valid = false; }
         return pickup_value();
     });
+    s.Register("diag.irbeam", [](const Value& p) {   // IR beams: P2's trips (irbeamp2) and the per-screen look; {screens: true|false} switches the look (display only, this copy)
+        if (!p.get("screens").isNull()) g_irbeam_screens = p.get("screens").asBool(true);
+        return irbeam_value();
+    });
     s.Register("camview.ranges", [](const Value&) {   // the .data ranges the guest's view setup is known to write
         Value arr = Value::array();
         for (auto& r : g_rv_ranges) { char b[40]; std::snprintf(b, sizeof b, "%06X+%X", kDataRva + r.first, r.second); arr.push(Value(std::string(b))); }
@@ -14234,6 +14466,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("cam6Shown", static_cast<double>(g_c6_shown)); v.set("cam6Changed", static_cast<double>(g_c6_changed.size()));
         v.set("guards", guards_value());   // guardnear / guardsquad counters per guard update type, sensornear per sensor type
         v.set("claymore", claymore_value());   // claymorep2: the other player's claymore contacts
+        v.set("irbeam", irbeam_value());       // irbeamp2: P2's IR beam trips; screens: irbeamscreens (this copy)
         v.set("box", box_value());             // boxp2: guards' box lifts (P2's run as P2)
         v.set("bodies", bodies_value());       // p2unlink: guards let go when P2 is removed mid-hold
         v.set("pickups", pickups_value());     // pickupbox / p2ckpt: who takes pickups, P2's checkpoint commits
@@ -15070,6 +15303,51 @@ DWORD WINAPI worker(LPVOID) {
         logf("claymore: other-player contact hook (0x4B7E4D) %s, P2's contact like P1's %s", g_clay_mid ? "ok" : ok ? "failed" : "not installed (bytes differ)", g_clay_p2 ? "on" : "off");
     }
     {
+        // IR beams: P2 trips them (see "IR beams (Semtex)"). Prologue mov [rsp+8],rbx; push rdi; sub rsp,0xC0
+        // hooked; the only caller, the item read, the +0x634 gate, the line test call and the trip block
+        // are checked too, so another build fails safe. MGSHDFix: no pattern overlaps 0x4F7F00+16; only
+        // the generic any-call pattern matches the unpatched calls at 0x4F6107, 0x4F817D, 0x4F8195, 0x4F81A6.
+        static const unsigned char pro[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00};
+        static const unsigned char caller[] = {0xE8, 0xF4, 0x1D, 0x00, 0x00};                                     // 0x4F6107 call 0x4F7F00
+        static const unsigned char item[] = {0x0F, 0xB7, 0x88, 0x06, 0x01, 0x00, 0x00, 0x66, 0x83, 0xF9, 0x10, 0x74, 0x2C,   // 0x4F7F1C movzx ecx,[rax+0x106]; cmp cx,16
+                                             0x66, 0x83, 0xE9, 0x16, 0x66, 0x83, 0xF9, 0x02, 0x76, 0x22};                     // sub cx,22; cmp cx,2; jbe
+        static const unsigned char gate[] = {0x39, 0xBB, 0x34, 0x06, 0x00, 0x00, 0x0F, 0x85, 0x38, 0x02, 0x00, 0x00};       // 0x4F7FA7 cmp [rbx+0x634],edi; jne 0x4F81EB
+        static const unsigned char line[] = {0x48, 0x8D, 0x93, 0x10, 0x06, 0x00, 0x00, 0x4C, 0x8D, 0x4C, 0x24, 0x20,       // 0x4F8165 lea rdx,[rbx+0x610]; lea r9,[rsp+0x20]
+                                             0x4C, 0x8D, 0x44, 0x24, 0x30, 0x48, 0x8D, 0x0D, 0x63, 0x19, 0x1F, 0x01,       // lea r8,[rsp+0x30]; lea rcx,[0x16E9AE0]
+                                             0xE8, 0x3E, 0xE0, 0xFF, 0xFF};                                                // call 0x4F61C0
+        static const unsigned char trip[] = {0x48, 0x83, 0xBB, 0x38, 0x06, 0x00, 0x00, 0x00, 0xBF, 0x01, 0x00, 0x00, 0x00, 0x74, 0x1C,   // 0x4F8186
+                                             0xE8, 0x06, 0x24, 0xB7, 0xFF, 0x85, 0xC0, 0x75, 0x13, 0x8B, 0x8B, 0x38, 0x06, 0x00, 0x00, 0x33, 0xD2,
+                                             0xE8, 0x75, 0xF7, 0xBA, 0xFF, 0x89, 0xBB, 0x34, 0x06, 0x00, 0x00};   // call 0x6A5A0 .. call 0xA7920; mov [rbx+0x634],edi
+        bool ok = std::memcmp(g_base + 0x4F6107, caller, sizeof caller) == 0 && std::memcmp(g_base + 0x4F7F1C, item, sizeof item) == 0 &&
+                  std::memcmp(g_base + 0x4F7FA7, gate, sizeof gate) == 0 && std::memcmp(g_base + 0x4F8165, line, sizeof line) == 0 &&
+                  std::memcmp(g_base + 0x4F8186, trip, sizeof trip) == 0 && at<float>(0x7301EC) == 200.0f && at<float>(0x731260) == 500.0f;
+        logf("irbeam: trip test hook (0x4F7F00) %s, P2 trips the IR beams: %s", ok ? hook(g_irbeam_hook, 0x4F7F00, pro, sizeof pro, &hooked_irbeam) : "not installed (bytes differ)",
+             g_irbeam_p2 == 1 ? "on" : g_irbeam_p2 >= 2 ? "count and log only" : "off");
+    }
+    {
+        // IR beams per screen (see "IR beams per screen"): the display's prologue mov r11,rsp; push rbx;
+        // push rsi; push rdi; push r12; sub rsp,0xA8 hooked (the 5-byte jump takes the first three).
+        // Checked too: its only call and the trip test's epilogue after it, the cigarette and thermal
+        // item tests, the thermal flag / alpha block and the item getter. MGSHDFix: no pattern overlaps
+        // 0x4F7620+16; only the generic any-call pattern matches the unpatched calls at 0x4F76DA, 0x4F7808, 0x4F81EE.
+        static const unsigned char pro[] = {0x4C, 0x8B, 0xDC, 0x53, 0x56, 0x57, 0x41, 0x54, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00};
+        static const unsigned char call[] = {0x48, 0x8B, 0xCB, 0xE8, 0x2D, 0xF4, 0xFF, 0xFF, 0x48, 0x8B, 0x9C, 0x24, 0xD0, 0x00, 0x00, 0x00,   // 0x4F81EB
+                                             0x8B, 0xC7, 0x48, 0x81, 0xC4, 0xC0, 0x00, 0x00, 0x00, 0x5F, 0xC3};
+        static const unsigned char cig[] = {0xE8, 0x61, 0xEB, 0x07, 0x00, 0x83, 0xF8, 0x11, 0x45, 0x0F, 0x44, 0xF5};       // 0x4F76DA item == 17
+        static const unsigned char therm[] = {0xE8, 0x33, 0xEA, 0x07, 0x00, 0x83, 0xF8, 0x0D};                             // 0x4F7808 item == 13
+        static const unsigned char flags[] = {0x83, 0xF8, 0x0D, 0x75, 0x1F, 0x44, 0x39, 0xA3, 0x40, 0x06, 0x00, 0x00, 0x75, 0x16,   // 0x4F78A6
+                                              0x81, 0xA5, 0xA8, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFD, 0xFF, 0xC7, 0x83, 0x6C, 0x04, 0x00, 0x00,
+                                              0x00, 0x00, 0x7F, 0x43, 0xEB, 0x0A, 0x81, 0x8D, 0xA8, 0x00, 0x00, 0x00, 0x01, 0x00, 0x13, 0x00};
+        static const unsigned char getter[] = {0x48, 0x8B, 0x05, 0x39, 0x95, 0x26, 0x01, 0x48, 0x85, 0xC0, 0x75, 0x01, 0xC3,   // 0x576240
+                                               0x8B, 0x80, 0xB4, 0x0B, 0x00, 0x00, 0xC3};
+        bool ok = std::memcmp(g_base + 0x4F81EB, call, sizeof call) == 0 && std::memcmp(g_base + 0x4F76DA, cig, sizeof cig) == 0 &&
+                  std::memcmp(g_base + 0x4F7808, therm, sizeof therm) == 0 && std::memcmp(g_base + 0x4F78A6, flags, sizeof flags) == 0 &&
+                  std::memcmp(g_base + 0x576240, getter, sizeof getter) == 0;
+        logf("irbeam: display hook (0x4F7620) %s, IR beams per screen %s (constants %.0f %.0f %.0f %.0f)",
+             ok ? hook(g_irdisp_hook, 0x4F7620, pro, sizeof pro, &hooked_irdisp) : "not installed (bytes differ)", g_irbeam_screens ? "on" : "off",
+             at<float>(0x7352A8), at<float>(0x7301E8), at<float>(0x724AF0), at<float>(0x7262D8));
+    }
+    {
         // cardboard box: the lift ctor (see "a guard lifts P2's box"). Prologue through push r14 checked
         // (mov [rsp+8],rbx; mov [rsp+0x10],rbp; mov [rsp+0x18],rsi; mov [rsp+0x20],rdi; push r14);
         // MGSHDFix patterns: none overlap 0x4DA400
@@ -15158,7 +15436,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
