@@ -6999,6 +6999,20 @@ int g_autostart = 0;
 bool g_follow_host = true;       // outside lockstep (cinematics, area loads) the guest's pad follows the host's
 int g_ls_role = 0;               // lockstep: 0 off, 1 host (P1 local), 2 guest (P2 local); see "lockstep" below
 int g_ls_delay = 3, g_ls_spawn_tick = 60;
+// Input delays per player: g_ls_delay is the session delay (lobby auto delay, "delay N"), used for
+// the GUEST's input (>= 1); g_ls_delay_host (shared setting / config "hostdelay N", 0..30) for the
+// HOST's. The two must together cover a round trip, and the guest's alone does: the guest already
+// waits for the host's sound sample of tick T (taken in the host's tick-T pass), so it trails the
+// host by a one-way trip at any host delay, and with host delay 0 the host's tick-T input rides in
+// the same packet as that sample. The host still needs the guest's input g_ls_delay ticks ahead (the
+// guest's delay >= 1 keeps that free of a deadlock). "hostdelay 3" with "delay 3" is the old even
+// split. Every copy's packets carry its own delay (LsPacket::delay1); the guest adopts the host's
+// before its tick 0 (config-mode lockstep exchanges no settings).
+int g_ls_delay_host = 0;
+int guest_delay() { return std::max(1, g_ls_delay); }
+int host_delay() { return std::clamp(g_ls_delay_host, 0, 30); }
+int my_delay() { return g_ls_role == 1 ? host_delay() : guest_delay(); }     // this copy's own input
+int peer_delay() { return g_ls_role == 1 ? guest_delay() : host_delay(); }   // the peer's input
 bool g_fixed_time_cfg = false;   // the config's fixedtime (lobby sessions force it on; restored when one ends)
 bool g_delay_explicit = false;   // config "delay N": no automatic choice in lobby sessions
 std::wstring g_plugin_dir;
@@ -7034,6 +7048,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "autostart %d", &v) == 1) g_autostart = v;
         else if (std::sscanf(line, "lockstep %63s", a) == 1) g_ls_role = std::strcmp(a, "host") == 0 ? 1 : std::strcmp(a, "guest") == 0 ? 2 : 0;
         else if (std::sscanf(line, "delay %d", &v) == 1) { g_ls_delay = std::max(1, v); g_delay_explicit = true; }   // >= 1: a held tick 0 cannot wait for an input made inside its own pass
+        else if (std::sscanf(line, "hostdelay %d", &v) == 1) g_ls_delay_host = std::clamp(v, 0, 30);   // the host's own input delay (shared setting; 0 default, 3 = the old even split)
         else if (std::sscanf(line, "spawntick %d", &v) == 1) g_ls_spawn_tick = v;
         else if (std::sscanf(line, "camtwin %d", &v) == 1) g_cam_twin = v != 0;
         else if (std::sscanf(line, "followhost %d", &v) == 1) g_follow_host = v != 0;
@@ -7485,7 +7500,7 @@ void autostart_pre_tick() {
 // own pad flags at +0x24 are kept). If the peer's input for T has not arrived, the game thread
 // waits for it. P2 is spawned on the same tick in both copies. After each tick both copies hash
 // all actors (minus the two clock actors) and compare hashes: the first mismatch is a desync.
-constexpr uint32_t kLsMagic = 0x324C324D;   // 'M2L2' (2: need fields)
+constexpr uint32_t kLsMagic = 0x334C324D;   // 'M2L3' (2: need fields; 3: need_in as tick + 1, delay1)
 constexpr int kRing = 512;
 constexpr size_t kIn = 0x24;                // pad entry input fields
 #pragma pack(push, 1)
@@ -7510,11 +7525,12 @@ struct LsPacket {
     uint8_t snd_count, spad_[3];
     struct { uint32_t block[16]; uint32_t ch[8]; uint32_t stream; } snd[8];
     uint32_t my_T;            // the sender's current tick
-    uint32_t need_in;         // the sender's first tick (>= max(T, delay)) without this copy's input
+    uint32_t need_in;         // the sender's first tick (>= max(T, this copy's delay)) without this copy's input, + 1 (0: none / not in an epoch; + 1 as tick 0 can be needed: host delay 0)
     uint32_t need_snd;        // guest: its first tick without the host's sound sample, + 1 (0: none / host)
     uint8_t flags;            // kFlHeld | kFlWantClock0 | kFlWantRng2k | kFlInEpoch
     uint8_t p1look;           // the sender's g_p1_look_tag (1 + the look P1 was built with in this epoch's area, 1: the area's own; 0: none / an older epoch)
-    uint8_t npad_[2];
+    uint8_t delay1;           // the sender's own input delay (my_delay) + 1 (0: not sent); the guest adopts the host's before its tick 0
+    uint8_t npad_[1];
 };
 #pragma pack(pop)
 struct InSlot { uint32_t epoch, tick; bool have; unsigned char e[kIn]; };
@@ -7673,7 +7689,7 @@ const char* warp_request(std::string area, const int32_t* pos = nullptr) {
     if (area.size() < 3 || area.size() > 7 || area.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos) return "NO SUCH AREA";
     if (!stage_file_exists(area)) return "NO SUCH AREA";
     if (g_wp.have) return "A WARP IS ALREADY ON ITS WAY";
-    WarpReq w; w.seq = ++g_wp_seq; w.epoch = g_ls_epoch; w.tick = g_ls_T + static_cast<uint32_t>(g_ls_delay) + 3; std::snprintf(w.area, sizeof w.area, "%s", area.c_str()); w.have = true;
+    WarpReq w; w.seq = ++g_wp_seq; w.epoch = g_ls_epoch; w.tick = g_ls_T + static_cast<uint32_t>(std::max(guest_delay(), host_delay())) + 3; std::snprintf(w.area, sizeof w.area, "%s", area.c_str()); w.have = true;   // the tick: past both players' inputs in flight (the guest can run at most the host delay ahead of the host)
     if (pos) { w.has_pos = true; std::memcpy(w.pos, pos, sizeof w.pos); }
     g_wp_tx = w; g_wp = w;
     logf("warp: host asks for '%s' at epoch %u tick %u", w.area, w.epoch, w.tick);
@@ -7684,6 +7700,7 @@ uint64_t g_saves_blocked = 0;
 std::string g_toast; uint64_t g_toast_until = 0;
 void toast(const char* s) { g_toast = s; g_toast_until = GetTickCount64() + 4000; }
 uint32_t g_ls_remote_max = 0;
+bool g_ls_remote_any = false;   // an input of the peer's arrived in this epoch (its first may be tick 0: the host with host delay 0)
 LsPacket g_ls_last{};
 SafetyHookInline g_padpost_hook;
 const unsigned char kNeutral[kIn] = {3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0x80, 0x80, 0x80, 0x80};
@@ -7740,11 +7757,152 @@ void ls_check_fp(uint32_t tick) {
     }
 }
 
+// ---- latency instrumentation (debug: bridge ls.lat, ls.state, one log line a minute) ---------------
+// Timed with QueryPerformanceCounter: one clock for both copies on one PC, so a test matches the
+// host's press with the guest's use of it by epoch and tick (lag_test.py). Two rings of 64 events:
+// - local: a button newly on in this copy's captured input (ls_pads, against the previous capture):
+//   the capture time, the time its tick ran (its inputs chosen in ls_pads) and the next ls_pads
+//   start (the pass after it, whose time daemon presents the frame drawn from it: a stand-in for
+//   the screen time);
+// - remote: a button newly on in the peer's input for a tick (against its tick before): the time
+//   the tick ran and the next ls_pads start.
+// Pass cost: the hold decision (not held) to the end of hooked_frame (the pass, Present included).
+// Slack: for each tick that runs, the time of its first hold check minus the arrival of the peer's
+// input for it (and on the guest the host's sound sample); negative = it came late (a spin or a
+// hold). Arrival is when ls_receive read it, so it is only as fine as the reads (the frame start,
+// the pad actor, the hold spin). Holds by reason: counted at each hold start and each held frame.
+// Read-only for the simulation: nothing here is sent or reaches game memory.
+struct LatEv { uint32_t seq, epoch, tick, bits; int64_t cap, ran, next; };
+constexpr int kLatN = 64;
+LatEv g_lat_local[kLatN], g_lat_remote[kLatN];
+uint32_t g_lat_seq = 0, g_lat_nl = 0, g_lat_nr = 0;   // event numbers; events pushed per ring
+uint32_t g_lat_prev_cap = 0, g_lat_prev_remote = 0;  // buttons of the previous capture / remote input
+int64_t g_ls_remote_rx[kRing], g_snd_remote_rx[kRing];   // QPC when each slot of g_ls_remote / g_snd_remote first arrived
+int64_t qpc_now() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
+int64_t qpc_freq() { static int64_t f = 0; if (!f) { LARGE_INTEGER q; QueryPerformanceFrequency(&q); f = q.QuadPart ? q.QuadPart : 1; } return f; }
+double qpc_ms(int64_t t) { return static_cast<double>(t) * 1000.0 / static_cast<double>(qpc_freq()); }
+// The last 1024 values of a measure (ms) and a running count / max; percentiles on demand.
+constexpr size_t kLatKeep = 8192;   // kept values per stat: about 136 s at 60/s, so a run and a minute fit
+struct LatStat {
+    float v[kLatKeep] = {}; uint64_t n = 0; float max_all = -1e9f, min_all = 1e9f;
+    void add(float x) { v[n % kLatKeep] = x; ++n; if (x > max_all) max_all = x; if (x < min_all) min_all = x; }
+    void reset() { n = 0; max_all = -1e9f; min_all = 1e9f; }
+    Value value() const {
+        Value o = Value::object();
+        size_t k = static_cast<size_t>(std::min<uint64_t>(n, kLatKeep));
+        o.set("n", static_cast<double>(n)); o.set("kept", static_cast<double>(k));
+        if (!k) return o;
+        std::vector<float> s(v, v + k); std::sort(s.begin(), s.end());
+        double sum = 0; for (float x : s) sum += x;
+        auto pct = [&](int p) { return static_cast<double>(s[std::min(k - 1, k * static_cast<size_t>(p) / 100)]); };
+        o.set("avg", sum / static_cast<double>(k)); o.set("min", static_cast<double>(s.front()));
+        o.set("p10", pct(10)); o.set("p50", pct(50)); o.set("p90", pct(90)); o.set("p99", pct(99));
+        o.set("max", static_cast<double>(s.back())); o.set("maxAll", static_cast<double>(max_all));
+        o.set("minAll", static_cast<double>(min_all));
+        return o;
+    }
+    // "p10/p50/p90/max" (low: ".../min") of the values added since count 'from' (at most the kept ones)
+    void text(char* b, size_t bn, uint64_t from, bool low) const {
+        size_t k = static_cast<size_t>(std::min<uint64_t>(n - std::min(from, n), kLatKeep));
+        if (!k) { std::snprintf(b, bn, "-"); return; }
+        std::vector<float> s; s.reserve(k);
+        for (uint64_t i = n - k; i < n; ++i) s.push_back(v[i % kLatKeep]);
+        std::sort(s.begin(), s.end());
+        auto pct = [&](int p) { return s[std::min(k - 1, k * static_cast<size_t>(p) / 100)]; };
+        std::snprintf(b, bn, "%.1f/%.1f/%.1f/%.1f", pct(10), pct(50), pct(90), low ? s.front() : s.back());
+    }
+};
+LatStat g_lat_pass, g_lat_slack_in, g_lat_slack_snd;
+enum { HR_INPUT, HR_SOUND, HR_CLOCK0, HR_RNG2K, HR_TEST, HR_OTHER, HR_N };
+const char* const kHrName[HR_N] = {"INPUT", "SOUND", "CLOCK0", "RNG2K", "TEST", "other"};
+uint64_t g_holds_by[HR_N], g_hold_frames_by[HR_N];
+int hold_reason_idx(const char* why) {
+    for (int i = 0; i < HR_OTHER; ++i) if (std::strcmp(why, kHrName[i]) == 0) return i;
+    return HR_OTHER;
+}
+uint32_t g_lat_want_tick = 0xFFFFFFFFu, g_lat_want_epoch = 0, g_lat_done_tick = 0xFFFFFFFFu;
+int64_t g_lat_want_qpc = 0;
+void lat_epoch_reset() { g_lat_prev_cap = g_lat_prev_remote = 0; g_lat_want_tick = g_lat_done_tick = 0xFFFFFFFFu; }
+// ls_pads, first thing: the ticks that ran in the previous ls_pads get their "next pass" time.
+void lat_pads_start() {
+    int64_t now = 0;
+    for (LatEv* ring : {g_lat_local, g_lat_remote})
+        for (int i = 0; i < kLatN; ++i) {
+            LatEv& e = ring[i];
+            if (e.seq && e.ran && !e.next && e.epoch == g_ls_epoch) { if (!now) now = qpc_now(); e.next = now; }
+        }
+}
+// ls_pads, after the capture (filters applied): a newly pressed button in this copy's input for 'sched'.
+void lat_capture(uint32_t sched, const unsigned char* e) {
+    uint32_t b; std::memcpy(&b, e + 4, 4);
+    uint32_t nw = b & ~g_lat_prev_cap; g_lat_prev_cap = b;
+    if (!nw) return;
+    g_lat_local[g_lat_nl++ % kLatN] = LatEv{++g_lat_seq, g_ls_epoch, sched, nw, qpc_now(), 0, 0};
+}
+// ls_pads, once tick T's inputs are chosen: local events of T ran now; a newly pressed button in the
+// peer's input for T is a remote event.
+void lat_ran(uint32_t T, const unsigned char* remote) {
+    int64_t now = qpc_now();
+    for (LatEv& e : g_lat_local) if (e.seq && !e.ran && e.epoch == g_ls_epoch && e.tick == T) e.ran = now;
+    uint32_t b; std::memcpy(&b, remote + 4, 4);
+    uint32_t nw = b & ~g_lat_prev_remote; g_lat_prev_remote = b;
+    if (nw) g_lat_remote[g_lat_nr++ % kLatN] = LatEv{++g_lat_seq, g_ls_epoch, T, nw, 0, now, 0};
+}
+// The hold decision (ls_hold_frame) for the current tick: the first check's time is its "wanted" time.
+void lat_want() {
+    if (!g_ls_active) return;
+    if (g_lat_want_tick != g_ls_T || g_lat_want_epoch != g_ls_epoch) { g_lat_want_tick = g_ls_T; g_lat_want_epoch = g_ls_epoch; g_lat_want_qpc = qpc_now(); }
+}
+// The tick passed the hold decision: slack of the data it needed (once per tick).
+void lat_ready() {
+    uint32_t T = g_ls_T;
+    if (!g_ls_active || g_ls_dead || g_ls_off || g_lat_want_tick != T || g_lat_want_epoch != g_ls_epoch || g_lat_done_tick == T) return;
+    g_lat_done_tick = T;
+    if (T >= static_cast<uint32_t>(peer_delay())) {
+        const InSlot& r = g_ls_remote[T % kRing];
+        if (r.have && r.epoch == g_ls_epoch && r.tick == T && g_ls_remote_rx[T % kRing]) g_lat_slack_in.add(static_cast<float>(qpc_ms(g_lat_want_qpc - g_ls_remote_rx[T % kRing])));
+    }
+    if (g_ls_role == 2 && g_snd_sync) {
+        const SndSlot& x = g_snd_remote[T % kRing];
+        if (x.have && x.epoch == g_ls_epoch && x.tick == T && g_snd_remote_rx[T % kRing]) g_lat_slack_snd.add(static_cast<float>(qpc_ms(g_lat_want_qpc - g_snd_remote_rx[T % kRing])));
+    }
+}
+Value lat_ev_value(const LatEv& e) {
+    Value o = Value::object(); char b[16];
+    o.set("seq", static_cast<double>(e.seq)); o.set("epoch", static_cast<double>(e.epoch)); o.set("tick", static_cast<double>(e.tick));
+    std::snprintf(b, sizeof b, "%X", e.bits); o.set("bits", std::string(b));
+    o.set("capMs", e.cap ? qpc_ms(e.cap) : 0.0); o.set("ranMs", e.ran ? qpc_ms(e.ran) : 0.0); o.set("nextMs", e.next ? qpc_ms(e.next) : 0.0);
+    return o;
+}
+Value lat_holds_value(const uint64_t* by) {
+    Value o = Value::object();
+    for (int i = 0; i < HR_N; ++i) o.set(kHrName[i], static_cast<double>(by[i]));
+    return o;
+}
+// One summary line a minute while lockstep runs (hooked_frame, once a second).
+void lat_minute() {
+    static ULONGLONG last = 0; static uint64_t holds0[HR_N], frames0[HR_N]; static uint32_t tick0 = 0, epoch0 = 0;
+    static uint64_t pass0 = 0, sin0 = 0, ssnd0 = 0;   // each stat's count at the start of the minute
+    ULONGLONG now = GetTickCount64();
+    if (!g_ls_role) { last = 0; return; }
+    if (!last) { last = now; std::memcpy(holds0, g_holds_by, sizeof holds0); std::memcpy(frames0, g_hold_frames_by, sizeof frames0); tick0 = g_ls_T; epoch0 = g_ls_epoch; pass0 = g_lat_pass.n; sin0 = g_lat_slack_in.n; ssnd0 = g_lat_slack_snd.n; return; }
+    if (now - last < 60000) return;
+    char pass[64], sin[64], ssnd[64], hb[160]; size_t n = 0;
+    g_lat_pass.text(pass, sizeof pass, pass0, false); g_lat_slack_in.text(sin, sizeof sin, sin0, true); g_lat_slack_snd.text(ssnd, sizeof ssnd, ssnd0, true);
+    for (int i = 0; i < HR_N; ++i)
+        if (g_holds_by[i] != holds0[i] || g_hold_frames_by[i] != frames0[i])
+            n += std::snprintf(hb + n, sizeof hb - n, " %s %llu/%llu", kHrName[i], static_cast<unsigned long long>(g_holds_by[i] - holds0[i]), static_cast<unsigned long long>(g_hold_frames_by[i] - frames0[i]));
+    if (!n) std::snprintf(hb, sizeof hb, " none");
+    logf("latency: %.0f s, %s ticks; delays host %d guest %d; pass ms p10/p50/p90/max %s; holds/frames%s; slack ms p10/p50/p90/min input %s sound %s",
+         (now - last) / 1000.0, epoch0 == g_ls_epoch ? std::to_string(g_ls_T - tick0).c_str() : "(new epoch)", host_delay(), guest_delay(), pass, hb, sin, ssnd);
+    last = now; std::memcpy(holds0, g_holds_by, sizeof holds0); std::memcpy(frames0, g_hold_frames_by, sizeof frames0); tick0 = g_ls_T; epoch0 = g_ls_epoch; pass0 = g_lat_pass.n; sin0 = g_lat_slack_in.n; ssnd0 = g_lat_slack_snd.n;
+}
+
 bool lobby_handle(const char* data, int n, const sockaddr_in* from);
 bool idle_take(const char* data, int n);
 // ---- need-based retransmission ---------------------------------------------------------------------
 // Every lockstep packet says what its sender still needs (need_in: its first tick without the
-// peer's input; need_snd: the guest's first tick without the host's sound sample; flags: held /
+// peer's input, + 1 like need_snd, as with host delay 0 the guest needs the host's tick 0; need_snd: the guest's first tick without the host's sound sample; flags: held /
 // wants clock0 / wants the tick-20 effect RNG / in an epoch). Every send builds a fresh packet whose
 // 8 inputs (and the host's 8 samples) start at the peer's need when that is older than the newest 8,
 // so a wait ends once the link works, at any delay (with only the newest 8 resent, delay >= 5 could
@@ -7776,7 +7934,7 @@ void ls_tx(const LsPacket& pk) {
     net_tx(&pk, sizeof pk);
 }
 // Build a packet from the live rings (src -1) or a kept previous epoch's (src 0 / 1); peer_in /
-// peer_snd: what the peer needs in that epoch (0 = not known; need_snd is sent as tick + 1).
+// peer_snd: what the peer needs in that epoch (0 = not known; both are sent as tick + 1).
 // fill: start the 8 inputs / samples at the peer's need when that is older than the newest 8 (only
 // for replies to a held or asking peer: under steady lag the peer's need trails the newest ticks,
 // which are merely in flight, and starting ordinary sends there kept the newest ticks out of every
@@ -7803,7 +7961,7 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
         pk.rng2k = pv.rng2k; pk.rng2k_have = pv.rng2k_have && g_ls_role == 1;
     }
     uint32_t first = newest >= 7 ? newest - 7 : 0;
-    if (fill && peer_in && peer_in < first) first = peer_in;
+    if (fill && peer_in && peer_in - 1 < first) first = peer_in - 1;
     while (first <= newest) {   // only ticks we actually have
         const InSlot& x = in[first % kRing];
         if (x.have && x.epoch == epoch && x.tick == first) break;
@@ -7832,14 +7990,18 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
         if (f.have && f.epoch == g_ls_epoch) { pk.fp_have = 1; pk.fp_tick = f.tick; pk.fp = f.fp; }
     }
     pk.my_T = g_ls_T;
+    pk.delay1 = static_cast<uint8_t>(my_delay() + 1);
     pk.flags = g_ls_flags | (g_ls_active ? kFlInEpoch : 0);
     if (g_ls_active) {
-        uint32_t lo = std::max(g_ls_T, static_cast<uint32_t>(g_ls_delay));
-        pk.need_in = lo + static_cast<uint32_t>(g_ls_delay) + 1;
-        for (uint32_t t = lo; t <= lo + static_cast<uint32_t>(g_ls_delay); ++t) {
+        uint32_t pd = static_cast<uint32_t>(peer_delay());   // the peer's input exists from its delay on (0: tick 0; the window is then just T)
+        uint32_t lo = std::max(g_ls_T, pd);
+        pk.need_in = lo + pd + 1 + 1;   // tick + 1
+        for (uint32_t t = lo; t <= lo + pd; ++t) {
             const InSlot& r = g_ls_remote[t % kRing];
-            if (!(r.have && r.epoch == g_ls_epoch && r.tick == t)) { pk.need_in = t; break; }
+            if (!(r.have && r.epoch == g_ls_epoch && r.tick == t)) { pk.need_in = t + 1; break; }
         }
+        extern bool g_clock0_gaveup;
+        if (g_ls_role == 2 && !g_ls_have_clock0 && !g_clock0_gaveup) pk.need_in = 0;   // the host delay may still change (delay1 adoption): a pre-adoption need must not stick in the host's max
         if (g_ls_role == 2 && g_snd_sync) {
             pk.need_snd = g_ls_T + 9 + 1;   // tick + 1: 0 means "none / not the guest"
             for (uint32_t t = g_ls_T; t < g_ls_T + 9; ++t) {
@@ -7922,6 +8084,17 @@ void ls_receive() {
             if (asks || (!g_ls_active && (pk.flags & kFlInEpoch))) ls_reply(-1, pk);
         }
         if (pk.epoch != g_ls_epoch || !g_ls_active) continue;
+        if (pk.delay1 && pk.delay1 - 1 != peer_delay()) {   // the peer's own input delay differs from what this copy expects
+            static uint32_t warned_epoch = 0; extern bool g_clock0_gaveup;
+            if (g_ls_role == 2 && !g_ls_have_clock0 && !g_clock0_gaveup && g_ls_T == 0) {   // before the guest's tick 0 (its CLOCK0 hold): take the host's
+                logf("lockstep: host delay %d from the host's packets (was %d)", pk.delay1 - 1, g_ls_delay_host);
+                g_ls_delay_host = pk.delay1 - 1;
+            } else if (warned_epoch != g_ls_epoch) {
+                warned_epoch = g_ls_epoch;
+                logf("lockstep: the %s's input delay is %d, this copy expects %d (epoch %u tick %u): set delay / hostdelay alike on both copies",
+                     g_ls_role == 1 ? "guest" : "host", pk.delay1 - 1, peer_delay(), g_ls_epoch, g_ls_T);
+            }
+        }
         if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_peer_world = pk.world; std::memcpy(g_ls_peer_area, pk.area, 16); g_ls_peer_area[15] = 0; g_ls_have_clock0 = true; }
         if (g_ls_role == 2 && pk.rng2k_have && !g_ls_rng2k_have) { g_ls_rng2k = pk.rng2k; g_ls_rng2k_have = true; }
         if (g_ls_role == 2 && pk.wp_seq && pk.wp_seq != g_wp.seq && pk.wp_seq != g_wp_done && pk.wp_tick) {
@@ -7935,15 +8108,19 @@ void ls_receive() {
         }
         if (g_ls_role == 1 && pk.world && g_ls_world && pk.world != g_ls_world) { char a[16]; std::memcpy(a, pk.area, 16); a[15] = 0; ls_refuse(a, pk.world); return; }
         if (pk.p1look) p1_look_peer(pk.p1look);
+        int64_t rx_qpc = (pk.count || pk.snd_count) ? qpc_now() : 0;   // arrival (slack, see "latency instrumentation")
         for (int k = 0; k < pk.count; ++k) {
             uint32_t t = pk.first_tick + k;
             InSlot& x = g_ls_remote[t % kRing];
+            if (!(x.have && x.epoch == pk.epoch && x.tick == t)) g_ls_remote_rx[t % kRing] = rx_qpc;   // the first copy only (not a resend)
             x.epoch = pk.epoch; x.tick = t; x.have = true; std::memcpy(x.e, pk.e[k], kIn);
             if (t > g_ls_remote_max) g_ls_remote_max = t;
+            g_ls_remote_any = true;
         }
         for (int k = 0; k < pk.snd_count && k < 8; ++k) {
             uint32_t t = pk.snd_first + k;
             SndSlot& x = g_snd_remote[t % kRing];
+            if (!(x.have && x.epoch == pk.epoch && x.tick == t)) g_snd_remote_rx[t % kRing] = rx_qpc;
             x.epoch = pk.epoch; x.tick = t; x.have = true; std::memcpy(&x.s, &pk.snd[k], sizeof x.s);
         }
         if (pk.fp_have) {
@@ -8060,9 +8237,10 @@ void ls_pads() {
     uint32_t T = g_ls_T;
     unsigned char* pad0 = g_base + 0x167D710;
     unsigned char* pad1 = g_base + kPad1Rva;
+    lat_pads_start();
     ls_receive();
-    // 1. capture local input for T + delay, send
-    uint32_t sched = T + static_cast<uint32_t>(g_ls_delay);
+    // 1. capture local input for T + this copy's delay (the host's may be 0: used in this very tick), send
+    uint32_t sched = T + static_cast<uint32_t>(my_delay());
     InSlot& mine = g_ls_local[sched % kRing];
     // The input is the unfiltered direct pad (pad 0 is already filtered by the game's pad flags,
     // e.g. zeroed during the VR briefing, which reads the direct pad).
@@ -8071,6 +8249,7 @@ void ls_pads() {
     chat_filter_input(mine.e);   // chat box open: neutral; quick-chat buttons removed (both copies get the result)
     look_stamp_input(mine.e);    // bytes 8..9: this copy's look pick or none (after the filter: its neutral input clears them)
     if (g_ls_role == 2 && g_cam_twin && g_cam_view_p2 && g_p2) p2_stick_rotate(mine.e);
+    lat_capture(sched, mine.e);
     if (g_snd_sync) {   // this copy's real sound state at the start of tick T (only the host's is used)
         SndSlot& x = g_snd_local[T % kRing];
         x.epoch = g_ls_epoch; x.tick = T; x.have = true;
@@ -8080,14 +8259,15 @@ void ls_pads() {
     }
     ls_build_packet(sched);
     ls_send();
-    // 2. inputs for T: local (neutral before the delay has passed), remote (wait for it)
+    // 2. inputs for T: local (neutral before this copy's delay has passed), remote (neutral before the
+    // peer's delay has passed, then wait for it)
     const unsigned char* local = kNeutral;
-    if (T >= static_cast<uint32_t>(g_ls_delay)) {
+    if (T >= static_cast<uint32_t>(my_delay())) {
         const InSlot& l = g_ls_local[T % kRing];
         if (l.have && l.epoch == g_ls_epoch && l.tick == T) local = l.e;
     }
     const unsigned char* remote = kNeutral;
-    if (T >= static_cast<uint32_t>(g_ls_delay) && !g_ls_dead) {
+    if (T >= static_cast<uint32_t>(peer_delay()) && !g_ls_dead) {
         ULONGLONG t0 = GetTickCount64(), last_send = t0;
         bool waited = false;
         g_ls_flags |= kFlHeld;
@@ -8099,7 +8279,7 @@ void ls_pads() {
             ULONGLONG now = GetTickCount64();
             // Until the peer's first input of this epoch arrives (it may still be loading), wait up to
             // 5 minutes; after that, 10 s without input means the peer is gone.
-            ULONGLONG limit = g_ls_remote_max == 0 ? 300000 : 10000;
+            ULONGLONG limit = !g_ls_remote_any ? 300000 : 10000;
             if (now - t0 > limit) { g_ls_dead = true; logf("lockstep: no input from the peer for %llu s at tick %u; continuing alone", limit / 1000, T); break; }
             if (now - last_send >= 15) { ls_send(); last_send = now; }
             waited = true;
@@ -8119,7 +8299,7 @@ void ls_pads() {
                 const SndSlot& x = g_snd_remote[T % kRing];
                 if (x.have && x.epoch == g_ls_epoch && x.tick == T) { agreed = &x.s; break; }
                 ULONGLONG now = GetTickCount64();
-                if (now - t0 > (g_ls_remote_max == 0 ? 300000u : 10000u)) { g_ls_dead = true; logf("lockstep: no sound state from the host at tick %u; continuing alone", T); break; }
+                if (now - t0 > (!g_ls_remote_any ? 300000u : 10000u)) { g_ls_dead = true; logf("lockstep: no sound state from the host at tick %u; continuing alone", T); break; }
                 if (now - last_send >= 15) { ls_send(); last_send = now; }
                 Sleep(1);
             }
@@ -8131,6 +8311,7 @@ void ls_pads() {
         std::memcpy(g_snd_start, g_snd_shadow, sizeof g_snd_start);
         g_snd_active = true;
     }
+    lat_ran(T, remote);
     // 3. host's input -> pad 0 (and the direct pad), guest's input -> pad 1
     const unsigned char* host = g_ls_role == 1 ? local : remote;
     const unsigned char* guest = g_ls_role == 1 ? remote : local;
@@ -8405,7 +8586,7 @@ void rtt_take_pong(int seq) {
 void host_pick_delay(LobbyPacket& ng) {
     if (!g_delay_explicit && !g_rtt.empty()) {
         int d = auto_delay();
-        logf("lobby: round trip median %d ms, 90%% %d ms (%zu samples): input delay %d", rtt_pct(50), rtt_pct(90), g_rtt.size(), d);
+        logf("lobby: round trip median %d ms, 90%% %d ms (%zu samples): input delay %d (host delay %d)", rtt_pct(50), rtt_pct(90), g_rtt.size(), d, host_delay());
         g_ls_delay = d;
     }
     ng.pad_[0] = static_cast<uint8_t>(g_ls_delay);
@@ -8468,7 +8649,7 @@ void sim_hooks_agree() {
 struct SimSetting { const char* name; char kind; void* p; bool guest_owned; };
 const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
-        {"delay", 'i', &g_ls_delay, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
+        {"delay", 'i', &g_ls_delay, false}, {"hostdelay", 'i', &g_ls_delay_host, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
         {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
@@ -8924,7 +9105,7 @@ int save_handler(uint32_t op, SafetyHookInline& h, unsigned char* mgr) {
     }
     int r = g_save_dry ? 1 : save_handler_real(h, mgr);
     if (r == 0) return 0;
-    g_sv_host = SaveRes{++g_sv_seq, g_ls_epoch, g_ls_T + static_cast<uint32_t>(g_ls_delay) + 3, op, r, true};
+    g_sv_host = SaveRes{++g_sv_seq, g_ls_epoch, g_ls_T + static_cast<uint32_t>(std::max(guest_delay(), host_delay())) + 3, op, r, true};   // as warp_request
     logf("save: host op %u result %d at tick %u%s (index %d), applied at tick %u on both copies", op, r, g_ls_T, g_save_dry ? " (dry run, nothing written)" : "",
          *reinterpret_cast<int*>(mgr + 0x13C), g_sv_host.tick);
     return 0;
@@ -9644,7 +9825,7 @@ void lobby_draw() {
             else if (!g_p1_model_label.empty()) { std::snprintf(line, sizeof line, "P1 LOOK (TEST): %s", p1_look_name(g_p1_model_label)); lobby_text(x, y, 0x60, 0x70, 0x70, line); y += 16; }
         }
         if (g_lobby_state >= 3 && !g_rtt.empty()) {
-            std::snprintf(line, sizeof line, "PING %d MS  INPUT DELAY %d%s", rtt_pct(50), g_ls_role == 1 ? auto_delay() : g_ls_delay, g_delay_explicit ? " (SET)" : g_ls_role == 1 ? " (AUTO)" : "");
+            std::snprintf(line, sizeof line, "PING %d MS  INPUT DELAY P1 %d P2 %d%s", rtt_pct(50), host_delay(), g_ls_role == 1 ? std::max(1, auto_delay()) : guest_delay(), g_delay_explicit ? " (SET)" : g_ls_role == 1 ? " (AUTO)" : "");
             lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
         }
         lobby_text(x, y + 8, 0x50, 0x50, 0x50, g_lobby_row == ROW_LOOK && g_lobby_state == 0 ? "UP/DOWN: ROW   CONFIRM: LIST" : "UP/DOWN: ROW   LEFT/RIGHT: CHANGE");
@@ -10680,7 +10861,8 @@ uint32_t holdtest_rand() { g_holdtest_rng ^= g_holdtest_rng << 13; g_holdtest_rn
 // captures clock0 / frame0 / rng2 here (reads only); the guest applies the host's at its old place
 // in ls_pre_tick (ls_guest_apply), once the hold has made sure they are here.
 void ls_epoch_begin() {
-    if (g_ls_delay < 1) g_ls_delay = 1;   // also when it arrived through the shared settings
+    if (g_ls_delay < 1) g_ls_delay = 1;   // also when it arrived through the shared settings (the guest's delay; the host's may be 0)
+    g_ls_delay_host = host_delay();
     auto* work = at<unsigned char*>(kPlayerWorkRva);
     if (work != g_ls_work) {
         g_ls_work = work;
@@ -10688,7 +10870,7 @@ void ls_epoch_begin() {
             ls_keep_prev();
             g_ls_newest_in = 0; g_ls_flags = 0;
             g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;   // anything stored for the new number is stale
-            ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0;
+            ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0; g_ls_remote_any = false; lat_epoch_reset();
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0; g_look_req = -1; g_look_inflight = false;
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             door_reset();
@@ -10697,7 +10879,7 @@ void ls_epoch_begin() {
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
-            logf("lockstep: epoch %u starts (%s, delay %d)", g_ls_epoch, g_ls_role == 1 ? "host" : "guest", g_ls_delay);
+            logf("lockstep: epoch %u starts (%s, delay %d, host delay %d)", g_ls_epoch, g_ls_role == 1 ? "host" : "guest", guest_delay(), host_delay());
             if (g_session) g_session_played = true;
             // The state block clock drifted while loading (a different number of ticks in each
             // copy); the guest takes the host's value before running tick 0.
@@ -10854,7 +11036,7 @@ bool ls_ready(const char** why) {
     if (g_holdtest_left > 0) { *why = "TEST"; return false; }
     if (g_ls_role == 2 && !g_ls_have_clock0 && !g_clock0_gaveup) { *why = "CLOCK0"; return false; }
     if (g_ls_role == 2 && T == kRng2Tick && !g_ls_rng2k_have && !g_rng2k_gaveup) { *why = "RNG2K"; return false; }
-    if (T >= static_cast<uint32_t>(g_ls_delay)) {
+    if (T >= static_cast<uint32_t>(peer_delay())) {   // the guest with host delay 0: from tick 0 (the host's tick-T input comes with its tick-T sound sample)
         const InSlot& r = g_ls_remote[T % kRing];
         if (!(r.have && r.epoch == g_ls_epoch && r.tick == T)) { *why = "INPUT"; return false; }
     }
@@ -10882,20 +11064,21 @@ bool ls_hold_frame() {
         if (static_cast<int>(holdtest_rand() % 100) < g_holdtest_pct) g_holdtest_left = 1 + static_cast<int>(holdtest_rand() % static_cast<uint32_t>(std::max(1, g_holdtest_max)));
     }
     const char* why = "";
-    if (ls_ready(&why)) { hold_end(); return false; }
+    lat_want();
+    if (ls_ready(&why)) { lat_ready(); hold_end(); return false; }
     if (std::strcmp(why, "TEST") != 0) {   // a short spin first: the data is often a millisecond away
         ULONGLONG t0 = GetTickCount64();
         while (GetTickCount64() - t0 < static_cast<ULONGLONG>(g_holdspin_ms)) {
             ls_receive();
-            if (ls_ready(&why)) { hold_end(); return false; }
+            if (ls_ready(&why)) { lat_ready(); hold_end(); return false; }
             Sleep(1);
         }
     }
     ULONGLONG now = GetTickCount64();
-    if (!g_hold_since) { g_hold_since = now; ++g_hold_count; }
+    if (!g_hold_since) { g_hold_since = now; ++g_hold_count; ++g_holds_by[hold_reason_idx(why)]; }
     if (!g_reason_since || std::strcmp(why, g_hold_reason) != 0) g_reason_since = now;   // a new reason gets its own budget
     g_hold_reason = why;
-    ++g_hold_frames;
+    ++g_hold_frames; ++g_hold_frames_by[hold_reason_idx(why)];
     if (std::strcmp(why, "TEST") == 0) { if (--g_holdtest_left <= 0) { g_holdtest_left = 0; g_reason_since = 0; } return true; }
     g_ls_flags |= kFlHeld;
     if (std::strcmp(why, "CLOCK0") == 0) g_ls_flags |= kFlWantClock0;
@@ -10907,7 +11090,7 @@ bool ls_hold_frame() {
     if (g_session) {}
     else if (std::strcmp(why, "CLOCK0") == 0 && held > 300000) { g_clock0_gaveup = true; logf("lockstep: no clock from the host after 300 s"); }
     else if (std::strcmp(why, "RNG2K") == 0 && held > 5000) { g_rng2k_gaveup = true; logf("lockstep: no effect RNG from the host at tick %u", kRng2Tick); }
-    else if ((std::strcmp(why, "INPUT") == 0 || std::strcmp(why, "SOUND") == 0) && held > (g_ls_remote_max == 0 ? 300000u : 10000u)) {
+    else if ((std::strcmp(why, "INPUT") == 0 || std::strcmp(why, "SOUND") == 0) && held > (!g_ls_remote_any ? 300000u : 10000u)) {
         g_ls_dead = true;
         logf("lockstep: no %s from the peer for %llu s at tick %u; continuing alone", why[0] == 'I' ? "input" : "sound state", held / 1000, g_ls_T);
     }
@@ -11483,7 +11666,7 @@ void rejoin_begin_session(int role, uint32_t nonce, uint64_t now) {
     g_session = true; g_session_played = true;   // back on the title ends it (no LOADGO may run there)
     g_rj.flight = true; g_rj.flight_ms = now; g_rj.defer_ms = 0; g_rj.asking = false;
     g_ls_role = role;   // last
-    logf("rejoin: session %08X begins as %s (delay %d); co-op paused until the host's save is loaded", nonce, role == 1 ? "host" : "guest", g_ls_delay);
+    logf("rejoin: session %08X begins as %s (delay %d, host delay %d); co-op paused until the host's save is loaded", nonce, role == 1 ? "host" : "guest", g_ls_delay, host_delay());
 }
 void rejoin_fail(const std::string& why) {
     if (!g_session || !g_rj.flight || g_end_pending) return;
@@ -11529,7 +11712,7 @@ const char* rejoin_host_accept(uint64_t now) {
     rejoin_begin_session(1, n, now);
     rj_send_go(); g_rj.req_state = 3; ++g_rjs.accepts;
     g_sync_msg = "PLAYER 2 IS REJOINING"; g_sync_hint = g_saved_since_load ? "YOU RESTART FROM AN OLDER SAVE" : "YOU RESTART FROM YOUR LATEST SAVE";
-    logf("rejoin: accepted request %d: session %08X, delay %d (%zu RTT samples)", g_rj.host_req, n, g_ls_delay, samples);
+    logf("rejoin: accepted request %d: session %08X, delay %d, host delay %d (%zu RTT samples)", g_rj.host_req, n, g_ls_delay, host_delay(), samples);
     return nullptr;
 }
 bool g_rj_in_pump = false;   // rejoin_pump is reading (a frame start): only then may an RJGO begin a session
@@ -11618,7 +11801,7 @@ bool rejoin_handle(const LobbyPacket& p, const char* extra, size_t extra_n, cons
         }
         sim_settings_apply(extra, extra_n, false);
         if (p.pad_[0] >= 1 && p.pad_[0] <= 30) g_ls_delay = p.pad_[0];
-        logf("rejoin: the host accepted (session %08X, delay %d)", p.blk6, g_ls_delay);
+        logf("rejoin: the host accepted (session %08X, delay %d, host delay %d)", p.blk6, g_ls_delay, host_delay());
         rejoin_begin_session(2, p.blk6, now);
         return true;
     }
@@ -12159,7 +12342,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("idle", main_menu_idle()); v.set("open", g_lobby_open); v.set("suppress", g_lobby_suppress);
         v.set("state", static_cast<double>(g_lobby_state)); v.set("row", static_cast<double>(g_lobby_row)); v.set("mode", static_cast<double>(g_lobby_mode));
         v.set("name", g_my_name); v.set("nameEdit", g_name_edit); v.set("p1name", g_name[0]); v.set("p2name", g_name[1]);
-        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? std::string("random") : g_p2_model_label); v.set("p2lookNow", g_p2_model_label); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay)); v.set("session", g_session);
+        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? std::string("random") : g_p2_model_label); v.set("p2lookNow", g_p2_model_label); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay)); v.set("hostDelay", static_cast<double>(host_delay())); v.set("session", g_session);
         v.set("role", static_cast<double>(g_ls_role)); v.set("active", g_ls_active); v.set("draws", static_cast<double>(g_lobby_draws));
         v.set("nonce", static_cast<double>(g_session_nonce)); v.set("sockConnected", g_sock_connected); v.set("sockOpen", g_sock != INVALID_SOCKET);
         { extern std::string g_end_reason; v.set("endReason", g_end_reason); }
@@ -12412,7 +12595,7 @@ void register_ls_methods(coopbridge::Server& s) {
         if (act != 2 && act != 3) throw coopbridge::Error(-32602, "act must be 2 or 3");
         g_mpoke_act = act; g_mpoke_val = static_cast<uint32_t>(static_cast<int32_t>(p.get("value").asNumber(40)));
         g_mpoke_table = p.get("table").asNumber(0) != 0; g_mpoke_frames = std::max(0, static_cast<int>(p.get("frames").asNumber(20)));
-        Value v = Value::object(); v.set("queued", true); v.set("tick", static_cast<double>(g_ls_T)); v.set("delay", static_cast<double>(g_ls_delay));
+        Value v = Value::object(); v.set("queued", true); v.set("tick", static_cast<double>(g_ls_T)); v.set("delay", static_cast<double>(my_delay()));   // this copy's captures run 'delay' ticks later
         v.set("slot", pc_action_held(static_cast<uint32_t>(act)) != nullptr); v.set("active", nik_mouse());
         return v;
     });
@@ -12514,7 +12697,11 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("role", g_ls_role == 1 ? "host" : g_ls_role == 2 ? "guest" : "off");
         v.set("active", g_ls_active); v.set("dead", g_ls_dead);
         v.set("epoch", static_cast<double>(g_ls_epoch)); v.set("tick", static_cast<double>(g_ls_T));
-        v.set("remoteMaxTick", static_cast<double>(g_ls_remote_max));
+        v.set("remoteMaxTick", static_cast<double>(g_ls_remote_max)); v.set("remoteAny", g_ls_remote_any);
+        v.set("delay", static_cast<double>(guest_delay())); v.set("hostDelay", static_cast<double>(host_delay()));
+        v.set("myDelay", static_cast<double>(my_delay())); v.set("peerDelay", static_cast<double>(peer_delay()));
+        v.set("passMs", g_lat_pass.value()); v.set("slackInMs", g_lat_slack_in.value()); v.set("slackSndMs", g_lat_slack_snd.value());
+        v.set("holdsBy", lat_holds_value(g_holds_by)); v.set("holdFramesBy", lat_holds_value(g_hold_frames_by));
         v.set("stalls", static_cast<double>(g_ls_stalls)); v.set("stallMs", static_cast<double>(g_ls_stall_ms));
         v.set("fpChecked", static_cast<double>(g_ls_fp_checked)); v.set("desyncTick", static_cast<double>(g_ls_desync)); v.set("mismatches", static_cast<double>(g_ls_mismatches)); { ULONGLONG nw = GetTickCount64(); v.set("session", g_session); v.set("peerSilenceMs", static_cast<double>(g_peer_last_rx ? nw - g_peer_last_rx : 0)); v.set("refusedMs", static_cast<double>(g_refused_since ? nw - g_refused_since : 0)); v.set("refusedCount", static_cast<double>(g_refused_count)); v.set("lastNetErr", static_cast<double>(g_last_net_err)); v.set("needReplies", static_cast<double>(g_need_replies)); { extern ULONGLONG g_hold_since; extern const char* g_hold_reason; extern uint64_t g_hold_frames, g_hold_count; v.set("held", g_hold_since != 0); v.set("holdReason", std::string(g_hold_since ? g_hold_reason : "")); v.set("holdMs", static_cast<double>(g_hold_since ? nw - g_hold_since : 0)); v.set("holdFrames", static_cast<double>(g_hold_frames)); v.set("holds", static_cast<double>(g_hold_count)); } v.set("prevReplies", static_cast<double>(g_prev_replies)); }
         v.set("rx", static_cast<double>(g_ls_rx)); v.set("tx", static_cast<double>(g_ls_tx));
@@ -12542,6 +12729,34 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("radar", radar_value());     // radarscreens / radarfollow
         v.set("lockers", lockers_value()); // p2lockers: counters, each player's locker, the stage's lockers
         session_state(v);
+        return v;
+    });
+    // diagnostic (read-only for the game): latency instrumentation (see "latency instrumentation").
+    // {since: seq} returns only events after that number; {reset: true} first clears the pass and
+    // slack figures (the hold counters are running totals: diff them). Times are QPC in ms.
+    s.Register("ls.lat", [](const Value& p) {
+        if (p.get("reset").asBool(false)) { g_lat_pass.reset(); g_lat_slack_in.reset(); g_lat_slack_snd.reset(); }
+        uint32_t since = static_cast<uint32_t>(p.get("since").asNumber(0));
+        Value v = Value::object();
+        v.set("qpcFreq", static_cast<double>(qpc_freq())); v.set("nowMs", qpc_ms(qpc_now())); v.set("seq", static_cast<double>(g_lat_seq));
+        v.set("role", g_ls_role == 1 ? "host" : g_ls_role == 2 ? "guest" : "off");
+        v.set("active", g_ls_active); v.set("dead", g_ls_dead); v.set("epoch", static_cast<double>(g_ls_epoch)); v.set("tick", static_cast<double>(g_ls_T));
+        v.set("delay", static_cast<double>(guest_delay())); v.set("hostDelay", static_cast<double>(host_delay()));
+        v.set("myDelay", static_cast<double>(my_delay())); v.set("peerDelay", static_cast<double>(peer_delay()));
+        v.set("holdspin", static_cast<double>(g_holdspin_ms)); v.set("soundSync", g_snd_sync);
+        v.set("frames", static_cast<double>(g_frames)); v.set("holdFrames", static_cast<double>(g_hold_frames)); v.set("holds", static_cast<double>(g_hold_count));
+        v.set("stalls", static_cast<double>(g_ls_stalls)); v.set("stallMs", static_cast<double>(g_ls_stall_ms));
+        v.set("mismatches", static_cast<double>(g_ls_mismatches)); v.set("fpChecked", static_cast<double>(g_ls_fp_checked)); v.set("desyncTick", static_cast<double>(g_ls_desync));
+        v.set("passMs", g_lat_pass.value()); v.set("slackInMs", g_lat_slack_in.value()); v.set("slackSndMs", g_lat_slack_snd.value());
+        v.set("holdsBy", lat_holds_value(g_holds_by)); v.set("holdFramesBy", lat_holds_value(g_hold_frames_by));
+        for (auto [name, ring] : {std::pair<const char*, const LatEv*>{"local", g_lat_local}, {"remote", g_lat_remote}}) {
+            std::vector<const LatEv*> ev;
+            for (int i = 0; i < kLatN; ++i) if (ring[i].seq && ring[i].seq > since) ev.push_back(&ring[i]);
+            std::sort(ev.begin(), ev.end(), [](const LatEv* a, const LatEv* b) { return a->seq < b->seq; });
+            Value a = Value::array();
+            for (auto* e : ev) a.push(lat_ev_value(*e));
+            v.set(name, a);
+        }
         return v;
     });
     // Session test knobs (lobby sessions; see "lobby sessions"). Ends asked here run at the next frame start.
@@ -12862,6 +13077,7 @@ void hooked_frame() {
         ls_epoch_begin();
         if (ls_hold_frame()) { banner_held(); session_quit_check(); return; }   // this tick cannot run yet: nothing below runs this frame; the hold banner (render only; its Present can block a vblank) first, then the quit flag again (BYE) last, as the loop's quit check 0xF970 runs right after
     }
+    int64_t lat_t0 = g_ls_role && g_ls_active ? qpc_now() : 0;   // pass cost (see "latency instrumentation")
     banner_release();   // not held (or the session just ended): the game's own frame back in the back buffer before the pass presents it
     cw_pre_tick();
     if (g_p2_prim_purge > 0) { p2_prims_purge(); if (--g_p2_prim_purge == 0) g_p2_prims.clear(); }
@@ -12895,12 +13111,13 @@ void hooked_frame() {
     if (g_cam_follow_mode == 3) dual_pass();
     if (g_cam_follow_mode == 5) cam_shift_apply();
     if (g_cam_follow_mode == 6) cam6_show();
+    if (lat_t0) g_lat_pass.add(static_cast<float>(qpc_ms(qpc_now() - lat_t0)));
     ++g_frames;
     ULONGLONG now = GetTickCount64();
     g_self_progress_ms = now;
     session_quit_check();   // the loop exits right after its quit check: BYE now
     bool second = now - g_last_ms >= 1000;
-    if (second) g_last_ms = now;
+    if (second) { g_last_ms = now; lat_minute(); }
     sample(second);
 }
 
@@ -12959,7 +13176,7 @@ DWORD WINAPI worker(LPVOID) {
     net_load_config(dir);
     { void lobby_prefs_load(const std::wstring&); lobby_prefs_load(dir); }
     if (g_ls_role) g_fixed_time = true;   // lockstep needs one clock step per tick
-    logf("net: %s; lockstep %s, delay %d, P2 spawn tick %d", g_net_info.c_str(), g_ls_role == 1 ? "host" : g_ls_role == 2 ? "guest" : "off", g_ls_delay, g_ls_spawn_tick);
+    logf("net: %s; lockstep %s, delay %d, host delay %d, P2 spawn tick %d", g_net_info.c_str(), g_ls_role == 1 ? "host" : g_ls_role == 2 ? "guest" : "off", g_ls_delay, host_delay(), g_ls_spawn_tick);
     static const unsigned char padpost_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x45, 0x33, 0xDB};
     const char* r4 = hook(g_padpost_hook, 0x0AB020, padpost_bytes, sizeof padpost_bytes, &hooked_padpost);
     logf("lockstep: pad hook (0x0AB020) %s", r4);
