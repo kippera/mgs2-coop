@@ -7194,11 +7194,25 @@ void name_apply(NameSlot& sl, unsigned char* gauge, const std::string& want) {
 // From the player-update hook, for the player being updated (alive: its gauge is linked between
 // its init and its die). In a lobby session each bar gets its player's name; otherwise the game's.
 extern bool g_session;
+// P2 with no name of its own and another look than P1's: its bar shows the look's character
+// (g_p2_model_label is the same on both copies: the guest's pick, adopted by the host; the in-game
+// switch changes it on both).
+const std::string& look_bar_name(const std::string& label) {
+    static const std::string none, rai = "RAIDEN", sna = "SNAKE", iro = "PLISKIN", nin = "NINJA", olg = "OLGA", tng = "TENGU";
+    if (label == "dvr" || label == "gbs") return rai;
+    if (label == "sna") return sna;
+    if (label == "iro") return iro;
+    if (label == "nin") return nin;
+    if (label == "olg" || label == "olp") return olg;
+    if (label == "tng") return tng;
+    return none;
+}
 void names_apply_player(unsigned char* actor) {
     if (!actor) return;
     int i = actor == g_p2 ? 1 : 0;
     static const std::string none;
-    name_apply(g_name_slot[i], actor + 0x390, g_session ? g_name[i] : none);
+    const std::string& want = !g_session ? none : !g_name[i].empty() ? g_name[i] : i == 1 ? look_bar_name(g_p2_model_label) : none;
+    name_apply(g_name_slot[i], actor + 0x390, want);
 }
 uint64_t g_lobby_last_rx = 0, g_lobby_last_tx = 0;
 int g_lobby_seq = 0, g_lobby_acked = -1;
