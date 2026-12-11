@@ -7350,6 +7350,137 @@ Value radar_value() {
     return v;
 }
 
+// ---- pickup text per screen ----------------------------------------------------------------------
+// The item name shown where an item is picked up (pickup actor, update 0x2B7190, level 8; at the grant
+// it sets the label state +0x80 and the world point +0x210 = item +0x260 raised by +0xE4) is placed in
+// the tick by the actor's own update: 0x2B7DA0 (fade in 10, hold 0x78, fade out 0x1E ticks) tail-calls
+// 0x2B9DE0, which projects the point with 0x07BD30(out, view block 0 = 0x15522A0, point) at 0x2B9E34,
+// makes a 512x448 screen point of it (+0xD4 / +0xD8; +0xD0 = was on screen, else nothing is drawn)
+// and prints the name into the font stream there. Block 0 is slot 0's view (the director, level 7),
+// P1's camera on both copies; the guest's camview only shows P2's camera around the draw (render_inner,
+// level 11), after the text is placed. So on the guest the name sat where the item is in P1's shot,
+// over P2's picture, and was missing when P1's camera never had the item in view.
+// While this copy draws P2's camera (render_inner's camview branch), the point is projected with P2's
+// view instead. Block 1 (0x15527D0, slot 1's view) holds P2's camera, written by the director this
+// tick on both copies (camtwin), but built for the picture-in-picture box: 0x085A80 builds the
+// projection +0xC0 with the block's own viewport w / h (+0x328 / +0x32C; block 1: 170x112, set by
+// 0x089C00 from 0x0897C0) and +0x00 = 0x084E90(+0xC0, +0x40). So at each P2 draw, right after
+// render_inner set block 0 up from slot 1, D = inverse(block 1) * block 0 is kept (0x07BD30 takes row
+// vectors: block 0 = block 1 * D; D holds the viewport change and whatever MGSHDFix does to the main
+// view's aspect, and stays the same while P2's camera keeps its settings), and at the label the matrix
+// handed to 0x07BD30 is block 1 (this tick) * D. A change of P2's camera settings shows one tick late.
+// The player status word [0x1552098] read at 0x2B9EAB (bit 0x2: draw even off screen; 0x40000000003:
+// clamp to the screen edge) is whoever's globals are live: P2's when hooked_pickup ran the actor with
+// P2's globals (P2 nearer the item). At 0x2B9EB2 it is replaced with this screen's player's word.
+// Display only, each copy its own (config "pickupscreens 0|1", default 1): 0x2B9DE0 writes only the
+// actor's +0xD0..+0xD8 (read only by itself; cleared at 0x2B7B97) and the font stream (display: the
+// menus wind it back on one copy); its result is not used (tail call from 0x2B7DA0, called at
+// 0x2B7361); no RNG; the desync fingerprint does not read the pickup actor.
+// Not covered: the item's sprite (+0x250, 0x2BA210 at 0x2B7BB9) still measures its hide distance
+// against block 0 (0x088D50 / 0x087270 with block 0 at 0x2BA290), so on the guest that follows P1's camera.
+bool g_pickup_screens = true;
+SafetyHookMid g_pickproj_mid, g_pickstat_mid;
+alignas(16) float g_pt_d[16];   // block 0 = block 1 * D, kept at this copy's last P2 draw
+alignas(16) float g_pt_m[16];   // the matrix last handed to 0x07BD30 (block 1 * D)
+bool g_pt_valid = false;
+uint64_t g_pt_captures = 0, g_pt_redirects = 0, g_pt_fallbacks = 0, g_pt_status = 0;
+bool camview_p2_live() {   // render_inner's test for drawing P2's camera (its camview branch)
+    if (!(g_cam_twin && g_cam_view_p2 && g_p2)) return false;
+    auto* dir = at<unsigned char*>(0x1540C40);
+    if (!dir) return false;
+    auto* c1 = *reinterpret_cast<unsigned char**>(dir + 0x40 + 0xBD0 + 0xBB0);
+    return c1 && cam_registered(c1) && *reinterpret_cast<int*>(c1 + 0xA4) == 1;
+}
+// 4x4 inverse (Gauss-Jordan with partial pivoting, in double); false when singular or not finite.
+bool inv4(const float* m, double* out) {
+    double a[4][8];
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) { a[r][c] = m[r * 4 + c]; a[r][c + 4] = r == c ? 1.0 : 0.0; }
+    for (int c = 0; c < 4; ++c) {
+        int p = c;
+        for (int r = c + 1; r < 4; ++r) if (std::fabs(a[r][c]) > std::fabs(a[p][c])) p = r;
+        if (!(std::fabs(a[p][c]) > 1e-30)) return false;
+        if (p != c) for (int k = 0; k < 8; ++k) std::swap(a[p][k], a[c][k]);
+        double d = a[c][c];
+        for (int k = 0; k < 8; ++k) a[c][k] /= d;
+        for (int r = 0; r < 4; ++r) {
+            if (r == c || a[r][c] == 0.0) continue;
+            double f = a[r][c];
+            for (int k = 0; k < 8; ++k) a[r][k] -= f * a[c][k];
+        }
+    }
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) { out[r * 4 + c] = a[r][c + 4]; if (!std::isfinite(out[r * 4 + c])) return false; }
+    return true;
+}
+// render_inner, camview branch, right after block 0 was set up from slot 1 (block 1 still holds what
+// the director wrote this tick).
+void pickup_capture() {
+    g_pt_valid = false;
+    if (!g_pickup_screens) return;
+    const float* m0 = reinterpret_cast<const float*>(g_base + 0x15522A0);
+    const float* m1 = reinterpret_cast<const float*>(g_base + 0x15527D0);
+    double inv[16];
+    if (!inv4(m1, inv)) return;
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            double s = 0;
+            for (int k = 0; k < 4; ++k) s += inv[r * 4 + k] * m0[k * 4 + c];
+            g_pt_d[r * 4 + c] = static_cast<float>(s);
+        }
+    double err = 0, scale = 0;   // block 1 * D must give block 0 back
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            double s = 0;
+            for (int k = 0; k < 4; ++k) s += static_cast<double>(m1[r * 4 + k]) * g_pt_d[k * 4 + c];
+            err = std::max(err, std::fabs(s - m0[r * 4 + c]));
+            scale = std::max(scale, static_cast<double>(std::fabs(m0[r * 4 + c])));
+        }
+    if (!(err <= 1e-3 * scale)) return;
+    g_pt_valid = true;
+    ++g_pt_captures;
+}
+void pickproj_mid(SafetyHookContext& ctx) {   // 0x2B9E34: call 0x07BD30(rcx out, rdx view block 0, r8 point, r9d 0)
+    if (!g_pickup_screens || ctx.rdx != reinterpret_cast<uintptr_t>(g_base + 0x15522A0) || !camview_p2_live()) return;
+    if (!g_pt_valid) { ++g_pt_fallbacks; return; }   // no P2 draw yet: P1's view as before
+    const float* m1 = reinterpret_cast<const float*>(g_base + 0x15527D0);
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            float s = 0;
+            for (int k = 0; k < 4; ++k) s += m1[r * 4 + k] * g_pt_d[k * 4 + c];
+            g_pt_m[r * 4 + c] = s;
+        }
+    ctx.rdx = reinterpret_cast<uintptr_t>(g_pt_m);
+    ++g_pt_redirects;
+}
+const unsigned char* p1_saved_global(uint32_t rva) {   // P1's copy of a per-player global while P2's are live
+    size_t o = 0;
+    for (auto& gl : kPlayerGlobals) { if (rva >= gl.rva && rva < gl.rva + gl.size) return g_p1_saved.globals + o + (rva - gl.rva); o += gl.size; }
+    return nullptr;
+}
+void pickstat_mid(SafetyHookContext& ctx) {   // 0x2B9EB2: rax = the status word just read from [0x1552098]
+    if (!g_pickup_screens || !g_p2 || g_view_active) return;
+    bool p2screen = camview_p2_live();
+    if (p2screen == g_p2_swapped) return;   // the live word is already this screen's player's
+    const unsigned char* s = p2screen ? p2_saved_global(0x1552098) : p1_saved_global(0x1552098);
+    if (!s) return;
+    uint64_t w; std::memcpy(&w, s, 8);
+    if (w != ctx.rax) ++g_pt_status;
+    ctx.rax = w;
+}
+Value pickup_value() {
+    Value v = Value::object();
+    v.set("on", g_pickup_screens);
+    v.set("projHooked", static_cast<bool>(g_pickproj_mid)); v.set("statusHooked", static_cast<bool>(g_pickstat_mid));
+    v.set("p2Screen", camview_p2_live()); v.set("valid", g_pt_valid);
+    v.set("captures", static_cast<double>(g_pt_captures)); v.set("redirects", static_cast<double>(g_pt_redirects));
+    v.set("fallbacks", static_cast<double>(g_pt_fallbacks)); v.set("statusSwaps", static_cast<double>(g_pt_status));
+    Value m = Value::array(), d = Value::array();
+    for (int i = 0; i < 16; ++i) { m.push(Value(static_cast<double>(g_pt_m[i]))); d.push(Value(static_cast<double>(g_pt_d[i]))); }
+    v.set("m", m); v.set("d", d);
+    return v;
+}
+
 uint64_t render_inner(void* a);
 uint64_t hooked_render(void* a) {
     uint32_t r2 = at<uint32_t>(0x98AE08);
@@ -7398,6 +7529,7 @@ uint64_t render_inner(void* a) {
     unsigned char camblk[0x20];
     if (sblk) std::memcpy(camblk, sblk + 0x4A4, sizeof camblk);
     g_slotview_hook.call<uint64_t>(0, b1 + 0x990, c1, b1 + 0xAA0, *reinterpret_cast<uint64_t*>(b1 + 0xBC8));
+    pickup_capture();   // pickup text per screen: block 0 now shows P2's camera
     // changed granules: (offset in .data, saved bytes)
     std::vector<std::pair<uint32_t, const unsigned char*>> changed;
     nsave = 0;
@@ -7987,6 +8119,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "menulend %d", &v) == 1) g_menu_lend = v != 0;
         else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
         else if (std::sscanf(line, "itemscreens %d", &v) == 1) g_item_screens = v != 0;   // render only: each copy its own
+        else if (std::sscanf(line, "pickupscreens %d", &v) == 1) g_pickup_screens = v != 0;   // display only: each copy its own
         else if (std::sscanf(line, "radarscreens %d", &v) == 1) g_radar_screens = v != 0;   // shared (sim setting)
         else if (std::sscanf(line, "radarfollow %d", &v) == 1) g_radar_follow = v != 0;     // display only: each copy its own
         else if (std::sscanf(line, "invswap %d", &v) == 1) g_inv_per_player = v != 0;
@@ -14033,6 +14166,10 @@ void register_ls_methods(coopbridge::Server& s) {
         ls_refuse("TEST", 1);
         Value v = Value::object(); v.set("off", g_ls_off); return v;
     });
+    s.Register("diag.pickuptext", [](const Value& p) {   // pickup text per screen; {on: true|false} switches it (display only, this copy)
+        if (!p.get("on").isNull()) { g_pickup_screens = p.get("on").asBool(true); if (!g_pickup_screens) g_pt_valid = false; }
+        return pickup_value();
+    });
     s.Register("camview.ranges", [](const Value&) {   // the .data ranges the guest's view setup is known to write
         Value arr = Value::array();
         for (auto& r : g_rv_ranges) { char b[40]; std::snprintf(b, sizeof b, "%06X+%X", kDataRva + r.first, r.second); arr.push(Value(std::string(b))); }
@@ -14820,6 +14957,19 @@ DWORD WINAPI worker(LPVOID) {
         logf("menus: item (Snake 0x1EC2A0) %s", hook(g_menu_hooks[3], 0x1EC2A0, mi_s, sizeof mi_s, &menu_i_snake));
         static const unsigned char pickup_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20};
         logf("p2: pickup hook (0x2B7190) %s", hook(g_pickup_hook, 0x2B7190, pickup_bytes, sizeof pickup_bytes, &hooked_pickup));
+        {   // pickup text per screen (display only): the projection call and the status word read in 0x2B9DE0
+            static const unsigned char pj[] = {0x48, 0x8D, 0x15, 0x6C, 0x84, 0x29, 0x01};   // lea rdx,[0x15522A0] (then call 0x07BD30)
+            static const unsigned char ps[] = {0x48, 0x8B, 0x05, 0xE6, 0x81, 0x29, 0x01,          // mov rax,[0x1552098]
+                                               0xF3, 0x0F, 0x10, 0x35, 0xD6, 0xA1, 0x46, 0x00,    // movss xmm6,[0x724090]
+                                               0xA8, 0x02};                                       // test al,2
+            int32_t rel; std::memcpy(&rel, g_base + 0x2B9E35, 4);
+            bool okj = std::memcmp(g_base + 0x2B9E2D, pj, sizeof pj) == 0 && g_base[0x2B9E34] == 0xE8 && 0x2B9E39u + static_cast<uint32_t>(rel) == 0x07BD30u;
+            if (okj) g_pickproj_mid = safetyhook::create_mid(g_base + 0x2B9E34, pickproj_mid);
+            bool oks = std::memcmp(g_base + 0x2B9EAB, ps, sizeof ps) == 0;
+            if (oks) g_pickstat_mid = safetyhook::create_mid(g_base + 0x2B9EB2, pickstat_mid);
+            logf("pickup text per screen: projection hook (0x2B9E34) %s, status hook (0x2B9EB2) %s",
+                 g_pickproj_mid ? "ok" : okj ? "failed" : "bytes differ; not hooked", g_pickstat_mid ? "ok" : oks ? "failed" : "bytes differ; not hooked");
+        }
         {
             static const unsigned char col_bytes[] = {0x48, 0x8D, 0x4B, 0x60, 0xE8};
             if (std::memcmp(g_base + 0x521593, col_bytes, sizeof col_bytes) == 0) g_collide_mid = safetyhook::create_mid(g_base + 0x521593, collide_mid);
