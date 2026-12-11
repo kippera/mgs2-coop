@@ -163,6 +163,16 @@ constexpr Global kPlayerGlobals[] = {
     // 0x1688474/78. Shared, each player's lookup started from the other's last region: where regions
     // overlap (a walkway above another floor) P2 matched the lower floor's camera traps.
     {0x949A80, 0xC}, {0x1693600, 0x270}, {0x1688474, 8},
+    // Locker module statics (locker2.c, see "P2 uses lockers"), written and read only by player-side
+    // code (the locker action provider 0x54F230, the player state callbacks 0x54C0C0..0x54D706 and
+    // 0x54EC90, the per-player hook 0x54B3F0 on list [0x17DF748]), never by the locker manager's
+    // update: 0x16E9428/2A (provider 0x54F2BD/C4), the walk-in target point 0x16E942C/30, the locker
+    // found by the pair scan 0x16E9458 (0x54CA83..0x54CCF5), the current locker 0x16E9460 (0x54F2AB),
+    // 0x16E9468 (0x54C4B7, 0x54CEC4), and 0x16E946C / 0x16E9470 / 0x16E9478 (0x54B67A..0x54B6FA, read
+    // by the state 0x54EC90). Shared, two players using lockers in the same ticks overwrote each
+    // other's. Left shared: the manager pointer 0x16E9410, the script-set 0x16E9418 / 0x16E9434
+    // (0x54EC70 / 0x54EC50) and the ctor's pair table 0x16E941C / 0x16E9438.
+    {0x16E9428, 0xC}, {0x16E9458, 0x24},
 };
 
 HMODULE g_self = nullptr;
@@ -276,6 +286,7 @@ int16_t g_inv_prev1[kBlockSaveSize / 2], g_inv_prev2[kBlockSaveSize / 2];
 bool g_inv_prev_ok = false;
 int g_inv_logs = 0;
 unsigned char* p2_saved_global(uint32_t rva);
+void squad_reset();   // guards: drops P2's alert squad record (see "Alert squad record")
 void inv_read_flags() {
     std::memcpy(g_item_flags, g_base + 0x947620, sizeof g_item_flags);
     std::memcpy(g_weapon_flags, g_base + 0x9476D0, sizeof g_weapon_flags);
@@ -1264,6 +1275,95 @@ struct GclStateGuard {
     ~GclStateGuard() { std::memcpy(g_base + 0x1674500, a, sizeof a); std::memcpy(g_base + 0x17DB900, b, sizeof b); }
 };
 
+// ---- P1's leftover drawables --------------------------------------------------------------------
+// The draw groups: a pool of 8 slots at 0x17B4CD0 (0x18 bytes each: +0 capacity, +4 count, +8 array
+// of drawable pointers, +0x10 tag, nonzero while in use; taken by 0x089990, reset only at startup by
+// 0x0895C0). Add 0x0946D0 (sorted by the int16 at +6), remove 0x0940A0 -> 0x089510 (first match,
+// nothing when missing); no area change sweeps them, each owner must dequeue before its free. A
+// player's die leaves one drawable of its own in group 1 (0x17B4CE8, drawn by 0x095410) behind: the
+// mod removes P2's (p2_prims_purge), and P1's leaked the same way, one per P1 life ending (area
+// change, game-over CONTINUE). The next area's allocations reuse that memory and 0x095410 then calls
+// a garbage +0x20 (guest crash at w01f -> w01b, 2026-12-11, return address 0x095500). So: record the
+// drawables that appear during P1's constructor and its first updates, and right after P1's die
+// remove any still listed from all 8 groups, each logged with its +0x48 source-file string, +0x30
+// and +0x20 (to name the owner). Drawing only: no sim decision reads the groups (an add to a full
+// group fails silently). Config "p1drawables 0": log the leftovers, leave them listed (diagnostic).
+size_t readable_span(unsigned char* p, size_t want);
+int g_p1_prims_mode = 1;                  // config "p1drawables 0|1"
+std::vector<unsigned char*> g_p1_prims;   // drawables that appeared with P1 (its ctor and first updates)
+int g_p1_prim_watch = 0;                  // P1 updates left to watch for new drawables
+unsigned char* g_p1_prims_actor = nullptr;   // the P1 actor they belong to (its die purges them)
+unsigned char* draw_group(int i) { return g_base + 0x17B4CD0 + i * 0x18; }
+// a group slot's array, or nullptr when the slot is unused or does not look sane
+unsigned char** draw_group_arr(unsigned char* grp, int& n) {
+    n = 0;
+    if (!*reinterpret_cast<uint64_t*>(grp + 0x10)) return nullptr;
+    int cap = *reinterpret_cast<int*>(grp), cnt = *reinterpret_cast<int*>(grp + 4);
+    auto** arr = *reinterpret_cast<unsigned char***>(grp + 8);
+    if (!arr || cnt <= 0 || cap <= 0 || cnt > cap || cap > 4096) return nullptr;
+    if (readable_span(reinterpret_cast<unsigned char*>(arr), static_cast<size_t>(cnt) * 8) < static_cast<size_t>(cnt) * 8) return nullptr;
+    n = cnt;
+    return arr;
+}
+std::vector<unsigned char*> group_snapshot() {
+    std::vector<unsigned char*> v;
+    for (int g = 0; g < 8; ++g) {
+        int n; auto** arr = draw_group_arr(draw_group(g), n);
+        for (int i = 0; i < n; ++i) v.push_back(arr[i]);
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+}
+void p1_prims_note(const std::vector<unsigned char*>& before) {
+    for (auto* q : group_snapshot())
+        if (!std::binary_search(before.begin(), before.end(), q) && std::find(g_p1_prims.begin(), g_p1_prims.end(), q) == g_p1_prims.end())
+            g_p1_prims.push_back(q);
+}
+// committed memory that can be read (read-only too, unlike readable_span); 0 when not, else the bytes
+// left in its region from p
+size_t mem_readable(uint64_t p) {
+    MEMORY_BASIC_INFORMATION mi{};
+    if (p < 0x10000 || !VirtualQuery(reinterpret_cast<void*>(p), &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+        (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || mi.Protect == 0) return 0;
+    return static_cast<size_t>(static_cast<unsigned char*>(mi.BaseAddress) + mi.RegionSize - reinterpret_cast<unsigned char*>(p));
+}
+// up to 47 characters of a C string at p ("?" when it is not readable memory); .rdata is read-only
+std::string mem_str(uint64_t p) {
+    MEMORY_BASIC_INFORMATION mi{};
+    if (!mem_readable(p) || !VirtualQuery(reinterpret_cast<void*>(p), &mi, sizeof mi)) return "?";
+    size_t room = static_cast<size_t>(static_cast<unsigned char*>(mi.BaseAddress) + mi.RegionSize - reinterpret_cast<unsigned char*>(p));
+    const char* c = reinterpret_cast<const char*>(p);
+    std::string out;
+    for (size_t i = 0; i < room && i < 47 && c[i]; ++i) out += (c[i] >= 0x20 && c[i] < 0x7F) ? c[i] : '.';
+    return out;
+}
+void p1_prims_purge(unsigned char* actor) {
+    if (!actor || actor != g_p1_prims_actor) return;   // only the P1 that registered them (never P2's die)
+    g_p1_prims_actor = nullptr;
+    if (g_p1_prims.empty()) return;
+    int found = 0;
+    for (int g = 0; g < 8; ++g) {
+        auto* grp = draw_group(g);
+        int n; auto** arr = draw_group_arr(grp, n);
+        if (!arr) continue;
+        int w = 0;
+        for (int i = 0; i < n; ++i) {
+            if (std::find(g_p1_prims.begin(), g_p1_prims.end(), arr[i]) == g_p1_prims.end()) { arr[w++] = arr[i]; continue; }
+            if (++found <= 16) {
+                uint64_t s48 = 0, c30 = 0, c20 = 0;
+                if (readable_span(arr[i], 0x50) >= 0x50) { std::memcpy(&s48, arr[i] + 0x48, 8); std::memcpy(&c30, arr[i] + 0x30, 8); std::memcpy(&c20, arr[i] + 0x20, 8); }
+                auto rel = [](uint64_t a) { uint64_t b = reinterpret_cast<uint64_t>(g_base); return a >= b && a < b + 0x2000000 ? a - b : a; };
+                logf("P1 drawables: %s leftover %p in group %p (slot %d): source \"%s\", +0x30 %llX, +0x20 %llX", g_p1_prims_mode ? "removing" : "found",
+                     static_cast<void*>(arr[i]), static_cast<void*>(grp), g, mem_str(s48).c_str(), static_cast<unsigned long long>(rel(c30)), static_cast<unsigned long long>(rel(c20)));
+            }
+            if (!g_p1_prims_mode) arr[w++] = arr[i];
+        }
+        *reinterpret_cast<int*>(grp + 4) = w;
+    }
+    logf("P1 drawables: %d leftovers of %zu recorded%s", found, g_p1_prims.size(), found && !g_p1_prims_mode ? " (left listed: p1drawables 0)" : "");
+    g_p1_prims.clear(); g_p1_prim_watch = 0;
+}
+
 unsigned char* hooked_player_ctor(uint32_t name, uint32_t where) {
     if (!g_spawning) {
         g_p1_cursor = at<uint64_t>(kGclArgCursorRva);
@@ -1273,6 +1373,14 @@ unsigned char* hooked_player_ctor(uint32_t name, uint32_t where) {
         for (int i = 0; i < 48 && g_p1_opts_ptr; ++i) std::snprintf(hex + i * 3, 4, "%02X ", g_p1_opts[i]);
         logf("player ctor: name %06X, GCL cursor %llX, options at %p: %s", name, static_cast<unsigned long long>(g_p1_cursor), g_p1_opts_ptr, hex);
         logf("player ctor: script procedure frame %s", proc_capture(g_p1_proc) ? "captured" : "none");
+        // P1's drawables: the constructor's and those of its first 120 updates (hooked_player_update)
+        g_p1_prims.clear();
+        auto before = group_snapshot();
+        auto* w = g_ctor_hook.call<unsigned char*>(name, where);
+        p1_prims_note(before);
+        g_p1_prims_actor = w; g_p1_prim_watch = w ? 120 : 0;
+        logf("P1 drawables: %zu registered by the constructor", g_p1_prims.size());
+        return w;
     }
     return g_ctor_hook.call<unsigned char*>(name, where);
 }
@@ -1452,7 +1560,13 @@ void hooked_player_update(unsigned char* actor) {
         log_data_diff("p1upd", 120);
         return;
     }
-    g_update_hook.call<void>(actor);
+    if (g_p1_prim_watch > 0 && actor && actor == g_p1_prims_actor) {   // P1's first updates (see P1's leftover drawables)
+        auto before = group_snapshot();
+        g_update_hook.call<void>(actor);
+        size_t n0 = g_p1_prims.size();
+        p1_prims_note(before);
+        if (--g_p1_prim_watch == 0 || g_p1_prims.size() != n0) logf("P1 drawables: %zu so far", g_p1_prims.size());
+    } else g_update_hook.call<void>(actor);
     if (g_ls_role && actor && actor == at<unsigned char*>(kPlayerWorkRva)) exit_gate_after_p1(actor);
 }
 
@@ -1801,11 +1915,9 @@ unsigned char* p2_missile() {   // P2's missile ([0x16E8950] in P2's saved globa
 bool g_collide = true;
 float g_collide_r = 450.0f;   // body half-width is 286; melee reach is short, so keep it tight
 SafetyHookMid g_collide_mid;
-void collide_mid(SafetyHookContext& ctx) {
-    if (!g_collide || !g_p2) return;
-    auto* w = reinterpret_cast<unsigned char*>(ctx.rbx);
-    unsigned char* p1w = g_p2_updating ? g_p1w_cache : at<unsigned char*>(kPlayerWorkRva);
-    if (!p1w || p1w == g_p2 || (w != p1w && w != g_p2)) return;
+void door_brake(unsigned char* w, unsigned char* p1w);   // a player waiting at an area exit (see "Door brake")
+void collide_push(unsigned char* w, unsigned char* p1w) {
+    if (!g_collide) return;
     unsigned char* c = w + 0x60;
     unsigned char* o = (w == g_p2 ? p1w : g_p2) + 0x60;
     if ((*reinterpret_cast<uint32_t*>(c + 0x44) & 0x100) || (*reinterpret_cast<uint32_t*>(o + 0x44) & 0x100)) return;
@@ -1824,6 +1936,16 @@ void collide_mid(SafetyHookContext& ctx) {
     }
     reinterpret_cast<float*>(c + 0x10)[0] += ux * push;
     reinterpret_cast<float*>(c + 0x18)[0] += uz * push;
+}
+// The same mid hook also runs the door brake, after the push (so a push cannot shove a waiting player
+// through the door either); the brake works with collide off.
+void collide_mid(SafetyHookContext& ctx) {
+    if (!g_p2) return;
+    auto* w = reinterpret_cast<unsigned char*>(ctx.rbx);
+    unsigned char* p1w = g_p2_updating ? g_p1w_cache : at<unsigned char*>(kPlayerWorkRva);
+    if (!p1w || p1w == g_p2 || (w != p1w && w != g_p2)) return;
+    collide_push(w, p1w);
+    door_brake(w, p1w);
 }
 // Hits: both player bodies (target at work+0x7D0) are on side mask 1 and player attacks use mask 2,
 // so the hit manager's pair filter (0x798F5: mov eax,[rbx+0x10]; test [rsi+0x10],eax) skipped every
@@ -2089,6 +2211,7 @@ void hooked_player_die(unsigned char* actor) {
             g_p2 = nullptr;
         } else {
             as_p1_in_view([&] { g_die_hook.call<void>(actor); });
+            p1_prims_purge(actor);
         }
         return;
     }
@@ -2111,6 +2234,7 @@ void hooked_player_die(unsigned char* actor) {
         return;
     }
     g_die_hook.call<void>(actor);
+    p1_prims_purge(actor);   // P1's die: its leftovers before the next area's allocations reuse them
 }
 
 // ---- P2's hair (stage-script actor) ------------------------------------------------------------
@@ -2474,6 +2598,8 @@ Value p2_spawn(const Value& p) {
     if (auto* q = p2_saved_global(0x16E9AB8)) std::memset(q, 0, 0x10);   // nor BDU models (P2's own BDU writes them in P2's update)
     if (auto* q = p2_saved_global(0x16E8950)) std::memset(q, 0, 8);   // nor a Nikita missile (P1's pointer was copied)
     if (auto* q = p2_saved_global(0x17DF7E2)) std::memset(q, 0, 2);   // nor its fuel left
+    if (auto* q = p2_saved_global(0x16E9428)) std::memset(q, 0, 0xC);    // nor P1's locker target point
+    if (auto* q = p2_saved_global(0x16E9458)) std::memset(q, 0, 0x24);   // nor P1's current locker (P2 is in none)
     {
         size_t o98 = 0, o = 0;
         for (auto& gl : kPlayerGlobals) { if (gl.rva == 0x1552098) o98 = o; o += gl.size; }
@@ -2491,6 +2617,7 @@ Value p2_spawn(const Value& p) {
     size_t changed = log_data_diff("spawn", 300);
     if (!actor) throw coopbridge::Error(-32000, "player constructor failed");
     g_p2 = actor;
+    squad_reset();   // a new P2 starts its alert squad record again from P1's
     p2_adopt_helpers(actors_before, actor, at<unsigned char*>(kPlayerWorkRva));
     // P2's first-person hands actor (ctor 0x57D3D0, die 0x57D3B0) keeps the view it is drawn in at
     // +0x238 (from work+0x1428 at construction, 0x57D4B3), which is still 0 while P2 is built, so
@@ -2911,6 +3038,7 @@ void* chara_fn(uint32_t h);
 bool self_fn_ok(void* f);         // selftrap: handlers a self-effect trap may run for P2
 uint64_t g_self_dropped = 0;      // selftrap: commands / messages dropped in self runs (rumble, foreign mesg)
 bool g_p2_cam_block = false;      // selftrap phase 0: P2's pass runs a trap that stores a player callback
+bool g_p2_lockers = true;         // P2 uses lockers (see "P2 uses lockers"; shared sim setting "p2lockers")
 void hooked_gcldisp(SafetyHookContext& ctx) {
     if (g_trap_relaying) {   // a trap run as P1 for the team: the deny list again (defence in depth)
         auto* entry = reinterpret_cast<unsigned char*>(ctx.rdi);
@@ -2970,6 +3098,7 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
         return;
     }
     if (g_p2_trap_wild && fn == g_base + 0x07E9F0) return;                // mesg from an "any actor" trap (filtered in hooked_msgsend)
+    if (g_p2_lockers && g_p2_updating && fn == g_base + 0x07E9F0) return;  // mesg: only a locker trap's to the lent name goes on (locker_msg_filter)
     if (fn >= g_base + 0x0A8000 && fn < g_base + 0x0A8400) return;        // the interpreter's own built-ins (if, ...)
     note_blocked(*reinterpret_cast<uint32_t*>(entry), ctx.rsp);
     ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry);
@@ -3023,7 +3152,14 @@ uint64_t hooked_zonecheck(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     if (!(g_p2_updating && g_cam_twin && g_p2)) return g_zonecheck_hook.call<uint64_t>(a, b, c, d);
     uint32_t own = *reinterpret_cast<uint32_t*>(g_p2 + 0xB0);
     *reinterpret_cast<uint32_t*>(g_p2 + 0xB0) = *reinterpret_cast<uint32_t*>(g_p2 + 0x190);
+    // Trap button conditions (-b / -k, 0xB13E0: 0x0B17F3 reads the presses of pad [trap+0x30], 0 unless
+    // -H) test pad 0 = P1's pad even in P2's check: a locker's "open" (Triangle facing the door) fired
+    // on P1's press, never on P2's. With p2lockers, P2's check sees P2's pad (slot 1) in pad 0's
+    // held / press / release words (lockstep pad state on both copies), put back right after.
+    unsigned char pad0[12], *p0 = g_base + 0x167D710 + 4, *p1 = g_base + 0x167D738 + 4;
+    if (g_p2_lockers) { std::memcpy(pad0, p0, 12); std::memcpy(p0, p1, 12); }
     uint64_t r = g_zonecheck_hook.call<uint64_t>(a, b, c, d);
+    if (g_p2_lockers) std::memcpy(p0, pad0, 12);
     *reinterpret_cast<uint32_t*>(g_p2 + 0xB0) = own;
     return r;
 }
@@ -3905,6 +4041,93 @@ const char* exit_notice_text() {
     if (g_exit_p2_waiting) return host ? "PLAYER 2 IS WAITING AT THE DOOR" : "WAITING FOR PLAYER 1 AT THE DOOR";
     return nullptr;
 }
+// ---- Door brake (doorbrake 1, default on; host's value) ---------------------------------------------
+// While the exit gate holds P1's exit (the held script was the only thing that stopped the player:
+// w12a proc 14C221 pad-locks, walks the player through the door with mesg code 0xC and fades), P1
+// still has control and could walk on through the open doorway into the area that is not loaded. P2's
+// pass runs no commands, so P2 could always walk through an exit P1 is not at. The brake keeps such a
+// waiting player inside a small circle around its last position outside the trap: it can back out
+// (which drops P1's pending exit, exit_gate_after_p1) or step sideways, but not go deeper.
+// Where: the collide mid hook at 0x521593 (the player update's call to its control routine 0x0730D0).
+// That routine adds the step (control +0x10 / +0x18 = work+0x70 / +0x78) to the position at 0x73284..
+// 0x7329B, then runs the wall check (0xB8C80 at 0x732D9) and the zone test (0x735F0..0x73664), so a
+// shortened step still goes through the wall check and the zone lists agree with the clamped position.
+// At the hook the zone list (work+0x180: count u16 +0x1E, list +0x50) is still last tick's.
+// Who is braked: P1 while its enter is held (g_exit_pend) or its stay exit was held on the last tick
+// (g_exit_stay), it is free (g_p1_free_ticks: no walk-to, pad lock or load, so the walk-in and the
+// exit's own scripted walk are never braked) and its zone list still holds that trap. P2 while its
+// zone list holds a gated trap (trap_gated, with P1's name) and P1 is not in it or P1 is not free
+// (the exit ran: P1 is pad-locked and walked out, P2 must not wander into the void during the fade).
+// Anchor: last tick's pre-step position, when it was recorded on the last tick of this epoch and the
+// zone list then (the test of the position it stood on) did not hold the trap, so the anchor is
+// outside it. Radius max(distance + 30, 120). With no point known outside (placed or spawned inside the
+// trap) the player is not braked for that trap until it leaves it, so nobody is ever shut in. The
+// clamp only shortens the xz step (the nearest point of the circle), so nobody jumps. Inputs are
+// positions, steps, zone lists, the exit gate state, the trap scripts, g_p1_free_ticks (once per tick
+// in ls_pre_tick), the tick and the epoch: simulation state, the same on both copies at the same point
+// of each player's update.
+bool g_door_brake = true;
+struct DoorHold { uint64_t trap = 0; uint32_t epoch = 0, hash = 0; float c[2] = {}, r = 0; bool skip = false; };
+struct DoorLast { bool have = false; float x = 0, z = 0; uint32_t epoch = 0, tick = 0; unsigned n = 0; uint64_t zone[32] = {}; };
+DoorHold g_door_hold[2];
+DoorLast g_door_last[2];
+uint64_t g_door_holds[2] = {}, g_door_clamps[2] = {};
+int g_doorbrake_logs = 0;
+void door_reset() { for (int k = 0; k < 2; ++k) { g_door_hold[k] = DoorHold{}; g_door_last[k] = DoorLast{}; } }
+// the gated trap player w waits at (0: none); w is P1's work or g_p2
+uint64_t door_wait_trap(unsigned char* w, unsigned char* p1w) {
+    if (!g_door_brake || !exit_gate_live() || !p1w) return 0;
+    if (w == p1w) {
+        if (g_p1_free_ticks <= 0) return 0;
+        if (g_exit_pend.on && zone_has(p1w + 0x180, g_exit_pend.trap)) return g_exit_pend.trap;
+        if (g_exit_stay.trap && g_ls_T <= g_exit_stay.tick + 1 && zone_has(p1w + 0x180, g_exit_stay.trap)) return g_exit_stay.trap;
+        return 0;
+    }
+    auto* zs2 = g_p2 + 0x180; unsigned n = *reinterpret_cast<uint16_t*>(zs2 + 0x1E);
+    uint32_t p1_name = *reinterpret_cast<uint32_t*>(p1w + 0x190);
+    for (unsigned i = 0; i < n && i < 32; ++i) {
+        uint64_t t = reinterpret_cast<uint64_t*>(zs2 + 0x50)[i];
+        if (trap_gated(t, nullptr, p1_name) && (!zone_has(p1w + 0x180, t) || g_p1_free_ticks <= 0)) return t;
+    }
+    return 0;
+}
+void door_brake(unsigned char* w, unsigned char* p1w) {
+    int k = w == g_p2 ? 1 : 0;
+    auto* zs = w + 0x180;
+    auto* p = reinterpret_cast<float*>(w + 0x60);   // position x +0, z +8
+    auto* s = reinterpret_cast<float*>(w + 0x70);   // step x +0, z +8 (control +0x10 / +0x18)
+    DoorHold& H = g_door_hold[k];
+    DoorLast& L = g_door_last[k];
+    // a hold lasts while the player is inside its trap (an exit that ran and P1's pad lock keep the anchor)
+    if (H.trap && (H.epoch != g_ls_epoch || !zone_has(zs, H.trap))) {
+        if (H.epoch == g_ls_epoch && !H.skip && g_doorbrake_logs < 60) { ++g_doorbrake_logs; logf("doorbrake: P%d released: left the exit %06X (tick %u)", k + 1, H.hash, g_ls_T); }
+        H = DoorHold{};
+    }
+    uint64_t t = door_wait_trap(w, p1w);
+    if (t && H.trap != t) {
+        bool outside = L.have && L.epoch == g_ls_epoch && L.tick + 1 == g_ls_T;
+        for (unsigned i = 0; outside && i < L.n; ++i) if (L.zone[i] == t) outside = false;
+        uint32_t hash = *reinterpret_cast<uint32_t*>(t) & 0xFFFFFF;
+        H = DoorHold{}; H.trap = t; H.epoch = g_ls_epoch; H.hash = hash; H.skip = !outside;
+        if (outside) {
+            H.c[0] = L.x; H.c[1] = L.z;
+            float dx = p[0] - H.c[0], dz = p[2] - H.c[1];
+            H.r = std::max(std::sqrt(dx * dx + dz * dz) + 30.0f, 120.0f);
+            ++g_door_holds[k];
+            if (g_doorbrake_logs < 60) { ++g_doorbrake_logs; logf("doorbrake: P%d held at exit %06X: anchor %.0f %.0f radius %.0f (tick %u)", k + 1, hash, H.c[0], H.c[1], H.r, g_ls_T); }
+        } else if (g_doorbrake_logs < 60) { ++g_doorbrake_logs; logf("doorbrake: P%d is inside exit %06X with no point outside it known: not braked there (tick %u)", k + 1, hash, g_ls_T); }
+    }
+    if (t && H.trap == t && !H.skip) {
+        float px = p[0] - H.c[0], pz = p[2] - H.c[1];
+        float nx = px + s[0], nz = pz + s[2], d = std::sqrt(nx * nx + nz * nz);
+        float rmax = std::max(H.r, std::sqrt(px * px + pz * pz));
+        if (d > rmax) { float f = rmax / d; s[0] = nx * f - px; s[2] = nz * f - pz; ++g_door_clamps[k]; }
+    }
+    // this tick's pre-step position and the zone list of the position it stands on (last tick's test)
+    L.have = true; L.x = p[0]; L.z = p[2]; L.epoch = g_ls_epoch; L.tick = g_ls_T;
+    L.n = std::min<unsigned>(*reinterpret_cast<uint16_t*>(zs + 0x1E), 32);
+    std::memcpy(L.zone, zs + 0x50, L.n * 8);
+}
 // ---- selftrap: running a self-effect trap for P2 -----------------------------------------------------
 bool self_live() { return g_selftrap && g_cam_twin && g_p2 && !p2_dying(); }
 // P2's zone check set off trap `trap` (zone state zs, P1's lent name at +0x10): its class, if it runs as a self-effect
@@ -4221,6 +4444,137 @@ void p2_doors_release() {
             }
     g_p2_door_net.clear();
 }
+// ---- P2 uses lockers (p2lockers 1, default on) ----------------------------------------------------
+// The lockers (locker2.c, 0x549EE0..0x54F798): one manager actor per stage (ctor 0x54D910, level 8,
+// update 0x549EE0, die 0x54B9A0; pointer [0x16E9410], which its die does not clear) holds the locker
+// records at [mgr+0x40], count u16 [mgr+0x38], stride 0x5C0: id +0x310, state bits +0x314 (2 = door
+// open, 0x80 / 0x20000 closed with someone inside), occupant name +0x330, request slot +0x598..+0x5AC.
+// A player gets the open / enter / leave action from a stay trap on the player's name per locker
+// (w14a proc DE7054: "ccall #8B976D -n <id>" = 0x54EBF0, which returns the locker's +0x314 or -1, then
+// "mesg <player> 5 <id> <state> ..."); message type 5 reaches the action provider 0x54F230 through the
+// player's dispatch (list [0x17DF778], 0x52DFF4), which works on the player it runs in and writes the
+// request with that player's control name. The close-on-lean check 0x54B770 runs in the manager's
+// update and reads only "the player" ([0x17DF780], [0x1552098], [0x1552088]+0x50): P1.
+// For P2: (A) in P2's camtwin pass the query is a pure-read chara-call (p2_query_chara) and the mesg
+// goes on only when it is a locker trap's message to the lent player name (type 5, a live locker's
+// id), readdressed to P2's own control name; anything else is dropped as before. (B) When the check
+// says no for P1, it runs once more with P2's globals swapped in (P1 first: the same order on both
+// copies), and a P2 "yes" writes P2's control name as the occupant (mid hook at 0x54A111). The module
+// statics the player side uses are per player (kPlayerGlobals). All inputs are simulation state at
+// fixed points of the tick, so both copies take the same branches.
+uint64_t g_lk_msgs = 0, g_lk_msg_drops = 0, g_lk_checks = 0, g_lk_hides = 0, g_lk_occupants = 0;
+int g_lk_logs = 0;
+unsigned char* g_lk_p2_close = nullptr;   // the locker the P2 check just closed (0x54A0D8..0x54A111 follows)
+void l8_thunk(unsigned char* actor);
+extern std::map<unsigned char*, uint64_t> g_l8_orig;
+// The live locker manager: [0x16E9410] only while that actor is still in the level-8 list.
+unsigned char* locker_mgr() {
+    auto* mgr = at<unsigned char*>(0x16E9410);
+    if (!mgr) return nullptr;
+    for (auto* p = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + 8 * 0x78); p; p = *reinterpret_cast<unsigned char**>(p))
+        if (p == mgr) {
+            // camfollow 4 replaces the first level-8 actor's update with l8_thunk on a copy that
+            // uses it (the original kept in g_l8_orig): compare the real update, as the fingerprint does
+            uint64_t upd; std::memcpy(&upd, p + 8, 8);
+            if (upd == reinterpret_cast<uint64_t>(&l8_thunk)) { auto it = g_l8_orig.find(p); if (it != g_l8_orig.end()) upd = it->second; }
+            return upd == reinterpret_cast<uint64_t>(g_base) + 0x549EE0 ? mgr : nullptr;
+        }
+    return nullptr;
+}
+unsigned char* locker_by_id(int32_t id) {   // as 0x54EBF0 looks it up
+    auto* mgr = locker_mgr();
+    auto* arr = mgr ? *reinterpret_cast<unsigned char**>(mgr + 0x40) : nullptr;
+    if (!arr) return nullptr;
+    uint16_t n = *reinterpret_cast<uint16_t*>(mgr + 0x38);
+    for (uint16_t i = 0; i < n; ++i)
+        if (*reinterpret_cast<int32_t*>(arr + i * 0x5C0 + 0x310) == id) return arr + i * 0x5C0;
+    return nullptr;
+}
+// P2's camtwin pass, a mesg the dispatch let through for the lockers: returns -2 to forward, else the result.
+int64_t locker_msg_filter(unsigned char* m) {
+    uint32_t to = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
+    auto* w = *reinterpret_cast<int32_t**>(m + 8);
+    int n = *reinterpret_cast<int*>(m + 0x3C);
+    bool ok = g_p1w_cache && g_p2_ctrl_name && to == (*reinterpret_cast<uint32_t*>(g_p1w_cache + 0x190) & 0xFFFFFF) &&
+              w && n >= 2 && w[0] == 5 && locker_by_id(w[1]);
+    if (!ok) { ++g_lk_msg_drops; note_blocked(0x3000000 | to, 0); return 0; }
+    *reinterpret_cast<uint32_t*>(m) = (*reinterpret_cast<uint32_t*>(m) & 0xFF000000u) | (g_p2_ctrl_name & 0xFFFFFF);
+    ++g_lk_msgs;
+    if (g_lk_logs < 40) { ++g_lk_logs; logf("p2lockers: locker %X action message -> P2's %06X (state %X, tick %u)", w[1], g_p2_ctrl_name & 0xFFFFFF, n > 2 ? w[2] : -1, g_ls_T); }
+    return -2;
+}
+// P2 uses lockers (B): the close-on-lean check 0x54B770(locker), called only from the manager's
+// update at 0x54A0CF, once per locker per tick. It says yes when the door is open (+0x314 & 2), the
+// player leans on a wall (status [0x1552098] & 0x40, work+0x11B, work+0xBC & 0x1000000), nobody's
+// body is inside (0x54B250), the player's wall box [work+0xF0] matches the locker's back wall
+// [+0x350]+0x30..+0x4C and the position is in its volume (0xBB790); the caller then closes the door
+// with the player inside (0x54A0D8..0x54A111). After P1's "no" it runs again with P2's globals
+// swapped in, when P2's saved values pass the same first tests (cheap: no swap for most lockers).
+SafetyHookInline g_lockin_hook;
+SafetyHookMid g_lkclose_mid;
+int hooked_lockin(unsigned char* lk) {
+    g_lk_p2_close = nullptr;
+    int r = g_lockin_hook.call<int>(lk);
+    if (r || !g_p2_lockers || !g_lkclose_mid || !g_p2 || g_p2_updating || g_p2h_active || g_p2_swapped || p2_dying() ||
+        __builtin_return_address(0) != g_base + 0x54A0D4 || !(lk[0x314] & 2)) return r;
+    unsigned char* w = nullptr; uint64_t st = 0;
+    if (auto* q = p2_saved_global(kPlayerWorkRva)) std::memcpy(&w, q, 8);
+    if (auto* q = p2_saved_global(0x1552098)) std::memcpy(&st, q, 8);
+    if (w != g_p2 || !(st & 0x40) || !w[0x11B] || !(*reinterpret_cast<uint32_t*>(w + 0xBC) & 0x1000000)) return r;
+    ++g_lk_checks;
+    swap_in(); g_p2h_active = true;
+    r = g_lockin_hook.call<int>(lk);
+    g_p2h_active = false; swap_out();
+    if (r) {
+        g_lk_p2_close = lk;
+        ++g_lk_hides;
+        if (g_lk_logs < 40) { ++g_lk_logs; logf("p2lockers: P2 hides in locker %X (tick %u)", *reinterpret_cast<int32_t*>(lk + 0x310), g_ls_T); }
+    }
+    return r;
+}
+// 0x54A111 mov [rdi+0x330],ecx: the occupant, ecx = [[0x1552088]+0x50] (P1's control name); for the
+// locker P2's check closed, P2's control name (what P2's own requests write, provider +0x59C = [work+0xB0]).
+void lkclose_mid(SafetyHookContext& ctx) {
+    if (!g_lk_p2_close || ctx.rdi != reinterpret_cast<uintptr_t>(g_lk_p2_close)) return;
+    g_lk_p2_close = nullptr;
+    if (!g_p2) return;
+    ctx.rcx = *reinterpret_cast<uint32_t*>(g_p2 + 0xB0);
+    ++g_lk_occupants;
+}
+Value lockers_value() {
+    Value v = Value::object();
+    v.set("on", g_p2_lockers);
+    v.set("msgs", static_cast<double>(g_lk_msgs)); v.set("msgDrops", static_cast<double>(g_lk_msg_drops));
+    v.set("p2Checks", static_cast<double>(g_lk_checks)); v.set("p2Hides", static_cast<double>(g_lk_hides)); v.set("p2Occupants", static_cast<double>(g_lk_occupants));
+    v.set("hook", static_cast<bool>(g_lockin_hook)); v.set("closeHook", static_cast<bool>(g_lkclose_mid));
+    char b[24];
+    if (g_p2) { std::snprintf(b, sizeof b, "%06X", *reinterpret_cast<uint32_t*>(g_p2 + 0xB0) & 0xFFFFFF); v.set("p2Name", std::string(b)); }
+    if (auto* p1 = at<unsigned char*>(kPlayerWorkRva)) { std::snprintf(b, sizeof b, "%06X", *reinterpret_cast<uint32_t*>(p1 + 0xB0) & 0xFFFFFF); v.set("p1Name", std::string(b)); }
+    {   // each player's current locker (0x16E9460) as an id, -1 for none
+        auto id_of = [](const unsigned char* q) -> double {
+            unsigned char* lk = nullptr; if (q) std::memcpy(&lk, q, 8);
+            auto* mgr = locker_mgr(); auto* arr = mgr ? *reinterpret_cast<unsigned char**>(mgr + 0x40) : nullptr;
+            if (!lk || !arr || lk < arr || lk >= arr + *reinterpret_cast<uint16_t*>(mgr + 0x38) * 0x5C0) return -1;
+            return *reinterpret_cast<int32_t*>(lk + 0x310);
+        };
+        v.set("p1Locker", id_of(g_base + 0x16E9460));
+        v.set("p2Locker", id_of(g_p2 ? p2_saved_global(0x16E9460) : nullptr));
+    }
+    Value list = Value::array();
+    if (auto* mgr = locker_mgr()) if (auto* arr = *reinterpret_cast<unsigned char**>(mgr + 0x40)) {
+        uint16_t n = *reinterpret_cast<uint16_t*>(mgr + 0x38);
+        for (uint16_t i = 0; i < n && i < 32; ++i) {
+            auto* lk = arr + i * 0x5C0;
+            Value e = Value::object();
+            e.set("id", static_cast<double>(*reinterpret_cast<int32_t*>(lk + 0x310)));
+            std::snprintf(b, sizeof b, "%X", *reinterpret_cast<uint32_t*>(lk + 0x314)); e.set("state", std::string(b));
+            std::snprintf(b, sizeof b, "%06X", *reinterpret_cast<uint32_t*>(lk + 0x330) & 0xFFFFFF); e.set("occupant", std::string(b));
+            list.push(e);
+        }
+    }
+    v.set("list", list);
+    return v;
+}
 bool gcl_wall_name(uint32_t n);
 int64_t hooked_msgsend(unsigned char* m) {
     // selftrap: a self-effect trap's mesg in P2's run: to the lent player name -> P2's own control name;
@@ -4240,6 +4594,9 @@ int64_t hooked_msgsend(unsigned char* m) {
     }
     if (g_p2_trap_wild && g_p2_updating && __builtin_return_address(0) == g_base + 0x07EA6D) {
         int64_t r = door_msg_filter(m);
+        if (r != -2) return r;
+    } else if (g_p2_lockers && g_cam_twin && g_p2_updating && !g_p2_self && !g_trap_relaying && __builtin_return_address(0) == g_base + 0x07EA6D) {
+        int64_t r = locker_msg_filter(m);   // the mesg hooked_gcldisp lets through in P2's pass for the lockers
         if (r != -2) return r;
     }
     if (g_trap_relaying) {   // a trap run as P1 for the team: no doorway walls, no clamp / hang / action messages to the player
@@ -4295,7 +4652,10 @@ bool p2_query_chara(void* fn) {
     return fn == g_base + 0x5160A0 || fn == g_base + 0x5164C0 || fn == g_base + 0x5166F0 || fn == g_base + 0x516630
         // pure reads of world state the zone scripts also ask: status flags (0x06A5A0), a byte of
         // [0x16CB580] (0x1C7110), two pointers 0x1551F80/88 (0x5C4300 -> 0x07DEF0)
-        || fn == g_base + 0x06A5A0 || fn == g_base + 0x1C7110 || fn == g_base + 0x5C4300;
+        || fn == g_base + 0x06A5A0 || fn == g_base + 0x1C7110 || fn == g_base + 0x5C4300
+        // the locker state query 0x54EBF0 (ccall #8B976D: a read of [0x16E9410]'s records): its result
+        // is the state word the locker trap's mesg carries (see "P2 uses lockers")
+        || (g_p2_lockers && fn == g_base + 0x54EBF0);
 }
 int64_t chara_query_noop() { return 0; }
 void* hooked_charaid(uint32_t h) {
@@ -4315,34 +4675,209 @@ void* hooked_charaid(uint32_t h) {
 }
 
 // ---- guards see the nearer player (guardnear 1, default on) --------------------------------------
-// Guards locate "the player" through the vec4s at 0x16E9AE0..0x16E9B10 (written by the player's
-// update; P2's copy is kept in the per-player swap buffer). Around each guard update (0x138AF0,
-// position at actor+0x60) the block holds the values of whichever player is nearer that guard.
-// Deterministic (positions only), so lockstep-safe.
+// Guards locate "the player" through per-player globals the player's update writes: the position
+// vec4s 0x16E9AE0..0x16E9B10 and the status words [0x1552098] (stance, box, locker 0x80, dying
+// 0x8000; read by the vision routine 0x15AF90) and [0x15520A0]. P2's copies are kept in the
+// per-player swap buffer. Nine level-6 guard updates (table below) all run the shared enemy chain
+// 0x15BE10 / 0x15F980 / 0x15AF90 / 0x1594C0 / 0x15A560 with rcx = W, the guard's enemy work at a
+// per-type offset (the lea/add in each update's prologue). Plant areas mix 0x138AF0 and 0x456FC0
+// guards (actor lists of w14a / wa_g), so the first version, which hooked 0x138AF0 only, missed
+// about half of them. Around each guard update the three ranges hold the values of whichever player
+// is nearer that guard (position at actor+0x60; a dying player is left out: P1 by its live status
+// bit 0x8000, P2 by p2_dying()). They are exchanged with P2's copy, not saved and restored, so what
+// the guard writes to "the player" (status bit 46 when it spots him: 0x13BB67, 0x1460DA, 0x159AFA,
+// 0x15F8FB) lands on the player it saw. Deterministic (positions and statuses at the same point of
+// the tick on both copies), so lockstep-safe; the fingerprint mixes every guard's position.
+// Not exchanged (a larger step): the player control / body pointers [0x1552088] / [0x1552090] (the
+// "!" reaction 0x19AA84 turns toward P1's control) and the nav address 0x17DF7F0 / 0x17DF7EC.
 bool g_guard_near = true;
-SafetyHookInline g_guard_hook;
 uint64_t g_guard_calls = 0, g_guard_p2 = 0;
 size_t saved_offset(uint32_t rva) {
     size_t o = 0;
     for (auto& gl : kPlayerGlobals) { if (gl.rva == rva) return o; o += gl.size; }
     return SIZE_MAX;
 }
-void hooked_guard(unsigned char* actor) {
-    static const size_t off = saved_offset(0x16E9AE0);
-    if (!g_guard_near || !g_p2 || off == SIZE_MAX) { g_guard_hook.call<void>(actor); return; }
-    ++g_guard_calls;
+struct GuardType { uint32_t rva, woff; unsigned char b[16]; size_t n; };
+constexpr GuardType kGuardTypes[] = {
+    // update    W offset  prologue (checked before hooking)                                     ctor
+    {0x138AF0, 0x2B70, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9}, 13},   // 0x138B60 (VR)
+    {0x1751A0, 0x27C0, {0x48, 0x89, 0x74, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20}, 11},                 // 0x1768E0
+    {0x177450, 0x1BA0, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20}, 15},   // 0x178EF0
+    {0x456FC0, 0x3560, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20}, 10},                       // 0x4573B0 (Plant)
+    {0x45A700, 0x3560, {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20}, 10},                       // 0x45AF90
+    {0x45F730, 0x3560, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20}, 15},   // 0x45FB00
+    {0x460740, 0x3560, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57}, 16},   // 0x460C80
+    {0x4659C0, 0x3560, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18}, 15},   // 0x465E80
+    {0x46A540, 0x3560, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20}, 15},   // 0x46AA00
+};
+constexpr int kGuardTypeCount = sizeof kGuardTypes / sizeof kGuardTypes[0];
+SafetyHookInline g_guard_hooks[kGuardTypeCount];
+uint64_t g_guard_t_calls[kGuardTypeCount], g_guard_t_p2[kGuardTypeCount], g_guard_t_squad[kGuardTypeCount];
+bool g_guard_t_logged[kGuardTypeCount];
+int guard_type(uint32_t upd) { for (int i = 0; i < kGuardTypeCount; ++i) if (kGuardTypes[i].rva == upd) return i; return -1; }
+// The ranges a guard reads as "the player" (see above), exchanged between live and P2's copy.
+constexpr Global kGuardView[] = {{0x16E9AE0, 0x30}, {0x1552098, 8}, {0x15520A0, 0x10}};
+void xchg_bytes(unsigned char* a, unsigned char* b, size_t n) { for (size_t i = 0; i < n; ++i) std::swap(a[i], b[i]); }
+void guard_view_xchg() {
+    for (auto& gl : kGuardView) if (auto* s = p2_saved_global(gl.rva)) xchg_bytes(g_base + gl.rva, s, gl.size);
+}
+
+// Alert squad record (guardsquad 1, default on). The level-6 command actor (update 0x1338E0, ctor
+// 0x137FB0, prio 16, before the guards at 48) keeps the squad's block in .data at 0x16C9530 (its
+// [actor+0x38], set at 0x137611; every guard holds the same block as [W+0x490], set at 0x135A55).
+// Each tick, after 0x136680, it copies "the player" into the block (0x13394E..0x133ABF): the nav
+// address [0x17DF7F0] -> +0x4B0, the map [[0x1552088]+0xC4] -> +0x4F0 and the position vec4
+// 0x16E9AE0 -> +0x4C0 when both low bytes of the nav address are equal, not 0xFF, and status bit
+// 0x2000 is clear; +0x4A4 = 1 when neither byte is 0xFF; and when status & 0x3000 == 0x1000 the
+// position snapped to a nav node instead (0xB4660(map, position + f[0x7262DC] up, -1), then the
+// node table [[0x1688390]+8]). Alert and chase states take their move target from these fields
+// (0x195C91: 0x161420 with +0x4C0 / +0x4F0; also 0x161400, 0x196705, 0x197636, 0x197FFD, 0x19F91A),
+// with no sight gate: with guardnear alone a guard near P2 looked at P2 but ran to P1. The mod keeps
+// P2's copy of the four fields: after each command update it applies the same rules to P2's saved
+// globals (the snap call runs inside swap_in/swap_out, so whatever the nav lookup leaves in
+// per-player scratch lands in P2's copy). Around a guard update whose target is P2 the fields are
+// exchanged with P2's copy (what the guard writes to them stays with P2's). The copy starts as P1's
+// fields at the first command update with P2 present, and is dropped when P2 goes, at P2's spawn and
+// at each epoch start: the same events at the same tick on both copies. Left P1-based: the alert
+// origin +0x480 (0x136D88, inside 0x136680) and the Plant squad director 0x4534B0.
+constexpr uint32_t kSquadBlockRva = 0x16C9530;
+struct SquadField { uint32_t off, size; };
+constexpr SquadField kSquadFields[] = {{0x4A4, 4}, {0x4B0, 4}, {0x4C0, 0x10}, {0x4F0, 4}};   // valid, nav address, position, map
+struct SquadRec { bool on; unsigned char f[0x1C]; };   // the fields in kSquadFields order
+SquadRec g_squad{};
+bool g_guard_squad = true;
+uint64_t g_squad_updates = 0, g_squad_snaps = 0, g_squad_swaps = 0, g_squad_seeds = 0;
+SafetyHookInline g_squad_hook;
+void squad_reset() { g_squad.on = false; }
+unsigned char* squad_field(uint32_t off) {
+    size_t o = 0;
+    for (auto& f : kSquadFields) { if (f.off == off) return g_squad.f + o; o += f.size; }
+    return nullptr;
+}
+void squad_xchg(unsigned char* cmd) {
+    size_t o = 0;
+    for (auto& f : kSquadFields) { xchg_bytes(cmd + f.off, g_squad.f + o, f.size); o += f.size; }
+}
+// The nav-node snap of 0x1339EC..0x133ABF for P2: the lookup runs with P2's globals live.
+void squad_snap() {
+    swap_in(); g_p2h_active = true;
+    auto* c = at<unsigned char*>(0x1552088);
+    uint32_t map = c ? *reinterpret_cast<uint32_t*>(c + 0xC4) : 0;
+    uint32_t r = 0;
+    if (c) {
+        alignas(16) float q[4];
+        std::memcpy(q, g_base + 0x16E9AE0, 16);
+        q[1] += at<float>(0x7262DC);
+        r = reinterpret_cast<uint32_t (*)(uint32_t, float*, int)>(g_base + 0xB4660)(map, q, -1);
+    }
+    g_p2h_active = false; swap_out();
+    if (!c) return;
+    // map bit -> area index (the loop at 0x133A50: shift until bit 30 is set, at most 31)
+    int idx = 0;
+    for (uint32_t m = map; !(m & 0x40000000);) { m += m; if (++idx >= 0x1F) { idx = 0x1F; break; } }
+    auto* tab = at<unsigned char*>(0x1688390);
+    auto* areas = tab ? *reinterpret_cast<unsigned char**>(tab + 8) : nullptr;
+    auto* nodes = areas ? *reinterpret_cast<unsigned char**>(areas + idx * 0x90 + 0x10) : nullptr;
+    if (!nodes) return;
+    auto* node = nodes + (r & 0xFF) * 0x40;
+    unsigned char* pos = squad_field(0x4C0);
+    std::memcpy(pos + 0, node + 0, 4); std::memcpy(pos + 4, node + 8, 4); std::memcpy(pos + 8, node + 4, 4);   // node +0 / +8 / +4 -> +0x4C0 / +0x4C4 / +0x4C8 (0x133A8E..0x133AA5); +0x4CC is kept
+    std::memcpy(squad_field(0x4B0), &r, 4);
+    std::memcpy(squad_field(0x4F0), &map, 4);
+    ++g_squad_snaps;
+}
+void hooked_squad(unsigned char* actor) {
+    g_squad_hook.call<void>(actor);
+    if (!g_guard_squad || !g_guard_near || !g_p2) { g_squad.on = false; return; }
+    if (g_p2_updating || g_p2h_active || g_p2_swapped) return;
+    if (at<uint8_t>(0x17B49C4) & 0x20) return;   // the update's early-out (0x1338F8): no record refresh this tick
+    auto* cmd = *reinterpret_cast<unsigned char**>(actor + 0x38);
+    if (cmd != g_base + kSquadBlockRva) return;
+    if (!g_squad.on) {   // P2's copy starts as P1's
+        size_t o = 0;
+        for (auto& f : kSquadFields) { std::memcpy(g_squad.f + o, cmd + f.off, f.size); o += f.size; }
+        g_squad.on = true; ++g_squad_seeds;
+    }
+    auto* pe = p2_saved_global(0x17DF7F0); auto* ps = p2_saved_global(0x1552098); auto* pc = p2_saved_global(0x1552088); auto* pp = p2_saved_global(0x16E9AE0);
+    if (!pe || !ps || !pc || !pp) return;
+    uint32_t e; uint64_t st; unsigned char* c;
+    std::memcpy(&e, pe, 4); std::memcpy(&st, ps, 8); std::memcpy(&c, pc, 8);
+    uint32_t lo = e & 0xFF, hi = (e >> 8) & 0xFF;
+    if (lo == hi && lo != 0xFF && !(st & 0x2000) && c) {
+        std::memcpy(squad_field(0x4B0), &e, 4);
+        std::memcpy(squad_field(0x4F0), c + 0xC4, 4);
+        std::memcpy(squad_field(0x4C0), pp, 16);
+    }
+    uint32_t valid = (lo != 0xFF && hi != 0xFF) ? 1 : 0;
+    std::memcpy(squad_field(0x4A4), &valid, 4);
+    if ((st & 0x3000) == 0x1000) squad_snap();
+    ++g_squad_updates;
+}
+
+void guard_update(int i, unsigned char* actor) {
+    auto& h = g_guard_hooks[i];
+    if (!g_guard_near || !g_p2 || g_p2_updating || g_p2h_active || g_p2_swapped) { h.call<void>(actor); return; }
+    ++g_guard_calls; ++g_guard_t_calls[i];
+    unsigned char* w = actor + kGuardTypes[i].woff;
+    if (!g_guard_t_logged[i]) {   // once per type: is actor+0x60 the position the enemy chain uses ([[W+8]])?
+        g_guard_t_logged[i] = true;
+        auto* ctl = *reinterpret_cast<unsigned char**>(w + 8);
+        float pa[3]; std::memcpy(pa, actor + 0x60, 12);
+        float pc[3] = {0, 0, 0}; if (reinterpret_cast<uintptr_t>(ctl) > 0x10000) std::memcpy(pc, ctl, 12);
+        logf("guards: type %06X first update: actor+0x60 (%.0f %.0f %.0f), [W+8] = actor%+lld, [[W+8]] (%.0f %.0f %.0f), squad block %s",
+             kGuardTypes[i].rva, pa[0], pa[1], pa[2], ctl ? static_cast<long long>(ctl - actor) : 0LL, pc[0], pc[1], pc[2],
+             *reinterpret_cast<unsigned char**>(w + 0x490) == g_base + kSquadBlockRva ? "0x16C9530" : "other");
+    }
     float g[3], a[3], b[3];
+    auto* p2pos = p2_saved_global(0x16E9AE0);
+    if (!p2pos) { h.call<void>(actor); return; }
     std::memcpy(g, actor + 0x60, 12);
     std::memcpy(a, g_base + 0x16E9AE0, 12);
-    std::memcpy(b, g_p2_saved.globals + off, 12);
+    std::memcpy(b, p2pos, 12);
     auto d2 = [&](const float* q) { float x = q[0] - g[0], y = q[1] - g[1], z = q[2] - g[2]; return x * x + y * y + z * z; };
-    if (!(d2(b) < d2(a))) { g_guard_hook.call<void>(actor); return; }
-    ++g_guard_p2;
-    unsigned char keep[0x30];
-    std::memcpy(keep, g_base + 0x16E9AE0, 0x30);
-    std::memcpy(g_base + 0x16E9AE0, g_p2_saved.globals + off, 0x30);
-    g_guard_hook.call<void>(actor);
-    std::memcpy(g_base + 0x16E9AE0, keep, 0x30);
+    bool p1_out = (at<uint32_t>(0x1552098) & 0x8000) != 0, p2_out = p2_dying();
+    bool to_p2 = !p2_out && (p1_out || d2(b) < d2(a));
+    if (!to_p2) { h.call<void>(actor); return; }
+    ++g_guard_p2; ++g_guard_t_p2[i];
+    bool sq = g_guard_squad && g_squad.on && *reinterpret_cast<unsigned char**>(w + 0x490) == g_base + kSquadBlockRva;
+    guard_view_xchg();
+    if (sq) { squad_xchg(g_base + kSquadBlockRva); ++g_squad_swaps; ++g_guard_t_squad[i]; }
+    h.call<void>(actor);
+    if (sq) squad_xchg(g_base + kSquadBlockRva);
+    guard_view_xchg();
+}
+template <int I> void hooked_guard(unsigned char* actor) { guard_update(I, actor); }
+template <int... I> constexpr std::array<void (*)(unsigned char*), sizeof...(I)> guard_fns(std::integer_sequence<int, I...>) { return {&hooked_guard<I>...}; }
+constexpr auto kGuardFns = guard_fns(std::make_integer_sequence<int, kGuardTypeCount>{});
+Value guards_value() {
+    Value v = Value::object();
+    v.set("near", g_guard_near); v.set("squad", g_guard_squad);
+    v.set("calls", static_cast<double>(g_guard_calls)); v.set("p2", static_cast<double>(g_guard_p2));
+    v.set("squadOn", g_squad.on); v.set("squadSeeds", static_cast<double>(g_squad_seeds)); v.set("squadUpdates", static_cast<double>(g_squad_updates));
+    v.set("squadSnaps", static_cast<double>(g_squad_snaps)); v.set("squadSwaps", static_cast<double>(g_squad_swaps));
+    {   // the status words the guards write (bit 46 = spotted) and the alert phase (state block +0x11A)
+        char b[24];
+        std::snprintf(b, sizeof b, "%016llX", static_cast<unsigned long long>(at<uint64_t>(0x1552098))); v.set("p1Status", std::string(b));
+        uint64_t s2 = 0; if (auto* q = p2_saved_global(0x1552098)) std::memcpy(&s2, q, 8);
+        std::snprintf(b, sizeof b, "%016llX", static_cast<unsigned long long>(s2)); v.set("p2Status", std::string(b));
+        if (auto* blk = state_block()) v.set("alertPhase", static_cast<double>(*reinterpret_cast<uint16_t*>(blk + 0x11A)));
+    }
+    if (g_squad.on) {
+        float p[4]; std::memcpy(p, squad_field(0x4C0), 16);
+        Value q = Value::array(); for (int k = 0; k < 3; ++k) q.push(Value(static_cast<double>(p[k])));
+        v.set("squadP2Pos", q);
+        if (g_base) { float c[4]; std::memcpy(c, g_base + kSquadBlockRva + 0x4C0, 16); Value r = Value::array(); for (int k = 0; k < 3; ++k) r.push(Value(static_cast<double>(c[k]))); v.set("squadP1Pos", r); }
+    }
+    Value t = Value::array();
+    for (int i = 0; i < kGuardTypeCount; ++i) {
+        Value e = Value::object();
+        char b[16]; std::snprintf(b, sizeof b, "%06X", kGuardTypes[i].rva); e.set("update", std::string(b));
+        e.set("hooked", static_cast<bool>(g_guard_hooks[i]));
+        e.set("calls", static_cast<double>(g_guard_t_calls[i])); e.set("p2", static_cast<double>(g_guard_t_p2[i])); e.set("squad", static_cast<double>(g_guard_t_squad[i]));
+        t.push(e);
+    }
+    v.set("types", t);
+    return v;
 }
 
 // The first-person entry/exit read and write the camera director's slot-0 state directly
@@ -4464,9 +4999,14 @@ void rv_add_range(uint32_t off) {
 }
 // Safety net before each draw step: a drawable whose callback is not executable code in a loaded
 // module has been freed (its memory reused); drop it from its array instead of calling into it.
-// Other mods register drawables of their own (MGSHDFix's callbacks are in MGSHDFix.asi, seen in the
-// Tanker's group 0x17B4CE8): those are kept (dropping them once broke that group's entries; the
-// guest then crashed at the next area change calling a garbage callback, 2026-12-11).
+// Code in other loaded modules counts: the Tanker's group 0x17B4CE8 holds the game's near-focus
+// depth-of-field drawables (actor init 0x586C30, one each, queued once), whose +0x28 / +0x30
+// MGSHDFix rewrites to a callback in MGSHDFix.asi. Dropping those only lost that effect on the guest
+// (their owner's dequeue of a missing entry does nothing); they did not cause the guest crash of
+// 2026-12-11, which came from P1's leaked group-1 drawables (one per P1 life ending, see "P1's
+// leftover drawables"). The draw call 0x095410 calls [+0x30]([+0x28]) when +0x30 is set, else
+// [+0x20]([+0x18]) when +0x20 is set (0x0954F5..0x0954FE) and then runs the packet list [+0x38]
+// (0x940C0, when set): the check follows what will be called or read.
 bool module_code(uint64_t a) {
     static std::vector<std::pair<uint64_t, uint64_t>> ok;   // code ranges already seen
     for (auto& r : ok) if (a >= r.first && a < r.second) return true;
@@ -4483,22 +5023,42 @@ void prims_sanitize() {
     auto* sentinel = g_base + 0x16511B0;
     auto* e = *reinterpret_cast<unsigned char**>(g_base + 0x1651188);
     auto lo = reinterpret_cast<uint64_t>(g_base) + 0x1000, hi = reinterpret_cast<uint64_t>(g_base) + 0x722000;
+    unsigned char *ok_lo = nullptr, *ok_hi = nullptr;
     for (int k = 0; e && e != sentinel && k < 4096; ++k, e = *reinterpret_cast<unsigned char**>(e + 8)) {
-        // only groups drawn by 0x095410, which calls each drawable's +0x30
+        // only groups drawn by 0x095410, which calls each drawable's +0x30 or +0x20
         if (*reinterpret_cast<unsigned char**>(e + 0x28) != g_base + 0x095410) continue;
         auto* grp = *reinterpret_cast<unsigned char**>(e + 0x20);
         if (!grp) continue;
         int n = *reinterpret_cast<int*>(grp + 4);
         auto** arr = *reinterpret_cast<unsigned char***>(grp + 8);
         if (!arr || n <= 0 || n > 100000) continue;
+        if (readable_span(reinterpret_cast<unsigned char*>(arr), static_cast<size_t>(n) * 8) < static_cast<size_t>(n) * 8) continue;
+        auto code = [&](uint64_t a) { return (a >= lo && a < hi) || module_code(a); };
         int w = 0;
         for (int i = 0; i < n; ++i) {
-            uint64_t cb; std::memcpy(&cb, arr[i] + 0x30, 8);
-            if (cb && (cb < lo || cb >= hi) && !module_code(cb)) {
-                if (++g_bad_prims <= 20) logf("draw safety: dropped drawable %p (callback %llX) from group %p", static_cast<void*>(arr[i]), static_cast<unsigned long long>(cb), static_cast<void*>(grp));
+            auto* d = arr[i];
+            uint64_t c30 = 0, c20 = 0, p38 = 0;
+            const char* why = nullptr;
+            // readable_span per drawable (+0..+0x40), skipped inside the last region found readable (this pass only)
+            bool rd = d >= ok_lo && d + 0x40 <= ok_hi;
+            if (!rd && readable_span(d, 0x40) == 0x40) {
+                MEMORY_BASIC_INFORMATION mi{};
+                if (VirtualQuery(d, &mi, sizeof mi)) { ok_lo = static_cast<unsigned char*>(mi.BaseAddress); ok_hi = ok_lo + mi.RegionSize; }
+                rd = true;
+            }
+            if (!rd) why = "not readable";
+            else {
+                std::memcpy(&c30, d + 0x30, 8); std::memcpy(&c20, d + 0x20, 8); std::memcpy(&p38, d + 0x38, 8);
+                if (c30) { if (!code(c30)) why = "+0x30"; }
+                else if (c20 && !code(c20)) why = "+0x20 (+0x30 is 0)";   // 0x0954F5 skips a null +0x20
+                else if (p38 && mem_readable(p38) < 8) why = "+0x38 (+0x30 is 0)";
+            }
+            if (why) {
+                if (++g_bad_prims <= 20) logf("draw safety: dropped drawable %p from group %p: %s failed (+0x30 %llX, +0x20 %llX, +0x38 %llX)", static_cast<void*>(d), static_cast<void*>(grp), why,
+                                              static_cast<unsigned long long>(c30), static_cast<unsigned long long>(c20), static_cast<unsigned long long>(p38));
                 continue;
             }
-            arr[w++] = arr[i];
+            arr[w++] = d;
         }
         *reinterpret_cast<int*>(grp + 4) = w;
     }
@@ -4700,6 +5260,175 @@ uint64_t hooked_cmdexec(uint64_t a, uint64_t b) {
     *tf = (*tf & ~1u) | keep;
     return r;
 }
+
+// ---- radar per screen ----------------------------------------------------------------------------
+// The radar (singleton [0x1699320], update 0x11BE30, init 0x11C360) takes what it shows from
+// 0x11C1B0, called by the update (0x11BFDD) and the init (0x11C653), result kept in radar+0x79C.
+// It reads shared words (menu status [0x1540050] | [0x1540054] & 0x704, [0x17DBC7C], radar+0x7B8,
+// the options word [[0x949340]+6]: 4 radar off, 0x20 radar type 2), the player status [0x1552098]
+// (bit 27 menu open; & 0x82 locker / first person with radar type 2 gives no map bits 0x1000E) and
+// the equipped item [[0x17DF780]+0xBB4] (0x576240: 9 -> |0x14, 10 -> |0x20004; |0x40004 when map
+// bit 2 is set). In the world tick those are P1's, so P1 in a locker (or in first person, or with a
+// menu open) hid the map on the guest's screen too. 0x11C1B0 only reads: on the guest drawing P2's
+// view it runs a second time with P2's status and work in place (put back right after).
+// What the flags then change on the guest only, and why the tick stays the same as the host's:
+// - [0x1540050] |= 0x800 (0x11C05A) when the result is not 0: P2's result is used only when it is
+//   0 exactly when P1's is (otherwise P1's, as before), so the bit and the 0x11C050 / 0x11CE90 path
+//   are the same on both copies. (MGSHDFix's "radar off" patch at 0x11C204, mov cl,1, keeps bit 0
+//   set, so with it the zero test depends on the shared checks only.)
+// - radar+0x79C.., the radar's fade/alert fields (0x11CE90), its UI elements and those of its two
+//   child actors (message 0x10 with the flags, 0xA8910 at 0x11C08F / 0x11C149): display only. The
+//   singleton is referenced only by radar code (0x11C2F4..0x12C0FA).
+// - the radar's sound 0x6F8D0(0xE) when the map comes back (0x11CFE6 / 0x11CDB9): its start is not
+//   mirrored into the sound status shadow on either copy (hooked_sndset); the next tick's sample
+//   still comes from the host's real block.
+// - child 0x12B100 (radar markers, list [0x16C9378]+0x68, added by 0x11ED70 -> 0x12B380): with
+//   flags 0x40000 (marker +0x560 set) or 0x20000 it draws each marker through 0x12B7F0, which steps
+//   the game RNG [0x85278C] (0x12BA05 / 0x12BA67; in the lockstep fingerprint). Its update's RNG
+//   steps are put back after it, on both copies, so the RNG no longer depends on what a radar shows.
+// - the current-matrix scratch 0x1552210..0x155228F (0x88E20 / 0x87270; per player in
+//   kPlayerGlobals, read as leftover state by player code): written depending on the flags by the
+//   dot placer 0x11E170, by 0x11DDC0 when the map is rotated (0x11C0F0) and by both children (child
+//   0x12BE90 with flag 0x10000). Put back after the radar update and after each child, both copies.
+// Config "radarscreens 0|1" (default 1): a shared sim setting, since the sound mirror, the RNG and
+// the matrix handling must be the same on both copies.
+//
+// ---- radar follows this screen's player ----
+// The map centre is [0x1551970] (getter 0x785A0; set from 0x16E9B00 by the player update at
+// 0x522F04; per player, so P1's outside P2's update). The objects drawn are the list [0x1551960]
+// (getter 0x78590; node +0 next, +8 flags (1 shown, 2 sight cone), +0xA facing, +0xE type (0 =
+// player colour 0x94B104), +0x28 vec4* position, +0x30 2D dot element). A player's node is
+// work+0x350, registered by the player init (0x52FC4D) with position &0x16E9B00 (per player). P2's
+// was pushed onto the list while P2's constructor ran, and that head is kept as P2's own, so P2 was
+// on no radar and the guest's map was centred on P1.
+// Around the radar update, its two children and the radar's draw (0x12D780, called in the render
+// pass): P2's node is linked in front of the live list with its position pointer moved to a copy of
+// P2's saved 0x16E9B00, and on the guest drawing P2's view the centre is P2's saved 0x1551970; all
+// put back right after. The update places the 2D dots (0x11E170) and hides them with the map
+// (0x11C15C), P2's included while it is linked. The other player's dot gets its own colour (cyan,
+// 0x12A4F0 after the update placed it). P2's saved list head is not used: its tail is frozen at the
+// spawn and may hold nodes of actors that died since.
+// Config "radarfollow 0|1" (default 1): display only, each copy its own; works with radarscreens.
+bool g_radar_screens = true;
+bool g_radar_follow = true;
+SafetyHookInline g_radarflags_hook, g_radarupd_hook, g_radarmark_hook, g_radarchild_hook;
+struct RadarStats {
+    uint64_t p2_calls = 0, differ = 0, kept = 0, links = 0, draw_links = 0, snd_skipped = 0, rng_kept = 0, hidden = 0;
+    uint32_t p1_flags = 0, p2_flags = 0;
+} g_radar;
+alignas(16) float g_radar_p2_pos[4];
+constexpr uint32_t kMatScratch = 0x1552210, kMatScratchLen = 0x80;
+bool radar_free() { return !g_p2_swapped && !g_p2_updating && !g_p2h_active; }   // P1's globals are live
+bool radar_guest_p2() { return g_ls_role == 2 && g_cam_twin && g_cam_view_p2 && g_p2 && radar_free(); }
+uint32_t hooked_radarflags(unsigned char* radar) {
+    uint32_t r1 = g_radarflags_hook.call<uint32_t>(radar);
+    if (!g_radar_screens || !radar_guest_p2()) return r1;
+    auto* st = p2_saved_global(0x1552098);
+    if (!st) return r1;
+    uint64_t s1 = at<uint64_t>(0x1552098);
+    unsigned char* w1 = at<unsigned char*>(kPlayerWorkRva);
+    std::memcpy(g_base + 0x1552098, st, 8);
+    at<unsigned char*>(kPlayerWorkRva) = g_p2;
+    uint32_t r2 = g_radarflags_hook.call<uint32_t>(radar);
+    at<uint64_t>(0x1552098) = s1;
+    at<unsigned char*>(kPlayerWorkRva) = w1;
+    ++g_radar.p2_calls;
+    bool was = g_radar.p1_flags != g_radar.p2_flags;
+    g_radar.p1_flags = r1; g_radar.p2_flags = r2;
+    if (r1 != r2) {
+        ++g_radar.differ;
+        if (!was && g_radar.differ <= 20) logf("radar: P2's map flags %08X, P1's %08X%s", r2, r1, (r1 == 0) != (r2 == 0) ? " (P1's kept: one is 0)" : "");
+    }
+    if ((r1 == 0) != (r2 == 0)) { ++g_radar.kept; return r1; }
+    return r2;
+}
+struct RadarHold { bool tried = false, linked = false, centred = false; unsigned char* node = nullptr; uint64_t next = 0, pos = 0; unsigned char c[16]; };
+unsigned char* radar_p2_node() {   // P2's node, if it can be listed: registered with &0x16E9B00 and a dot element
+    if (!g_p2 || p2_dying()) return nullptr;
+    auto* n = g_p2 + 0x350;
+    if (*reinterpret_cast<unsigned char**>(n + 0x28) != g_base + 0x16E9B00 || !*reinterpret_cast<void**>(n + 0x30)) return nullptr;
+    return n;
+}
+RadarHold radar_enter(bool link, bool centre) {
+    RadarHold h;
+    if (!g_radar_follow || !g_radar_screens || !g_radarupd_hook || !g_p2 || !radar_free() || !at<unsigned char*>(0x1699320)) return h;
+    h.tried = true;
+    auto*& head = at<unsigned char*>(0x1551960);
+    auto* pos = p2_saved_global(0x16E9B00);
+    if (auto* n = link && pos ? radar_p2_node() : nullptr) {
+        bool listed = false; int k = 0;
+        for (auto* e = head; e && k < 4096; e = *reinterpret_cast<unsigned char**>(e), ++k) if (e == n) listed = true;
+        if (!listed) {
+            std::memcpy(g_radar_p2_pos, pos, 16);
+            h.node = n; std::memcpy(&h.next, n, 8); std::memcpy(&h.pos, n + 0x28, 8);
+            *reinterpret_cast<unsigned char**>(n) = head; head = n;
+            *reinterpret_cast<float**>(n + 0x28) = g_radar_p2_pos;
+            h.linked = true;
+        }
+    }
+    if (centre) if (auto* c = p2_saved_global(0x1551970)) { std::memcpy(h.c, g_base + 0x1551970, 16); std::memcpy(g_base + 0x1551970, c, 16); h.centred = true; }
+    return h;
+}
+void radar_leave(const RadarHold& h) {
+    if (h.centred) std::memcpy(g_base + 0x1551970, h.c, 16);
+    if (!h.linked) return;
+    auto*& head = at<unsigned char*>(0x1551960);
+    auto* after = *reinterpret_cast<unsigned char**>(h.node);
+    if (head == h.node) head = after;
+    else { int k = 0; for (auto* e = head; e && k < 4096; e = *reinterpret_cast<unsigned char**>(e), ++k) if (*reinterpret_cast<unsigned char**>(e) == h.node) { *reinterpret_cast<unsigned char**>(e) = after; break; } }
+    std::memcpy(h.node, &h.next, 8); std::memcpy(h.node + 0x28, &h.pos, 8);
+}
+void hooked_radarupd(unsigned char* r) {
+    if (!g_radar_screens) { g_radarupd_hook.call<void>(r); return; }
+    unsigned char mat[kMatScratchLen]; std::memcpy(mat, g_base + kMatScratch, kMatScratchLen);
+    RadarHold h = radar_enter(true, radar_guest_p2());
+    g_radarupd_hook.call<void>(r);
+    if (h.linked) {   // the other player's dot: P1's on the guest's P2 view, P2's otherwise
+        ++g_radar.links;
+        unsigned char* other = h.centred ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
+        if (auto* e = other ? *reinterpret_cast<unsigned char**>(other + 0x350 + 0x30) : nullptr)
+            reinterpret_cast<int (*)(unsigned char*, int, int, int, int)>(g_base + 0x12A4F0)(e, 0x30, 0xD0, 0xD0, 0x80);
+    } else if (h.tried && g_p2 && !radar_p2_node()) {   // P2 not listable (dying): its dot keeps its last place, hide it
+        if (auto* e = *reinterpret_cast<unsigned char**>(g_p2 + 0x350 + 0x30)) { *reinterpret_cast<uint32_t*>(e + 0x30) |= 0x8000; ++g_radar.hidden; }
+    }
+    radar_leave(h);
+    std::memcpy(g_base + kMatScratch, mat, kMatScratchLen);
+}
+void radar_child(SafetyHookInline& hk, unsigned char* a) {   // both children: centre for this screen; RNG and matrix put back
+    if (!g_radar_screens) { hk.call<void>(a); return; }
+    uint32_t rng = at<uint32_t>(0x85278C);
+    unsigned char mat[kMatScratchLen]; std::memcpy(mat, g_base + kMatScratch, kMatScratchLen);
+    RadarHold h = radar_enter(false, radar_guest_p2());
+    hk.call<void>(a);
+    radar_leave(h);
+    std::memcpy(g_base + kMatScratch, mat, kMatScratchLen);
+    if (at<uint32_t>(0x85278C) != rng) { at<uint32_t>(0x85278C) = rng; ++g_radar.rng_kept; }
+}
+void hooked_radarmark(unsigned char* a) { radar_child(g_radarmark_hook, a); }   // 0x12B100
+void hooked_radarchild(unsigned char* a) { radar_child(g_radarchild_hook, a); }  // 0x12BE90
+Value radar_value() {
+    Value v = Value::object();
+    v.set("screens", g_radar_screens); v.set("follow", g_radar_follow); v.set("hooked", static_cast<bool>(g_radarupd_hook));
+    auto* r = at<unsigned char*>(0x1699320);
+    char b[16];
+    std::snprintf(b, sizeof b, "%08X", r ? *reinterpret_cast<uint32_t*>(r + 0x79C) : 0u); v.set("flags", std::string(b));
+    std::snprintf(b, sizeof b, "%08X", g_radar.p1_flags); v.set("p1Flags", std::string(b));
+    std::snprintf(b, sizeof b, "%08X", g_radar.p2_flags); v.set("p2Flags", std::string(b));
+    auto dot = [&](unsigned char* w, const char* name) {   // the 2D dot element: hidden (+0x30 & 0x8000), colour +0x70
+        auto* e = w ? *reinterpret_cast<unsigned char**>(w + 0x350 + 0x30) : nullptr;
+        if (!e) return;
+        Value d = Value::object();
+        d.set("hidden", (*reinterpret_cast<uint32_t*>(e + 0x30) & 0x8000) != 0);
+        char c[16]; std::snprintf(c, sizeof c, "%08X", *reinterpret_cast<uint32_t*>(e + 0x70)); d.set("rgba", std::string(c));
+        v.set(name, d);
+    };
+    dot(at<unsigned char*>(kPlayerWorkRva), "p1Dot"); dot(g_p2, "p2Dot");
+    v.set("p2Calls", static_cast<double>(g_radar.p2_calls)); v.set("differ", static_cast<double>(g_radar.differ)); v.set("kept", static_cast<double>(g_radar.kept));
+    v.set("links", static_cast<double>(g_radar.links)); v.set("drawLinks", static_cast<double>(g_radar.draw_links)); v.set("hidden", static_cast<double>(g_radar.hidden));
+    v.set("sndSkipped", static_cast<double>(g_radar.snd_skipped)); v.set("rngKept", static_cast<double>(g_radar.rng_kept));
+    return v;
+}
+
 uint64_t render_inner(void* a);
 uint64_t hooked_render(void* a) {
     uint32_t r2 = at<uint32_t>(0x98AE08);
@@ -4720,7 +5449,10 @@ uint64_t render_inner(void* a) {
         if (auto* m = p2_held_item_model()) { hf = reinterpret_cast<uint32_t*>(m + 0x58); hold = *hf; *hf &= ~0x1000u; }
         auto vfh = vf_hide_other();
         auto ish = item_screen_fix(0, 1);   // this screen shows slot 0, P1's camera, on either copy
+        RadarHold rh = radar_enter(true, false);   // the radar's draw (0x12D780) shows P2 too, centred on P1
+        if (rh.linked) ++g_radar.draw_links;
         uint64_t rr = g_render_hook.call<uint64_t>(a);
+        radar_leave(rh);
         for (auto it = ish.rbegin(); it != ish.rend(); ++it) *it->first = it->second;
         for (auto& [f, old] : vfh) *f = old;
         if (hf) *hf = hold;
@@ -4809,7 +5541,10 @@ uint64_t render_inner(void* a) {
     }
     auto vfh = vf_hide_other();
     auto ish = item_screen_fix(g_view_fold ? 1 : 0, 2);   // the guest's screen shows P2's slot-1 camera
+    RadarHold rh = radar_enter(true, true);   // the radar's draw centred on P2, P1 and P2 listed
+    if (rh.linked) ++g_radar.draw_links;
     uint64_t r = g_render_hook.call<uint64_t>(a);
+    radar_leave(rh);
     for (auto it = ish.rbegin(); it != ish.rend(); ++it) *it->first = it->second;
     for (auto& [f, old] : vfh) *f = old;
     if (rmask) {   // as the host's draw leaves it: +0x308 of the last enabled view block (0x089CD0's order)
@@ -5258,6 +5993,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "followhost %d", &v) == 1) g_follow_host = v != 0;
         else if (std::sscanf(line, "trapsandbox %d", &v) == 1) g_trap_sandbox = v != 0;
         else if (std::sscanf(line, "exitgate %d", &v) == 1) g_exit_gate = v != 0;
+        else if (std::sscanf(line, "doorbrake %d", &v) == 1) g_door_brake = v != 0;   // shared (sim setting)
         else if (std::sscanf(line, "spawnwait %d", &v) == 1) g_spawn_wait = v != 0;
         else if (std::sscanf(line, "traprelay %d", &v) == 1) g_trap_relay_on = v != 0;
         else if (std::sscanf(line, "selftrap %d", &v) == 1) g_selftrap = v != 0;
@@ -5266,9 +6002,12 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "menulend %d", &v) == 1) g_menu_lend = v != 0;
         else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
         else if (std::sscanf(line, "itemscreens %d", &v) == 1) g_item_screens = v != 0;   // render only: each copy its own
+        else if (std::sscanf(line, "radarscreens %d", &v) == 1) g_radar_screens = v != 0;   // shared (sim setting)
+        else if (std::sscanf(line, "radarfollow %d", &v) == 1) g_radar_follow = v != 0;     // display only: each copy its own
         else if (std::sscanf(line, "invswap %d", &v) == 1) g_inv_per_player = v != 0;
         else if (std::sscanf(line, "modelguard %d", &v) == 1) g_model_guard = v != 0;
         else if (std::sscanf(line, "p2doors %d", &v) == 1) g_p2_doors = v != 0;
+        else if (std::sscanf(line, "p2lockers %d", &v) == 1) g_p2_lockers = v != 0;   // shared (sim setting)
         else if (std::sscanf(line, "collide %d", &v) == 1) g_collide = v != 0;
         else if (std::sscanf(line, "friendlyfire %d", &v) == 1) g_friendly_fire = v != 0;
         else if (std::sscanf(line, "ffpunch %d", &v) == 1) g_ff_punch = v;
@@ -5279,6 +6018,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "camview %d", &v) == 1) g_cam_view_p2 = v != 0;
         else if (std::sscanf(line, "scenehold %d", &v) == 1) g_scene_hold = v != 0;
         else if (std::sscanf(line, "rng2probe %d", &v) == 1) g_r2_probe = v != 0;
+        else if (std::sscanf(line, "rng2reseed %d", &v) == 1) { extern bool g_r2_reseed; g_r2_reseed = v != 0; }
         else if (std::sscanf(line, "savedry %d", &v) == 1) g_save_dry = v != 0;
         else if (std::sscanf(line, "savekeep %d", &v) == 1) g_save_keep = v != 0;
         else if (std::sscanf(line, "p2rooms %d", &v) == 1) g_p2_rooms = v;
@@ -5286,7 +6026,9 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
         else if (std::sscanf(line, "fpsound %d", &v) == 1) g_fp_sound = v != 0;
         else if (std::sscanf(line, "guardnear %d", &v) == 1) g_guard_near = v != 0;
+        else if (std::sscanf(line, "guardsquad %d", &v) == 1) g_guard_squad = v != 0;
         else if (std::sscanf(line, "p2helpers %d", &v) == 1) g_p2_helpers = v != 0;
+        else if (std::sscanf(line, "p1drawables %d", &v) == 1) g_p1_prims_mode = v != 0;   // each copy its own (drawing only)
         else if (std::sscanf(line, "p2bit37 %d", &v) == 1) g_p2_bit37 = v != 0;
         else if (std::sscanf(line, "p2hair %d", &v) == 1) g_p2_hair = v != 0;
         else if (std::sscanf(line, "p2shadow %d", &v) == 1) g_p2_shadow = v != 0;
@@ -5797,6 +6539,7 @@ uint32_t g_ls_rng2 = 0;
 // the state block and the players still count).
 constexpr uint32_t kRng2Tick = 20;
 uint32_t g_ls_rng2k = 0; bool g_ls_rng2k_have = false;
+bool g_r2_reseed = true;   // reseed the effect RNG every tick after tick 20 (see ls_pre_tick; shared setting "rng2reseed")
 // Saving in a session: the host's game writes its save as usual, the guest's never does. The card
 // manager's write handlers (op 8 save 0xFB450, op 4 0xFBA80, op 6 0xF88A0, op 10 0xF8590; rcx =
 // manager) return 0 while busy, then 1 / -1 / -2, and 0xF55A0 runs the game's own epilogue (on a
@@ -6175,8 +6918,14 @@ uint32_t hooked_sndch(int ch) {   // 0x6464B0: channel state
     return g_sndch_hook.call<uint32_t>(ch);
 }
 void hooked_sndset(uint32_t id) {   // 0x05D740: a sound starts; it sets bits in the real status word
+    // The radar's "map back" sound 0x6F8D0(0xE) (tail jump here, so the return address is the
+    // radar's call site, 0x11CFE6 / 0x11CDB9) follows each screen's own radar (radarscreens): not
+    // mirrored on either copy (see "radar per screen").
+    uintptr_t ra = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(g_base);
+    bool radar_se = g_radar_screens && (ra == 0x11CFEB || ra == 0x11CDBE);
     g_sndset_hook.call<void>(id);
-    if (g_snd_active && g_ls_active) {
+    if (radar_se && g_snd_active && g_ls_active) ++g_radar.snd_skipped;
+    if (g_snd_active && g_ls_active && !radar_se) {
         uint32_t add = 0x80000000u, top = id & 0xFF000000u;
         if (top == 0xF1000000u) add |= 0x1000; else if (top == 0xF3000000u) add |= 0x2000;
         g_snd_shadow[1] |= add;
@@ -6552,6 +7301,51 @@ bool g_lobby_suppress = false, g_lobby_pending_newgame = false;
 int g_lobby_prevkey[0x200];
 int lobby_region() { return at<int>(0x1659B40); }
 int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722118); return ctx ? *reinterpret_cast<int*>(*reinterpret_cast<unsigned char**>(ctx) + 0x24) : 0; }
+// Feature / hook agreement: radarscreens, p2lockers, guardnear, guardsquad and doorbrake act only
+// where their hooks installed (a hook site whose bytes differ, e.g. another mod there, is left alone), but the
+// setting itself is the host's. A feature on with its hooks on one copy only runs on that copy: the
+// two simulations part. So the guest sends its sim_hook_mask as the guest-owned "simhooks" (HELLO,
+// rejoin request), and the host, after adopting the guest's settings and before WELCOME / RJGO, turns
+// off each feature whose bit is missing on either copy; the guest adopts the host's values as usual.
+// The host's configured values are kept and put back before each agreement (a later guest that has
+// the hooks gets the features again). Config-mode lockstep exchanges no settings: there both configs
+// must agree by hand (the mask is logged at startup on each copy). The lockers also need the message
+// send hook (0x0AF910): with p2lockers on, hooked_gcldisp lets every mesg of P2's pass through and only
+// locker_msg_filter there drops the ones that are not a locker action. The door brake runs in the
+// collide mid hook (0x521593).
+enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16 };
+int g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: not sent)
+int sim_hook_mask() {
+    int m = 0;
+    if (g_radarupd_hook && g_radarmark_hook && g_radarchild_hook && g_radarflags_hook) m |= SH_RADAR;
+    if (g_lockin_hook && g_lkclose_mid && g_msgsend_hook) m |= SH_LOCKERS;
+    bool guards = true;
+    for (auto& h : g_guard_hooks) if (!h) guards = false;
+    if (guards) m |= SH_GUARDNEAR;
+    if (g_squad_hook) m |= SH_GUARDSQUAD;
+    if (g_collide_mid) m |= SH_DOORBRAKE;
+    return m;
+}
+void sim_hooks_agree() {
+    struct Feat { int bit; const char* name; bool* on; bool cfg; };
+    static Feat feats[] = {{SH_RADAR, "radarscreens", &g_radar_screens, false}, {SH_LOCKERS, "p2lockers", &g_p2_lockers, false},
+                           {SH_GUARDNEAR, "guardnear", &g_guard_near, false}, {SH_GUARDSQUAD, "guardsquad", &g_guard_squad, false},
+                           {SH_DOORBRAKE, "doorbrake", &g_door_brake, false}};
+    static bool have_cfg = false;
+    for (auto& f : feats) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
+    have_cfg = true;
+    int mine = sim_hook_mask();
+    int theirs = g_guest_hooks;
+    if (theirs < 0) { theirs = 0; logf("sim hooks: the guest sent no hook mask: its hooked features count as missing"); }
+    for (auto& f : feats) {
+        if (!*f.on || ((mine & theirs) & f.bit)) continue;
+        *f.on = false;
+        logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
+             !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
+    }
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d", mine, g_guest_hooks,
+         g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0);
+}
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
 // them. P2's model is the guest's choice: its HELLO carries those and the host adopts them.
@@ -6559,16 +7353,19 @@ struct SimSetting { const char* name; char kind; void* p; bool guest_owned; };
 const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
         {"delay", 'i', &g_ls_delay, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
-        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false},
+        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"modelguard", 'b', &g_model_guard, false},
         {"friendlyfire", 'b', &g_friendly_fire, false}, {"ffpunch", 'i', &g_ff_punch, false}, {"collider", 'f', &g_collide_r, false},
         {"p2persist", 'b', &g_p2_persist_on, false}, {"blockswapfull", 'b', &g_block_swap_full, false}, {"hitwrap", 'b', &g_hit_wrap, false},
-        {"fpsound", 'b', &g_fp_sound, false}, {"guardnear", 'b', &g_guard_near, false}, {"p2helpers", 'b', &g_p2_helpers, false},
+        {"fpsound", 'b', &g_fp_sound, false}, {"guardnear", 'b', &g_guard_near, false}, {"guardsquad", 'b', &g_guard_squad, false}, {"p2helpers", 'b', &g_p2_helpers, false},
         {"p2bit37", 'b', &g_p2_bit37, false}, {"p2hair", 'b', &g_p2_hair, false}, {"p2shadow", 'b', &g_p2_shadow, false},
         {"modelswitch", 'b', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
+        {"radarscreens", 'b', &g_radar_screens, false},
+        {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false},
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
+        {"simhooks", 'i', &g_guest_hooks, true},   // the guest's sim_hook_mask (see sim_hooks_agree)
         {"p1name", 's', &g_name[0], false}, {"p2name", 's', &g_name[1], true},   // display only (life bar labels)
     };
     return v;
@@ -6630,6 +7427,7 @@ void lobby_send(uint8_t type, const char* text = "") {
     if (type == LP_PONG) p.seq = g_pong_echo;
     if (type == LP_WELCOME || type == LP_BYE) p.proc = static_cast<int32_t>(g_session_nonce);   // the session's nonce
     std::string out(reinterpret_cast<const char*>(&p), sizeof p);
+    if (type == LP_HELLO) g_guest_hooks = sim_hook_mask();   // the guest's own mask rides with its settings
     if (type == LP_HELLO || type == LP_WELCOME) out += sim_settings_text(type == LP_HELLO);   // extra payload: settings
     net_tx(out.data(), static_cast<int>(out.size()));
     lobby_trace("tx", type, p.seq);
@@ -6770,7 +7568,9 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
         else if (p.region != lobby_region()) std::snprintf(why, sizeof why, "DIFFERENT GAME REGION");
         else if (p.swap != lobby_swap()) std::snprintf(why, sizeof why, "DIFFERENT CONFIRM BUTTON SETTING");
         if (why[0]) { lobby_send(LP_REJECT, why); logf("lobby: rejected a player: %s", why); return true; }
+        g_guest_hooks = -1;
         sim_settings_apply(extra, extra_n, true);
+        sim_hooks_agree();   // before WELCOME carries the host's values
         g_session_nonce = session_new_nonce();
         lobby_send(LP_WELCOME); lobby_connected(1);
         return true;
@@ -8381,6 +9181,8 @@ void ls_epoch_begin() {
             ++g_ls_epoch; g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_remote_max = 0;
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0;
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
+            door_reset();
+            squad_reset();
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
@@ -8484,6 +9286,18 @@ void ls_pre_tick() {
                 if (g_session && !g_hold_on) { g_end_pending = SE_NOSIGNAL; g_end_pending_bye = true; }   // "hold 0": this copy keeps its own 0x98AE08, so the copies no longer agree; end the session at the next frame start (session_tick)
             }
         }
+    }
+    // The effect RNG [0x98AE08] drifts between the copies after the tick-20 hand-over: the guest's
+    // P2 draw steps it (camview), view-setup leaks; it is not in the fingerprint, and effect spawns
+    // that read it then build different actor lists (Tanker alert 2026-12-11: the guest 43 steps
+    // ahead by tick 4202; at 4204 gunfire made L8 50 vs 51 actors, then the copies split for good).
+    // Both copies reseed it at the start of every later tick from the host's tick-20 value, the
+    // epoch and the tick (config / shared setting "rng2reseed", default on), so whatever a draw or a
+    // leak stepped is gone before the next tick's game logic.
+    if (g_r2_reseed && g_ls_active && g_ls_T > kRng2Tick && g_ls_rng2k_have) {
+        uint32_t x = g_ls_rng2k ^ (g_ls_epoch * 0x85EBCA6Bu) ^ (g_ls_T * 0x9E3779B9u);
+        x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16;
+        at<uint32_t>(0x98AE08) = x;
     }
     if (g_ls_active && g_p2cv2_hash && g_ls_T == static_cast<uint32_t>(g_p2cv2_tick)) {
         std::string r = p2_cv2_load();
@@ -9120,7 +9934,8 @@ void rj_send_go() { rj_tx(g_rj.go, g_rj.go_extra); g_rj.go_tx_ms = GetTickCount6
 // which ends the host's new session at once (PEER LEFT) instead of after its 15 s wait.
 void rj_send_bye(uint32_t nonce) { uint32_t keep = g_session_nonce; g_session_nonce = nonce; session_send_bye(); g_session_nonce = keep; }
 void rj_send_probe(uint64_t now) {
-    g_name[1] = g_my_name;   // the guest's name rides with its settings
+    g_name[1] = g_my_name;   // the guest's name and hook mask ride with its settings
+    g_guest_hooks = sim_hook_mask();
     LobbyPacket p = rj_packet(LP_RJPROBE);
     p.proc = static_cast<int32_t>(g_rj.nonce); p.seq = ++g_rj.probe_seq;
     p.arg[0] = g_rj.asking ? g_rj.req_id : 0;
@@ -9190,7 +10005,9 @@ const char* rejoin_host_accept(uint64_t now) {
     if (g_rj.role != 1 || g_session || g_rj.req_state != 1) { why = "NO REQUEST"; return why.c_str(); }   // quiet: a stray F8
     const char* w = "";
     if (rejoin_host_status(&w) != RJ_READY) { why = std::string("CANNOT ACCEPT NOW: ") + w; toast(why.c_str()); logf("rejoin: %s", why.c_str()); return why.c_str(); }
+    g_guest_hooks = -1;
     if (!g_rj.guest_settings.empty()) sim_settings_apply(g_rj.guest_settings.data(), g_rj.guest_settings.size(), true);
+    sim_hooks_agree();   // before RJGO carries the host's values
     LobbyPacket go = rj_packet(LP_RJGO);
     go.proc = static_cast<int32_t>(g_rj.req_nonce); go.arg[2] = g_rj.host_req;   // the guest's own nonce (it may be nonce_prev)
     size_t samples = g_rtt.size();
@@ -9508,6 +10325,7 @@ void session_end(int why, bool send_bye) {
     g_ft_restore = g_fixed_time != g_fixed_time_cfg;
     g_switch_wait = 0; g_scene_held = false;
     g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_entry_held = false;
+    door_reset();
     g_p2_remove_pending = g_p2 != nullptr;
     g_nosave = was_guest;
     g_rj.flight = false;
@@ -9685,9 +10503,12 @@ void ls_post_tick() {
     // Desync fingerprint: simulation state only (raw actor memory also holds rendered text and
     // glyph buffers that legitimately differ between copies): which actors exist per level, both
     // RNG seeds, the state block's first 0x200 bytes, and the positions of both players and of
-    // every actor running the guard update seen in VR (L6:0x138AF0, position at +0x60).
+    // every actor running one of the nine guard updates (kGuardTypes, position at +0x60), plus P2's
+    // squad record (guardsquad) while it exists. The guards also make the logged part "guard".
     uint32_t h = 2166136261u;
     auto mix = [&h](const void* p, size_t n) { auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 16777619u; } };
+    uint32_t gh = 2166136261u;
+    auto mixg = [&mix, &gh](const void* p, size_t n) { mix(p, n); auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { gh ^= b[i]; gh *= 16777619u; } };
     uint32_t lvh[12]; uint16_t lvc[12];
     FpParts& parts = g_fp_parts[g_ls_T % kRing];
     for (auto& l : parts.list) l.clear();
@@ -9715,7 +10536,7 @@ void ls_post_tick() {
                 for (int b = 0; b < 4; ++b) { lvh[lvl] ^= (u >> (8 * b)) & 0xFF; lvh[lvl] *= 16777619u; }
                 ++lvc[lvl];
                 parts.list[lvl].push_back(u);
-                if (lvl == 6 && u == 0x138AF0) mix(p + 0x60, 12);
+                if (lvl == 6 && guard_type(u) >= 0) mixg(p + 0x60, 12);
             }
             p = *reinterpret_cast<unsigned char**>(p);
         }
@@ -9733,7 +10554,8 @@ void ls_post_tick() {
     parts.block = state_block() ? fnv(state_block(), 0x200) : 0;
     parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(at<unsigned char*>(kPlayerWorkRva) + 0x60, 12) : 0;
     parts.p2 = g_p2 ? fnv(g_p2 + 0x60, 12) : 0;
-    parts.guard = 0;
+    if (g_squad.on) mixg(g_squad.f, sizeof g_squad.f);   // P2's squad record: sim state, made the same way on both copies
+    parts.guard = gh;
     mix(g_base + 0x85278C, 4); mix(g_base + 0x16CB9C4, 4);   // the effect RNG [0x98AE08] is a logged part only (see sync_restart)
     mix(g_base + 0x1540048, 8);   // game-status word (the camera director writes bit 0x40)
     if (auto* blk = state_block()) mix(blk, 0x200);
@@ -10054,11 +10876,16 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("sceneQuiet", static_cast<double>(g_scene_quiet)); v.set("sceneHeld", g_scene_held); v.set("exitPending", g_exit_pend.on); v.set("exitWaits", static_cast<double>(g_exit_waits)); v.set("exitRuns", static_cast<double>(g_exit_runs)); v.set("exitP2Waiting", g_exit_p2_waiting); v.set("entryHeld", g_entry_held); v.set("p1FreeTicks", static_cast<double>(g_p1_free_ticks)); v.set("p2CharaChecked", static_cast<double>(g_p2_chara_checked)); v.set("p2Blocked", static_cast<double>(g_p2_blocked)); v.set("scenes", static_cast<double>(g_scene_count));
         v.set("teamRelays", static_cast<double>(g_team_relays)); v.set("teamKept", static_cast<double>(g_team_kept)); v.set("teamOpen", static_cast<double>(team_open_count()));
         v.set("teamSkips", static_cast<double>(g_team_skips)); v.set("teamDenied", static_cast<double>(g_relay_denied));
+        v.set("doorBrake", g_door_brake); v.set("doorHeld", static_cast<double>((g_door_hold[0].trap && !g_door_hold[0].skip ? 1 : 0) | (g_door_hold[1].trap && !g_door_hold[1].skip ? 2 : 0)));
+        v.set("doorHolds1", static_cast<double>(g_door_holds[0])); v.set("doorHolds2", static_cast<double>(g_door_holds[1])); v.set("doorClamps1", static_cast<double>(g_door_clamps[0])); v.set("doorClamps2", static_cast<double>(g_door_clamps[1]));
         v.set("selfRuns", static_cast<double>(g_self_runs)); v.set("selfCallbacks", static_cast<double>(g_self_cbs)); v.set("selfHelperRuns", static_cast<double>(g_self_helper_runs));
         v.set("selfHelpers", static_cast<double>(g_p2_self_helpers.size())); v.set("selfVars", static_cast<double>(g_p2_vars.size())); v.set("selfDropped", static_cast<double>(g_self_dropped));
         v.set("selfCandidates", static_cast<double>(g_self_cands)); v.set("selfCamBlocks", static_cast<double>(g_cam_blocks)); v.set("selfSparksP2", static_cast<double>(g_sparks_p2));
         v.set("selfCbPending", g_p2_self_cb.sc != nullptr);
         v.set("cam6Shown", static_cast<double>(g_c6_shown)); v.set("cam6Changed", static_cast<double>(g_c6_changed.size()));
+        v.set("guards", guards_value());   // guardnear / guardsquad counters per guard update type
+        v.set("radar", radar_value());     // radarscreens / radarfollow
+        v.set("lockers", lockers_value()); // p2lockers: counters, each player's locker, the stage's lockers
         session_state(v);
         return v;
     });
@@ -10657,6 +11484,22 @@ DWORD WINAPI worker(LPVOID) {
     }
     static const unsigned char ui_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57};
     logf("camera: UI manager hook (0x126E00) %s", hook(g_uimgr_hook, 0x126E00, ui_bytes, sizeof ui_bytes, &hooked_uimgr));
+    {
+        // radar per screen / radar follows this screen's player: all four or none (the flags may
+        // differ per copy only while the update and children hooks keep the RNG and matrix).
+        static const unsigned char rf_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x8B, 0x15, 0x9A, 0x3E, 0x42, 0x01};   // 0x11C1B0: sub rsp,28h; mov edx,[0x1540054]
+        static const unsigned char ru_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0xF6, 0x05, 0x3F, 0xFE, 0x6B, 0x01, 0x20};   // 0x11BE30: push rbx; sub rsp,30h; test byte [0x17DBC7C],20h
+        static const unsigned char rm_bytes[] = {0x40, 0x53, 0x55, 0x56, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00};   // 0x12B100: push rbx/rbp/rsi; sub rsp,0E0h
+        static const unsigned char rc_bytes[] = {0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30};   // 0x12BE90: mov [rsp+10h],rsi; push rdi; sub rsp,30h
+        const char* a = hook(g_radarupd_hook, 0x11BE30, ru_bytes, sizeof ru_bytes, &hooked_radarupd);
+        const char* b = hook(g_radarmark_hook, 0x12B100, rm_bytes, sizeof rm_bytes, &hooked_radarmark);
+        const char* c = hook(g_radarchild_hook, 0x12BE90, rc_bytes, sizeof rc_bytes, &hooked_radarchild);
+        const char* d = hook(g_radarflags_hook, 0x11C1B0, rf_bytes, sizeof rf_bytes, &hooked_radarflags);
+        bool all = g_radarupd_hook && g_radarmark_hook && g_radarchild_hook && g_radarflags_hook;
+        if (!all) { g_radarflags_hook = {}; g_radarupd_hook = {}; g_radarmark_hook = {}; g_radarchild_hook = {}; }
+        logf("radar: update (0x11BE30) %s, markers (0x12B100) %s, child (0x12BE90) %s, flags (0x11C1B0) %s%s; radarscreens %d, radarfollow %d",
+             a, b, c, d, all ? "" : " -> none kept", g_radar_screens ? 1 : 0, g_radar_follow ? 1 : 0);
+    }
     logf("gameover: stream answer hook (0x07DEF0) %s", hook_leaf(g_stream_hook, 0x07DEF0, st_bytes, sizeof st_bytes, 0x1A, &hooked_stream));
         static const unsigned char go_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x83, 0x3D};
         static const unsigned char snap_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15};
@@ -10681,6 +11524,14 @@ DWORD WINAPI worker(LPVOID) {
         }
         static const unsigned char sparks_bytes[] = {0x40, 0x55, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xA8, 0x48, 0x81, 0xEC, 0x58, 0x01, 0x00, 0x00};
         logf("selftrap: floor sparks hook (0x1AE6C0) %s", hook(g_sparks_hook, 0x1AE6C0, sparks_bytes, sizeof sparks_bytes, &hooked_sparks));
+    }
+    {
+        // P2 uses lockers: the close-on-lean check and the occupant write after it (mov [rdi+0x330],ecx; jmp rel32)
+        static const unsigned char lockin_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x70};
+        logf("p2lockers: hide check hook (0x54B770) %s", hook(g_lockin_hook, 0x54B770, lockin_bytes, sizeof lockin_bytes, &hooked_lockin));
+        static const unsigned char lkclose_bytes[] = {0x48, 0x8B, 0x05, 0x7A, 0x7F, 0x00, 0x01, 0x8B, 0x48, 0x50, 0x89, 0x8F, 0x30, 0x03, 0x00, 0x00, 0xE9};
+        if (std::memcmp(g_base + 0x54A107, lkclose_bytes, sizeof lkclose_bytes) == 0) g_lkclose_mid = safetyhook::create_mid(g_base + 0x54A111, lkclose_mid);
+        logf("p2lockers: occupant mid hook (0x54A111) %s, P2 lockers %s", g_lkclose_mid ? "ok" : "failed", g_p2_lockers ? "on" : "off");
     }
     static const unsigned char msgsend_bytes[] = {0x40, 0x56, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xBE, 0x80, 0x00, 0x00, 0x00};
     logf("diag: message send hook (0x0AF910) %s", hook(g_msgsend_hook, 0x0AF910, msgsend_bytes, sizeof msgsend_bytes, &hooked_msgsend));
@@ -10747,8 +11598,16 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char cmdexec_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20};
     logf("camera: draw command run hook (0x086090) %s", hook(g_cmdexec_hook, 0x086090, cmdexec_bytes, sizeof cmdexec_bytes, &hooked_cmdexec));
     if (g_r2_probe) { g_r2_mid = safetyhook::create_mid(g_base + 0x0A8E30, r2_mid); logf("rng2probe: actor pass head hook %s", g_r2_mid ? "ok" : "failed"); }
-    static const unsigned char guard_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9};
-    logf("guards: update hook (0x138AF0) %s, nearer player %s", hook(g_guard_hook, 0x138AF0, guard_bytes, sizeof guard_bytes, &hooked_guard), g_guard_near ? "on" : "off");
+    {
+        int ok = 0;
+        for (int i = 0; i < kGuardTypeCount; ++i) {
+            const char* r = hook(g_guard_hooks[i], kGuardTypes[i].rva, kGuardTypes[i].b, kGuardTypes[i].n, kGuardFns[i]);
+            if (g_guard_hooks[i]) ++ok; else logf("guards: update hook (0x%06X) %s", kGuardTypes[i].rva, r);
+        }
+        logf("guards: update hooks %d/%d, nearer player %s", ok, kGuardTypeCount, g_guard_near ? "on" : "off");
+        static const unsigned char squad_bytes[] = {0x41, 0x56, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00};
+        logf("guards: squad command hook (0x1338E0) %s, P2 squad record %s", hook(g_squad_hook, 0x1338E0, squad_bytes, sizeof squad_bytes, &hooked_squad), g_guard_squad ? "on" : "off");
+    }
     {
         struct { uint32_t rva; unsigned char b[7]; } sites[3] = {
             {0x535679, {0x0F, 0xBF, 0x88, 0x60, 0x0A, 0x00, 0x00}},
@@ -10764,6 +11623,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
