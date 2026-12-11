@@ -1152,8 +1152,22 @@ void hb_out() {
     auto& w = *reinterpret_cast<uint32_t*>(g_base + 0x17B4974); g_hb_p2 = w & 0x3FF; w = (w & ~0x3FFu) | g_hb_p1;
     auto& b = *reinterpret_cast<uint32_t*>(g_base + 0x17DF7D0); g_wb_p2 = b & kWeaponBitsPerPlayer; b = (b & ~kWeaponBitsPerPlayer) | g_wb_p1;
 }
-void swap_in() { save_globals(g_p1_saved); load_globals(g_p2_saved); if (!g_xglobals.empty()) { x_save(g_x_p1); x_load(g_x_p2); } hb_in(); g_p2_swapped = true; }
-void swap_out() { save_globals(g_p2_saved); load_globals(g_p1_saved); if (!g_xglobals.empty()) { x_save(g_x_p2); x_load(g_x_p1); } hb_out(); g_p2_swapped = false; }
+// A guard update aimed at P2 runs with P2's view exchanged into the live globals (guard_update, see
+// "guards see the nearer player"); P2's saved copy then holds P1's values. A swap nested inside such
+// an update first undoes that exchange (so the swap saves and loads true P1 / P2 values) and redoes
+// it after. None is known: the hit callbacks and menus run at level 10, outside the guards.
+bool g_guard_x = false, g_guard_x_full = false;   // a guard update runs with P2's view (full: guardview 1)
+unsigned char* g_guard_p1w = nullptr;             // P1's work while the full view is exchanged
+uint64_t g_guard_nested = 0;
+void guard_view_xchg(bool full);
+void swap_in() {
+    if (g_guard_x) { guard_view_xchg(g_guard_x_full); if (g_guard_nested++ < 5) logf("guards: swap inside a guard update (tick %u)", g_ls_T); }
+    save_globals(g_p1_saved); load_globals(g_p2_saved); if (!g_xglobals.empty()) { x_save(g_x_p1); x_load(g_x_p2); } hb_in(); g_p2_swapped = true;
+}
+void swap_out() {
+    save_globals(g_p2_saved); load_globals(g_p1_saved); if (!g_xglobals.empty()) { x_save(g_x_p2); x_load(g_x_p1); } hb_out(); g_p2_swapped = false;
+    if (g_guard_x) guard_view_xchg(g_guard_x_full);
+}
 
 // "Enemy view" experiment: run the whole actor-system tick with P2's player pointers in the
 // globals (view 1), plus P2's position/facing in the state block (view 2), so every other actor
@@ -1434,6 +1448,8 @@ void exit_gate_after_p1(unsigned char* p1w);   // area exits that wait for both 
 void names_apply_player(unsigned char* actor);   // player names on the life bars (see "player names")
 extern int g_ls_role;
 unsigned char* g_p1w_cache = nullptr;   // P1's work while P2's update runs ([0x17DF780] is swapped then)
+// P1's work wherever [0x17DF780] may hold P2's: in P2's update and in a guard update with guardview
+unsigned char* p1_work() { return g_p2_updating ? g_p1w_cache : g_guard_x_full ? g_guard_p1w : at<unsigned char*>(kPlayerWorkRva); }
 uint32_t g_p2_own_name = 0x4E6010;
 bool g_p2_hair_shadow = true;              // P2's hair-shadow actor (see p2_spawn)         // P2's own trap/control name (P1's is lent during P2's update)
 void p2_adopt_equipment(unsigned char* p2);   // P2's weapon / item actors run with P2's globals
@@ -1942,7 +1958,7 @@ void collide_push(unsigned char* w, unsigned char* p1w) {
 void collide_mid(SafetyHookContext& ctx) {
     if (!g_p2) return;
     auto* w = reinterpret_cast<unsigned char*>(ctx.rbx);
-    unsigned char* p1w = g_p2_updating ? g_p1w_cache : at<unsigned char*>(kPlayerWorkRva);
+    unsigned char* p1w = p1_work();
     if (!p1w || p1w == g_p2 || (w != p1w && w != g_p2)) return;
     collide_push(w, p1w);
     door_brake(w, p1w);
@@ -1970,7 +1986,7 @@ int ff_owner(unsigned char* t, unsigned char* p1w) {
 void ff_filter_mid(SafetyHookContext& ctx) {
     if (!g_friendly_fire || !g_p2) return;
     auto* tgt = reinterpret_cast<unsigned char*>(ctx.rbx);
-    unsigned char* p1w = g_p2_updating ? g_p1w_cache : at<unsigned char*>(kPlayerWorkRva);
+    unsigned char* p1w = p1_work();
     if (!p1w) return;
     int body = tgt == p1w + 0x7D0 ? 1 : tgt == g_p2 + 0x7D0 ? 2 : 0;
     if (!body) return;
@@ -1981,7 +1997,7 @@ void ff_filter_mid(SafetyHookContext& ctx) {
 }
 void ff_bullet_mid(SafetyHookContext& ctx) {
     if (!g_p2 || !ctx.rax) return;
-    g_bullet_owner[reinterpret_cast<unsigned char*>(ctx.rax)] = at<unsigned char*>(kPlayerWorkRva) == g_p2 ? 2 : 1;
+    g_bullet_owner[reinterpret_cast<unsigned char*>(ctx.rax)] = at<unsigned char*>(kPlayerWorkRva) == g_p2 && !g_guard_x_full ? 2 : 1;   // [0x17DF780] is P2's in P2's update (and in a guard's with guardview)
     if (g_bullet_owner.size() > 4096) g_bullet_owner.clear();
 }
 alignas(16) unsigned char g_ff_blk[32];
@@ -2000,7 +2016,7 @@ uint64_t hit_call(int i, uint64_t a, uint64_t b, uint64_t ctx) {
     // (0x1551990, set by 0x79373..0x79388 for attackers without one); for a punch from the other
     // player, give it a real block for this call (mode 3, damage ffpunch).
     unsigned char* atk = reinterpret_cast<unsigned char*>(a);
-    unsigned char* p1w = g_p2_updating ? g_p1w_cache : at<unsigned char*>(kPlayerWorkRva);
+    unsigned char* p1w = p1_work();
     bool ff = false;
     unsigned char* ff_saved_blk = nullptr;
     if (i == 0 && g_friendly_fire && g_ff_punch > 0 && g_p2 && p1w && atk && *reinterpret_cast<unsigned char**>(atk + 0xB8)) {
@@ -4298,7 +4314,7 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
              *reinterpret_cast<uint32_t*>(zs + 0x10) & 0xFFFFFF);
     }
     if (!g_p2_updating && !g_trap_relaying && e == kEvEnter && exit_gate_live()) {
-        auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+        auto* p1w = p1_work();
         char area[16] = {};
         if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && !zone_has(g_p2 + 0x180, trap) && trap_gated(trap, area, *reinterpret_cast<uint32_t*>(p1w + 0x190))) {
             g_exit_pend.trap = trap; g_exit_pend.arg = arg; g_exit_pend.hash = *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF;
@@ -4313,14 +4329,14 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     }
     // a stay event of the trap whose enter waits: it waits too (the scripts expect enter first)
     if (!g_p2_updating && !g_trap_relaying && stay && g_exit_pend.on && g_exit_pend.trap == trap && exit_gate_live()) {
-        auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+        auto* p1w = p1_work();
         if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180)) return;
     }
     // An exit that fires on stay (w13a F2C637 / F2C638 have no enter event): P1's stay is not run
     // while P2 is outside it. Stays come every tick while P1 is inside, so the first one after P2 is
     // in too runs as usual; nothing is held over.
     if (!g_p2_updating && !g_trap_relaying && stay && exit_gate_live()) {
-        auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+        auto* p1w = p1_work();
         char area[16] = {};
         if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && !zone_has(g_p2 + 0x180, trap) && trap_gated(trap, area, *reinterpret_cast<uint32_t*>(p1w + 0x190))) {
             if (g_exit_stay.trap != trap || g_ls_T > g_exit_stay.tick + 1) {
@@ -4337,7 +4353,7 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     }
     // team relay, P1's side: P1's enter while the team is in through P2, P1's leave while P2 is inside
     if (!g_p2_updating && !g_trap_relaying && !g_p2h_active && (e == kEvEnter || e == kEvLeave)) {
-        auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+        auto* p1w = p1_work();
         if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && team_p1_event(trap, e, arg, p1w)) return;
     }
     bool p2_pass = g_p2_updating && g_cam_twin && g_p2 && zs == reinterpret_cast<uint64_t>(g_p2 + 0x180);
@@ -4688,8 +4704,10 @@ void* hooked_charaid(uint32_t h) {
 // the guard writes to "the player" (status bit 46 when it spots him: 0x13BB67, 0x1460DA, 0x159AFA,
 // 0x15F8FB) lands on the player it saw. Deterministic (positions and statuses at the same point of
 // the tick on both copies), so lockstep-safe; the fingerprint mixes every guard's position.
-// Not exchanged (a larger step): the player control / body pointers [0x1552088] / [0x1552090] (the
-// "!" reaction 0x19AA84 turns toward P1's control) and the nav address 0x17DF7F0 / 0x17DF7EC.
+// With guardview 1 (default on) the rest of "the player" the enemy code reads is exchanged too
+// (kGuardViewFull: control, body, work, gun flag, 0x17DF7CC, nav address), so the "!" reaction
+// 0x19AA84 turns toward P2's control and a hold-up judges P2's facing and weapon. Still shared: the
+// nav word 0x17DF7EC (vision struct +0x18, 0x457AC8) and 0x17DF7F4, which have no per-player copy.
 bool g_guard_near = true;
 uint64_t g_guard_calls = 0, g_guard_p2 = 0;
 size_t saved_offset(uint32_t rva) {
@@ -4717,9 +4735,79 @@ bool g_guard_t_logged[kGuardTypeCount];
 int guard_type(uint32_t upd) { for (int i = 0; i < kGuardTypeCount; ++i) if (kGuardTypes[i].rva == upd) return i; return -1; }
 // The ranges a guard reads as "the player" (see above), exchanged between live and P2's copy.
 constexpr Global kGuardView[] = {{0x16E9AE0, 0x30}, {0x1552098, 8}, {0x15520A0, 0x10}};
+// guardview 1: the rest of "the player" the enemy code reads. Before, a guard aimed at P2 judged P2's
+// position and status with P1's facing, weapon and body. Every range has a P2 copy in kPlayerGlobals.
+// Enemy code (0x130000..0x1B0000, 0x450000..0x470000) never stores to these globals, only reads them
+// or writes through the pointers, so those writes land on the chosen player. Not swap_in: that would
+// also load the matrix scratch 0x1675380 / 0x1676380, which guard code writes.
+constexpr Global kGuardViewFull[] = {
+    {0x1552088, 8}, {0x17B3D00, 8},  // control (+ alias): facing +0x22 (0x15F81D, 0x19D913, 0x16C690), height +0xB0, map +0xC4
+    {0x1552090, 8},                  // body: sight bones 0x16C778 / 0x16C7C2 / 0x16CAA0, the guards' aim bones 0x1AF39D..
+    {0x17DF780, 8},                  // work: weapon / item getters 0x576260 / 0x576240 (0x19D7B0, 0x19D8F0)
+    {0x16E8454, 8},                  // gun type + aim flag 0x16E8458 (getter 0x4B1AD0, read at 0x16C64F)
+    {0x17DF7CC, 1},                  // the byte 0x19D8F0 tests at 0x19D96A (mask 0xC80FC)
+    {0x17DF7F0, 4}};                 // nav address (vision struct +8, 0x457ADE; squad record)
+bool g_guard_view = true;
 void xchg_bytes(unsigned char* a, unsigned char* b, size_t n) { for (size_t i = 0; i < n; ++i) std::swap(a[i], b[i]); }
-void guard_view_xchg() {
+void guard_view_xchg(bool full) {
     for (auto& gl : kGuardView) if (auto* s = p2_saved_global(gl.rva)) xchg_bytes(g_base + gl.rva, s, gl.size);
+    if (full) for (auto& gl : kGuardViewFull) if (auto* s = p2_saved_global(gl.rva)) xchg_bytes(g_base + gl.rva, s, gl.size);
+}
+
+// Hold-ups (guardhold 1, default on; acts with guardnear). Raising a gun makes a type-3 noise at the
+// player (0x6B500 from 0x51ECE3 / 0x51BD2D / 0x51D52C; shared globals 0x17B4998 -> 0x17B4994 -> squad
+// block +0x8C = 0x16C95BC, so P2's aim reaches the guards too). A guard is held up when that noise
+// meets 0x15F800 ("aimed at me": W+0x214 <= 0x9C4, status [0x1552098] & 0x800, and
+// |W+0x218 - [[0x1552088]+0x22]| >= 0x600 by 0xAEEE0) and line of sight (0x135050 case 3 at
+// 0x13509A, 0x15BA10). W+0x214 / W+0x218 are the vision's distance and heading to its target
+// [W+0x1F0] = &0x16E9B00 (0x15AF90: v = [[W+0x1F0]] - [[W+8]] at 0x15B003..0x15B04C, then 0x158B90(v)
+// and 0x158AB0(v); target set by the ctor at 0x457AE5), run before the sense 0x16C370 in the same
+// update. The sense sets W+0x330 |= 0x200 and the dispatcher enters action 5: 0x19EC10 sets the
+// action mask W+0x334 = 0x200 ("held"; the next action's init replaces it, e.g. 0x100 at 0x19B162).
+// While held (0x19DC50, sub-state W+0x3F8): 0x15F800 keeps it; seeing "the player" unaimed
+// (W+0x21A == 3) sets W+0x410 & 0x20 and runs the timer (sub-states 3 -> 4 -> 0x12) or the instant
+// break of 0x19D7B0 on partial sight, both ending in "!" (mode 8, 0x19B110); 0x19D8F0 (facings by
+// 0xAEF00, weapon 0x576260 in {5,6,7}, byte 0x17DF7CC) leads to the front hold-up / shakedown
+// (sub-states 0xE / 0x10 / 0x16). With the nearer-player rule alone, P2 walking in front of a guard
+// P1 held became "the player" (seen, not aiming: timer, "!"), and P2's aim was tested with P1's
+// facing. Now:
+// - a held guard keeps the player whose view held it (g_hold_owner) and hands over only to the
+//   other player aiming at it better (hold_score: in front > aiming > not); a dying holder's record
+//   is dropped (the old rule then);
+// - on a type-3 noise tick, when exactly one player aims at an unheld guard, that player's view is
+//   used, so the one aiming starts the hold-up even when the other one is nearer.
+// hold_score repeats the vision's sums with the game's own pure helpers (same binary and CRT on
+// both copies) on sim values; it only steers which view the guard gets, the game still decides.
+// The record changes only in guard updates (in actor order), is cleared at P2's spawn, at each
+// epoch start and when P2 goes, and is never iterated; the fingerprint mixes each held guard's
+// owner next to its position (the keys are per-copy addresses, never compared). A guard whose
+// vision target is not 0x16E9B00 keeps the nearer-player rule.
+bool g_guard_hold = true;
+std::map<unsigned char*, uint8_t> g_hold_owner;   // guard actor -> 1 / 2: the player whose view holds it
+uint64_t g_hold_starts = 0, g_hold_ends = 0, g_hold_handovers = 0, g_hold_kept = 0, g_hold_aimpicks = 0;
+int g_hold_logs = 0;
+int angdiff(int a, int b) { int d = (b - a) & 0xFFF; return d > 0x800 ? 0x1000 - d : d; }   // 0xAEEE0
+// 0: not aiming at the guard; 1: 0x15F800 would pass with this player's view; 2: and the two face
+// each other (|facing difference| > 0x538, the looser front test of 0x19D8F0 at 0x19D95D)
+int hold_score(unsigned char* w, const unsigned char* pos /* the player's 0x16E9B00 */, uint64_t st, unsigned char* ctl) {
+    auto* gc = *reinterpret_cast<unsigned char**>(w + 8);
+    if (!(st & 0x800) || !pos || reinterpret_cast<uintptr_t>(ctl) < 0x10000 || reinterpret_cast<uintptr_t>(gc) < 0x10000) return 0;
+    float p[4], g[4];
+    std::memcpy(p, pos, 16); std::memcpy(g, gc, 16);
+    alignas(16) float v[4] = {p[0] - g[0], p[1] - g[1], p[2] - g[2], p[3] - g[3]};   // 0x15B003..0x15B04C
+    if (reinterpret_cast<int (*)(float*)>(g_base + 0x158B90)(v) > 0x9C4) return 0;
+    int a = reinterpret_cast<int (*)(float*)>(g_base + 0x158AB0)(v);
+    int pf = *reinterpret_cast<int16_t*>(ctl + 0x22), gf = *reinterpret_cast<int16_t*>(gc + 0x22);
+    if (angdiff(a, pf) < 0x600) return 0;
+    return angdiff(gf, pf) > 0x538 ? 2 : 1;
+}
+// sim values only (tick, guard position, sub-state, aim scores), so host and guest logs diff clean
+void hold_log(int i, unsigned char* actor, unsigned char* w, const char* what, int who, int s1, int s2) {
+    if (g_hold_logs >= 300) return;
+    ++g_hold_logs;
+    float p[3]; std::memcpy(p, actor + 0x60, 12);
+    logf("guards: hold %s type %06X at (%d %d %d) P%d sub %d aim %d/%d tick %u", what, kGuardTypes[i].rva, static_cast<int>(p[0]), static_cast<int>(p[1]),
+         static_cast<int>(p[2]), who, *reinterpret_cast<int32_t*>(w + 0x3F8), s1, s2, g_ls_T);
 }
 
 // Alert squad record (guardsquad 1, default on). The level-6 command actor (update 0x1338E0, ctor
@@ -4748,7 +4836,7 @@ SquadRec g_squad{};
 bool g_guard_squad = true;
 uint64_t g_squad_updates = 0, g_squad_snaps = 0, g_squad_swaps = 0, g_squad_seeds = 0;
 SafetyHookInline g_squad_hook;
-void squad_reset() { g_squad.on = false; }
+void squad_reset() { g_squad.on = false; g_hold_owner.clear(); }   // also the hold-up owners (same events)
 unsigned char* squad_field(uint32_t off) {
     size_t o = 0;
     for (auto& f : kSquadFields) { if (f.off == off) return g_squad.f + o; o += f.size; }
@@ -4816,6 +4904,7 @@ void hooked_squad(unsigned char* actor) {
 
 void guard_update(int i, unsigned char* actor) {
     auto& h = g_guard_hooks[i];
+    if (!g_p2) g_hold_owner.clear();
     if (!g_guard_near || !g_p2 || g_p2_updating || g_p2h_active || g_p2_swapped) { h.call<void>(actor); return; }
     ++g_guard_calls; ++g_guard_t_calls[i];
     unsigned char* w = actor + kGuardTypes[i].woff;
@@ -4836,22 +4925,70 @@ void guard_update(int i, unsigned char* actor) {
     std::memcpy(b, p2pos, 12);
     auto d2 = [&](const float* q) { float x = q[0] - g[0], y = q[1] - g[1], z = q[2] - g[2]; return x * x + y * y + z * z; };
     bool p1_out = (at<uint32_t>(0x1552098) & 0x8000) != 0, p2_out = p2_dying();
-    bool to_p2 = !p2_out && (p1_out || d2(b) < d2(a));
-    if (!to_p2) { h.call<void>(actor); return; }
-    ++g_guard_p2; ++g_guard_t_p2[i];
-    bool sq = g_guard_squad && g_squad.on && *reinterpret_cast<unsigned char**>(w + 0x490) == g_base + kSquadBlockRva;
-    guard_view_xchg();
-    if (sq) { squad_xchg(g_base + kSquadBlockRva); ++g_squad_swaps; ++g_guard_t_squad[i]; }
+    bool near2 = !p2_out && (p1_out || d2(b) < d2(a));
+    int who = near2 ? 2 : 1;
+    // hold-ups (see "Hold-ups"): the holder's view while held, the aiming player's on a type-3 noise tick
+    bool held = (*reinterpret_cast<uint32_t*>(w + 0x334) & 0x200) != 0;
+    int s1 = 0, s2 = 0;
+    if (g_guard_hold && *reinterpret_cast<unsigned char**>(w + 0x1F0) == g_base + 0x16E9B00) {
+        if (held || at<int16_t>(kSquadBlockRva + 0x8C) == 3) {   // 0x16C95BC, as 0x135050 reads it
+            uint64_t st2 = 0; unsigned char* c2 = nullptr;
+            if (auto* q = p2_saved_global(0x1552098)) std::memcpy(&st2, q, 8);
+            if (auto* q = p2_saved_global(0x1552088)) std::memcpy(&c2, q, 8);
+            if (!g_guard_view) c2 = at<unsigned char*>(0x1552088);   // guardview 0: the update keeps P1's control (facing for 0x15F800 / 0x19D8F0), so score P2 with it
+            if (!p1_out) s1 = hold_score(w, g_base + 0x16E9B00, at<uint64_t>(0x1552098), at<unsigned char*>(0x1552088));
+            if (!p2_out) s2 = hold_score(w, p2_saved_global(0x16E9B00), st2, c2);
+        }
+        if (held) {
+            auto it = g_hold_owner.find(actor);
+            int o = it == g_hold_owner.end() ? 0 : it->second;
+            if ((o == 1 && p1_out) || (o == 2 && p2_out)) o = 0;   // the holder is down: the old rule
+            if (o && (o == 1 ? s1 : s2) == 0 && o != (near2 ? 2 : 1)) o = 0;   // the holder neither aims nor is nearer: the old rule
+            if (!o) { if (s1 != s2) who = s1 > s2 ? 1 : 2; }       // no record (epoch start, P2 just came): the better aim, else the nearer
+            else {
+                int so = o == 1 ? s1 : s2, sx = o == 1 ? s2 : s1;
+                who = sx > so ? 3 - o : o;                          // hand over only to a better aim (front > aiming > none)
+                if (who != o) ++g_hold_handovers;
+                else if (who != (near2 ? 2 : 1)) ++g_hold_kept;
+            }
+        } else if ((s1 > 0) != (s2 > 0)) {   // the noise tick: exactly one player aims at this guard
+            int aim = s1 > 0 ? 1 : 2;
+            if (aim != who) ++g_hold_aimpicks;
+            who = aim;
+        }
+    }
+    bool x = who == 2, full = x && g_guard_view;
+    bool sq = x && g_guard_squad && g_squad.on && *reinterpret_cast<unsigned char**>(w + 0x490) == g_base + kSquadBlockRva;
+    if (x) {
+        ++g_guard_p2; ++g_guard_t_p2[i];
+        g_guard_p1w = at<unsigned char*>(kPlayerWorkRva);
+        guard_view_xchg(full); g_guard_x = true; g_guard_x_full = full;
+        if (sq) { squad_xchg(g_base + kSquadBlockRva); ++g_squad_swaps; ++g_guard_t_squad[i]; }
+    }
     h.call<void>(actor);
-    if (sq) squad_xchg(g_base + kSquadBlockRva);
-    guard_view_xchg();
+    if (x) {
+        if (sq) squad_xchg(g_base + kSquadBlockRva);
+        g_guard_x = false; guard_view_xchg(full); g_guard_x_full = false;
+    }
+    if (g_guard_hold) {   // INFERRED: an actor is not freed inside its own update (they die through the manager)
+        bool now = (*reinterpret_cast<uint32_t*>(w + 0x334) & 0x200) != 0;
+        auto it = g_hold_owner.find(actor);
+        if (now) {
+            if (it == g_hold_owner.end()) { hold_log(i, actor, w, "start", who, s1, s2); ++g_hold_starts; g_hold_owner[actor] = static_cast<uint8_t>(who); }
+            else if (it->second != who) { hold_log(i, actor, w, "handover", who, s1, s2); it->second = static_cast<uint8_t>(who); }
+        } else if (it != g_hold_owner.end()) { hold_log(i, actor, w, "end", it->second, s1, s2); ++g_hold_ends; g_hold_owner.erase(it); }
+    }
 }
 template <int I> void hooked_guard(unsigned char* actor) { guard_update(I, actor); }
 template <int... I> constexpr std::array<void (*)(unsigned char*), sizeof...(I)> guard_fns(std::integer_sequence<int, I...>) { return {&hooked_guard<I>...}; }
 constexpr auto kGuardFns = guard_fns(std::make_integer_sequence<int, kGuardTypeCount>{});
 Value guards_value() {
     Value v = Value::object();
-    v.set("near", g_guard_near); v.set("squad", g_guard_squad);
+    v.set("near", g_guard_near); v.set("squad", g_guard_squad); v.set("view", g_guard_view); v.set("hold", g_guard_hold);
+    v.set("holdStarts", static_cast<double>(g_hold_starts)); v.set("holdEnds", static_cast<double>(g_hold_ends));
+    v.set("holdHandovers", static_cast<double>(g_hold_handovers)); v.set("holdKept", static_cast<double>(g_hold_kept));
+    v.set("holdAimPicks", static_cast<double>(g_hold_aimpicks)); v.set("holdOwners", static_cast<double>(g_hold_owner.size()));
+    v.set("nested", static_cast<double>(g_guard_nested));
     v.set("calls", static_cast<double>(g_guard_calls)); v.set("p2", static_cast<double>(g_guard_p2));
     v.set("squadOn", g_squad.on); v.set("squadSeeds", static_cast<double>(g_squad_seeds)); v.set("squadUpdates", static_cast<double>(g_squad_updates));
     v.set("squadSnaps", static_cast<double>(g_squad_snaps)); v.set("squadSwaps", static_cast<double>(g_squad_swaps));
@@ -6027,6 +6164,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "fpsound %d", &v) == 1) g_fp_sound = v != 0;
         else if (std::sscanf(line, "guardnear %d", &v) == 1) g_guard_near = v != 0;
         else if (std::sscanf(line, "guardsquad %d", &v) == 1) g_guard_squad = v != 0;
+        else if (std::sscanf(line, "guardview %d", &v) == 1) g_guard_view = v != 0;
+        else if (std::sscanf(line, "guardhold %d", &v) == 1) g_guard_hold = v != 0;
         else if (std::sscanf(line, "p2helpers %d", &v) == 1) g_p2_helpers = v != 0;
         else if (std::sscanf(line, "p1drawables %d", &v) == 1) g_p1_prims_mode = v != 0;   // each copy its own (drawing only)
         else if (std::sscanf(line, "p2bit37 %d", &v) == 1) g_p2_bit37 = v != 0;
@@ -7373,7 +7512,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"modelguard", 'b', &g_model_guard, false},
         {"friendlyfire", 'b', &g_friendly_fire, false}, {"ffpunch", 'i', &g_ff_punch, false}, {"collider", 'f', &g_collide_r, false},
         {"p2persist", 'b', &g_p2_persist_on, false}, {"blockswapfull", 'b', &g_block_swap_full, false}, {"hitwrap", 'b', &g_hit_wrap, false},
-        {"fpsound", 'b', &g_fp_sound, false}, {"guardnear", 'b', &g_guard_near, false}, {"guardsquad", 'b', &g_guard_squad, false}, {"p2helpers", 'b', &g_p2_helpers, false},
+        {"fpsound", 'b', &g_fp_sound, false}, {"guardnear", 'b', &g_guard_near, false}, {"guardsquad", 'b', &g_guard_squad, false}, {"guardview", 'b', &g_guard_view, false}, {"guardhold", 'b', &g_guard_hold, false}, {"p2helpers", 'b', &g_p2_helpers, false},
         {"p2bit37", 'b', &g_p2_bit37, false}, {"p2hair", 'b', &g_p2_hair, false}, {"p2shadow", 'b', &g_p2_shadow, false},
         {"modelswitch", 'b', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
         {"radarscreens", 'b', &g_radar_screens, false},
@@ -10550,7 +10689,16 @@ void ls_post_tick() {
                 for (int b = 0; b < 4; ++b) { lvh[lvl] ^= (u >> (8 * b)) & 0xFF; lvh[lvl] *= 16777619u; }
                 ++lvc[lvl];
                 parts.list[lvl].push_back(u);
-                if (lvl == 6 && guard_type(u) >= 0) mixg(p + 0x60, 12);
+                if (int t = lvl == 6 ? guard_type(u) : -1; t >= 0) {
+                    mixg(p + 0x60, 12);
+                    // the hold-up owner (guardhold) of a held guard; a record left by a freed actor is never
+                    // mixed: a new actor at its address is not held (W+0x334 = 0x200 only from 0x19EC10 / 0x19ECC0)
+                    if (g_guard_hold && (*reinterpret_cast<uint32_t*>(p + kGuardTypes[t].woff + 0x334) & 0x200)) {
+                        auto it = g_hold_owner.find(p);
+                        uint8_t o = it == g_hold_owner.end() ? 0 : it->second;
+                        mixg(&o, 1);
+                    }
+                }
             }
             p = *reinterpret_cast<unsigned char**>(p);
         }
