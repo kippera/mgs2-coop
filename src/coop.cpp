@@ -123,6 +123,15 @@ constexpr Global kPlayerGlobals[] = {
     // and its die cleared P1's pointer. The fuel max [0x17DF7E0] stays shared (written only by the
     // stage reset 0x576360 and 0x4B97C8).
     {0x16E8950, 8}, {0x17DF7E2, 2}, {0x16E9990, 0x10},
+    // Stinger (see "Stinger per player"): the lock target [0x17DF6D0] (written by the lock-on HUD
+    // 0x49FEDA, 0x4A1A38, 0x4A201A, 0x4A2567, 0x4A284F, 0x4A28A2, 0x4A3325 and cleared by the stage reset
+    // 0x5763BD; read by the HUD (0x49FEB6..0x4A335E), the missile 0x4A89EF / 0x4A8C33 / 0x4AA44E and the
+    // boss hit callback 0x3C6E1E) and the
+    // missile spawn gate / count [0x16E83F0] / [0x16E83F4] (set 0x4AB34C / 0x4AB33B, cleared 0x4A9C30
+    // and by the missile's die 0x4A9FCA..0x4A9FEA). Shared, the two HUDs overwrote and reset each other's
+    // lock, P2's shot was dropped while P1's missile flew and P2's missile homed on P1's lock. The
+    // missile position [0x16E99A0] (written by both missiles, 0x4A8EA6 / 0x4AA93F) stays shared.
+    {0x17DF6D0, 8}, {0x16E83F0, 8},
     // State audit (2026-12-09). Life deltas: 0x541010 applies and clears +0x0 (lethal) / +0x4 (non-
     // lethal) early in the update (0x521083); the bleed drip (0x522E37), cigarette drain (0x522CFC) and
     // low-life regen (0x522DB9) add to them later, so shared, each player's bleeding hit the other
@@ -1618,9 +1627,10 @@ void x_load(const std::vector<unsigned char>& b) { size_t o = 0; for (auto& [r, 
 // Item HUD suppress bits ([0x17B4974] & 0x3FF; 0x1 = camera viewfinder off) are per player: P2's
 // camera item set them every tick and switched P1's viewfinder off too (0x8000, hide all, is shared).
 uint32_t g_hb_p1 = 0, g_hb_p2 = 0;
-// Weapon status bits [0x17DF7D0] & 0x104 (0x4 Nikita missile flying, 0x100 RGB6 loaded; see the Nikita
-// section) are per player the same way; the other bits (Stinger 0x1 / 0x200, PSG-1 0x2) stay shared.
-constexpr uint32_t kWeaponBitsPerPlayer = 0x104;
+// Weapon status bits [0x17DF7D0] & 0x305 (0x4 Nikita missile flying, 0x100 RGB6 loaded, see the Nikita
+// section; 0x1 Stinger missile flying, 0x200 Stinger settling, tested together by the Stinger at
+// 0x7156D7, see "Stinger per player") are per player the same way; PSG-1 0x2 stays shared.
+constexpr uint32_t kWeaponBitsPerPlayer = 0x305;
 uint32_t g_wb_p1 = 0, g_wb_p2 = 0;
 void hb_in() {
     auto& w = *reinterpret_cast<uint32_t*>(g_base + 0x17B4974); g_hb_p1 = w & 0x3FF; w = (w & ~0x3FFu) | g_hb_p2;
@@ -1638,12 +1648,17 @@ bool g_guard_x = false, g_guard_x_full = false;   // a guard update runs with P2
 unsigned char* g_guard_p1w = nullptr;             // P1's work while the full view is exchanged
 uint64_t g_guard_nested = 0;
 void guard_view_xchg(bool full);
+// The same for P2's Nikita missile exchanged into a guard update (see "Guards notice P2's missile").
+bool g_missile_x = false;
+void missile_view_xchg();
 void swap_in() {
     if (g_guard_x) { guard_view_xchg(g_guard_x_full); if (g_guard_nested++ < 5) logf("guards: swap inside a guard update (tick %u)", g_ls_T); }
+    if (g_missile_x) missile_view_xchg();
     save_globals(g_p1_saved); load_globals(g_p2_saved); if (!g_xglobals.empty()) { x_save(g_x_p1); x_load(g_x_p2); } hb_in(); g_p2_swapped = true;
 }
 void swap_out() {
     save_globals(g_p2_saved); load_globals(g_p1_saved); if (!g_xglobals.empty()) { x_save(g_x_p2); x_load(g_x_p1); } hb_out(); g_p2_swapped = false;
+    if (g_missile_x) missile_view_xchg();
     if (g_guard_x) guard_view_xchg(g_guard_x_full);
 }
 
@@ -2348,17 +2363,24 @@ void vfslot_mid(SafetyHookContext& ctx) { if (g_p2_updating || g_p2h_active) ctx
 // 0x71A90C / 0x71B5C8) from the chosen camera's +0x90/+0x92, so both must come from the same slot:
 // the PSG-1 scope HUD's running state 0x4E7210 -> 0x4E72A0 (0x4E72CA), the thermal HUD's 0x71AC90
 // (0x71ACC5, 0x71AE73, 0x71B17E) and the NVG HUD's 0x71B700 (0x71B72E, 0x71B8D7, 0x71BD42).
+// The Nikita missile HUD (0x4F8DF0, a child of the launcher: adopted for P2's) the same way: its
+// first state stores the chosen camera's +0x90 (0x4F8F1A), the running state 0x4F98D0 takes it
+// again (0x4F98E9, 0x4F9A7F; stored back at 0x4F9C80) and moves the reticle by the change (0x4F9040,
+// 0x4F9064): P2's followed P1's camera. HUD state only (layout elements and the HUD's own fields).
 // Each site is checked to be a call to 0x80E90.
 constexpr uint32_t kHudSlotCalls[] = {0x4E706B, 0x4E72CA, 0x70E582, 0x713688,
                                       0x71A7A1, 0x71A964, 0x71ACC5, 0x71AD03, 0x71AE73, 0x71AF5A, 0x71B17E,
                                       0x71B45B, 0x71B72E, 0x71B763, 0x71B8D7, 0x71B9BB, 0x71BB28, 0x71BD42,
-                                      0x4A0381, 0x4A2A80, 0x4A3DCC};
+                                      0x4A0381, 0x4A2A80, 0x4A3DCC,
+                                      0x4F8F1A, 0x4F9064, 0x4F98E9, 0x4F9A7F};
 SafetyHookMid g_hudslot_mid[sizeof kHudSlotCalls / sizeof kHudSlotCalls[0]];
 // The Stinger lock-on HUD also takes slot 0's eye (ecx 0; call 0x80E60: [0x1540C40]+0xAE0+slot*0xBD0)
 // for the eye-to-target distance (0xAF5C0 to [0x16753C0]) that scales the lock frame [0x16753F8]
 // (0x4A16F3, 0x4A345F) and its size (0x4A09F2..0x4A0A2E): P2's frame was sized for P1's distance.
 // hudslot_mid gives P2's slot 1 (only when slot 1 has a chosen camera, so its eye is live).
-constexpr uint32_t kHudEyeCalls[] = {0x4A0846, 0x4A09F2, 0x4A16C0, 0x4A342C};
+// The Nikita missile HUD's target marks (0x4F9250) take slot 0's eye too (0x4F95EC) for the distance
+// that sizes each mark.
+constexpr uint32_t kHudEyeCalls[] = {0x4A0846, 0x4A09F2, 0x4A16C0, 0x4A342C, 0x4F95EC};
 SafetyHookMid g_hudeye_mid[sizeof kHudEyeCalls / sizeof kHudEyeCalls[0]];
 // Only when slot 1 has a chosen camera (0x80E90: [[0x1540C40] + slot*0xBD0 + 0xBF0]; the callers use
 // the result without a null test), e.g. not with "camtwin 0" before P2 zooms: then slot 0 as before.
@@ -2379,6 +2401,25 @@ SafetyHookMid g_stgpad_mid[2];
 void stgpad_mid(SafetyHookContext& ctx) {
     if (g_p2_updating || g_p2h_active) ctx.rcx = (ctx.rcx & ~0xFFFFFFFFull) | *reinterpret_cast<uint32_t*>(g_base + 0x167D73C);
 }
+// Stinger per player. The lock target [0x17DF6D0], the missile spawn gate / count [0x16E83F0] /
+// [0x16E83F4] (kPlayerGlobals) and the weapon bits 0x1 / 0x200 of [0x17DF7D0] (kWeaponBitsPerPlayer)
+// are per player: each player's HUD keeps its own lock, P2's shot is not dropped while P1's missile
+// flies (the gate 0x4AB2E9) or settles (0x7156D7: test [0x17DF7D0],0x201), and the reverse.
+// P2's missile must then run with P2's globals: its update clears the gate (0x4A9C30), its die the
+// gate and count (0x4A9FCA..0x4A9FEA) and it homes on [0x17DF6D0] (0x4A89EF, 0x4A8C33, 0x4AA44E). The
+// spawn 0x4AB2D0 makes it with 0xA89E0(8, 0x490, 0x2000) (L8, not a child), sets update 0x4A88E0 and
+// die 0x4A9F80 (0xA9460 at 0x4AB39D) and calls its init 0x4AA000 at 0x4AB3D2 (rcx = rbx = the missile):
+// a P2 missile is adopted there, before its init. A failed init destroys it at 0x4AB3E0 (its die then
+// runs through p2h_die_thunk, directly: P2's globals are live). Adopt tag 0x5000 (0x4000 is selftrap).
+// The missile position [0x16E99A0] stays shared (last writer wins), the HUD-off bit 0x8000 of
+// [0x17B4974] too. INFERRED: enemy 0x5937A0 sees only P1's missile bit (0x593892 / 0x59392E).
+SafetyHookMid g_stgmsl_mid;
+uint64_t g_stg_adopts = 0;
+void stgmsl_mid(SafetyHookContext& c) {
+    if (!(g_p2_updating || g_p2h_active)) return;
+    p2_adopt_one(reinterpret_cast<unsigned char*>(c.rbx), 0x5000);
+    ++g_stg_adopts;
+}
 // The camera item's "looking through" test reads the holder's body flags & 0x1000 (0x4EDA63): view
 // 0's first-person hide bit; P2's first person sets 0x2000 (0x1000 << pad index, 0x52A3F2).
 SafetyHookMid g_camfp_mid;
@@ -2393,6 +2434,11 @@ void camfp_mid(SafetyHookContext& c) {
 // the holder's body (0x717ADE: test [body+0x58],0x1000; else HUD-off bits 0xC of [0x17B4974], per
 // player); P2's first person sets 0x2000. camfp_mid serves this test too (g_gogfp_mid).
 SafetyHookMid g_gogfp_mid;
+// The player's Stinger action 0x51F080 writes the fire event (work+0xB94 = 2, read by the launcher's
+// update at 0x7156D2 through its +0xF8) only when [body+0x58] & 0x1000 (0x51F1A4) and the fire button
+// is down; otherwise 1. P2's first person sets 0x2000, so P2's Stinger never fired. camfp_mid serves
+// this test too (g_stgfp_mid); rax is reloaded at 0x51F1AD and unused at the je target 0x51F1C5.
+SafetyHookMid g_stgfp_mid;
 // The viewfinder's shutter reads pad 0's presses [0x167D718] (0x4A3FDD, 0x4A4019): P2's are [0x167D740].
 SafetyHookMid g_shutter_mid[2];
 void shutter_mid(SafetyHookContext& c) { if (g_p2_updating || g_p2h_active) c.rax = (c.rax & ~0xFFFFFFFFull) | *reinterpret_cast<uint32_t*>(g_base + 0x167D740); }
@@ -2423,8 +2469,9 @@ void p2_index_mid(SafetyHookContext& ctx) {
 // bytes +0x14 / +0x15 [0x167D724] / [0x167D725] hard-coded (0x4EAEFB, 0x4EAF2F; which stick these are
 // is not verified: the raw report's order is right x, right y, left x, left y).
 // Missile globals, per player now (kPlayerGlobals): the pointer [0x16E8950] (set 0x4EBCFD, cleared
-// by the die 0x4EB18C, read only by 0x4EB1A0), the fuel left word [0x17DF7E2] (the weapon box gauge
-// 0x4F9C38 reads it with the shared max [0x17DF7E0]), the position copy [0x16E9990] (written only by the
+// by the die 0x4EB18C, read only by 0x4EB1A0), the fuel left word [0x17DF7E2] (the missile HUD's fuel
+// bar, 0x4F9C38 in its running state 0x4F98D0, reads it with the shared max [0x17DF7E0]; P2's HUD is
+// adopted, so it reads P2's), the position copy [0x16E9990] (written only by the
 // missile: 0x4EAD62, 0x4EB5D2) and the bits 0x104 of [0x17DF7D0] (0x4 missile flying: init 0x4EB5BA,
 // die 0x4EB134, read by the player 0x5162E9; 0x100 RGB6 loaded: launcher 0x4B8D46/52, player
 // 0x51C024), swapped in hb_in / hb_out. Enemies and gimmicks that look for the missile (0x5B6689, 0x3A87B8,
@@ -2433,8 +2480,20 @@ void p2_index_mid(SafetyHookContext& ctx) {
 // P1's visible rooms follow the missile) are skipped for P2's missile: they made the host draw P2's
 // missile's rooms and P2's missile's end reset P1's room set; the guest's draw follows P2's missile's
 // rooms instead (render_inner, p2rooms).
-// The throttle also reads the PC input actions 2 / 3 (0xAB850: the table at 0x167D448, outside the
-// lockstep pads; INFERENCE: mouse buttons / wheel), for P2's missile they read as 0.
+// The throttle (0x4EBE9E..0x4EC016) also reads the PC input actions 2 / 3 (0xAB850: the table at
+// 0x167D448, +0xC of the entry whose descriptor id matches; outside the lockstep pads): the mouse X
+// delta right / left (0xB0110). Either one not 0 opens the gate (0x4EBEB2 / 0x4EBEC8: neg; sbb), and
+// act3 - act2 scaled by this PC's sensitivity (0xAB750: x *= [0x167D704] * tbl 0x730A18[min(setting 4,
+// 2)] * [0x730A6C], local configuration) is the term at [rsp+0x50] (0x4EBFAA) that replaces the pad
+// speed when not 0. Read from each PC's own mouse, P1's missile changed speed on one copy only (a
+// desync the fingerprint missed: it hashed no missile). Now (nikmouse 1, under lockstep) each copy
+// captures its own player's moved flag and scaled term into its input entry (nik_mouse_capture, bytes
+// 0xA and 0xC..0xF, after the memcpy in ls_pads; ls_apply never reads them), both copies take host ->
+// [0], guest -> [1] for the tick (nik_mouse_take) and the throttle of each missile reads its owner's
+// (nik_owner: P2 while P2's update or an adopted P2 helper runs, the same on both copies). The float
+// is copied byte for byte. With nikmouse 0 (or outside lockstep) P1's missile reads this PC's mouse
+// as before and P2's reads 0. The player's own first-person mouse look reads the same table
+// (0x53E180 at 0x53E5AD.., 0x5327DA..) and is not covered here.
 // P2's missile is adopted (p2_adopt_singletons) and every hook below acts only while P2's update or
 // an adopted P2 helper runs, the same on both copies. For P2 the missile is built with index 0.
 bool nik_p2() { return g_p2_updating || g_p2h_active; }
@@ -2451,8 +2510,50 @@ void nik_camslot_mid(SafetyHookContext& c) { if (nik_p2()) c.rdx = 1; }  // 0x4E
 void nik_pad_mid(SafetyHookContext& c) { if (nik_p2()) c.rax = reinterpret_cast<uintptr_t>(g_base + kPad1Rva); }   // 0x4EB550
 void nik_stickx_mid(SafetyHookContext& c) { if (nik_p2()) c.r8 = g_base[kPad1Rva + 0x14]; }   // 0x4EAF03
 void nik_sticky_mid(SafetyHookContext& c) { if (nik_p2()) c.r8 = g_base[kPad1Rva + 0x15]; }   // 0x4EAF37
-void nik_action_mid(SafetyHookContext& c) { if (nik_p2()) c.rax = 0; }   // after 0xAB850(2) / (3)
-void nik_wheel_mid(SafetyHookContext& c) { if (nik_p2()) { c.rax = 0; c.rbx = 0; } }   // 0x4EBF84
+extern bool g_ls_active;
+bool g_nik_mouse_on = true;                 // sim setting "nikmouse" (host's)
+float g_nik_mouse[2]; uint8_t g_nik_moved[2]; uint64_t g_nik_mouse_ticks[2];   // tick T's: [0] host's (P1), [1] guest's (P2)
+// test aid ls.mousepoke (this copy only, deliberately not agreed): act 2 / 3 reads as value for the next
+// frames captures; table 1 writes the PC action slot itself, so the game's own readers see it too
+int g_mpoke_act = 0, g_mpoke_frames = 0; uint32_t g_mpoke_val = 0; bool g_mpoke_table = false, g_mpoke_clear = false;
+bool nik_mouse() { return g_ls_active && g_nik_mouse_on; }
+int nik_owner() { return nik_p2() ? 1 : 0; }
+uint32_t* pc_action_held(uint32_t id) {     // the +0xC slot of action id, found as 0xAB850 finds it
+    for (auto* e = g_base + 0x167D448; e < g_base + 0x167D700; e += 0x18) {
+        auto* d = *reinterpret_cast<uint32_t**>(e);
+        if (d && *d == id) return reinterpret_cast<uint32_t*>(e + 0xC);
+    }
+    return nullptr;
+}
+// ls_pads step 1, this copy's entry for T + delay: byte 0xA bit 0 = moved, 0xC..0xF = the scaled term
+// (as 0x4EBF6E..0x4EBFA5 make it, with this PC's sensitivity, the owner's). Byte 0xB is cleared.
+void nik_mouse_capture(unsigned char* e) {
+    auto act = reinterpret_cast<uint32_t (*)(uint32_t)>(g_base + 0xAB850);
+    if (g_mpoke_table && (g_mpoke_frames > 0 || g_mpoke_clear))
+        if (uint32_t* s = pc_action_held(static_cast<uint32_t>(g_mpoke_act))) *s = g_mpoke_frames > 0 ? g_mpoke_val : 0;
+    g_mpoke_clear = g_mpoke_table && g_mpoke_frames > 0;   // the frame after the last poke puts the slot back to 0
+    uint32_t a2 = act(2), a3 = act(3);
+    if (g_mpoke_frames > 0) { if (!g_mpoke_table) (g_mpoke_act == 2 ? a2 : a3) = g_mpoke_val; --g_mpoke_frames; }
+    float x = static_cast<float>(static_cast<int32_t>(a3 - a2)), y = 0.0f;   // sub eax,ebx; cvtdq2ps (0x4EBF84..0x4EBF9C)
+    reinterpret_cast<void (*)(float*, float*)>(g_base + 0xAB750)(&x, &y);
+    e[0xA] = (a2 | a3) ? 1 : 0; e[0xB] = 0;
+    std::memcpy(e + 0xC, &x, 4);
+}
+// ls_pads step 3, both copies: tick T's entries (host -> P1, guest -> P2)
+void nik_mouse_take(const unsigned char* host, const unsigned char* guest) {
+    const unsigned char* in[2] = {host, guest};
+    for (int k = 0; k < 2; ++k) {
+        g_nik_moved[k] = in[k][0xA] & 1;
+        std::memcpy(&g_nik_mouse[k], in[k] + 0xC, 4);
+        if (g_nik_moved[k]) ++g_nik_mouse_ticks[k];
+    }
+}
+// after 0xAB850(2) / (3) (0x4EBEB2 / 0x4EBEC8; ecx is dead after 0x4EBED4): the owner's moved flag
+void nik_action_mid(SafetyHookContext& c) { if (nik_mouse()) c.rax = g_nik_moved[nik_owner()]; else if (nik_p2()) c.rax = 0; }
+void nik_wheel_mid(SafetyHookContext& c) { if (nik_p2()) { c.rax = 0; c.rbx = 0; } }   // 0x4EBF84 (overwritten at 0x4EBFAA under nikmouse)
+// 0x4EBFAA movss xmm1,[rsp+0x50]: the owner's term
+void nik_term_mid(SafetyHookContext& c) { if (nik_mouse()) std::memcpy(reinterpret_cast<void*>(c.rsp + 0x50), &g_nik_mouse[nik_owner()], 4); }
+SafetyHookMid g_nik_term_mid;
 // The fire test is the player's, not the launcher's. The weapon table entry 6 (0x97E590 + 6*0x28:
 // ctor 0x4B9760, action 0x51D160) gets the player's event word work+0xB94 as the launcher's +0x178
 // (0x53B5EA); the launcher switches on it (0x4B8D5C, table 0x4B9188): 2 = fire (0x4B8DE3: ammo
@@ -3276,6 +3377,8 @@ Value p2_spawn(const Value& p) {
     if (auto* q = p2_saved_global(0x16E9AB8)) std::memset(q, 0, 0x10);   // nor BDU models (P2's own BDU writes them in P2's update)
     if (auto* q = p2_saved_global(0x16E8950)) std::memset(q, 0, 8);   // nor a Nikita missile (P1's pointer was copied)
     if (auto* q = p2_saved_global(0x17DF7E2)) std::memset(q, 0, 2);   // nor its fuel left
+    if (auto* q = p2_saved_global(0x17DF6D0)) std::memset(q, 0, 8);   // no Stinger lock inherited from P1
+    if (auto* q = p2_saved_global(0x16E83F0)) std::memset(q, 0, 8);   // nor P1's Stinger spawn gate / count
     if (auto* q = p2_saved_global(0x16E9428)) std::memset(q, 0, 0xC);    // nor P1's locker target point
     if (auto* q = p2_saved_global(0x16E9458)) std::memset(q, 0, 0x24);   // nor P1's current locker (P2 is in none)
     {
@@ -5381,6 +5484,21 @@ size_t saved_offset(uint32_t rva) {
     for (auto& gl : kPlayerGlobals) { if (gl.rva == rva) return o; o += gl.size; }
     return SIZE_MAX;
 }
+// Stinger per player, the boss side: the hit callback's "is this the locked part" test (0x3C6E1E:
+// cmp [0x17DF6D0],rdi; jne 0x3C6E54) runs at level 10, outside the swaps, so it saw only P1's lock.
+// A part the other player has locked takes the locked path too (0x3C6E27). Pointer values only: the
+// other player's target is never dereferenced.
+SafetyHookMid g_stglock_mid;
+uint64_t g_stglock_hits = 0;
+void stglock_mid(SafetyHookContext& c) {
+    if (!g_p2 || !c.rdi || at<uint64_t>(0x17DF6D0) == c.rdi) return;
+    size_t o = saved_offset(0x17DF6D0);
+    if (o == SIZE_MAX) return;
+    uint64_t other; std::memcpy(&other, (g_p2_swapped ? g_p1_saved : g_p2_saved).globals + o, 8);
+    if (other != c.rdi) return;
+    ++g_stglock_hits;
+    c.rip = reinterpret_cast<uintptr_t>(g_base + 0x3C6E27);
+}
 struct GuardType { uint32_t rva, woff; unsigned char b[16]; size_t n; };
 constexpr GuardType kGuardTypes[] = {
     // update    W offset  prologue (checked before hooking)                                     ctor
@@ -5419,6 +5537,71 @@ void guard_view_xchg(bool full) {
     for (auto& gl : kGuardView) if (auto* s = p2_saved_global(gl.rva)) xchg_bytes(g_base + gl.rva, s, gl.size);
     if (full) for (auto& gl : kGuardViewFull) if (auto* s = p2_saved_global(gl.rva)) xchg_bytes(g_base + gl.rva, s, gl.size);
 }
+
+// Guards notice P2's Nikita missile (guardmissile 1, default on; acts with guardnear). The guards
+// that react to a missile (only the types 0x456FC0 / 0x45A700 reach 0x4777D0, from 0x458123 /
+// 0x45B5FE) test [0x17DF7E4] == 1 (0x4752F5, in 0x4752E0) and its position copy [0x16E9990] within
+// 1500.0 (0x475312), then watch it: W+0x3F4 = 7, W+0x3F8 = 0x56 (0x477A62..0x477B30, with the record
+// [W+0x498] +0x3F = 2; the [0x17DF7CC] == 7 branch 0x477A84 sets the same with +0x3F = 1). Both
+// globals are per player (kPlayerGlobals), so only P1's missile was seen. Now a guard update runs with
+// P2's two exchanged in (kMissileView; disjoint from kGuardView / Full, undone around a nested swap
+// like those, g_missile_x) when only P2's missile flies, or both and P2's is nearer the guard. Once a
+// guard watches P2's missile (state 7 / 0x56 entered with record +0x3F == 2), it keeps P2's view while
+// it watches: sub-state 0x56 copies [0x16E9990] into its look target (0x47886F) and reads it with no
+// state test (0x4788B6), so the owner must win over the "is it flying" test (g_missile_owner, like
+// g_hold_owner: per actor, cleared on the same events, mixed into the fingerprint).
+constexpr Global kMissileView[] = {{0x17DF7E4, 4}, {0x16E9990, 0x10}};
+bool g_guard_missile = true;                         // sim setting "guardmissile"
+std::map<unsigned char*, uint8_t> g_missile_owner;   // guard actor -> 1 / 2 while it watches that player's missile
+uint64_t g_missile_xchgs = 0, g_missile_watch[3];
+void missile_view_xchg() { for (auto& gl : kMissileView) if (auto* s = p2_saved_global(gl.rva)) xchg_bytes(g_base + gl.rva, s, gl.size); }
+bool guard_sees_missiles(int i) { return kGuardTypes[i].rva == 0x456FC0 || kGuardTypes[i].rva == 0x45A700; }
+bool missile_watching(unsigned char* w) { return *reinterpret_cast<int32_t*>(w + 0x3F4) == 7 && *reinterpret_cast<int32_t*>(w + 0x3F8) == 0x56; }
+// 1: the update keeps P1's missile view, 2: P2's (sim state only: missile states and positions, the
+// guard's position, the owner record)
+int missile_pick(unsigned char* actor, unsigned char* w) {
+    auto* sp = p2_saved_global(0x17DF7E4); auto* pp = p2_saved_global(0x16E9990);
+    if (!sp || !pp) return 1;
+    if (auto it = g_missile_owner.find(actor); it != g_missile_owner.end()) {
+        if (missile_watching(w)) return it->second;
+        g_missile_owner.erase(it);
+    }
+    uint32_t s2; std::memcpy(&s2, sp, 4);
+    bool f1 = at<uint32_t>(0x17DF7E4) == 1, f2 = s2 == 1;   // == 1 as 0x4752F5
+    if (!f2) return 1;
+    if (!f1) return 2;
+    float g[3], a[3], b[3];
+    std::memcpy(g, actor + 0x60, 12); std::memcpy(a, g_base + 0x16E9990, 12); std::memcpy(b, pp, 12);
+    auto d2 = [&](const float* q) { float x = q[0] - g[0], y = q[1] - g[1], z = q[2] - g[2]; return x * x + y * y + z * z; };
+    return d2(b) < d2(a) ? 2 : 1;
+}
+
+// Cameras notice P2's Nikita missile too (cammissile 1, default on; its own hooks, agreed like the
+// guards'). The two surveillance camera updates (0x3A8720, 0x3AADF0) test P1's missile the same way
+// (0x3A87B8..0x3A8803 cone = rsi, 0x3AAE86..0x3AAED9 cone = r14): [0x17DF7E4] == 1, the cone test
+// 0x3A6F40(cone, &[0x16E9990]) == 1 and the ray 0xBB720([[0x1552088]+0xC4], [cone], pos, 0xF, 0x10000,
+// 0x10000) == 0 set cone +0x4C |= 0x80000000. Right after (0x3A880A / 0x3AAEE1, where all paths meet)
+// the same test runs on P2's missile with P2's control's map, when the bit is still clear. The ray
+// writes its scratch in the live slot, as the game's own does. INFERRED: cameras see only P1 the player.
+bool g_cam_missile = true;                           // sim setting "cammissile"
+SafetyHookMid g_cammsl_mid[2];
+uint64_t g_cam_missile_hits = 0;
+void cam_missile(unsigned char* cone) {
+    if (!g_cam_missile || !g_p2 || !cone || g_p2_swapped || g_p2_updating || g_p2h_active) return;
+    auto* sp = p2_saved_global(0x17DF7E4); auto* pp = p2_saved_global(0x16E9990); auto* cp = p2_saved_global(0x1552088);
+    if (!sp || !pp || !cp) return;
+    uint32_t s2; unsigned char* ctl;
+    std::memcpy(&s2, sp, 4); std::memcpy(&ctl, cp, 8);
+    if (s2 != 1 || !ctl || (*reinterpret_cast<uint32_t*>(cone + 0x4C) & 0x80000000u)) return;
+    alignas(16) float pos[4]; std::memcpy(pos, pp, 16);
+    if (reinterpret_cast<int (*)(unsigned char*, float*)>(g_base + 0x3A6F40)(cone, pos) != 1) return;
+    if (reinterpret_cast<int (*)(uint32_t, void*, float*, int, int, int)>(g_base + 0xBB720)(
+            *reinterpret_cast<uint32_t*>(ctl + 0xC4), *reinterpret_cast<void**>(cone), pos, 0xF, 0x10000, 0x10000) != 0) return;
+    *reinterpret_cast<uint32_t*>(cone + 0x4C) |= 0x80000000u;
+    ++g_cam_missile_hits;
+}
+void cammsl_rsi_mid(SafetyHookContext& c) { cam_missile(reinterpret_cast<unsigned char*>(c.rsi)); }   // 0x3A880A
+void cammsl_r14_mid(SafetyHookContext& c) { cam_missile(reinterpret_cast<unsigned char*>(c.r14)); }   // 0x3AAEE1
 
 // Hold-ups (guardhold 1, default on; acts with guardnear). Raising a gun makes a type-3 noise at the
 // player (0x6B500 from 0x51ECE3 / 0x51BD2D / 0x51D52C; shared globals 0x17B4998 -> 0x17B4994 -> squad
@@ -5502,7 +5685,7 @@ SquadRec g_squad{};
 bool g_guard_squad = true;
 uint64_t g_squad_updates = 0, g_squad_snaps = 0, g_squad_swaps = 0, g_squad_seeds = 0;
 SafetyHookInline g_squad_hook;
-void squad_reset() { g_squad.on = false; g_hold_owner.clear(); }   // also the hold-up owners (same events)
+void squad_reset() { g_squad.on = false; g_hold_owner.clear(); g_missile_owner.clear(); }   // also the hold-up and missile-watch owners (same events)
 unsigned char* squad_field(uint32_t off) {
     size_t o = 0;
     for (auto& f : kSquadFields) { if (f.off == off) return g_squad.f + o; o += f.size; }
@@ -5568,7 +5751,7 @@ void hooked_squad(unsigned char* actor) {
     ++g_squad_updates;
 }
 
-void guard_update(int i, unsigned char* actor) {
+void guard_update_inner(int i, unsigned char* actor) {
     auto& h = g_guard_hooks[i];
     if (!g_p2) g_hold_owner.clear();
     if (!g_guard_near || !g_p2 || g_p2_updating || g_p2h_active || g_p2_swapped) { h.call<void>(actor); return; }
@@ -5645,6 +5828,23 @@ void guard_update(int i, unsigned char* actor) {
         } else if (it != g_hold_owner.end()) { hold_log(i, actor, w, "end", it->second, s1, s2); ++g_hold_ends; g_hold_owner.erase(it); }
     }
 }
+// The missile view (see "Guards notice P2's missile") around the update above: P2's missile view
+// exchanged in when missile_pick says so, then the owner record kept while the guard watches.
+void guard_update(int i, unsigned char* actor) {
+    unsigned char* w = actor + kGuardTypes[i].woff;
+    bool on = g_guard_missile && g_guard_near && g_p2 && !g_p2_updating && !g_p2h_active && !g_p2_swapped && guard_sees_missiles(i);
+    int mo = on ? missile_pick(actor, w) : 1;
+    if (mo == 2) { missile_view_xchg(); g_missile_x = true; ++g_missile_xchgs; }
+    guard_update_inner(i, actor);
+    if (mo == 2) { g_missile_x = false; missile_view_xchg(); }
+    if (!g_p2) { g_missile_owner.clear(); return; }
+    if (!on) return;
+    auto it = g_missile_owner.find(actor);   // INFERRED: an actor is not freed inside its own update (as the hold-up record)
+    if (missile_watching(w)) {
+        auto* rec = *reinterpret_cast<unsigned char**>(w + 0x498);
+        if (it == g_missile_owner.end() && rec && rec[0x3F] == 2) { g_missile_owner[actor] = static_cast<uint8_t>(mo); ++g_missile_watch[mo]; }
+    } else if (it != g_missile_owner.end()) g_missile_owner.erase(it);
+}
 template <int I> void hooked_guard(unsigned char* actor) { guard_update(I, actor); }
 template <int... I> constexpr std::array<void (*)(unsigned char*), sizeof...(I)> guard_fns(std::integer_sequence<int, I...>) { return {&hooked_guard<I>...}; }
 constexpr auto kGuardFns = guard_fns(std::make_integer_sequence<int, kGuardTypeCount>{});
@@ -5655,6 +5855,9 @@ Value guards_value() {
     v.set("holdHandovers", static_cast<double>(g_hold_handovers)); v.set("holdKept", static_cast<double>(g_hold_kept));
     v.set("holdAimPicks", static_cast<double>(g_hold_aimpicks)); v.set("holdOwners", static_cast<double>(g_hold_owner.size()));
     v.set("nested", static_cast<double>(g_guard_nested));
+    v.set("missile", g_guard_missile); v.set("missileXchgs", static_cast<double>(g_missile_xchgs)); v.set("missileOwners", static_cast<double>(g_missile_owner.size()));
+    v.set("missileWatchP1", static_cast<double>(g_missile_watch[1])); v.set("missileWatchP2", static_cast<double>(g_missile_watch[2]));
+    v.set("camMissile", g_cam_missile); v.set("camMissileHits", static_cast<double>(g_cam_missile_hits)); v.set("camMissileHooked", g_cammsl_mid[0] && g_cammsl_mid[1]);
     v.set("calls", static_cast<double>(g_guard_calls)); v.set("p2", static_cast<double>(g_guard_p2));
     v.set("squadOn", g_squad.on); v.set("squadSeeds", static_cast<double>(g_squad_seeds)); v.set("squadUpdates", static_cast<double>(g_squad_updates));
     v.set("squadSnaps", static_cast<double>(g_squad_snaps)); v.set("squadSwaps", static_cast<double>(g_squad_swaps));
@@ -5884,12 +6087,17 @@ uint64_t g_render_rng2_changed = 0;   // frames whose draw changed the effect RN
 // the Stinger lock-on HUD (0x49FE70, 'stg' at 0x4A18BA, +0x7D0), the thermal goggle HUD (0x71A590,
 // 'tgl' at 0x71ABCD, +0x58) and the NVG HUD (0x71B330, 'ngl' at 0x71B67C, +0x58). P2's are relabelled
 // with the viewfinder's.
+// The Nikita missile-view HUD too (update 0x4F8DF0, made by 0x4F97C0 in the launcher's init at
+// 0x4B95D6 as the launcher's child, so P2's is adopted with P2's weapon tree): the green frame,
+// reticle and numbers, layout 0x1C5D4 made at 0x4F983C (slot +0x58), shown while its player's
+// [0x17B4974] bit 2 is clear (0x4F8E30; the launcher clears it when it fires). P2's was drawn on
+// the host's screen while P2's missile flew and never on the guest's.
 // Config "itemscreens 0": the old per-screen drawing of the item HUDs (no prim hiding, no thermal bit
 // override, no layout relabel except the camera viewfinder's). Drawing only, so each copy its own. The
 // camera-slot, Stinger and goggles hooks stay: they act inside P2's simulation.
 bool g_item_screens = true;
 struct HudLayout { uint32_t upd, slot_off; };
-constexpr HudLayout kHudLayouts[] = {{0x4A3E20, 0x58}, {0x4E6F10, 0x70}, {0x49FE70, 0x7D0}, {0x71A590, 0x58}, {0x71B330, 0x58}};
+constexpr HudLayout kHudLayouts[] = {{0x4A3E20, 0x58}, {0x4E6F10, 0x70}, {0x49FE70, 0x7D0}, {0x71A590, 0x58}, {0x71B330, 0x58}, {0x4F8DF0, 0x58}};
 SafetyHookInline g_uimgr_hook;
 std::vector<std::pair<unsigned char*, uint32_t>> p2_layout_huds() {   // (actor, offset of its layout slot)
     std::vector<std::pair<unsigned char*, uint32_t>> v;
@@ -5960,6 +6168,8 @@ std::vector<std::pair<uint32_t*, uint32_t>> vf_hide_other() {
 //   and the goggles' HUD is made with message id 0 (0x717C26), so INFERENCE: it never has one.
 // - Line buffers of the goggle HUDs (0x77850(0x200, 0xE1, 4): thermal +0x138, NVG +0x128) and of the
 //   Stinger lock-on HUD (+0x7E0, 0x4A1AFD: flags 2, view 4, outside the 0x78000000 game states): prim +0x60.
+//   The Nikita missile HUD's (0x77850(0x500, 0xE1, 4) at 0x4F9887, +0xB0; its running state 0x4F98D0
+//   draws the reticle and the two numbers into it): prim +0x60.
 // So P2's filter, scope circle and goggle lines showed on the host (view 0) and never on the guest
 // (view 1), and the Stinger's lines on both. Around each copy's draw: the other player's are hidden
 // (flags | 0x1F0); this screen's player's view-0 prims that the game shows (no 0x10) are also shown
@@ -6006,8 +6216,13 @@ void item_prims(int who, std::vector<unsigned char*>& prims, bool& thermal) {
                 else if (is_upd(c, 0x71B330)) { if (auto* lb = field<unsigned char>(c, 0x128)) prims.push_back(field<unsigned char>(lb, 0x60)); }
             });
         }
-        if (auto* wp = field<unsigned char>(work, 0xB98); is_upd(wp, 0x7151F0))
-            for_children(wp, [&](unsigned char* c) { if (is_upd(c, 0x49FE70)) if (auto* lb = field<unsigned char>(c, 0x7E0)) prims.push_back(field<unsigned char>(lb, 0x60)); });
+        if (auto* wp = field<unsigned char>(work, 0xB98)) {
+            bool stinger = is_upd(wp, 0x7151F0);
+            for_children(wp, [&](unsigned char* c) {
+                if (stinger && is_upd(c, 0x49FE70)) { if (auto* lb = field<unsigned char>(c, 0x7E0)) prims.push_back(field<unsigned char>(lb, 0x60)); }
+                else if (is_upd(c, 0x4F8DF0)) { if (auto* lb = field<unsigned char>(c, 0xB0)) prims.push_back(field<unsigned char>(lb, 0x60)); }   // the Nikita launcher's HUD
+            });
+        }
     }
     unsigned char* ov = nullptr;
     if (who == 1) ov = at<unsigned char*>(0x16ED100);
@@ -6862,6 +7077,9 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "guardsquad %d", &v) == 1) g_guard_squad = v != 0;
         else if (std::sscanf(line, "guardview %d", &v) == 1) g_guard_view = v != 0;
         else if (std::sscanf(line, "guardhold %d", &v) == 1) g_guard_hold = v != 0;
+        else if (std::sscanf(line, "guardmissile %d", &v) == 1) g_guard_missile = v != 0;   // shared (sim setting): guards notice P2's Nikita missile
+        else if (std::sscanf(line, "cammissile %d", &v) == 1) g_cam_missile = v != 0;       // shared (sim setting): cameras notice P2's Nikita missile
+        else if (std::sscanf(line, "nikmouse %d", &v) == 1) g_nik_mouse_on = v != 0;        // shared (sim setting): the Nikita mouse throttle goes through lockstep
         else if (std::sscanf(line, "p2helpers %d", &v) == 1) g_p2_helpers = v != 0;
         else if (std::sscanf(line, "p1drawables %d", &v) == 1) g_p1_prims_mode = v != 0;   // each copy its own (drawing only)
         else if (std::sscanf(line, "p2bit37 %d", &v) == 1) g_p2_bit37 = v != 0;
@@ -7849,6 +8067,7 @@ void ls_pads() {
     // The input is the unfiltered direct pad (pad 0 is already filtered by the game's pad flags,
     // e.g. zeroed during the VR briefing, which reads the direct pad).
     mine.epoch = g_ls_epoch; mine.tick = sched; mine.have = true; std::memcpy(mine.e, g_base + 0x167D7B0, kIn);
+    nik_mouse_capture(mine.e);   // bytes 0xA..0xF: this player's Nikita mouse throttle (before the filter: its neutral input clears them)
     chat_filter_input(mine.e);   // chat box open: neutral; quick-chat buttons removed (both copies get the result)
     look_stamp_input(mine.e);    // bytes 8..9: this copy's look pick or none (after the filter: its neutral input clears them)
     if (g_ls_role == 2 && g_cam_twin && g_cam_view_p2 && g_p2) p2_stick_rotate(mine.e);
@@ -7924,6 +8143,7 @@ void ls_pads() {
         if (g_snd_played <= 40) logf("sound: effect %03X from %s's input at tick %u", g_snd_last, in == host ? "P1" : "P2", T);
     }
     if (g_session) look_take_request(guest);   // the guest's look pick in this tick's input (applied at the next tick on both copies)
+    nik_mouse_take(host, guest);   // both players' Nikita mouse throttle for this tick (see the Nikita section)
     ls_apply(g_base + 0x167D7B0, host, false, 0);
     if (g_pad0_injected) std::memcpy(&g_ls_prev_buttons[1], pad0 + 4, 4);
     else ls_apply(pad0, host, true, 1);
@@ -8206,8 +8426,9 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // must agree by hand (the mask is logged at startup on each copy). The lockers also need the message
 // send hook (0x0AF910): with p2lockers on, hooked_gcldisp lets every mesg of P2's pass through and only
 // locker_msg_filter there drops the ones that are not a locker action. The door brake runs in the
-// collide mid hook (0x521593).
-enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16 };
+// collide mid hook (0x521593). cammissile needs both camera hooks (0x3A880A, 0x3AAEE1); guardmissile
+// acts only with guardnear (it runs in the guard update hooks).
+enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32 };
 int g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: not sent)
 int sim_hook_mask() {
     int m = 0;
@@ -8218,13 +8439,14 @@ int sim_hook_mask() {
     if (guards) m |= SH_GUARDNEAR;
     if (g_squad_hook) m |= SH_GUARDSQUAD;
     if (g_collide_mid) m |= SH_DOORBRAKE;
+    if (g_cammsl_mid[0] && g_cammsl_mid[1]) m |= SH_CAMMISSILE;
     return m;
 }
 void sim_hooks_agree() {
     struct Feat { int bit; const char* name; bool* on; bool cfg; };
     static Feat feats[] = {{SH_RADAR, "radarscreens", &g_radar_screens, false}, {SH_LOCKERS, "p2lockers", &g_p2_lockers, false},
                            {SH_GUARDNEAR, "guardnear", &g_guard_near, false}, {SH_GUARDSQUAD, "guardsquad", &g_guard_squad, false},
-                           {SH_DOORBRAKE, "doorbrake", &g_door_brake, false}};
+                           {SH_DOORBRAKE, "doorbrake", &g_door_brake, false}, {SH_CAMMISSILE, "cammissile", &g_cam_missile, false}};
     static bool have_cfg = false;
     for (auto& f : feats) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
     have_cfg = true;
@@ -8237,8 +8459,8 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d", mine, g_guest_hooks,
-         g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0);
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d", mine, g_guest_hooks,
+         g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -8257,6 +8479,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"p2bit37", 'b', &g_p2_bit37, false}, {"p2hair", 'b', &g_p2_hair, false}, {"p2shadow", 'b', &g_p2_shadow, false},
         {"modelswitch", 'i', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
         {"radarscreens", 'b', &g_radar_screens, false},
+        {"nikmouse", 'b', &g_nik_mouse_on, false}, {"guardmissile", 'b', &g_guard_missile, false}, {"cammissile", 'b', &g_cam_missile, false},
         {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false},
         {"p1modellabel", 's', &g_p1_model_label, false},   // P1's look (experimental): the host's pick
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
@@ -10470,6 +10693,7 @@ void ls_epoch_begin() {
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             door_reset();
             squad_reset();
+            std::memset(g_nik_mouse, 0, sizeof g_nik_mouse); std::memset(g_nik_moved, 0, sizeof g_nik_moved);
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
@@ -11795,7 +12019,8 @@ void ls_post_tick() {
     // glyph buffers that legitimately differ between copies): which actors exist per level, both
     // RNG seeds, the state block's first 0x200 bytes, and the positions of both players and of
     // every actor running one of the nine guard updates (kGuardTypes, position at +0x60), plus P2's
-    // squad record (guardsquad) while it exists. The guards also make the logged part "guard".
+    // squad record (guardsquad) while it exists. The guards also make the logged part "guard". The
+    // Nikita and Stinger missiles' positions too (a throttle desync showed nowhere else).
     uint32_t h = 2166136261u;
     auto mix = [&h](const void* p, size_t n) { auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 16777619u; } };
     uint32_t gh = 2166136261u;
@@ -11836,7 +12061,17 @@ void ls_post_tick() {
                         uint8_t o = it == g_hold_owner.end() ? 0 : it->second;
                         mixg(&o, 1);
                     }
+                    // the missile-watch owner (guardmissile) of a guard watching a missile (W+0x3F4 7 / W+0x3F8 0x56)
+                    if (g_guard_missile && missile_watching(p + kGuardTypes[t].woff)) {
+                        auto it = g_missile_owner.find(p);
+                        uint8_t o = it == g_missile_owner.end() ? 0 : it->second;
+                        mixg(&o, 1);
+                    }
                 }
+                // missiles: the Nikita's position (+0x40, as diag.nikita) and throttle word +0x6A (INFERRED),
+                // the Stinger's position (+0x60; INFERRED: 0x4A89AA lea rsi,[rcx+0x60])
+                if (u == 0x4EA050) { mix(p + 0x40, 12); mix(p + 0x6A, 2); }
+                else if (u == 0x4A88E0) mix(p + 0x60, 12);
             }
             p = *reinterpret_cast<unsigned char**>(p);
         }
@@ -12091,7 +12326,7 @@ void register_ls_methods(coopbridge::Server& s) {
         return v;
     });
     // diagnostic (read-only): each player's item screen prims (item_prims: goggle filter, goggle / Stinger
-    // HUD line buffers, PSG-1 scope overlay) with their flags, whether a thermal filter exists, the
+    // / Nikita HUD line buffers, PSG-1 scope overlay) with their flags, whether a thermal filter exists, the
     // thermal render word [0x15521CC] as the game left it, and P2's HUDs whose layouts are relabelled.
     s.Register("diag.itemprims", [](const Value&) {
         Value v = Value::object();
@@ -12148,6 +12383,7 @@ void register_ls_methods(coopbridge::Server& s) {
                 o.set("yaw", static_cast<double>(*reinterpret_cast<int16_t*>(m + 0x60))); o.set("pitch", static_cast<double>(*reinterpret_cast<int16_t*>(m + 0x62)));
                 Value pos = Value::array(); for (int k = 0; k < 3; ++k) pos.push(Value(static_cast<double>(*reinterpret_cast<float*>(m + 0x40 + k * 4)))); o.set("pos", pos);
                 std::snprintf(b, sizeof b, "%X", *reinterpret_cast<uint32_t*>(m + 0x100)); o.set("rooms", std::string(b));
+                o.set("speed", static_cast<double>(*reinterpret_cast<int16_t*>(m + 0x6A)));   // INFERRED: the throttle word (0x4EBFE7)
                 if (auto* cam = *reinterpret_cast<unsigned char**>(m + 0x5C8)) {
                     o.set("camSlot", static_cast<double>(*reinterpret_cast<int32_t*>(cam + 0xA4)));
                     o.set("camOn", static_cast<double>(*reinterpret_cast<int32_t*>(cam + 0x2C)));
@@ -12156,6 +12392,65 @@ void register_ls_methods(coopbridge::Server& s) {
             }
             v.set(who == 1 ? "p1" : "p2", o);
         }
+        // the mouse throttle (nikmouse): this tick's agreed terms and the ticks with a moved flag, per player
+        v.set("nikmouse", g_nik_mouse_on); v.set("mouseActive", nik_mouse());
+        Value mo = Value::array(), mt = Value::array(), mm = Value::array();
+        for (int k = 0; k < 2; ++k) {
+            mo.push(Value(static_cast<double>(g_nik_mouse[k]))); mt.push(Value(static_cast<double>(g_nik_mouse_ticks[k]))); mm.push(Value(static_cast<double>(g_nik_moved[k])));
+        }
+        v.set("mouse", mo); v.set("mouseTicks", mt); v.set("moved", mm);
+        v.set("pokeFrames", static_cast<double>(g_mpoke_frames));
+        v.set("termHooked", static_cast<bool>(g_nik_term_mid));
+        return v;
+    });
+    // test aid, this copy only (deliberately not agreed between the copies): {act 2|3, value, frames,
+    // table 0|1}: for the next 'frames' lockstep captures this copy reads mouse action 'act' as 'value'.
+    // table 0: only the captured Nikita throttle (the lockstep path); table 1: the PC action slot itself,
+    // so the game's own readers (first-person mouse look, the throttle with nikmouse 0) see it too.
+    s.Register("ls.mousepoke", [](const Value& p) {
+        int act = static_cast<int>(p.get("act").asNumber(3));
+        if (act != 2 && act != 3) throw coopbridge::Error(-32602, "act must be 2 or 3");
+        g_mpoke_act = act; g_mpoke_val = static_cast<uint32_t>(static_cast<int32_t>(p.get("value").asNumber(40)));
+        g_mpoke_table = p.get("table").asNumber(0) != 0; g_mpoke_frames = std::max(0, static_cast<int>(p.get("frames").asNumber(20)));
+        Value v = Value::object(); v.set("queued", true); v.set("tick", static_cast<double>(g_ls_T)); v.set("delay", static_cast<double>(g_ls_delay));
+        v.set("slot", pc_action_held(static_cast<uint32_t>(act)) != nullptr); v.set("active", nik_mouse());
+        return v;
+    });
+    // diagnostic (read-only): the Stinger per player (see "Stinger per player"): lock [0x17DF6D0], the
+    // HUD's candidate [0x1675400] and stage [0x1675414], bits [0x17DF7D0] & 0x201, gate / count
+    // [0x16E83F0] / [0x16E83F4] (live for P1, P2's saved copy for P2), and the missiles (real update
+    // 0x4A88E0) with their adopted flag and position +0x60.
+    s.Register("diag.stinger", [](const Value&) {
+        Value v = Value::object();
+        char b[64];
+        auto g64 = [](int who, uint32_t rva) { uint64_t x = 0; if (who == 1) std::memcpy(&x, g_base + rva, 8); else if (auto* q = p2_saved_global(rva)) std::memcpy(&x, q, 8); return x; };
+        auto g32 = [](int who, uint32_t rva) { uint32_t x = 0; if (who == 1) std::memcpy(&x, g_base + rva, 4); else if (auto* q = p2_saved_global(rva)) std::memcpy(&x, q, 4); return x; };
+        for (int who = 1; who <= 2; ++who) {
+            if (who == 2 && !g_p2) continue;
+            Value o = Value::object();
+            std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(g64(who, 0x17DF6D0))); o.set("lock", std::string(b));
+            std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(g64(who, 0x1675400))); o.set("candidate", std::string(b));
+            o.set("stage", static_cast<double>(static_cast<int32_t>(g32(who, 0x1675414))));
+            uint32_t bits = who == 1 ? at<uint32_t>(0x17DF7D0) & 0x201 : g_wb_p2 & 0x201;
+            std::snprintf(b, sizeof b, "%X", bits); o.set("bits", std::string(b));
+            o.set("gate", static_cast<double>(g32(who, 0x16E83F0))); o.set("count", static_cast<double>(g32(who, 0x16E83F4)));
+            int32_t pidx = static_cast<int32_t>(g32(who, 0x17DF7E8)); o.set("playerIndex", static_cast<double>(pidx));
+            v.set(who == 1 ? "p1" : "p2", o);
+        }
+        Value ms = Value::array();
+        auto* hdr = g_base + 0x1674DA0 + 8 * 0x78;
+        auto* p = *reinterpret_cast<unsigned char**>(hdr);
+        for (int k = 0; p && p != hdr && k < 2000; ++k, p = *reinterpret_cast<unsigned char**>(p)) {
+            if (!is_upd(p, 0x4A88E0)) continue;
+            Value m = Value::object();
+            std::snprintf(b, sizeof b, "%p", static_cast<void*>(p)); m.set("actor", std::string(b));
+            m.set("adopted", g_p2h_orig.count(p) != 0);
+            Value pos = Value::array(); for (int i = 0; i < 3; ++i) pos.push(Value(static_cast<double>(*reinterpret_cast<float*>(p + 0x60 + i * 4)))); m.set("pos", pos);
+            ms.push(m);
+        }
+        v.set("missiles", ms);
+        v.set("adopts", static_cast<double>(g_stg_adopts)); v.set("lockHits", static_cast<double>(g_stglock_hits));
+        v.set("adoptHooked", static_cast<bool>(g_stgmsl_mid)); v.set("lockHooked", static_cast<bool>(g_stglock_mid));
         return v;
     });
     // test (read-only): {kind "weapon"|"item", id}: the active character's count of that id for P1
@@ -12780,9 +13075,11 @@ DWORD WINAPI worker(LPVOID) {
         bool okp = std::memcmp(g_base + 0x715394, stgp1, sizeof stgp1) == 0 && std::memcmp(g_base + 0x715569, stgp2, sizeof stgp2) == 0;
         if (okp) { g_stgpad_mid[0] = safetyhook::create_mid(g_base + 0x715394, stgpad_mid); g_stgpad_mid[1] = safetyhook::create_mid(g_base + 0x715569, stgpad_mid); }
         bool okg = std::memcmp(g_base + 0x717ADE, fp, sizeof fp) == 0 && (g_gogfp_mid = safetyhook::create_mid(g_base + 0x717ADE, camfp_mid));
-        logf("camera: item HUD slot hooks %d/%zu, eye hooks %d/%zu, Stinger camera %s, Stinger pad %s, goggles first-person test %s",
+        static const unsigned char stgfp[] = {0xF7, 0x40, 0x58, 0x00, 0x10, 0x00, 0x00, 0x74, 0x18};   // test [rax+0x58],0x1000; je 0x51F1C5
+        bool oksf = std::memcmp(g_base + 0x51F1A4, stgfp, sizeof stgfp) == 0 && (g_stgfp_mid = safetyhook::create_mid(g_base + 0x51F1A4, camfp_mid));
+        logf("camera: item HUD slot hooks %d/%zu, eye hooks %d/%zu, Stinger camera %s, Stinger pad %s, goggles first-person test %s, Stinger fire first-person test %s",
              nh, sizeof kHudSlotCalls / sizeof kHudSlotCalls[0], ne, sizeof kHudEyeCalls / sizeof kHudEyeCalls[0],
-             okc ? "ok" : "not hooked", okp && g_stgpad_mid[1] ? "ok" : "not hooked", okg ? "ok" : "not hooked");
+             okc ? "ok" : "not hooked", okp && g_stgpad_mid[1] ? "ok" : "not hooked", okg ? "ok" : "not hooked", oksf ? "ok" : "not hooked");
     }
     {
         // Nikita for P2 (see the Nikita section): every site is checked first; all or none are hooked.
@@ -12811,6 +13108,7 @@ DWORD WINAPI worker(LPVOID) {
             need(call_ok(rva, 0xE8, 0x71B50) || call_ok(rva, 0xE8, 0x71BD0) || call_ok(rva, 0xE8, 0x71C40) || call_ok(rva, 0xE8, 0x71C10), "room set call");
         need(call_ok(0x4EBC17, 0xE9, 0x71B50) && g_base[0x4EB198] == 0xC3, "4EBC17");
         need(call_ok(0x4EBEAD, 0xE8, 0xAB850) && call_ok(0x4EBEC3, 0xE8, 0xAB850) && call_ok(0x4EBF7F, 0xE8, 0xAB850), "AB850 calls");
+        need(bytes_ok(0x4EBFAA, {0xF3, 0x0F, 0x10, 0x4C, 0x24, 0x50}) && call_ok(0x4EBFA5, 0xE8, 0xAB750), "4EBFAA");
         const std::initializer_list<unsigned char> pad_idx_rdi = {0x48, 0x63, 0x87, 0x28, 0x14, 0x00, 0x00};   // movsxd rax,[rdi+0x1428]
         need(bytes_ok(0x51D638, pad_idx_rdi) && rel_ok(0x51D63F, {0x48, 0x8D, 0x1D}, 0) && bytes_ok(0x51D646, {0x44, 0x39, 0xA4, 0x83, 0xE4, 0xF7, 0x7D, 0x01}), "51D63F");
         need(bytes_ok(0x51D96F, pad_idx_rdi) && rel_ok(0x51D976, {0x48, 0x8D, 0x1D}, 0) && bytes_ok(0x51D97D, {0xF7, 0x84, 0x83, 0xE4, 0xF7, 0x7D, 0x01}), "51D976");
@@ -12833,6 +13131,7 @@ DWORD WINAPI worker(LPVOID) {
             mk(g_nik_input_mid[0], 0x4EBEB2, nik_action_mid);
             mk(g_nik_input_mid[1], 0x4EBEC8, nik_action_mid);
             mk(g_nik_input_mid[2], 0x4EBF84, nik_wheel_mid);
+            mk(g_nik_term_mid, 0x4EBFAA, nik_term_mid);
             mk(g_nik_slot_mid[0], 0x51D63F, nik_slot_rdi_mid);
             mk(g_nik_slot_mid[1], 0x51D976, nik_slot_rdi_mid);
             mk(g_nik_slot_mid[2], 0x54138A, nik_slot_rbx_mid);
@@ -12841,6 +13140,21 @@ DWORD WINAPI worker(LPVOID) {
             std::string b; for (auto& x : bad) b += " " + x;
             logf("nikita: P2 launcher / missile hooks not installed (bytes differ at%s)", b.c_str());
         }
+        logf("nikita: mouse throttle through lockstep (nikmouse) %s", g_nik_mouse_on ? "on" : "off");
+    }
+    {
+        // Stinger per player (see "Stinger per player"): P2's missile adopted at its init call, and the
+        // boss hit callback's lock test (MGSHDFix patterns: none overlap either site)
+        int32_t rel; std::memcpy(&rel, g_base + 0x4AB3D3, 4);
+        bool okm = g_base[0x4AB3D2] == 0xE8 && 0x4AB3D7 + static_cast<uint32_t>(rel) == 0x4AA000 &&
+                   g_base[0x4AB39D] == 0xE8 && std::memcmp(g_base + 0x4AB3CB, "\x48\x8B\xCB", 3) == 0;   // call 0xA9460; mov rcx,rbx
+        if (okm) g_stgmsl_mid = safetyhook::create_mid(g_base + 0x4AB3D2, stgmsl_mid);
+        std::memcpy(&rel, g_base + 0x3C6E21, 4);
+        bool okl = std::memcmp(g_base + 0x3C6E1E, "\x48\x39\x3D", 3) == 0 && 0x3C6E25 + static_cast<uint32_t>(rel) == 0x17DF6D0 &&
+                   g_base[0x3C6E25] == 0x75 && 0x3C6E27 + static_cast<uint32_t>(static_cast<int8_t>(g_base[0x3C6E26])) == 0x3C6E54;
+        if (okl) g_stglock_mid = safetyhook::create_mid(g_base + 0x3C6E1E, stglock_mid);
+        logf("stinger: P2 missile adopt hook (0x4AB3D2) %s, boss lock test hook (0x3C6E1E) %s",
+             g_stgmsl_mid ? "ok" : okm ? "failed" : "not installed (bytes differ)", g_stglock_mid ? "ok" : okl ? "failed" : "not installed (bytes differ)");
     }
     static const unsigned char ui_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57};
     logf("camera: UI manager hook (0x126E00) %s", hook(g_uimgr_hook, 0x126E00, ui_bytes, sizeof ui_bytes, &hooked_uimgr));
@@ -12967,6 +13281,21 @@ DWORD WINAPI worker(LPVOID) {
         logf("guards: update hooks %d/%d, nearer player %s", ok, kGuardTypeCount, g_guard_near ? "on" : "off");
         static const unsigned char squad_bytes[] = {0x41, 0x56, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00};
         logf("guards: squad command hook (0x1338E0) %s, P2 squad record %s", hook(g_squad_hook, 0x1338E0, squad_bytes, sizeof squad_bytes, &hooked_squad), g_guard_squad ? "on" : "off");
+        logf("guards: P2's Nikita missile seen by types 456FC0 / 45A700 %s (acts with the update hooks and guardnear)", g_guard_missile ? "on" : "off");
+    }
+    {
+        // cameras notice P2's Nikita missile (see "Cameras notice"): both sites or none (MGSHDFix patterns: none overlap)
+        static const unsigned char c1[] = {0x48, 0x0F, 0xBE, 0x87, 0xF5, 0x09, 0x00, 0x00};   // 0x3A880A movsx rax,byte [rdi+0x9F5]
+        static const unsigned char c2[] = {0x41, 0xBF, 0x01, 0x00, 0x00, 0x00};               // 0x3AAEE1 mov r15d,1
+        static const unsigned char t1[] = {0x83, 0x3D}, t2[] = {0x01, 0x75};                  // 0x3A87B8 / 0x3AAE86: cmp dword [rip+x],1; jne
+        auto test_ok = [](uint32_t rva) {
+            int32_t rel; std::memcpy(&rel, g_base + rva + 2, 4);
+            return std::memcmp(g_base + rva, t1, 2) == 0 && rva + 7 + static_cast<uint32_t>(rel) == 0x17DF7E4 && std::memcmp(g_base + rva + 6, t2, 2) == 0;
+        };
+        bool ok = std::memcmp(g_base + 0x3A880A, c1, sizeof c1) == 0 && std::memcmp(g_base + 0x3AAEE1, c2, sizeof c2) == 0 && test_ok(0x3A87B8) && test_ok(0x3AAE86);
+        if (ok) { g_cammsl_mid[0] = safetyhook::create_mid(g_base + 0x3A880A, cammsl_rsi_mid); g_cammsl_mid[1] = safetyhook::create_mid(g_base + 0x3AAEE1, cammsl_r14_mid); }
+        if (!(g_cammsl_mid[0] && g_cammsl_mid[1])) { g_cammsl_mid[0] = {}; g_cammsl_mid[1] = {}; }
+        logf("guards: camera missile hooks (0x3A880A, 0x3AAEE1) %s, P2's missile seen by cameras %s", g_cammsl_mid[0] ? "ok" : ok ? "failed" : "not installed (bytes differ)", g_cam_missile ? "on" : "off");
     }
     {
         struct { uint32_t rva; unsigned char b[7]; } sites[3] = {
@@ -12985,7 +13314,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
