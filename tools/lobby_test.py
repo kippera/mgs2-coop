@@ -74,7 +74,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chapter", default="plant", choices=sorted(CHAPTER_ROW))
     ap.add_argument("--ticks", type=int, default=600, help="lockstep ticks to watch after P2 spawns")
-    ap.add_argument("--p2look", default="any", help="model label the guest picks on the P2 LOOK row (dvr sna iro gbs nin; empty: P1's look; "
+    ap.add_argument("--p2look", default="any", help="model label the guest picks on the P2 LOOK row (dvr sna iro gbs nin olg olp tng; empty: P1's look; "
                     "random: the panel's RANDOM; any (default): this test picks one of the six at random, for coverage)")
     ap.add_argument("--load", action="store_true", help="the host loads its newest save (LOAD GAME) instead of NEW GAME")
     ap.add_argument("--up", type=int, default=0, help="with --load: press UP N times in the load list before the confirm (unverified direction; see the loadlist_cursor shot)")
@@ -82,7 +82,7 @@ def main():
     a = ap.parse_args()
     if a.p2look == "any":
         import random
-        a.p2look = random.choice(["", "dvr", "sna", "iro", "gbs", "nin"])
+        a.p2look = random.choice(["", "dvr", "sna", "iro", "gbs", "nin", "olg", "olp", "tng"])
         print(f"P2 look for this run (random): '{a.p2look}'", flush=True)
     host, guest = Copy("game"), Copy("game2")
     for c in (host, guest):
@@ -101,7 +101,7 @@ def main():
     # P2 LOOK row: right until the wanted label is set (always: the guest remembers its last pick)
     if guest.lobby().get("p2look") != a.p2look:
         guest.goto_row(4)
-        for _ in range(8):
+        for _ in range(11):
             if guest.lobby().get("p2look") == a.p2look: break
             guest.pad("RIGHT")
     print(f"guest P2 look '{guest.lobby().get('p2look')}'", flush=True)

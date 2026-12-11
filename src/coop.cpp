@@ -7208,13 +7208,13 @@ int g_lobby_seq = 0, g_lobby_acked = -1;
 // A bad or missing value keeps the default.
 extern const char* const kModelCycle[9];
 std::string g_pref_p2look;   // the file's p2look ("" none, "p1" P1's look, "random", or a model label)
-bool g_p2_random = false;     // P2 LOOK: RANDOM (the guest picks one of the five other looks when it joins)
+bool g_p2_random = false;     // P2 LOOK: RANDOM (the guest picks one of the eight other looks when it joins)
 // RANDOM: picked on this copy when it joins; the pick travels in HELLO like any chosen look
 void p2_random_pick() {
     if (!g_p2_random) return;
     static uint32_t r = static_cast<uint32_t>(GetTickCount64() * 2654435761u) | 1u;
     r ^= r << 13; r ^= r >> 17; r ^= r << 5;
-    g_p2_model_label = kModelCycle[1 + r % 5]; g_p2_model.clear();
+    g_p2_model_label = kModelCycle[1 + r % 8]; g_p2_model.clear();
     logf("lobby: P2 look RANDOM -> %s", model_display_name(g_p2_model_label));
 }
 void lobby_prefs_load(const std::wstring& dir) {
@@ -7234,7 +7234,7 @@ void lobby_prefs_load(const std::wstring& dir) {
         }
         else if (std::sscanf(line, "p2look %63s", a) == 1) {
             if (!std::strcmp(a, "p1") || !std::strcmp(a, "random")) g_pref_p2look = a;   // P1's look (the empty label) / RANDOM
-            else for (int i = 1; i < 6; ++i) if (!std::strcmp(a, kModelCycle[i])) g_pref_p2look = a;
+            else for (int i = 1; i < 9; ++i) if (!std::strcmp(a, kModelCycle[i])) g_pref_p2look = a;
         }
     }
     std::fclose(f);
@@ -8198,11 +8198,11 @@ void lobby_input() {
         }
         // P2 LOOK: the guest picks its model before joining (sent in HELLO, the host adopts it)
         if (editable && g_lobby_row == ROW_LOOK && g_lobby_mode == 1 && (press & 0xA000)) {
-            int n = 7, cur = 0;   // the six looks, then RANDOM (6)
-            for (int i = 0; i < 6; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
-            if (g_p2_random) cur = 6;
+            int n = 10, cur = 0;   // the nine looks (kModelCycle), then RANDOM (9)
+            for (int i = 0; i < 9; ++i) if (g_p2_model_label == kModelCycle[i]) cur = i;
+            if (g_p2_random) cur = 9;
             cur = (cur + ((press & 0x2000) ? 1 : n - 1)) % n;
-            g_p2_random = cur == 6;
+            g_p2_random = cur == 9;
             if (!g_p2_random) { g_p2_model_label = kModelCycle[cur]; g_p2_model.clear(); }
             logf("lobby: P2 look -> %s", g_p2_random ? "RANDOM" : model_display_name(g_p2_model_label));
         }
