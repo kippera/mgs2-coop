@@ -4462,8 +4462,22 @@ void rv_add_range(uint32_t off) {
     for (auto& r : g_rv_ranges) if (off == r.first + r.second) { r.second += 64; return; }
     g_rv_ranges.emplace_back(off, 64);
 }
-// Safety net before each draw step: a drawable whose callback is not code in the exe has been freed
-// (its memory reused); drop it from its array instead of calling into it.
+// Safety net before each draw step: a drawable whose callback is not executable code in a loaded
+// module has been freed (its memory reused); drop it from its array instead of calling into it.
+// Other mods register drawables of their own (MGSHDFix's callbacks are in MGSHDFix.asi, seen in the
+// Tanker's group 0x17B4CE8): those are kept (dropping them once broke that group's entries; the
+// guest then crashed at the next area change calling a garbage callback, 2026-12-11).
+bool module_code(uint64_t a) {
+    static std::vector<std::pair<uint64_t, uint64_t>> ok;   // code ranges already seen
+    for (auto& r : ok) if (a >= r.first && a < r.second) return true;
+    HMODULE m = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(a), &m) || !m) return false;
+    MEMORY_BASIC_INFORMATION mi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(a), &mi, sizeof mi) || mi.State != MEM_COMMIT) return false;
+    if (!(mi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return false;
+    ok.emplace_back(reinterpret_cast<uint64_t>(mi.BaseAddress), reinterpret_cast<uint64_t>(mi.BaseAddress) + mi.RegionSize);
+    return true;
+}
 uint64_t g_bad_prims = 0;
 void prims_sanitize() {
     auto* sentinel = g_base + 0x16511B0;
@@ -4480,7 +4494,7 @@ void prims_sanitize() {
         int w = 0;
         for (int i = 0; i < n; ++i) {
             uint64_t cb; std::memcpy(&cb, arr[i] + 0x30, 8);
-            if (cb && (cb < lo || cb >= hi)) {
+            if (cb && (cb < lo || cb >= hi) && !module_code(cb)) {
                 if (++g_bad_prims <= 20) logf("draw safety: dropped drawable %p (callback %llX) from group %p", static_cast<void*>(arr[i]), static_cast<unsigned long long>(cb), static_cast<void*>(grp));
                 continue;
             }
