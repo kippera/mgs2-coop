@@ -205,6 +205,13 @@ constexpr Global kPlayerGlobals[] = {
     // stage setup 0x549A70). Shared, P2's ladder trap would have overwritten the ladder P1 climbs. The
     // handler node 0x16E9370..0x16E938F (list [0x17DF778], registered by 0x549A70) stays shared.
     {0x16E9390, 0x6C},
+    // Hatch side statics (Tanker watertight hatches, see "P2 opens the hatches"): 0x16E92A0 (which side
+    // of the door, vs door +0x1D8) and 0x16E92A4 (the door's side, RESULT bit 4), written only by the
+    // push handler 0x546320 (0x546430, 0x5463AA) and read only by it and the push state 0x546720
+    // (0x546833, 0x546C48..0x546C6B; the locked wheel's 0x546D80 does not read them). Shared, P1 and P2 pushing two hatches in overlapping
+    // ticks took each other's side. Inert unless P2 pushes (p2hatch). The handler's scratch
+    // 0x16E9290..9B, the door record 0x16E9270..8F and the mash speed 0x16E9338 (the door reads it) stay shared.
+    {0x16E92A0, 8},
     // The "no mouse motion this tick" flag [0x167D700] (see "PC mouse look through lockstep"): written
     // by each player's first-person look (0x53E68A, 0x53F5BC, 0x53F5D7, 0x574AA8 through 0xAB910), read
     // by each player's facing 0x537D62 and the slot follow 0x7581A (slot 1 gets P2's: hooked_slotfollow).
@@ -2188,6 +2195,9 @@ void self_p2_removed();
 extern bool g_p2_ckpt_pending;
 void trap_relay_run(unsigned char* p1w);   // runs trap entries P2 set off, as P1 (see hooked_traprun)
 void exit_gate_after_p1(unsigned char* p1w);   // area exits that wait for both players (see hooked_traprun)
+void hatch_before_p2_update();                    // p2hatch: the hatch record before P2's update (see "P2 opens the hatches")
+void hatch_after_p2_update(unsigned char* p1w);   // p2hatch: P2's hatch record carries P1's name, a pending one it overwrote is kept
+void hatch_after_p1_update(unsigned char* p1w);   // p2hatch: update counts, a stray cancel, a queued record
 void names_apply_player(unsigned char* actor);   // player names on the life bars (see "player names")
 extern int g_ls_role;
 unsigned char* g_p1w_cache = nullptr;   // P1's work while P2's update runs ([0x17DF780] is swapped then)
@@ -2280,8 +2290,10 @@ void hooked_player_update(unsigned char* actor) {
     if (g_view_active) {
         if (actor && actor == g_p2) { as_p2_in_view([&] { g_update_hook.call<void>(actor); }); ++g_p2_updates; }
         else as_p1_in_view([&] {
-            if (actor && actor == at<unsigned char*>(kPlayerWorkRva)) zone_cams_area(actor);   // P1's globals are live here
+            bool p1 = actor && actor == at<unsigned char*>(kPlayerWorkRva);
+            if (p1) zone_cams_area(actor);   // P1's globals are live here
             g_update_hook.call<void>(actor);
+            if (p1) hatch_after_p1_update(actor);   // p2hatch (view mode is not covered: P2's trap pass does not run here)
         });
         return;
     }
@@ -2307,6 +2319,7 @@ void hooked_player_update(unsigned char* actor) {
         at<uint32_t>(0x16E9944) = 0;   // P2's item-change flag (the item menu clears only P1's)
         at<uint32_t>(0x167D700) = 1;   // P2's "no mouse motion" flag, as the pad read 0xAB977 sets P1's each frame (see the mouse look section)
         if (sh) sh_snap();             // diag
+        hatch_before_p2_update();      // p2hatch: the hatch record before P2's update (see "P2 opens the hatches")
         g_p2_updating = true;
         g_update_hook.call<void>(actor);
         g_p2_updating = false;
@@ -2321,6 +2334,7 @@ void hooked_player_update(unsigned char* actor) {
         // first-person camera (slot 1) looked level and straight ahead: give it P2's rotation.
         if (g_cam_twin) std::memcpy(g_base + 0x17B4958, g_base + 0x17B4950, 8);
         swap_out();
+        hatch_after_p2_update(g_p1w_cache);   // P1's globals live (the area name), before any door update (see "P2 opens the hatches")
         inv_after_p2();
         *reinterpret_cast<uint32_t*>(actor + 0x190) = p2_name;
         trap_relay_run(at<unsigned char*>(kPlayerWorkRva));
@@ -2342,6 +2356,7 @@ void hooked_player_update(unsigned char* actor) {
     } else g_update_hook.call<void>(actor);
     if (sh) sh_collect(g_sh_p1);   // diag
     if (p1diag) { --g_p1_diag_updates; logf("P1 update diff:"); log_data_diff("p1upd", 120); }
+    if (actor && actor == at<unsigned char*>(kPlayerWorkRva)) hatch_after_p1_update(actor);   // p2hatch (sim state only)
     if (g_ls_role && actor && actor == at<unsigned char*>(kPlayerWorkRva)) exit_gate_after_p1(actor);
 }
 
@@ -3420,6 +3435,7 @@ void p2_destroy_twins();
 void p2_shadow_release(unsigned char* p2);
 void p2_doors_release();
 void p2_team_release();
+void p2_hatch_release(const char* why);   // p2hatch: a P2 removed mid-push lets go of the hatch (see "P2 opens the hatches")
 void boss_p2_gone();   // bossnear: Olga's cached pointers into P2's objects move to P1's (see "bosses target either player")
 void hooked_player_die(unsigned char* actor) {
     if (g_view_active) {
@@ -3427,6 +3443,7 @@ void hooked_player_die(unsigned char* actor) {
             logf("P2 die in view (after %llu updates)", static_cast<unsigned long long>(g_p2_updates));
             p2_unlink("removed");   // a guard it holds lets go (see "bodies"); reads no globals
             p2_ladder_release("died");   // before as_p2_in_view and the die (see p2_ladder_release)
+            p2_hatch_release("died");    // reads only P2's work
             // The twins first (p2_remove's order): the attach twins' die (0x2766A0) needs the body alive;
             // g_p2h_active makes p2h_die_thunk call each twin's die directly (in view the globals are
             // already P2's). Also clears g_p2_twins. P2's shadow slots are dropped before it is freed.
@@ -3456,6 +3473,7 @@ void hooked_player_die(unsigned char* actor) {
         p2_team_release();   // queues the team's leaves; they run after P1's update, not in here
         p2_unlink("removed");   // a guard it holds lets go (see "bodies"); reads no globals
         p2_ladder_release("died");   // P1's globals live, P2's in its saved copy (see p2_ladder_release)
+        p2_hatch_release("died");    // a hatch P2 was pushing goes back to idle (see "P2 opens the hatches")
         swap_in();
         g_p2h_active = true;   // helpers destroyed from inside run without a second swap
         self_p2_removed();     // selftrap: P2's script values and callback go, its self helpers are removed
@@ -4584,6 +4602,7 @@ bool self_fn_ok(void* f);         // selftrap: handlers a self-effect trap may r
 uint64_t g_self_dropped = 0;      // selftrap: commands / messages dropped in self runs (rumble, foreign mesg)
 bool g_p2_cam_block = false;      // selftrap phase 0: P2's pass runs a trap that stores a player callback
 bool g_p2_lockers = true;         // P2 uses lockers (see "P2 uses lockers"; shared sim setting "p2lockers")
+bool g_p2_hatch = true;           // P2 opens the Tanker's watertight hatches (see "P2 opens the hatches"; shared sim setting "p2hatch")
 void hooked_gcldisp(SafetyHookContext& ctx) {
     if (g_trap_relaying) {   // a trap run as P1 for the team: the deny list again (defence in depth)
         auto* entry = reinterpret_cast<unsigned char*>(ctx.rdi);
@@ -4643,7 +4662,7 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
         return;
     }
     if (g_p2_trap_wild && fn == g_base + 0x07E9F0) return;                // mesg from an "any actor" trap (filtered in hooked_msgsend)
-    if (g_p2_lockers && g_p2_updating && fn == g_base + 0x07E9F0) return;  // mesg: only a locker trap's to the lent name goes on (locker_msg_filter)
+    if ((g_p2_lockers || g_p2_hatch) && g_p2_updating && fn == g_base + 0x07E9F0) return;  // mesg: only a locker / hatch trap's to the lent name goes on (p2_trap_msg_filter)
     if (fn >= g_base + 0x0A8000 && fn < g_base + 0x0A8400) return;        // the interpreter's own built-ins (if, ...)
     note_blocked(*reinterpret_cast<uint32_t*>(entry), ctx.rsp);
     ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry);
@@ -4703,8 +4722,11 @@ uint64_t hooked_zonecheck(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     // on P1's press, never on P2's. With p2lockers, P2's check sees P2's pad (slot 1) in pad 0's
     // held / press / release words (lockstep pad state on both copies), put back right after.
     unsigned char pad0[12], *p0 = g_base + 0x167D710 + 4, *p1 = g_base + 0x167D738 + 4;
-    // p2hang needs it too (the railing / ledge traps' -b 3 3: P1's press would hang P2).
-    bool pad = g_p2_lockers || g_p2_hang;
+    // p2hang needs it too (the railing / ledge traps' -b 3 3: P1's press would hang P2), and p2hatch
+    // (the hatch traps' -b 3: Triangle in the handle zone, see "P2 opens the hatches"). Any of the three
+    // lends P2's pad to every button trap of P2's pass (camera zones with -b, lockers, railings), not
+    // only to its own traps: a bisect with one of them on still has the lend.
+    bool pad = g_p2_lockers || g_p2_hang || g_p2_hatch;
     if (pad) { std::memcpy(pad0, p0, 12); std::memcpy(p0, p1, 12); }
     uint64_t r = g_zonecheck_hook.call<uint64_t>(a, b, c, d);
     if (pad) std::memcpy(p0, pad0, 12);
@@ -6431,6 +6453,322 @@ Value lockers_value() {
     v.set("list", list);
     return v;
 }
+// ---- P2 opens the hatches (p2hatch 1, default on) -------------------------------------------------
+// The Tanker's watertight hatches ("mash Triangle" doors). A stage setup chara #ABFD5F (ctor 0x545B90,
+// a level-8 actor of 0x58 bytes whose die 0x545AB0 frees the table) makes the door table (pointer
+// [0x16E9268], count [0x16E9260]) and registers player message 6 -> 0x546320 on the shared handler
+// list [0x17DF778]. Each door #EBEC24 (ctor 0x545AC0, level 6: name +0x1B8, state +0x1BC 0 idle /
+// 2 pushed / 1 open, side +0x1C0, -O proc +0x1D0, opener +0x1DC) reads no player globals: it is driven
+// by one static record the player's action writes (type 0x16E9270: 0 start, 3 cancel, 9 open, 4 done,
+// 0xA / 0xB the locked wheel; sender [work+0xB0] at 0x16E9274; door name 0x16E928C, -1 once the named
+// door took it at 0x543AF5, whatever its state). Only types 0 and 0xA store the sender as the opener
+// (+0x1DC, 0x543BBA / 0x543FB8); every proc call takes its arg2 from +0x1DC. "Done" runs the door's
+// -O proc (0, opener): the area exit.
+// The player gets the push action from a stay trap on the player's name with a Triangle condition:
+// "ccall #B1ABD8 -n <door>" (0x545EC0, a pure read: (+0x1C0 & 1) << 4 | (+0x1BC & 7)), then
+// "mesg <player> 6 <door> RESULT facing tolerance x z". The handler 0x546320 (in the update of the
+// player the message is for; a message sent in one frame is read in the next: 0x0AF910 queues it in
+// the back buffer) stores the door in work+0x1430 (0x546380, before any check), refuses unless
+// (RESULT & 7) == 0 (0x54638D) and the facing fits, sets the interrupt callback work+0x1450 = 0x5465E0
+// and the state 0x546720 (0x546D80 for a locked door); the state counts Triangle pushes from
+// [work+0xD00] (the per-player pad copy).
+// In P2's camtwin pass the query was blocked and the mesg dropped (only type-5 locker messages went on),
+// so P2 never got the push action (owner log, w00a hatch D9094A: blocked 2B1ABD8 and 328DCE6, trap 79DA36).
+// With p2hatch:
+// (1) P2's zone check sees P2's pad (hooked_zonecheck; this lends P2's pad to every button trap of
+//     P2's pass, not only the hatch traps), (2) the query runs for P2 (p2_query_chara),
+// (3) a mesg 6 to the lent player name naming a door of the live table goes to P2's own control name
+//     (p2_trap_msg_filter; everything else as before), unless: the door is not idle (the handler
+//     refuses it anyway, but only after storing it at +0x1430, and the swim entry 0x560280 sends a
+//     cancel for +0x1430: 0x545F60 at 0x5602BC); P1 pushes it (6 below); or a handle event is armed
+//     ([0x16E9340] > 0, Plant w31b / a31b "#4E8280 -p #1462C2", 0x545F30; reset by the stage setup at
+//     0x545E9F): the push state runs that proc at the second push inside the pusher's update
+//     (0x546D33) and clears it, and P2's sandbox would block the Peter demo it starts, so P1 pushes
+//     the hatches of that stage until it has run,
+// (4) the record P2's action writes carries P1's control name as the sender (hatch_after_p2_update,
+//     right after P2's update and before any door update): the w00c / a00c procs 23E3A1 / 93E397
+//     open the way to w01e only for arg2 == #SNAKE,
+// (5) the record has one slot and the push states write it without looking (0x546895, 0x5469A0,
+//     0x546A48, 0x546CD3, 0x546EA0, 0x546F81; the callback 0x546621): both players update (level 5)
+//     before the doors (level 6), so P2's write could overwrite P1's of the same tick, and a lost
+//     "done" or "cancel" left the door in state 2 for good (it refused both players until a reload).
+//     The record is copied before P2's update; when P2's update overwrote a pending one, P2's goes in
+//     a small queue and P1's is put back. A queued record is written when the record is free, after
+//     P1's update and after P2's (a door looks only at its own state, so one tick late is harmless),
+//     (6) a cancel one player's swim entry sends for a door the other player pushes is dropped,
+// (7) a P2 removed mid-push gets the cancel its interrupt callback would have sent (p2_hatch_release,
+//     queued), or the door stayed "pushed" and refused P1 for good,
+// (8) one hatch, one pusher: a push message to either player for a door the other player pushes
+//     ([work+0x1450] == 0x5465E0 and [work+0x1430] == door) or got a push message for that its
+//     handler has not seen yet (2 completed updates of that player since the send, and at most 2
+//     ticks) is dropped (the first one pushes; on the same tick P1's goes first: P1 updates first).
+// The handler's side statics 0x16E92A0 / 0x16E92A4 are per player (kPlayerGlobals). Every input is
+// simulation state (the door table, both works, the record, counts of the players' updates, reset at
+// each epoch start), so both copies decide alike. Not covered: the hatch traps' story variables
+// ($V0_13 w00a, $V0_16 w01a) and the w31b / a31b escort message (mesg #BD05FB 4 while $V0_13E == 1,
+// INFERRED) stay sandboxed for P2; a hatch exit is not held by exitgate (P2 opening one moves the
+// team, as P1's does); the experimental view mode (P2's trap pass does not run there, so P2 never
+// gets the push action).
+uint64_t g_hatch_msgs = 0, g_hatch_p1_msgs = 0, g_hatch_drops = 0, g_hatch_ties[2] = {}, g_hatch_renames = 0;
+uint64_t g_hatch_releases = 0, g_hatch_written = 0, g_hatch_lost = 0, g_hatch_requeued = 0, g_hatch_strays = 0;
+uint64_t g_hatch_busy_drops = 0, g_hatch_armed_drops = 0;
+uint64_t g_hatch_ticks = 0;      // P1's updates (one per tick on both copies)
+uint64_t g_hatch_upd[2] = {};    // completed updates of P1 / P2
+int g_hatch_logs = 0;
+struct HatchSent { int32_t door = -1; uint64_t tick = 0, upd = 0; };
+HatchSent g_hatch_sent[2];   // each player's last push message that went out ([0] P1, [1] P2): g_hatch_ticks and its update count
+struct HatchRec { unsigned char r[32] = {}; uint64_t since = 0; char area[16] = {}; };
+constexpr int kHatchQueue = 4;
+HatchRec g_hatch_q[kHatchQueue];   // records waiting for a free record slot (P2's overwrite, a removed P2's cancel), oldest first
+int g_hatch_qn = 0;
+unsigned char g_hatch_snap[32];    // the record before P2's update
+bool g_hatch_snapped = false;
+unsigned char* hatch_rec() { return g_base + 0x16E9270; }
+int32_t hatch_rec_door(const unsigned char* r) { int32_t d; std::memcpy(&d, r + 0x1C, 4); return d; }
+uint32_t hatch_rec_word(const unsigned char* r, int off) { uint32_t v; std::memcpy(&v, r + off, 4); return v; }
+// Epoch start and session end (next to door_reset): the stamps, the queue and the counts start over on both copies.
+void hatch_reset() {
+    g_hatch_sent[0] = g_hatch_sent[1] = HatchSent{};
+    g_hatch_qn = 0; g_hatch_snapped = false;
+    g_hatch_ticks = 0; g_hatch_upd[0] = g_hatch_upd[1] = 0;
+}
+// The stage setup #ABFD5F is alive (an actor in the level-8 list with die 0x545AB0): the door table is
+// this stage's (its die frees the table and leaves the pointer and count behind).
+bool hatch_stage_live() {
+    int k = 0;
+    for (auto* p = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + 8 * 0x78); p && k < 4096; p = *reinterpret_cast<unsigned char**>(p), ++k) {
+        uint64_t die; std::memcpy(&die, p + 0x20, 8);
+        if (die == reinterpret_cast<uint64_t>(g_base) + 0x545AB0) return true;
+    }
+    return false;
+}
+unsigned char* hatch_by_name(int32_t name) {   // as 0x545EC0 looks it up
+    if (!hatch_stage_live()) return nullptr;
+    int n = at<int32_t>(0x16E9260);
+    auto** t = at<unsigned char**>(0x16E9268);
+    if (!t || n <= 0 || n > 256 || readable_span(reinterpret_cast<unsigned char*>(t), size_t(n) * 8) < size_t(n) * 8) return nullptr;
+    for (int i = 0; i < n; ++i)
+        if (t[i] && readable_span(t[i] + 0x1B8, 0x28) == 0x28 && *reinterpret_cast<int32_t*>(t[i] + 0x1B8) == name) return t[i];
+    return nullptr;
+}
+// The door this player's push action works on, or -1 (the callback 0x5465E0 is set by the handler and
+// cleared by the action's end 0x544AE0).
+int32_t hatch_pushing(const unsigned char* w) {
+    if (!w) return -1;
+    uint64_t cb; std::memcpy(&cb, w + 0x1450, 8);
+    return cb == reinterpret_cast<uint64_t>(g_base) + 0x5465E0 ? *reinterpret_cast<const int32_t*>(w + 0x1430) : -1;
+}
+// The door is the other player's: it pushes it, or got a push message for it that its handler has not
+// seen yet. The message is read in the frame after the send, in the receiver's update: once two of the
+// receiver's updates have completed since the send (one if the send was outside its update, plus the
+// one that read it), the handler took the door (hatch_pushing) or refused it, and the stamp no longer
+// holds the door (a refused press, wrong facing, does not block the other player). At most 2 ticks
+// either way (a receiver that does not update never reads it).
+bool hatch_taken(int other, const unsigned char* other_w, int32_t door) {
+    if (hatch_pushing(other_w) == door) return true;
+    const HatchSent& s = g_hatch_sent[other];
+    return s.door == door && g_hatch_upd[other] < s.upd + 2 && g_hatch_ticks - s.tick <= 2;
+}
+void hatch_queue_pop() {
+    for (int i = 1; i < g_hatch_qn; ++i) g_hatch_q[i - 1] = g_hatch_q[i];
+    if (g_hatch_qn > 0) --g_hatch_qn;
+}
+void hatch_queue_push(const unsigned char* r, const char* why) {
+    if (g_hatch_qn == kHatchQueue) {
+        ++g_hatch_lost;
+        logf("p2hatch: hatch queue full: record %X for hatch %06X dropped (tick %u)", hatch_rec_word(g_hatch_q[0].r, 0), hatch_rec_door(g_hatch_q[0].r) & 0xFFFFFF, g_ls_T);
+        hatch_queue_pop();
+    }
+    HatchRec& e = g_hatch_q[g_hatch_qn++];
+    std::memcpy(e.r, r, 32);
+    e.since = g_hatch_ticks;
+    current_area(e.area);
+    if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X record %X queued: %s (tick %u)", hatch_rec_door(r) & 0xFFFFFF, hatch_rec_word(r, 0), why, g_ls_T); }
+}
+// A free record slot takes the oldest queued record; one whose area changed or door is gone is dropped,
+// and one that waited 120 ticks for a busy slot too.
+void hatch_queue_drain() {
+    while (g_hatch_qn > 0) {
+        HatchRec& e = g_hatch_q[0];
+        int32_t door = hatch_rec_door(e.r);
+        char area[16]; current_area(area);
+        if (std::strncmp(area, e.area, 15) != 0 || !hatch_by_name(door)) {
+            logf("p2hatch: queued record %X for hatch %06X dropped: the door is gone (area %s, tick %u)", hatch_rec_word(e.r, 0), door & 0xFFFFFF, area, g_ls_T);
+            hatch_queue_pop();
+            continue;
+        }
+        if (hatch_rec_door(hatch_rec()) != -1) {
+            if (g_hatch_ticks - e.since > 120) {
+                ++g_hatch_lost;
+                logf("p2hatch: queued record %X for hatch %06X dropped: the record stayed busy (tick %u)", hatch_rec_word(e.r, 0), door & 0xFFFFFF, g_ls_T);
+                hatch_queue_pop();
+            }
+            return;
+        }
+        std::memcpy(hatch_rec(), e.r, 32);
+        ++g_hatch_written;
+        if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X queued record %X written (tick %u)", door & 0xFFFFFF, hatch_rec_word(e.r, 0), g_ls_T); }
+        hatch_queue_pop();
+        return;
+    }
+}
+// P2's camtwin pass, a mesg the dispatch let through (p2lockers / p2hatch): returns -2 to forward, else the result.
+int64_t p2_trap_msg_filter(unsigned char* m) {
+    uint32_t to = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
+    auto* w = *reinterpret_cast<int32_t**>(m + 8);
+    int n = *reinterpret_cast<int*>(m + 0x3C);
+    bool to_player = g_p1w_cache && g_p2_ctrl_name && to == (*reinterpret_cast<uint32_t*>(g_p1w_cache + 0x190) & 0xFFFFFF);
+    if (g_p2_hatch && to_player && w && n >= 3 && w[0] == 6 && hatch_by_name(w[1])) {
+        const char* why = nullptr;
+        if ((w[2] & 7) != 0) { why = "the hatch is not idle"; ++g_hatch_busy_drops; }   // refused by the handler anyway, after it stored the door at +0x1430
+        else if (hatch_taken(0, g_p1w_cache, w[1])) { why = "P1 pushes it"; ++g_hatch_ties[1]; }
+        else if (at<int32_t>(0x16E9340) > 0) { why = "a handle event is armed (P1 pushes it)"; ++g_hatch_armed_drops; }
+        if (why) {
+            if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X push message for P2 dropped: %s (state %X, tick %u)", w[1] & 0xFFFFFF, why, w[2], g_ls_T); }
+            return 0;
+        }
+        *reinterpret_cast<uint32_t*>(m) = (*reinterpret_cast<uint32_t*>(m) & 0xFF000000u) | (g_p2_ctrl_name & 0xFFFFFF);
+        ++g_hatch_msgs;
+        g_hatch_sent[1] = {w[1], g_hatch_ticks, g_hatch_upd[1]};
+        if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X push message -> P2's %06X (state %X, tick %u)", w[1] & 0xFFFFFF, g_p2_ctrl_name & 0xFFFFFF, w[2], g_ls_T); }
+        return -2;
+    }
+    if (g_p2_lockers) return locker_msg_filter(m);   // drops everything that is not a locker action
+    ++g_hatch_drops;
+    note_blocked(0x3000000 | to, 0);
+    return 0;
+}
+// P1's pass: a push message to P1 for a hatch P2 pushes (or got the message for first) is dropped.
+bool hatch_p1_msg_refused(unsigned char* m) {
+    auto* w = *reinterpret_cast<int32_t**>(m + 8);
+    int n = *reinterpret_cast<int*>(m + 0x3C);
+    if (!w || n < 3 || w[0] != 6 || g_p2_swapped) return false;
+    auto* p1w = p1_work();
+    if (!p1w) return false;
+    uint32_t to = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
+    if (to != (*reinterpret_cast<uint32_t*>(p1w + 0x190) & 0xFFFFFF) && to != (*reinterpret_cast<uint32_t*>(p1w + 0xB0) & 0xFFFFFF)) return false;
+    if (!hatch_by_name(w[1])) return false;
+    const char* why = nullptr;
+    if ((w[2] & 7) != 0) {   // not idle: the handler refuses it; only a hatch P2 pushes matters (+0x1430, the swim entry's cancel)
+        if (hatch_pushing(g_p2) == w[1]) { why = "P2 pushes it (not idle)"; ++g_hatch_busy_drops; }
+    } else if (hatch_taken(1, g_p2, w[1])) { why = "P2 pushes it"; ++g_hatch_ties[0]; }
+    if (why) {
+        if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X push message for P1 dropped: %s (tick %u)", w[1] & 0xFFFFFF, why, g_ls_T); }
+        return true;
+    }
+    ++g_hatch_p1_msgs;
+    if ((w[2] & 7) == 0) g_hatch_sent[0] = {w[1], g_hatch_ticks, g_hatch_upd[0]};
+    return false;
+}
+// Right before P2's update: the record as P1's update (or a queued record) left it.
+void hatch_before_p2_update() {
+    g_hatch_snapped = g_p2_hatch;
+    if (g_hatch_snapped) std::memcpy(g_hatch_snap, hatch_rec(), 32);
+}
+// Right after P2's update and swap_out (P1's globals live, still before any door update): a record
+// P2's update wrote. A cancel from P2's swim entry for a door P1 pushes is dropped; P2's own record
+// carries P1's control name (the door's opener for types 0 / 0xA, arg2 of its procs); and when P2's
+// write replaced a record still pending (P1's of this tick, or a queued one), P2's is queued and the
+// pending one put back. Then a free slot takes a queued record.
+void hatch_after_p2_update(unsigned char* p1w) {
+    ++g_hatch_upd[1];
+    bool snapped = g_hatch_snapped;
+    g_hatch_snapped = false;
+    if (!snapped || !g_p2_hatch || !p1w) return;
+    unsigned char* rec = hatch_rec();
+    int32_t door = hatch_rec_door(rec);
+    if (door != -1 && std::memcmp(rec, g_hatch_snap, 32) != 0 && hatch_stage_live()) {
+        uint32_t type = hatch_rec_word(rec, 0), sender = hatch_rec_word(rec, 4);
+        bool from_p2 = g_p2_ctrl_name && sender == g_p2_ctrl_name;
+        if (type == 3 && from_p2 && hatch_pushing(p1w) == door && hatch_pushing(g_p2) != door) {
+            std::memcpy(rec, g_hatch_snap, 32);
+            ++g_hatch_strays;
+            if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X cancel from P2 dropped: P1 pushes it (tick %u)", door & 0xFFFFFF, g_ls_T); }
+        } else {
+            if (from_p2) {
+                std::memcpy(rec + 4, p1w + 0xB0, 4);
+                ++g_hatch_renames;
+                if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X event %X from P2 (sender -> P1's %06X, tick %u)", door & 0xFFFFFF, type, *reinterpret_cast<uint32_t*>(p1w + 0xB0) & 0xFFFFFF, g_ls_T); }
+            }
+            if (hatch_rec_door(g_hatch_snap) != -1) {
+                hatch_queue_push(rec, "P2's update overwrote a pending record");
+                std::memcpy(rec, g_hatch_snap, 32);
+                ++g_hatch_requeued;
+            }
+        }
+    }
+    if (hatch_rec_door(rec) == -1) hatch_queue_drain();
+}
+// P2 removed or killed mid-push (next to p2_ladder_release): the cancel its interrupt callback 0x5465E0
+// sends (type 3, 0xB for the locked wheel 0x546D80, sender P2's control name, +0x18 1 for 0xB), queued:
+// written after P1's next update when the record is free. The door's case 3 takes it only in state 2
+// and calls its proc with (2, opener +0x1DC): the w31b procs' "handle released". Reads only P2's work;
+// idempotent (clears the callback, as the action's end 0x544AE0 does).
+void p2_hatch_release(const char* why) {
+    if (!g_p2_hatch || !g_p2) return;
+    int32_t door = hatch_pushing(g_p2);
+    if (door == -1) return;
+    uint64_t st; std::memcpy(&st, g_p2 + 0xC60, 8);
+    uint32_t type = st == reinterpret_cast<uint64_t>(g_base) + 0x546D80 ? 0xB : 3, flag = type == 0xB ? 1 : 0;
+    unsigned char r[32] = {};
+    std::memcpy(r, &type, 4);
+    std::memcpy(r + 4, g_p2 + 0xB0, 4);
+    std::memcpy(r + 0x18, &flag, 4);
+    std::memcpy(r + 0x1C, &door, 4);
+    std::memset(g_p2 + 0x1450, 0, 8);
+    ++g_hatch_releases;
+    logf("p2hatch: P2 %s mid-push at hatch %06X: cancel %X queued (tick %u)", why, door & 0xFFFFFF, type, g_ls_T);
+    hatch_queue_push(r, "P2 removed mid-push");
+}
+// After each P1 update (one per tick on both copies): the counts, a cancel from P1's swim entry for a
+// door P2 pushes (dropped), and a queued record when the slot is free.
+void hatch_after_p1_update(unsigned char* p1w) {
+    ++g_hatch_ticks; ++g_hatch_upd[0];
+    if (!g_p2_hatch) return;
+    unsigned char* rec = hatch_rec();
+    int32_t door = hatch_rec_door(rec);
+    if (door != -1 && g_p2 && p1w && hatch_rec_word(rec, 0) == 3 && hatch_rec_word(rec, 4) == *reinterpret_cast<uint32_t*>(p1w + 0xB0)
+        && hatch_pushing(g_p2) == door && hatch_pushing(p1w) != door && hatch_stage_live()) {
+        at<int32_t>(0x16E928C) = -1;
+        ++g_hatch_strays;
+        if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X cancel from P1 dropped: P2 pushes it (tick %u)", door & 0xFFFFFF, g_ls_T); }
+    }
+    if (hatch_rec_door(rec) == -1) hatch_queue_drain();
+}
+// ls.state "hatch": the setting, counters, each player's pushed door and the stage's door table.
+Value hatch_value() {
+    Value v = Value::object();
+    char b[24];
+    v.set("on", g_p2_hatch); v.set("stage", hatch_stage_live());
+    v.set("msgs", static_cast<double>(g_hatch_msgs)); v.set("p1Msgs", static_cast<double>(g_hatch_p1_msgs));
+    v.set("drops", static_cast<double>(g_hatch_drops)); v.set("ties1", static_cast<double>(g_hatch_ties[0])); v.set("ties2", static_cast<double>(g_hatch_ties[1]));
+    v.set("renames", static_cast<double>(g_hatch_renames)); v.set("releases", static_cast<double>(g_hatch_releases));
+    v.set("busyDrops", static_cast<double>(g_hatch_busy_drops)); v.set("armedDrops", static_cast<double>(g_hatch_armed_drops));
+    v.set("requeued", static_cast<double>(g_hatch_requeued)); v.set("written", static_cast<double>(g_hatch_written));
+    v.set("strays", static_cast<double>(g_hatch_strays)); v.set("lost", static_cast<double>(g_hatch_lost)); v.set("queued", static_cast<double>(g_hatch_qn));
+    v.set("handleEvent", at<int32_t>(0x16E9340) > 0);
+    auto door_str = [&](int32_t d) { if (d == -1) return std::string("-1"); std::snprintf(b, sizeof b, "%06X", d & 0xFFFFFF); return std::string(b); };
+    v.set("p1Pushing", door_str(hatch_pushing(g_p2_swapped ? nullptr : p1_work())));
+    v.set("p2Pushing", door_str(hatch_pushing(g_p2)));
+    v.set("record", door_str(at<int32_t>(0x16E928C)));
+    Value list = Value::array();
+    if (hatch_stage_live()) {
+        int n = at<int32_t>(0x16E9260);
+        auto** t = at<unsigned char**>(0x16E9268);
+        if (t && n > 0 && n <= 256 && readable_span(reinterpret_cast<unsigned char*>(t), size_t(n) * 8) == size_t(n) * 8)
+            for (int i = 0; i < n && i < 32; ++i) {
+                if (!t[i] || readable_span(t[i] + 0x1B8, 0x28) != 0x28) continue;
+                Value e = Value::object();
+                e.set("name", door_str(*reinterpret_cast<int32_t*>(t[i] + 0x1B8)));
+                e.set("state", static_cast<double>(*reinterpret_cast<int32_t*>(t[i] + 0x1BC)));
+                e.set("side", static_cast<double>(*reinterpret_cast<int32_t*>(t[i] + 0x1C0)));
+                e.set("opener", door_str(*reinterpret_cast<int32_t*>(t[i] + 0x1DC)));
+                list.push(e);
+            }
+    }
+    v.set("doors", list);
+    return v;
+}
 bool gcl_wall_name(uint32_t n);
 int64_t hooked_msgsend(unsigned char* m) {
     // selftrap: a self-effect trap's mesg in P2's run: to the lent player name -> P2's own control name;
@@ -6451,9 +6789,11 @@ int64_t hooked_msgsend(unsigned char* m) {
     if (g_p2_trap_wild && g_p2_updating && __builtin_return_address(0) == g_base + 0x07EA6D) {
         int64_t r = door_msg_filter(m);
         if (r != -2) return r;
-    } else if (g_p2_lockers && g_cam_twin && g_p2_updating && !g_p2_self && !g_trap_relaying && __builtin_return_address(0) == g_base + 0x07EA6D) {
-        int64_t r = locker_msg_filter(m);   // the mesg hooked_gcldisp lets through in P2's pass for the lockers
+    } else if ((g_p2_lockers || g_p2_hatch) && g_cam_twin && g_p2_updating && !g_p2_self && !g_trap_relaying && __builtin_return_address(0) == g_base + 0x07EA6D) {
+        int64_t r = p2_trap_msg_filter(m);   // the mesg hooked_gcldisp lets through in P2's pass for the lockers / hatches
         if (r != -2) return r;
+    } else if (g_p2_hatch && g_p2 && !g_p2_updating && !g_p2_self && !g_trap_relaying && !g_p2h_active && __builtin_return_address(0) == g_base + 0x07EA6D) {
+        if (hatch_p1_msg_refused(m)) return 0;   // P1's push message for a hatch P2 already pushes (see "P2 opens the hatches": the first one pushes)
     }
     if (g_trap_relaying) {   // a trap run as P1 for the team: no doorway walls, no clamp / hang / action messages to the player
         uint32_t to = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
@@ -6514,7 +6854,11 @@ bool p2_query_chara(void* fn) {
         || (g_p2_lockers && fn == g_base + 0x54EBF0)
         // p2hang: the status-flag test 0x516720 (-f <bit>...: [0x1552098] & the table 0x9499B0 bits; a pure
         // read, team_deny_fn agrees), which the railing / ledge procs ask first (see "Player-action traps")
-        || (g_p2_hang && fn == g_base + 0x516720);
+        || (g_p2_hang && fn == g_base + 0x516720)
+        // p2hatch: the hatch state query 0x545EC0 (ccall #B1ABD8 -n <door>: a read of the stage's door
+        // table, (+0x1C0 & 1) << 4 | (+0x1BC & 7)); its result is the state word the hatch trap's mesg
+        // carries, so the push handler refuses a hatch somebody already pushes, as for P1 (see "P2 opens the hatches")
+        || (g_p2_hatch && fn == g_base + 0x545EC0);
 }
 int64_t chara_query_noop() { return 0; }
 void* hooked_charaid(uint32_t h) {
@@ -10605,6 +10949,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "modelguard %d", &v) == 1) g_model_guard = v != 0;
         else if (std::sscanf(line, "p2doors %d", &v) == 1) g_p2_doors = v != 0;
         else if (std::sscanf(line, "p2lockers %d", &v) == 1) g_p2_lockers = v != 0;   // shared (sim setting)
+        else if (std::sscanf(line, "p2hatch %d", &v) == 1) g_p2_hatch = v != 0;       // shared (sim setting): P2 opens the Tanker's watertight hatches (see "P2 opens the hatches")
         else if (std::sscanf(line, "collide %d", &v) == 1) g_collide = v != 0;
         else if (std::sscanf(line, "friendlyfire %d", &v) == 1) g_friendly_fire = v != 0;
         else if (std::sscanf(line, "ffpunch %d", &v) == 1) g_ff_punch = v;
@@ -12974,10 +13319,12 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // 24 hooks for six bosses (the w03b / w44a squad controllers are deliberately not wrapped), all or none
 // (bossnear_hooked; a boss whose set fails loses all its hooks, then every boss hook is removed and the bit goes); a peer without SH_BOSSNEAR (an
 // older build, or a copy whose hook bytes differ, or one whose camera experiment wraps camera objects:
-// cam_wraps_objects) turns bossnear off on both.
+// cam_wraps_objects) turns bossnear off on both. p2hatch adds no hook: it needs the script dispatch mid
+// hook (0x0A80F2), the message send hook (0x0AF910) and the zone check hook (0x0B2C10) (P2's hatch
+// mesg goes on from the dispatch, is readdressed in the send, and P2's Triangle is seen in the zone check).
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
-             SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000 };
+             SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_P2HATCH = 0x80000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -13021,6 +13368,7 @@ int sim_hook_mask() {
     if (g_readwait_hook) m |= SH_READWAIT;
     if (ml_hooks() == 0xFF && g_ml_tables_ok) m |= SH_MOUSELOOK;
     if (g_r2_mid) m |= SH_RNG2LEVEL | SH_RNG2ACTOR;
+    if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook) m |= SH_P2HATCH;   // see "P2 opens the hatches"
     if (bossnear_hooked() && !cam_wraps_objects()) m |= SH_BOSSNEAR;   // all or nothing: one bit cannot describe a partial set; no per-copy camera wrap (see "bosses target either player")
     return m;
 }
@@ -13035,7 +13383,7 @@ void sim_hooks_agree() {
                            {SH_P2LIFT, "p2lift", &g_p2_lift, false}, {SH_IRBEAMP2, "irbeamp2", nullptr, false, &g_irbeam_p2},
                            {SH_READWAIT, "readwait", nullptr, false, &g_read_wait}, {SH_MOUSELOOK, "mouselook", &g_ml_on, false},
                            {SH_RNG2LEVEL, "rng2level", &g_r2_level, false}, {SH_RNG2ACTOR, "rng2actor", &g_r2_actor, false},
-                           {SH_BOSSNEAR, "bossnear", &g_boss_near, false}};
+                           {SH_BOSSNEAR, "bossnear", &g_boss_near, false}, {SH_P2HATCH, "p2hatch", &g_p2_hatch, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -13051,9 +13399,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, p2hatch %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_p2_hatch ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -13079,7 +13427,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"p2splash", 'b', &g_p2_splash, false}, {"doorledger", 'b', &g_door_ledger, false}, {"p2hang", 'b', &g_p2_hang, false},
         {"p2ladder", 'b', &g_p2_ladder, false}, {"p2lift", 'b', &g_p2_lift, false}, {"irbeamp2", 'i', &g_irbeam_p2, false},
         {"readwait", 'i', &g_read_wait, false}, {"p2guard", 'b', &g_p2_guard, false}, {"spawnplace", 'b', &g_spawn_place, false},
-        {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false},
+        {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false}, {"p2hatch", 'b', &g_p2_hatch, false},
         {"p1modellabel", 's', &g_p1_model_label, false},   // P1's look (experimental): the host's pick
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
         {"simhooks", 'i', &g_guest_hooks, true},   // the guest's sim_hook_mask (see sim_hooks_agree)
@@ -15001,6 +15349,7 @@ int p2_remove() {
     // A guard P2 holds or drags lets go first (see "bodies"): marked, P2 no longer updates its hold.
     p2_unlink("removed (p2_remove)");
     p2_ladder_release("removed");   // P1's menu bits a climb set (see p2_ladder_release)
+    p2_hatch_release("removed");    // a hatch P2 was pushing (see "P2 opens the hatches")
     std::vector<unsigned char*> owners{g_p2};
     for (auto& kv : g_p2h_orig) owners.push_back(kv.first);
     for (auto* t : g_p2_twins) owners.push_back(t);
@@ -15652,6 +16001,7 @@ void ls_epoch_begin() {
             g_p2_in_scene = true;   // scenecam: with the exit gate state, on both copies
             g_scene_logs = 0; g_guard_logs = 0; g_outrank_logs = 0; g_guard_logged.clear(); cv_net_reset();   // logs and the display net (this copy)
             door_reset();
+            hatch_reset();   // p2hatch: the push stamps, the record queue, the update counts
             irb_reset();   // IR beam line test: epoch numbers repeat across lobby sessions
             g_p2_door_net.clear();   // doorledger: the doors of the last load are gone (an area reload keeps its name)
             squad_reset();
@@ -16915,6 +17265,7 @@ void session_end(int why, bool send_bye) {
     g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_entry_held = false;
     g_p2_in_scene = true;   // scenecam: with the exit gate state
     door_reset();
+    hatch_reset();
     irb_reset();
     g_p2_remove_pending = g_p2 != nullptr;
     g_nosave = was_guest;
@@ -18011,6 +18362,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("splash", splash_value());       // p2splash: water-plane updates with P2's control appended, P2's crossings
         v.set("doorLedger", doorledger_value());   // doorledger: P2's enters the card doors counted, leaves turned off, forced updates
         v.set("hang", hang_value());           // p2hang: player-action traps run for P2 (p2ladder: the ladder traps among them)
+        v.set("hatch", hatch_value());         // p2hatch: P2's hatch push messages, opener renames, releases, the stage's door table
         v.set("lifts", lift_value());          // p2lift: elevator ticks held open for P2, departure / Strut lift ticks waiting for P2
         v.set("radar", radar_value());     // radarscreens / radarfollow
         v.set("lockers", lockers_value()); // p2lockers: counters, each player's locker, the stage's lockers
@@ -19205,6 +19557,8 @@ DWORD WINAPI worker(LPVOID) {
         logf("doorledger: door update hook (0x5C4B50) %s, P2's enters and leaves paired by the door's count %s; P2 runs the player-action traps (p2hang) %s",
              hook(g_doorupd_hook, 0x5C4B50, doorupd_bytes, sizeof doorupd_bytes, &hooked_doorupd), g_door_ledger ? "on" : "off", g_p2_hang ? "on" : "off");
         logf("p2ladder: P2 climbs the ladders (action traps with 0x549AA0 / mesg 7, 8) %s", g_p2_ladder ? "on" : "off");
+        logf("p2hatch: P2 opens the Tanker hatches (query 0x545EC0, mesg 6 to P2, opener renamed to P1's, release on removal) %s; hooks: script dispatch %s, message send %s, zone check %s",
+             g_p2_hatch ? "on" : "off", g_gcldisp_hook ? "ok" : "missing", g_msgsend_hook ? "ok" : "missing", g_zonecheck_hook ? "ok" : "missing");
     }
     {
         // lifts (see "lifts: the elevators stay open for P2"): all three mid hooks or none. Checked: the
@@ -19246,7 +19600,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 P2 opens the hatches (script dispatch, message send and zone check hooks); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
