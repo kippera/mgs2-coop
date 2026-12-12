@@ -13910,13 +13910,30 @@ void sync_pump() {
 // opened it) are ignored until released. Lines are drawn with chat_text (it skips a line when the
 // game's text buffer lacks room).
 struct PickLine { int8_t kind; int16_t look; };   // kind 0 header (look = its group), 1 RANDOM, 2 a look
+// Cursor timing for the mod's own menus (the lobby panel's rows and left / right steps, the look
+// lists): a direction moves once when pressed, again after 400 ms held, then every 150 ms; a release
+// shorter than 120 ms (a stick hovering at its threshold) is not a new press. Before, the panel used
+// the game's press word: the panel zeroes the pad's held word every frame it is open (so the menu
+// under it sees nothing), the game then computes the next frame's press as held & ~0, and a held
+// direction "pressed" every frame: the rows and lists flew (owner, 2026-12-12: "scrolls super fast
+// with a controller too").
+struct MenuRep { int dir = 0, last = 0; uint64_t next = 0, rel = 0; };
+int menu_rep(MenuRep& r, int dir, uint64_t now, bool repeat = true) {
+    int out = 0;
+    if (dir != r.dir) {
+        if (!dir) { r.last = r.dir; r.rel = now; }
+        else if (!(r.dir == 0 && dir == r.last && now - r.rel < 120)) { out = dir; r.next = now + 400; }   // else a flicker: still held
+    } else if (dir && repeat && now >= r.next) { out = dir; r.next = now + 150; }
+    r.dir = dir;
+    return out;
+}
 struct LookPicker {
     bool open = false, fresh = false, ingame = false, with_random = true;
     bool p1 = false;             // the host's P1 LOOK (TEST) list: LF_P1 looks, index 0 shown as AREA DEFAULT, no (NEW) marks
     uint8_t mask = 0;            // only looks with all these flags (0: every look)
     int cur = 0, top = 0, window = 10;   // the cursor line, the first line shown, lines shown
     uint32_t block = 0;          // buttons held when it opened: ignored until released
-    int rep_dir = 0; uint64_t rep_ms = 0;
+    MenuRep rep;                 // up / down timing (menu_rep)
 };
 LookPicker g_lp_panel, g_lp_game;
 constexpr int kPanelPickRows = 10;   // the panel's list: y 126..270 (markers at 110 / 286), at or above the menu hint (330)
@@ -13970,7 +13987,7 @@ void picker_move(LookPicker& p, int d) {   // +-1: the next / previous look (wra
 }
 void picker_open(LookPicker& p, int look /* -1 RANDOM */, int window) {
     auto L = look_lines(p);
-    p.open = true; p.fresh = true; p.window = std::max(3, window); p.cur = -1; p.top = 0; p.rep_dir = 0;
+    p.open = true; p.fresh = true; p.window = std::max(3, window); p.cur = -1; p.top = 0; p.rep = MenuRep{};
     for (int k = 0; k < static_cast<int>(L.size()); ++k)
         if ((look < 0 && L[k].kind == 1) || (L[k].kind == 2 && L[k].look == look)) p.cur = k;
     if (p.cur < 0) for (int k = static_cast<int>(L.size()) - 1; k >= 0; --k) if (L[k].kind) p.cur = k;   // the first look
@@ -13989,16 +14006,12 @@ std::string picker_label(const LookPicker& p) {   // the cursor's look: "random"
 // down. Returns 1 pick (the cursor's line), 2 back, 0 nothing.
 template <class KeyEdge>
 int picker_input(LookPicker& p, uint32_t held, uint32_t press, const int* keys, KeyEdge kedge, uint32_t confirm, uint32_t cancel, uint32_t more_back) {
-    if (p.fresh) { p.fresh = false; p.block = held; p.rep_dir = 0; return 0; }   // the frame after it opened: what is held now is the opening press
+    if (p.fresh) { p.fresh = false; p.block = held; p.rep = MenuRep{}; return 0; }   // the frame after it opened: what is held now is the opening press
     p.block &= held; press &= ~p.block;
     uint32_t live = held & ~p.block;
     uint64_t now = GetTickCount64();
-    int dir = (live & 0x1000) || keys[0x26] ? -1 : (live & 0x4000) || keys[0x28] ? 1 : 0;
-    if ((press & 0x1000) || kedge(0x26)) { picker_move(p, -1); p.rep_ms = now + 400; }   // a key mapped to the d-pad moves one line, not two
-    else if ((press & 0x4000) || kedge(0x28)) { picker_move(p, 1); p.rep_ms = now + 400; }
-    else if (dir && dir != p.rep_dir) p.rep_ms = now + 400;
-    else if (dir && now >= p.rep_ms) { picker_move(p, dir); p.rep_ms = now + 70; }
-    p.rep_dir = dir;
+    int dir = (live & 0x1000) || keys[0x26] ? -1 : (live & 0x4000) || keys[0x28] ? 1 : 0;   // a key mapped to the d-pad is one direction, not two moves
+    if (int m = menu_rep(p.rep, dir, now)) picker_move(p, m);
     if ((press & 0x04) || kedge(0x21)) picker_move(p, -p.window);
     if ((press & 0x08) || kedge(0x22)) picker_move(p, p.window);
     if ((press & confirm) || kedge(0x0D)) return 1;
@@ -14072,14 +14085,37 @@ void panel_p1_look_pick(const std::string& lab) {
     lobby_prefs_save(0);
 }
 
+// Backspace in the lobby panel (IP / PORT / NAME editing) also reached the game: its key handler
+// (window messages -> 0xAE0A0, a leaf: keys[vk] = down for vk < 0x200, the array 0x167D8D0) and the
+// keyboard pad mapper (0xAE160: [0x167D8F0] == 1, VK_BACK, at 0xAE4E1 sets a back flag in the mapped
+// pad, +0x34 bit 4) ran before the pad post hook, so the main menu backed out while the IP was being
+// corrected (owner, 2026-12-12). While the panel is open (outside lockstep) a Backspace press is kept
+// from the game's array and given to the panel only (g_lobby_bs); its release always goes through.
+SafetyHookInline g_setkey_hook;
+int g_lobby_bs = 0;
+void hooked_setkey(int vk, int down) {
+    if (vk == 0x08) {
+        if (g_lobby_open && !g_ls_active) { g_lobby_bs = down; if (down) return; }
+        else g_lobby_bs = 0;
+    }
+    g_setkey_hook.call<void>(vk, down);
+}
 // Panel input (in the pad post hook, before the game's own use of the pads).
 char chat_char(int vk, bool shift);
 extern const uint32_t kKbStateBits;
 void lobby_input() {
-    auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
+    static int kv[0x200];   // the game's key array, with Backspace as the panel sees it (hooked_setkey keeps it from the game)
+    std::memcpy(kv, g_base + 0x167D8D0, sizeof kv);
+    if (g_lobby_bs) kv[0x08] = 1;
+    int* keys = kv;
     auto edge = [&](int vk) { return keys[vk] && !g_lobby_prevkey[vk]; };
     unsigned char* dp = g_base + 0x167D7B0;
-    uint32_t press = *reinterpret_cast<uint32_t*>(dp + 8);
+    // own press edges from the held word (see MenuRep: the game's press word repeats while the panel is open)
+    static uint32_t prev_held = 0;
+    uint32_t held = *reinterpret_cast<uint32_t*>(dp + 4), press = held & ~prev_held;
+    prev_held = held;
+    uint64_t now_ms = GetTickCount64();
+    static MenuRep rows_rep, lr_rep;
     bool toggle = edge(0x77) || ((press & 0x100) && !g_lobby_open && main_menu_idle());
     if (g_lobby_open && !g_name_edit && ((press & 0x100) || edge(0x77))) toggle = true;
     if (toggle && (g_lobby_open || main_menu_idle()) && !g_ls_active) { g_lobby_open = !g_lobby_open; g_lobby_suppress = true; press = 0; }
@@ -14135,8 +14171,10 @@ void lobby_input() {
             press = 0; listed = true;
         }
         int rows = ROW_COUNT;   // MODE, NAME, IP, PORT, P2 LOOK, HOST/JOIN (or LEAVE)
-        if (press & 0x1000) g_lobby_row = (g_lobby_row + rows - 1) % rows;
-        if (press & 0x4000) g_lobby_row = (g_lobby_row + 1) % rows;
+        int vdir = listed ? 0 : (held & 0x1000) ? -1 : (held & 0x4000) ? 1 : 0, hdir = listed ? 0 : (held & 0x8000) ? -1 : (held & 0x2000) ? 1 : 0;
+        int vm = menu_rep(rows_rep, vdir, now_ms), hm = menu_rep(lr_rep, hdir, now_ms, false);   // left / right: once per press
+        if (vm < 0) g_lobby_row = (g_lobby_row + rows - 1) % rows;
+        if (vm > 0) g_lobby_row = (g_lobby_row + 1) % rows;
         bool editable = g_lobby_state == 0;
         if (editable && g_lobby_row == ROW_NAME && edge(0x0D)) {   // the Enter key only: the edit ends by keys (Steam Deck: Steam + X)
             g_name_edit = true; g_name_backup = g_my_name; g_name_bs_ms = 0;
@@ -14144,7 +14182,7 @@ void lobby_input() {
             for (int vk = 0; vk < 0x100; ++vk) g_name_prevkey[vk] = keys[vk];   // the Enter that opened it is not typed
             press = 0;
         }
-        if (editable && g_lobby_row == ROW_MODE && (press & 0xA000)) {
+        if (editable && g_lobby_row == ROW_MODE && hm) {
             g_lobby_mode ^= 1;
             // a host adopted its guest's look from HELLO: joining starts again from this copy's own remembered pick
             extern std::string g_pref_p2look;
@@ -14156,14 +14194,14 @@ void lobby_input() {
         }
         // P2 LOOK: the guest picks its model before joining (sent in HELLO, the host adopts it); left /
         // right step through the catalogue, then RANDOM (the list above is the main way)
-        if (editable && g_lobby_row == ROW_LOOK && g_lobby_mode == 1 && (press & 0xA000)) {
+        if (editable && g_lobby_row == ROW_LOOK && g_lobby_mode == 1 && hm) {
             int n = kLookCount + 1, cur = g_session && g_look_pending >= 0 ? g_look_pending : g_p2_random ? kLookCount : std::max(0, look_find(g_p2_model_label));
-            cur = (cur + ((press & 0x2000) ? 1 : n - 1)) % n;
+            cur = (cur + (hm > 0 ? 1 : n - 1)) % n;
             if (std::string why = panel_look_pick(cur == kLookCount ? std::string("random") : std::string(kLooks[cur].label)); !why.empty()) toast(why.c_str());
         }
         // P1 LOOK (TEST), HOST mode: left / right step through AREA DEFAULT and the LF_P1 looks
-        if (editable && g_lobby_row == ROW_LOOK && g_lobby_mode == 0 && (press & 0xA000)) {
-            int cur = std::max(0, look_find(g_p1_model_label)), step = (press & 0x2000) ? 1 : kLookCount - 1;
+        if (editable && g_lobby_row == ROW_LOOK && g_lobby_mode == 0 && hm) {
+            int cur = std::max(0, look_find(g_p1_model_label)), step = hm > 0 ? 1 : kLookCount - 1;
             do cur = (cur + step) % kLookCount; while (cur != 0 && !(kLooks[cur].flags & LF_P1));
             panel_p1_look_pick(kLooks[cur].label);
         }
@@ -18384,6 +18422,10 @@ DWORD WINAPI worker(LPVOID) {
         static const unsigned char conf_bytes[] = {0x48, 0x8B, 0x0D, 0x89, 0x4B, 0x8D, 0x00, 0x48, 0x8B, 0x15, 0x72, 0xC4, 0x4C, 0x01};
         static const unsigned char ret_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55};
         const char* rc = hook_leaf(g_confisc_hook, 0x0747B0, conf_bytes, sizeof conf_bytes, 0xD3, &hooked_confiscate);
+        {   // 0xAE0A0 (leaf, ret at 0xAE0B5): cmp ecx,0x200; jge; movsxd rax,ecx; lea rcx,[0x167D8D0]; mov [rcx+rax*4],edx (MGSHDFix patterns: none overlap 0xAE0A0+24)
+            static const unsigned char sk_bytes[] = {0x81, 0xF9, 0x00, 0x02, 0x00, 0x00, 0x7D, 0x0D, 0x48, 0x63, 0xC1, 0x48, 0x8D, 0x0D};
+            logf("lobby: key setter hook (0x0AE0A0) %s (Backspace in the panel stays out of the game's menu)", hook_leaf(g_setkey_hook, 0x0AE0A0, sk_bytes, sizeof sk_bytes, 0x15, &hooked_setkey));
+        }
         const char* rr = hook(g_confret_hook, 0x074280, ret_bytes, sizeof ret_bytes, &hooked_confreturn);
         if (!g_confisc_hook || !g_confret_hook) { g_confisc_hook = {}; g_confret_hook = {}; }   // both or neither
         logf("inventory: confiscation hook (0x0747B0) %s, return hook (0x074280) %s%s", rc, rr,
