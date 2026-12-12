@@ -16133,6 +16133,26 @@ void notice_off(uint64_t now) {
     g_notice_on = false; g_notice.clear(); g_notice_reason = ""; g_notice_countdown = -1;
     title_restore();
 }
+// F8 on a wait notice ends the session at once instead of after the stuck / silence timeouts (owner,
+// 2026-12-12: "is there a way to skip the peer stuck screen? we know we're both fine once he does
+// rejoin"; a real session sat 120 s on "PEER LOADING" before NO PROGRESS). Offered once the hold is
+// kSkipWaitMs old (a short hitch is not ended by a stray press; the banner then says "F8: STOP
+// WAITING"). Read with GetAsyncKeyState, only while this game's window is in front: during a held
+// frame the game pumps no window messages, so its own key array (0x167D8D0) does not change. The
+// end is the stuck timeout's (SE_NOPROGRESS with BYE): this copy continues solo and the rejoin offer
+// starts at once (the peer rejoins as after the timeout).
+constexpr uint64_t kSkipWaitMs = 5000;
+bool g_skip_prev = false;
+bool skip_wait_pressed(uint64_t now) {
+    bool down = false;
+    if (HWND fg = GetForegroundWindow()) {
+        DWORD pid = 0; GetWindowThreadProcessId(fg, &pid);
+        down = pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+    }
+    bool edge = down && !g_skip_prev;
+    g_skip_prev = down;
+    return edge && g_notice_on && g_hold_since && now - g_hold_since >= kSkipWaitMs;
+}
 void notice_update(uint64_t now) {
     if (!(g_hold_since && now - g_hold_since >= static_cast<uint64_t>(g_notice_ms))) { notice_off(now); return; }
     const char* why = notice_reason(now);
@@ -16145,7 +16165,8 @@ void notice_update(uint64_t now) {
     }
     char b[96];
     int n = std::snprintf(b, sizeof b, "%s - %s", g_ls_role == 2 ? "WAITING FOR THE HOST" : "WAITING FOR PLAYER 2", why);
-    if (cd >= 0 && n > 0) std::snprintf(b + n, sizeof b - n, " - %d S", cd);
+    if (cd >= 0 && n > 0) n += std::snprintf(b + n, sizeof b - n, " - %d S", cd);
+    if (g_session && now - g_hold_since >= kSkipWaitMs && n > 0 && n < static_cast<int>(sizeof b)) std::snprintf(b + n, sizeof b - n, " - F8: STOP WAITING");
     if (!g_notice_on) {
         g_notice_on = true; g_notice_since = g_hold_since; ++g_notices;
         logf("notice: %s (held for %s, %llu ms, epoch %u tick %u)", b, g_hold_reason, static_cast<unsigned long long>(now - g_hold_since), g_ls_epoch, g_ls_T);
@@ -16992,6 +17013,12 @@ void session_tick() {
     now = GetTickCount64();   // a session the rejoin began just now set g_peer_last_rx from a later clock read: the checks below must not see it in the future
     notice_update(now);
     if (!g_session) return;
+    if (skip_wait_pressed(now)) {
+        logf("session: F8 on the wait notice (%s, held %llu ms, epoch %u tick %u): ending the session now", g_notice_reason ? g_notice_reason : "-",
+             static_cast<unsigned long long>(now - g_hold_since), g_ls_epoch, g_ls_T);
+        session_end(SE_NOPROGRESS, true);
+        return;
+    }
     { void chat_pump(uint64_t); void chat_type(uint64_t); chat_pump(now); chat_type(now); }   // resends until acknowledged; typing into the box (held frames too)
     if (now - g_status_last >= 250) {   // in every lobby state: a guest still on its title (state 3, until lobby_apply_* finds the main menu idle) shows its running frames to a host that has started
         g_status_last = now; session_send_status();
