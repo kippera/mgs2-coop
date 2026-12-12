@@ -259,6 +259,13 @@ int g_p1_diag_updates = 0;      // P1 updates left to diff
 uint64_t g_p2_updates = 0;
 uint64_t g_p2_updates_at_spawn = 0;   // g_p2_updates when the current P2 was built
 uint64_t p2_age() { return g_p2_updates - g_p2_updates_at_spawn; }
+// P2's placement (see "P2's out-of-world guard", ls_pre_tick): shared settings "p2guard" (default on)
+// and "spawnplace" (default off: the epoch / after-scene / walk-in spawns also run place_player at
+// P1's spot; the model switch's spawn always does, at the stored spot or, when that is out of the
+// world, P1's)
+bool g_p2_guard = true, g_spawn_place = false;
+int g_spawn_diag_left = 0;       // diag: P2 updates left to log after a spawn / repair (logs only)
+uint64_t g_spawn_diag_lines = 0;
 
 // The state block's first 0x200 bytes mix player fields with world fields (alert phase +0x11A
 // written by enemies, area names, option bits, counters); swapped whole, P2 read a frozen copy of the
@@ -2181,6 +2188,22 @@ void p2_prims_purge() {
     if (removed) logf("P2 drawables: removed %d leftovers of %zu", removed, g_p2_prims.size());
 }
 
+// diag (logs only): P2's placement state after each of its first updates after a spawn or an
+// out-of-world repair: position +0x60, +0x70 / +0x78, +0x600..+0x608 (body-object deltas), the
+// control's base / height +0x98 / +0x9C, the map id / map bits / map id / area +0x120..+0x12C and
+// the link area +0x158 (see place_player).
+void p2_spawn_diag_log(const unsigned char* w) {
+    if (!w || ++g_spawn_diag_lines > 600) return;
+    auto f = [w](uint32_t o) { float x; std::memcpy(&x, w + o, 4); return static_cast<double>(x); };
+    auto u = [w](uint32_t o) { uint32_t x; std::memcpy(&x, w + o, 4); return x; };
+    uint64_t link; std::memcpy(&link, w + 0x158, 8);
+    logf("p2place diag: P2 update %llu (age %llu, tick %u): pos %.1f %.1f %.1f, +70 %g +78 %g, +600 %g %g %g, +98 %g +9C %g, "
+         "+120 %08X +124 %08X +128 %08X +12C %08X, +158 %016llX",
+         static_cast<unsigned long long>(g_p2_updates), static_cast<unsigned long long>(p2_age()), g_ls_T, f(0x60), f(0x64), f(0x68),
+         f(0x70), f(0x78), f(0x600), f(0x604), f(0x608), f(0x98), f(0x9C), u(0x120), u(0x124), u(0x128), u(0x12C),
+         static_cast<unsigned long long>(link));
+}
+
 void hooked_player_update(unsigned char* actor) {
     names_apply_player(actor);
     // diag.shared / diag.p1update only snapshot .data around the update call; the update's flow
@@ -2235,6 +2258,7 @@ void hooked_player_update(unsigned char* actor) {
         *reinterpret_cast<uint32_t*>(actor + 0x190) = p2_name;
         trap_relay_run(at<unsigned char*>(kPlayerWorkRva));
         ++g_p2_updates;
+        if (g_spawn_diag_left > 0) { --g_spawn_diag_left; p2_spawn_diag_log(actor); }
         if (sh && --g_sh_ticks == 0) sh_report();   // diag
         if (diag) { --g_p2_diag_updates; logf("P2 update %llu diff:", static_cast<unsigned long long>(g_p2_updates)); log_data_diff("p2upd", 120); }
         return;
@@ -8868,6 +8892,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "scenehold %d", &v) == 1) g_scene_hold = v != 0;
         else if (std::sscanf(line, "rng2probe %d", &v) == 1) g_r2_probe = v != 0;
         else if (std::sscanf(line, "rng2reseed %d", &v) == 1) { extern bool g_r2_reseed; g_r2_reseed = v != 0; }
+        else if (std::sscanf(line, "p2guard %d", &v) == 1) g_p2_guard = v != 0;         // shared (sim setting): P2's out-of-world guard
+        else if (std::sscanf(line, "spawnplace %d", &v) == 1) g_spawn_place = v != 0;   // shared (sim setting): place_player on every P2 spawn
         else if (std::sscanf(line, "lookbudget %d", &v) == 1) g_look_budget = std::max(v, 0);   // shared (sim setting): bytes of heap 2 the mod's loads may hold per area
         else if (std::sscanf(line, "cachereserve %d", &v) == 1) g_cache_reserve = std::max(v, 0);   // shared (sim setting): empty resource-cache slots the mod's loads leave
         else if (std::sscanf(line, "savedry %d", &v) == 1) g_save_dry = v != 0;
@@ -10982,7 +11008,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"pickupbox", 'b', &g_pickup_box, false}, {"p2ckpt", 'b', &g_p2_ckpt_on, false},
         {"p2splash", 'b', &g_p2_splash, false}, {"doorledger", 'b', &g_door_ledger, false}, {"p2hang", 'b', &g_p2_hang, false},
         {"p2ladder", 'b', &g_p2_ladder, false}, {"p2lift", 'b', &g_p2_lift, false}, {"irbeamp2", 'i', &g_irbeam_p2, false},
-        {"readwait", 'i', &g_read_wait, false},
+        {"readwait", 'i', &g_read_wait, false}, {"p2guard", 'b', &g_p2_guard, false}, {"spawnplace", 'b', &g_spawn_place, false},
         {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false},
         {"p1modellabel", 's', &g_p1_model_label, false},   // P1's look (experimental): the host's pick
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
@@ -12587,7 +12613,64 @@ void hooked_padpost(void* a, void* b) {   // 0x0AB020, called by the pad actor r
     g_padpost_hook.call<void>(a, b);
 }
 
-void lockstep_spawn_p2(const char* why) {
+// ---- P2's placement and out-of-world guard -------------------------------------------------------
+// The player constructor runs the map lookup 0x738C0 (0x52F22B) for the point its script argument
+// gives (the checkpoint), so the collision map bits / area / map id (+0x120..+0x12C) of a new P2 are
+// the checkpoint's, +0x9C is never set for the spot P2 is then moved to and the link area +0x158 is
+// whatever the init left. A P2 rebuilt by a look switch at its stored spot (another map, a wall
+// plane) had no floor and fell for ever (soak 1: w14a tick 11033, y to -252 M; w15a tick 63071, x to
+// 3.26e8). lockstep_spawn_p2 now runs place_player for the spot (switch: the stored one, validated,
+// else P1's; other spawns: P1's, only with "spawnplace 1"), and ls_pre_tick puts P2 back on its last good spot
+// when it leaves the world (p2_guard_tick). Everything read here is simulation state (P2's / P1's
+// work, the stage's collision data and map table, the tick and epoch, shared settings) at the same
+// point of the tick on both copies, so both copies decide and write alike.
+// No fixed y floor: normal floors differ by stage (w11a's dock is at y -45000), so "out of the
+// world" is a static bound far outside any stage (|x|, |y|, |z| > 1e6 or not finite) or a fast fall
+// relative to where the fall began (kLostDrop at more than kLostSpeed per tick on average; a fall with
+// no floor gains about 96 units/tick^2, soak 1, so it passes kLostDrop in about 35 ticks, while stairs,
+// slopes and lifts go down far slower). The thresholds are assumptions.
+constexpr float kWorldBound = 1.0e6f;
+constexpr float kLostDrop = 60000.0f, kLostSpeed = 150.0f;   // P2 lost: fell this far, this fast (per tick, on average)
+constexpr float kSwitchFallDrop = 2000.0f;                    // a look switch while P2 falls this far, this fast: its last good spot is stored
+constexpr float kSteadyStep = 1000.0f;                        // |x/z step| per tick above this: flung, not steady
+constexpr int kLostTicks = 30, kSteadyTicks = 4, kRepeatTicks = 300;
+bool pos_in_world(const float p[3]) {
+    return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) && std::fabs(p[0]) <= kWorldBound && std::fabs(p[1]) <= kWorldBound && std::fabs(p[2]) <= kWorldBound;
+}
+struct P2Guard {
+    bool have = false; float good[3] = {}; uint32_t good_tick = 0;   // P2's last good spot (this epoch, this P2)
+    float prev[3] = {}; bool have_prev = false;
+    int fall_run = 0;      // ticks in a row with y going down
+    float fall_top = 0;    // y on the tick before the current fall run began
+    int steady_run = 0;    // ticks in a row with y not going down and a small x/z step
+    int lost_run = 0;      // ticks in a row lost (a fast fall past kLostDrop)
+    uint32_t last_fix_tick = 0; bool fixed_once = false;
+    bool p1_out = false;   // P1 log-only: out of the world at the last check
+};
+P2Guard g_p2g;
+// P2 (at height y) is in a fall run of more than min_drop from where it began, faster than kLostSpeed per tick
+bool p2_falling_fast(const P2Guard& g, float y, float min_drop) {
+    if (g.fall_run <= 0) return false;
+    float d = g.fall_top - y;
+    return d > min_drop && d > static_cast<float>(g.fall_run) * kLostSpeed;
+}
+bool g_p1_out_seen = false;   // P1 (log only): out of the world at the last check
+struct P2PlaceStats {
+    uint64_t switch_placed = 0, switch_rejected = 0, spawn_placed = 0, place_failed = 0;
+    uint64_t repairs = 0, repairs_far = 0, repairs_low = 0, repairs_p1spot = 0, repair_failed = 0, p1_out = 0;
+    int logs = 0;
+};
+P2PlaceStats g_p2ps;
+void p2_guard_reset(const float* spot) {
+    g_p2g = P2Guard{};
+    if (spot && pos_in_world(spot)) { g_p2g.have = true; std::memcpy(g_p2g.good, spot, 12); g_p2g.good_tick = g_ls_T; }
+}
+bool p2_place_log_ok() { return ++g_p2ps.logs <= 60; }   // the placement / guard lines, per epoch
+
+// at: the spot to build P2 on (the model switch's stored spot), validated; else P1's live position.
+// place_player runs on a switch always (the stored spot, or P1's when it was rejected) and on other
+// spawns for P1's spot with "spawnplace 1".
+void lockstep_spawn_p2(const char* why, const float* at_spot = nullptr) {
     try {
         Value args = Value::object(); args.set("diagUpdates", 0.0);
         std::string m = p2_model_arg();
@@ -12596,13 +12679,38 @@ void lockstep_spawn_p2(const char* why) {
         // At P1's live position: the constructor's own point is the checkpoint the script set (-p),
         // which a cut can leave at floor height (y 0 at the codec after the w12b stairs) or far
         // from where P1 now is. The coincident bodies are then pushed apart (P2 only, collide_mid).
-        if (auto* w = at<unsigned char*>(kPlayerWorkRva)) {
-            float q[3]; std::memcpy(q, w + 0x60, 12);
-            args.set("x", q[0]); args.set("y", q[1]); args.set("z", q[2]);
+        float p1q[3] = {}; bool have_p1 = false;
+        if (auto* w = at<unsigned char*>(kPlayerWorkRva)) { std::memcpy(p1q, w + 0x60, 12); have_p1 = true; }
+        bool use_at = at_spot && pos_in_world(at_spot), have_q = use_at || have_p1;
+        if (at_spot && !use_at) {
+            ++g_p2ps.switch_rejected;
+            if (p2_place_log_ok()) logf("%s: stored P2 pos %.1f %.1f %.1f rejected (out of the world): P1's used (tick %u)", why, at_spot[0], at_spot[1], at_spot[2], g_ls_T);
         }
+        float q[3]; std::memcpy(q, use_at ? at_spot : p1q, 12);
+        if (have_q) { args.set("x", q[0]); args.set("y", q[1]); args.set("z", q[2]); }
         p2_spawn(args);
         g_p2_updates_at_spawn = g_p2_updates;
         logf("lockstep: P2 spawned at tick %u (%s, model %s)", g_ls_T, why, g_p2_model_label.empty() ? "P1's" : g_p2_model_label.c_str());
+        bool placed = false;
+        // A switch (at_spot given) always places, also on P1's spot when the stored one was rejected:
+        // the constructor's map bits are the checkpoint's, which may be another map (no floor).
+        if (g_p2 && have_q && (at_spot || g_spawn_place)) {
+            uint32_t b120 = *reinterpret_cast<uint32_t*>(g_p2 + 0x120), b124 = *reinterpret_cast<uint32_t*>(g_p2 + 0x124), b12c = *reinterpret_cast<uint32_t*>(g_p2 + 0x12C);
+            if (p2_place_log_ok()) logf("%s: P2's map before place: map bits %08X area %08X map id %08X (the constructor's, for the checkpoint)", why, b124, b12c, b120);
+            placed = place_player(g_p2, q);
+            if (placed) { if (use_at) ++g_p2ps.switch_placed; else ++g_p2ps.spawn_placed; }
+            else {
+                ++g_p2ps.place_failed;
+                if (use_at && have_p1) {   // the stored spot may be in another map than the constructor's: P1's spot, as before
+                    alignas(16) float v[4]; std::memcpy(v, g_p2 + 0x60, 16); std::memcpy(v, p1q, 12);
+                    std::memcpy(g_p2 + 0x60, v, 16); std::memcpy(g_p2 + 0x620, v, 16); std::memcpy(g_p2 + 0x630, v, 16);
+                    std::memcpy(q, p1q, 12);
+                }
+                if (p2_place_log_ok()) logf("%s: place_player failed (no collision loaded): P2 left at %.1f %.1f %.1f (%s) (tick %u)", why, q[0], q[1], q[2], use_at && !have_p1 ? "the stored spot" : "P1's spot", g_ls_T);
+            }
+        }
+        p2_guard_reset(g_p2 && have_q ? q : nullptr);
+        g_spawn_diag_left = 6;
         // P2's camera twins must exist before P2's first update: P2 is built inside zones, and the
         // zone's camera request on P2's first check found no twin (lost until P2 left and re-entered).
         if (g_cam_twin) cam_twin_tick();
@@ -12742,6 +12850,15 @@ std::string p2_look_apply(const std::string& target) {   // "" done, else why no
     if (r == "READY" && tanker_now() && wig_look(target)) logf("wig for the switch: %s", wig_load().c_str());
     if (r != "READY") return r;
     std::memcpy(g_switch_pos, g_p2 + 0x60, 12);
+    // P2 out of the world or falling (no floor, flung): its last good spot instead (the guard's state is
+    // simulation state, kept only while the guard is on)
+    if (g_p2_guard && g_p2g.have && (!pos_in_world(g_switch_pos) || p2_falling_fast(g_p2g, g_switch_pos[1], kSwitchFallDrop))) {
+        logf("model switch: P2 at %.1f %.1f %.1f is falling or out of the world: its last good spot (tick %u) stored", g_switch_pos[0], g_switch_pos[1], g_switch_pos[2], g_p2g.good_tick);
+        std::memcpy(g_switch_pos, g_p2g.good, 12);
+    }
+    logf("model switch: P2's stored spot %.1f %.1f %.1f (map bits %08X area %08X map id %08X, +158 %016llX) at tick %u", g_switch_pos[0], g_switch_pos[1], g_switch_pos[2],
+         *reinterpret_cast<uint32_t*>(g_p2 + 0x124), *reinterpret_cast<uint32_t*>(g_p2 + 0x12C), *reinterpret_cast<uint32_t*>(g_p2 + 0x120),
+         static_cast<unsigned long long>(*reinterpret_cast<uint64_t*>(g_p2 + 0x158)), g_ls_T);
     g_p2_model_label = target;
     int nh = p2_remove();
     logf("model switch: P2 and %d helpers marked for removal", nh);
@@ -12786,10 +12903,7 @@ void p2_model_switch_tick() {
             if (!g_p2) looks_unload_unused("model switch");
             else logf("look heap: P2 still exists at the end of the switch: the old look stays loaded for now");
             if (!g_p2 && scene_active()) g_scene_held = true;   // built after the scene instead
-            else if (!g_p2) {
-                lockstep_spawn_p2("model switch");
-                if (g_p2) std::memcpy(g_p2 + 0x60, g_switch_pos, 12);
-            }
+            else if (!g_p2) lockstep_spawn_p2("model switch", g_switch_pos);   // placed at its stored spot (map bits, area, +0x9C, +0x158)
         }
         return;
     }
@@ -13203,6 +13317,7 @@ void ls_epoch_begin() {
             }
             ++g_ls_epoch; g_ls_gd0 = guest_delay(); g_dl_carry_have = false; dl_ctl_reset(); g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_stretch_logs = 0; g_ls_remote_max = 0; g_ls_remote_any = false; lat_epoch_reset();
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0; g_look_req = -1; g_look_inflight = false;
+            p2_guard_reset(nullptr); g_p2ps.logs = 0; g_p1_out_seen = false;   // P2's out-of-world guard: a new epoch has no last good spot
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             g_p2_in_scene = true;   // scenecam: with the exit gate state, on both copies
             g_scene_logs = 0; g_guard_logs = 0; g_outrank_logs = 0; g_guard_logged.clear(); cv_net_reset();   // logs and the display net (this copy)
@@ -13273,6 +13388,85 @@ void ls_guest_apply() {
         ls_refuse(a, g_ls_peer_world);
     }
 }
+// P2's out-of-world guard ("p2guard", shared, default on), once per tick in ls_pre_tick after the
+// spawns, the model switch and the scene hold (the same point of the tick on both copies). P2's
+// last good spot is where it has been steady for kSteadyTicks in a row (y not going down, x/z step
+// <= kSteadyStep): never a point of a fall, so a no-floor fall cannot leave a mid-air spot as the
+// last good one. A put-back target becomes the last good spot only once P2 has been steady there.
+// P2 is put back with place_player at once when its position is out of pos_in_world (not finite or
+// |x| / |y| / |z| > 1e6), or after kLostTicks in a row of a fast fall more than kLostDrop below where
+// the fall began (no fixed y floor: w11a's dock floor is at y -45000). P1's spot is used when there
+// is no last good spot, or when P2 was put back less than kRepeatTicks ago (longer than a no-floor
+// fall takes to be caught again, so a spot that does not hold P2 is not used twice in a row; it may
+// be a wall plane or out of the loaded maps). Skipped while P2 is absent, dying or in a model
+// switch. P1 is only logged (its own falls and deaths stay the game's). Inputs: P2's and P1's work,
+// the tick, P2's status (p2_dying), g_switch_wait, the shared setting: simulation state.
+void p2_guard_tick() {
+    if (auto* p1w = at<unsigned char*>(kPlayerWorkRva)) {
+        float a[3]; std::memcpy(a, p1w + 0x60, 12);
+        bool out = !pos_in_world(a);
+        if (out && !g_p1_out_seen) {
+            ++g_p2ps.p1_out;
+            if (p2_place_log_ok()) logf("outofworld: P1 at %.1f %.1f %.1f (tick %u): logged only", a[0], a[1], a[2], g_ls_T);
+        }
+        g_p1_out_seen = out;
+    }
+    if (!g_p2_guard || !g_p2 || p2_dying() || g_switch_wait > 0) return;
+    P2Guard& g = g_p2g;
+    float p[3]; std::memcpy(p, g_p2 + 0x60, 12);
+    bool off_map = !pos_in_world(p);
+    if (!off_map) {
+        bool down = g.have_prev && p[1] < g.prev[1];
+        bool flung = g.have_prev && (std::fabs(p[0] - g.prev[0]) > kSteadyStep || std::fabs(p[2] - g.prev[2]) > kSteadyStep);
+        if (down) { if (g.fall_run == 0) g.fall_top = g.prev[1]; g.fall_run = std::min(g.fall_run + 1, 1 << 20); }
+        else g.fall_run = 0;
+        g.steady_run = (!down && !flung) ? std::min(g.steady_run + 1, 1 << 20) : 0;
+        std::memcpy(g.prev, p, 12); g.have_prev = true;
+    }
+    bool lost = !off_map && p2_falling_fast(g, p[1], kLostDrop);
+    g.lost_run = lost ? std::min(g.lost_run + 1, 1 << 20) : 0;
+    if (!off_map && !lost) {
+        if (g.steady_run >= kSteadyTicks) { g.have = true; std::memcpy(g.good, p, 12); g.good_tick = g_ls_T; }
+        return;
+    }
+    if (!off_map && g.lost_run < kLostTicks) return;
+    float t[3]; const char* src = "its last good spot";
+    bool again = g.fixed_once && g_ls_T - g.last_fix_tick < static_cast<uint32_t>(kRepeatTicks);
+    auto* p1w = at<unsigned char*>(kPlayerWorkRva);
+    float p1q[3] = {}; if (p1w) std::memcpy(p1q, p1w + 0x60, 12);
+    if (g.have && !again) std::memcpy(t, g.good, 12);
+    else if (p1w && pos_in_world(p1q)) { std::memcpy(t, p1q, 12); src = again ? "P1's spot (out again within 300 ticks of the last put-back)" : "P1's spot (no last good spot)"; ++g_p2ps.repairs_p1spot; }
+    else {
+        ++g_p2ps.repair_failed;
+        if (p2_place_log_ok()) logf("outofworld: P2 at %.1f %.1f %.1f (tick %u): no spot to put it back on", p[0], p[1], p[2], g_ls_T);
+        g.lost_run = 0;   // retried after another kLostTicks (a far P2 is retried each tick, as before)
+        return;
+    }
+    bool ok = place_player(g_p2, t);
+    ++g_p2ps.repairs; ++(off_map ? g_p2ps.repairs_far : g_p2ps.repairs_low);
+    if (!ok) ++g_p2ps.repair_failed;
+    if (p2_place_log_ok())
+        logf("outofworld: P2 at %.1f %.1f %.1f (tick %u, %s) %s %.1f %.1f %.1f (%s, last good at tick %u)", p[0], p[1], p[2], g_ls_T,
+             off_map ? "not finite or beyond 1e6" : "fast fall past 60000 for 30 ticks", ok ? "put back at" : "NOT put back (no collision loaded) at", t[0], t[1], t[2], src, g.good_tick);
+    g.fall_run = 0; g.steady_run = 0; g.lost_run = 0; std::memcpy(g.prev, t, 12); g.have_prev = true;
+    g.last_fix_tick = g_ls_T; g.fixed_once = true;   // the last good spot changes only once P2 is steady at t
+    g_spawn_diag_left = 6;   // diag: P2's next updates
+}
+Value p2place_value() {
+    Value v = Value::object();
+    v.set("guard", g_p2_guard); v.set("spawnPlace", g_spawn_place);
+    v.set("switchPlaced", static_cast<double>(g_p2ps.switch_placed)); v.set("switchRejected", static_cast<double>(g_p2ps.switch_rejected));
+    v.set("spawnPlaced", static_cast<double>(g_p2ps.spawn_placed)); v.set("placeFailed", static_cast<double>(g_p2ps.place_failed));
+    v.set("repairs", static_cast<double>(g_p2ps.repairs)); v.set("repairsFar", static_cast<double>(g_p2ps.repairs_far)); v.set("repairsLow", static_cast<double>(g_p2ps.repairs_low));
+    v.set("repairsP1Spot", static_cast<double>(g_p2ps.repairs_p1spot)); v.set("repairFailed", static_cast<double>(g_p2ps.repair_failed));
+    v.set("p1Out", static_cast<double>(g_p2ps.p1_out));
+    v.set("haveGood", g_p2g.have); v.set("goodTick", static_cast<double>(g_p2g.good_tick));
+    Value gp = Value::array(); if (g_p2g.have) for (float x : g_p2g.good) gp.push(Value(static_cast<double>(x)));
+    v.set("good", gp);
+    v.set("fallRun", static_cast<double>(g_p2g.fall_run)); v.set("lostRun", static_cast<double>(g_p2g.lost_run)); v.set("steadyRun", static_cast<double>(g_p2g.steady_run));
+    return v;
+}
+
 void ls_pre_tick() {
     ls_guest_apply();
     r2_view(false);
@@ -13362,7 +13556,7 @@ void ls_pre_tick() {
             lockstep_spawn_p2(g_p1_free_ticks >= 20 ? "after P1's walk-in" : "walk-in timeout");
         }
     }
-    if (g_ls_active) { p2_model_switch_tick(); scene_tick(); }
+    if (g_ls_active) { p2_model_switch_tick(); scene_tick(); p2_guard_tick(); }
 }
 
 // Can tick g_ls_T run now? (pure: no side effects)
@@ -14358,6 +14552,7 @@ void session_end(int why, bool send_bye) {
     g_sv_guest.have = false;
     g_ft_restore = g_fixed_time != g_fixed_time_cfg;
     g_switch_wait = 0; g_scene_held = false; g_look_req = -1; g_look_inflight = false;
+    p2_guard_reset(nullptr); g_p1_out_seen = false;
     g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_entry_held = false;
     g_p2_in_scene = true;   // scenecam: with the exit gate state
     door_reset();
@@ -15132,6 +15327,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("lifts", lift_value());          // p2lift: elevator ticks held open for P2, departure / Strut lift ticks waiting for P2
         v.set("radar", radar_value());     // radarscreens / radarfollow
         v.set("lockers", lockers_value()); // p2lockers: counters, each player's locker, the stage's lockers
+        v.set("p2place", p2place_value());   // P2's placement on spawns (model switch, spawnplace) and the out-of-world guard (p2guard)
         session_state(v);
         return v;
     });

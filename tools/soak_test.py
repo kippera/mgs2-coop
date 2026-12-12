@@ -11,7 +11,11 @@ zero life), so a fall or a hit does not end the run in a game over. Optional --s
 network simulator on for the whole run (delay, jitter, loss on both copies' sends).
 
 Every 10 s: ticks/s, mismatches, desync tick, delays, holds, both players' life and position, and the
-area on both copies (a printed line). At the end: a summary, PASS when there were no new mismatches
+area on both copies (a printed line). Out of the world, counted from those snapshots (both copies,
+both players): a position that is not finite (null in ls.state) or has |x|, |y| or |z| > 1e6 (no
+fixed y floor: w11a's dock floor is at y -45000; a fall with no floor passes 1e6 in about 2.5 s); and
+P2's out-of-world guard repairs (ls.state p2place.repairs), which catch a fall well before that. At
+the end: a summary, PASS when there were no new mismatches, no out-of-world snapshot, no guard repair
 and both copies are alive.
 Usage: python3 -I soak_test.py [--mins 45] [--sim 20 10 2] [--seed N] [--looks]"""
 import argparse
@@ -58,6 +62,24 @@ def act(c, rnd, guest, looks):
         pass                                   # idle
 
 
+WORLD_BOUND = 1.0e6   # the mod's pos_in_world bound
+
+
+def pos_out(p):
+    """'far' (not finite / |x|, |y| or |z| > 1e6), or None for an in-world position."""
+    if not p: return None   # no such player now
+    if any(v is None for v in p) or any(abs(v) > WORLD_BOUND for v in p): return "far"
+    return None
+
+
+def fmt_pos(p):
+    return [None if v is None else round(v) for v in (p or [])]
+
+
+def guard_repairs(s):
+    return (s.get("p2place") or {}).get("repairs", 0)
+
+
 def snapshot(H, G):
     out = []
     for c in (H, G):
@@ -79,6 +101,8 @@ def main():
     if not all(s["active"] for s in s0):
         print("lockstep is not active on both copies"); return 2
     m0 = [s["mismatches"] for s in s0]
+    g0 = [guard_repairs(s) for s in s0]
+    oow = []                                  # (seconds, copy, player, kind, position)
     # rations for both (gear given to P1 reaches P2 by the gain rule; rations are per player)
     T = max(s["tick"] for s in s0) + 30
     for who in (1, 2):
@@ -117,10 +141,17 @@ def main():
                     tick_last[k] = s[k]["tick"]; epoch_last[k] = s[k].get("epoch")
                 if rates[0]: worst = min(worst, rates[0])
                 lines += 1
+                for k in (0, 1):
+                    for who in ("p1", "p2"):
+                        kind = pos_out(s[k].get(who))
+                        if kind:
+                            oow.append((lines * 10, ("host", "guest")[k], who, kind, fmt_pos(s[k].get(who))))
+                            print(f"OUT OF WORLD: {('host', 'guest')[k]} {who} {kind} at {fmt_pos(s[k].get(who))}", flush=True)
                 print(f"{lines * 10:5d}s area {s[0].get('area')}/{s[1].get('area')} epoch {s[0].get('epoch')} "
                       f"ticks/s {rates[0] and round(rates[0], 1)} mism {s[0]['mismatches'] - m0[0]}/{s[1]['mismatches'] - m0[1]} "
                       f"desync {s[0].get('desyncTick')} delay {s[0].get('myDelay')}/{s[0].get('peerDelay')} "
-                      f"active {s[0]['active']}/{s[1]['active']} p1 {[round(v) for v in s[0]['p1']]} p2 {[round(v) for v in (s[0].get('p2') or [])]}", flush=True)
+                      f"active {s[0]['active']}/{s[1]['active']} p1 {fmt_pos(s[0].get('p1'))} p2 {fmt_pos(s[0].get('p2'))} "
+                      f"repairs {guard_repairs(s[0]) - g0[0]}/{guard_repairs(s[1]) - g0[1]}", flush=True)
     finally:
         if a.sim:
             for c in (H, G):
@@ -132,10 +163,21 @@ def main():
     if crashed: print("CRASH / LOST BRIDGE:", crashed)
     if s1:
         dm = [s1[k]["mismatches"] - m0[k] for k in (0, 1)]
+        dg = [guard_repairs(s1[k]) - g0[k] for k in (0, 1)]
         print(f"mismatches +{dm[0]} / +{dm[1]}; desyncTick {s1[0].get('desyncTick')}; worst 10-s ticks/s {round(worst, 1)}; "
               f"epochs {s0[0].get('epoch')} -> {s1[0].get('epoch')}; active {s1[0]['active']}/{s1[1]['active']}")
-        print("PASS" if not crashed and dm == [0, 0] else "FAIL")
-        return 0 if not crashed and dm == [0, 0] else 1
+        pp = [s1[k].get("p2place") or {} for k in (0, 1)]
+        print(f"out of world: {len(oow)} snapshot(s); P2 guard repairs +{dg[0]} / +{dg[1]}; "
+              f"switch placements {pp[0].get('switchPlaced')}/{pp[1].get('switchPlaced')}, rejected {pp[0].get('switchRejected')}/{pp[1].get('switchRejected')}; "
+              f"P1 out (logged only) {pp[0].get('p1Out')}/{pp[1].get('p1Out')}")
+        for t, cp, who, kind, p in oow[:20]: print(f"  {t:5d}s {cp} {who} {kind} at {p}")
+        reasons = []
+        if crashed: reasons.append("crash / lost bridge")
+        if dm != [0, 0]: reasons.append("mismatches")
+        if oow: reasons.append(f"out of world ({len(oow)} snapshot(s))")
+        if dg != [0, 0]: reasons.append(f"P2 guard repairs ({dg[0]}/{dg[1]})")
+        print("PASS" if not reasons else "FAIL: " + ", ".join(reasons))
+        return 0 if not reasons else 1
     print("FAIL"); return 1
 
 
