@@ -8507,7 +8507,7 @@ bool boss_sub_type(uint32_t u) { return u == 0x580910 || u == 0x5BDFF0 || u == 0
 // exactly 0, the killed argument 1) and an attacker record with flags 4 (a life bit, no stamina bit, not
 // bit 1: no hit sound 0x86, no difficulty-gated +0x14FA write); its one RNG draw (0x276A5A, the hit
 // sound) happens on both copies at the same tick. Refused at the tick when she is already down (life or
-// stamina <= 0, or w+0x13E0 bit 27). The prologue, the life sub and the proc load are checked at install.
+// stamina <= 0; w+0x13E0 bit 27 is not a defeat bit: a live Olga had 0x0C0600D4 in a test). The prologue, the life sub and the proc load are checked at install.
 // Solidus (see "Solidus"): his hit callbacks add the damage to the pending dwords W+0x1764 (life) / +0x1768
 // (stamina) and set W+0x1640 bit 17 (0x56B830 / 0x56B67A, 0x56B912); his update takes the pending damage
 // off the life / stamina words W+0x3A8 / +0x3B8 and clamps them at 0 (0x568D80..0x568DD1), then the think's
@@ -8586,7 +8586,7 @@ void boss_kill_apply() {
         auto& life = *reinterpret_cast<int16_t*>(a + 0x142A);
         int16_t stam = *reinterpret_cast<int16_t*>(a + 0x142C);
         uint32_t fl = *reinterpret_cast<uint32_t*>(a + 0x13E0);
-        if (life <= 0 || stam <= 0 || (fl & 0x8000000)) std::snprintf(buf, sizeof buf, "olga already down (life %d stamina %d flags %08X) at tick %u", life, stam, fl, g_ls_T);
+        if (life <= 0 || stam <= 0) std::snprintf(buf, sizeof buf, "olga already down (life %d stamina %d flags %08X) at tick %u", life, stam, fl, g_ls_T);
         else {
             alignas(16) unsigned char hit[0x100] = {}, atk[0x100] = {};
             int32_t dmg = life;
