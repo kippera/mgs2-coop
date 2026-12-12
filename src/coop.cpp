@@ -7630,7 +7630,18 @@ const char* olga_ptr_class(unsigned char* w, unsigned char* p, const BossSide (&
     }
     return "other";
 }
+// olgaseed (see g_olga_seed): olga_seed_in seeds the effect RNG for an update outside a lockstep tick
+// and returns this copy's value, olga_seed_out logs and puts it back
+uint32_t olga_seed_in(unsigned char* w, bool* seeded);
+void olga_seed_out(unsigned char* w, uint32_t saved);
+void hooked_olga_body(unsigned char* w);
 void hooked_olga(unsigned char* w) {
+    bool seeded = false;
+    uint32_t saved = olga_seed_in(w, &seeded);
+    hooked_olga_body(w);
+    if (seeded) olga_seed_out(w, saved);
+}
+void hooked_olga_body(unsigned char* w) {
     if (!g_boss_near || !boss_outside()) { g_olga_hook.call<void>(w); return; }
     auto it = g_boss_tgt.find(w);
     BossSide s[3]; boss_sides(s);
@@ -11209,6 +11220,10 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "rng2level %d", &v) == 1) { extern bool g_r2_level; g_r2_level = v != 0; }   // shared (sim setting): reseed the effect RNG at the start of every actor level too (see r2_mid)
         else if (std::sscanf(line, "rng2actor %d", &v) == 1) { extern bool g_r2_actor; g_r2_actor = v != 0; }   // shared (sim setting): reseed the effect RNG before every actor's update (see r2_mid); supersedes rng2level
         else if (std::sscanf(line, "flashalign %d", &v) == 1) { extern bool g_flash_align; g_flash_align = v != 0; }   // shared (sim setting): line up the lightning-flash emitters at tick 21 (see flash_align)
+        else if (std::sscanf(line, "rng2early %d", &v) == 1) { extern bool g_r2_early; g_r2_early = v != 0; }   // shared (sim setting): the effect-RNG reseeds also in ticks 0..20, from the host's tick-0 value (see rng2early)
+        else if (std::sscanf(line, "olgaseed %d", &v) == 1) { extern bool g_olga_seed; g_olga_seed = v != 0; }   // shared (sim setting): Olga's updates outside a lockstep tick run on an agreed effect RNG (see olgaseed)
+        else if (std::sscanf(line, "olgadiag %d", &v) == 1) { extern int g_olga_diag; g_olga_diag = v; }   // diagnostic (this copy's log only): Olga's decision state (see olga_diag_tick)
+        else if (std::sscanf(line, "olgadump %d", &v) == 1) { extern int g_olga_dump; g_olga_dump = v; }   // diagnostic (this copy's file only, needs olgadiag): Olga's work for the first N ticks of an epoch (see olga_dump_tick)
         else if (std::sscanf(line, "p2guard %d", &v) == 1) g_p2_guard = v != 0;         // shared (sim setting): P2's out-of-world guard
         else if (std::sscanf(line, "spawnplace %d", &v) == 1) g_spawn_place = v != 0;   // shared (sim setting): place_player on every P2 spawn
         else if (std::sscanf(line, "lookbudget %d", &v) == 1) g_look_budget = std::max(v, 0);   // shared (sim setting): bytes of heap 2 the mod's loads may hold per area
@@ -11865,6 +11880,26 @@ bool g_r2_reseed = true;   // reseed the effect RNG every tick after tick 20 (se
 bool g_r2_level = true;    // with rng2reseed: also reseed it at the start of actor levels 1..11 (see r2_mid; shared setting "rng2level")
 bool g_r2_actor = true;    // with rng2reseed: reseed it before every actor of levels 0..11 instead (see r2_mid; shared setting "rng2actor"; supersedes rng2level)
 bool g_flash_align = true; // re-roll the lightning-flash emitters' slot countdowns from shared values at tick kRng2Tick + 1 (see flash_align; shared setting "flashalign")
+// rng2early (shared setting, default on; sim hook bit SH_RNG2EARLY, needs the r2_mid hook): the
+// per-actor / per-level / tick-start reseeds (rng2actor / rng2level / rng2reseed) also run in ticks
+// 0..kRng2Tick, from the host's tick-0 effect RNG (g_ls_rng2, which the guest takes in ls_guest_apply
+// before its tick 0). Until now those ticks ran every actor on each copy's own drift (the guest's
+// value at tick 20 differed from the host's in every logged run, e.g. Boss Survival run5 f2:
+// B7CF3857 vs B7D6064D), and an actor that draws then (Olga's step 0x223800: w+0x14EC / +0x14F0 at
+// 0x223854..0x22387E) kept a per-copy value that no part hashes. See olgaseed / olgadiag.
+bool g_r2_early = true;
+// olgaseed (shared setting, default on; sim hook bit SH_OLGASEED, needs the Olga update hook 0x1FAC70):
+// Olga's updates outside a lockstep tick in a session (the one before the epoch start: her reset step
+// 0x227B20 -> 0x22A0B0 draws the effect RNG at 0x22A262..0x22A2A9 for her cover node w+0x1520, the
+// side bit w+0x13E0 0x800 / 0x1000 and her destination w+0x14B0 = node + 0x20 / 0x30, and shifts the
+// node history w+0x1500 / +0x1508) run on a value both copies compute (session nonce, epoch, the
+// count of such updates), and the copy's own value is put back after. See olga_seed_in.
+bool g_olga_seed = true;
+// olgadiag (config, per copy, logging only, default 1): Olga's decision state per tick (see olga_diag_tick).
+int g_olga_diag = 1;
+// olgadump N (config, per copy, default 450): Olga's whole work and the pointer bases for her first N
+// ticks of each epoch to plugins/mgs2coop_olga_e<epoch>.bin (see olga_dump_tick; compare offline).
+int g_olga_dump = 450;
 // Saving in a session: the host's game writes its save as usual, the guest's never does. The card
 // manager's write handlers (op 8 save 0xFB450, op 4 0xFBA80, op 6 0xF88A0, op 10 0xF8590; rcx =
 // manager) return 0 while busy, then 1 / -1 / -2, and 0xF55A0 runs the game's own epilogue (on a
@@ -12586,6 +12621,7 @@ std::string fpin_text(const FpIn& q) {
     return b;
 }
 void fp_peer_send(uint32_t tick);
+void olga_diag_dump(uint32_t tick);
 void ls_log_parts(uint32_t tick) {
     // the input ring: the last 8 ticks of what reached the menus and the pause (see FpIn)
     for (uint32_t t = tick >= 7 ? tick - 7 : 0; t <= tick; ++t) {
@@ -12624,6 +12660,7 @@ void ls_log_parts(uint32_t tick) {
                 logf("lockstep:   L%d tick %u:%s", i, t, l.c_str());
             }
     }
+    olga_diag_dump(tick);   // olgadiag: Olga's decision state, the last 12 ticks
     alloc_log(tick >= 1 ? tick - 1 : 0, tick);   // who made actors in the desync tick and the one before
     snd_log(tick >= 1 ? tick - 1 : 0, tick + 1);   // sound starts around it (fpsound: a sound-only mismatch)
 }
@@ -12885,8 +12922,9 @@ void lat_minute() {
     logf("latency: %.0f s, %s ticks; delays host %d guest %d (changes up %llu down %llu); pass ms p10/p50/p90/max %s; holds/frames%s; slack ms p10/p50/p90/min input %s sound %s%s",
          (now - last) / 1000.0, epoch0 == g_ls_epoch ? std::to_string(g_ls_T - tick0).c_str() : "(new epoch)", host_delay(), guest_delay(),
          static_cast<unsigned long long>(g_dl_ups), static_cast<unsigned long long>(g_dl_downs), pass, hb, sin, ssnd, rt);
-    logf("rng2: rng2actor %d, rng2level %d, rng2reseed %d; reseeds actor %llu level %llu; life ledger %zu live, %llu buried, %llu allocs", g_r2_actor ? 1 : 0, g_r2_level ? 1 : 0, g_r2_reseed ? 1 : 0,
-         static_cast<unsigned long long>(g_r2_act_count), static_cast<unsigned long long>(g_r2_lv_count), g_life.size(), static_cast<unsigned long long>(g_grave_n), static_cast<unsigned long long>(g_alloc_n));
+    extern bool g_r2_early; extern uint64_t g_r2_early_count;
+    logf("rng2: rng2actor %d, rng2level %d, rng2reseed %d, rng2early %d; reseeds actor %llu level %llu (in ticks 0..20: %llu); life ledger %zu live, %llu buried, %llu allocs", g_r2_actor ? 1 : 0, g_r2_level ? 1 : 0, g_r2_reseed ? 1 : 0, g_r2_early ? 1 : 0,
+         static_cast<unsigned long long>(g_r2_act_count), static_cast<unsigned long long>(g_r2_lv_count), static_cast<unsigned long long>(g_r2_early_count), g_life.size(), static_cast<unsigned long long>(g_grave_n), static_cast<unsigned long long>(g_alloc_n));
     last = now; std::memcpy(holds0, g_holds_by, sizeof holds0); std::memcpy(frames0, g_hold_frames_by, sizeof frames0); tick0 = g_ls_T; epoch0 = g_ls_epoch; pass0 = g_lat_pass.n; sin0 = g_lat_slack_in.n; ssnd0 = g_lat_slack_snd.n;
 }
 
@@ -14217,7 +14255,8 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // (0x6466D0) and the allocator hook (a voice line started in the tick); see voicesync.
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
-             SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_FLASHALIGN = 0x80000, SH_P2HATCH = 0x100000, SH_VOICESYNC = 0x200000 };
+             SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_FLASHALIGN = 0x80000, SH_P2HATCH = 0x100000, SH_VOICESYNC = 0x200000,
+             SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -14260,7 +14299,8 @@ int sim_hook_mask() {
     if (g_irbeam_hook) m |= SH_IRBEAMP2;
     if (g_readwait_hook) m |= SH_READWAIT;
     if (ml_hooks() == 0xFF && g_ml_tables_ok) m |= SH_MOUSELOOK;
-    if (g_r2_mid) m |= SH_RNG2LEVEL | SH_RNG2ACTOR;
+    if (g_r2_mid) m |= SH_RNG2LEVEL | SH_RNG2ACTOR | SH_RNG2EARLY;   // rng2early: the same mid hook, no hook of its own
+    if (olga_hooked()) m |= SH_OLGASEED;   // olgaseed: Olga's update hook (seeds only outside lockstep ticks)
     m |= SH_FLASHALIGN;   // no hook: this build has flash_align
     if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook) m |= SH_P2HATCH;   // see "P2 opens the hatches"
     if (bossnear_hooked() && !cam_wraps_objects()) m |= SH_BOSSNEAR;   // all or nothing: one bit cannot describe a partial set; no per-copy camera wrap (see "bosses target either player")
@@ -14280,7 +14320,8 @@ void sim_hooks_agree() {
                            {SH_RNG2LEVEL, "rng2level", &g_r2_level, false}, {SH_RNG2ACTOR, "rng2actor", &g_r2_actor, false},
                            {SH_BOSSNEAR, "bossnear", &g_boss_near, false}, {SH_FLASHALIGN, "flashalign", &g_flash_align, false},
                            {SH_P2HATCH, "p2hatch", &g_p2_hatch, false},
-                           {SH_VOICESYNC, "voicesync", &g_voice_sync, false}};
+                           {SH_VOICESYNC, "voicesync", &g_voice_sync, false},
+                           {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -14296,9 +14337,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -14308,6 +14349,7 @@ const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
         {"delay", 'i', &g_ls_delay, false}, {"hostdelay", 'i', &g_ls_delay_host, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
         {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"twinretire", 'b', &g_twin_retire, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false}, {"flashalign", 'b', &g_flash_align, false},
+        {"rng2early", 'b', &g_r2_early, false}, {"olgaseed", 'b', &g_olga_seed, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"modelguard", 'b', &g_model_guard, false}, {"lookbudget", 'i', &g_look_budget, false}, {"cachereserve", 'i', &g_cache_reserve, false},
@@ -17406,6 +17448,12 @@ void ls_pre_tick() {
         x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16;
         at<uint32_t>(0x98AE08) = x;
     }
+    // rng2early: ticks 1..kRng2Tick-1 start from a shared value too (tick 0 starts from the host's value
+    // itself, tick kRng2Tick from the hand-over above); the in-tick reseeds then run from r2_base
+    if (g_r2_early && g_r2_reseed && g_ls_active && g_ls_T >= 1 && g_ls_T < kRng2Tick && g_ls_have_clock0 && (g_ls_role != 2 || g_ls_clock0_applied)) {
+        uint32_t x = (g_ls_rng2 ^ 0x6A09E667u) ^ (g_ls_epoch * 0x85EBCA6Bu) ^ (g_ls_T * 0x9E3779B9u);
+        at<uint32_t>(0x98AE08) = r2_mix(x);
+    }
     // flashalign: the emitters' area-build countdowns re-rolled from shared values (see flash_align);
     // after the reseed, before this tick's actors run, on both copies on the same tick
     if (g_flash_align && g_r2_reseed && g_r2_actor && g_ls_active && g_ls_rng2k_have) {
@@ -18691,6 +18739,19 @@ uint64_t node_update(unsigned char* p) {
     return upd;
 }
 uint32_t r2_mix(uint32_t x) { x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16; return x; }
+// The base of the in-tick reseeds (r2_mid) this tick, false: none. After the tick-20 hand-over the host's
+// tick-20 value, as before. rng2early: in ticks 0..kRng2Tick the host's tick-0 value g_ls_rng2 (the host
+// set it at its epoch start; the guest has it once ls_guest_apply took it, before its tick 0), salted so a
+// tick-T value differs from the later formula's. Both copies take the same branch on the same tick: the
+// settings are shared and g_ls_T, g_ls_epoch agree.
+uint64_t g_r2_early_count = 0;
+bool r2_base(uint32_t* base) {
+    if (!g_r2_reseed || !g_ls_active) return false;
+    if (g_ls_T > kRng2Tick) { if (!g_ls_rng2k_have) return false; *base = g_ls_rng2k; return true; }
+    if (!g_r2_early || !g_ls_have_clock0 || (g_ls_role == 2 && !g_ls_clock0_applied)) return false;
+    *base = g_ls_rng2 ^ 0x6A09E667u;
+    return true;
+}
 void r2_mid(SafetyHookContext& ctx) {
     auto* a = reinterpret_cast<unsigned char*>(ctx.rcx);
     uint64_t raw = 0, nxt = 0;
@@ -18718,12 +18779,13 @@ void r2_mid(SafetyHookContext& ctx) {
     bool clock = (L == 0 && rva == 0x084C30) || (L == 11 && rva == 0x084C90);   // left out of the fingerprint: not counted
     if (raw && !clock) ++g_r2_run_n;
     // after the probe's charge to the previous actor, before this node's update (call rax, 0xA8E45)
-    if (!g_r2_reseed || !g_ls_active || g_ls_T <= kRng2Tick || !g_ls_rng2k_have) return;
+    uint32_t base = 0;   // the shared value the reseeds derive from (rng2early: the host's tick-0 value in ticks 0..kRng2Tick)
+    if (!r2_base(&base)) return;
     if (g_r2_actor) {
         if (!raw) return;   // no update: not hashed, nothing runs
-        uint32_t x = r2_mix(g_ls_rng2k ^ (g_ls_epoch * 0x85EBCA6Bu) ^ (g_ls_T * 0x9E3779B9u) ^ ((L + 1) * 0xC2B2AE35u) ^ ((k + 1) * 0x27D4EB2Fu));
+        uint32_t x = r2_mix(base ^ (g_ls_epoch * 0x85EBCA6Bu) ^ (g_ls_T * 0x9E3779B9u) ^ ((L + 1) * 0xC2B2AE35u) ^ ((k + 1) * 0x27D4EB2Fu));
         at<uint32_t>(0x98AE08) = x;
-        ++g_r2_act_count;
+        ++g_r2_act_count; if (g_ls_T <= kRng2Tick) ++g_r2_early_count;
         if (g_r2_probe) g_r2_last = x;   // the next head charges only this actor's own draws (no pair: kR2Cap)
         return;
     }
@@ -18731,9 +18793,9 @@ void r2_mid(SafetyHookContext& ctx) {
     if (g_r2_lv_T != g_ls_T || g_r2_lv_ep != g_ls_epoch) { g_r2_lv_T = g_ls_T; g_r2_lv_ep = g_ls_epoch; g_r2_lv_mask = 0; }
     if (L >= 1 && !(g_r2_lv_mask & (1u << L))) {
         g_r2_lv_mask |= 1u << L;
-        uint32_t x = r2_mix(g_ls_rng2k ^ (g_ls_epoch * 0x85EBCA6Bu) ^ (g_ls_T * 0x9E3779B9u) ^ ((L + 1) * 0xC2B2AE35u));
+        uint32_t x = r2_mix(base ^ (g_ls_epoch * 0x85EBCA6Bu) ^ (g_ls_T * 0x9E3779B9u) ^ ((L + 1) * 0xC2B2AE35u));
         at<uint32_t>(0x98AE08) = x;
-        ++g_r2_lv_count;
+        ++g_r2_lv_count; if (g_ls_T <= kRng2Tick) ++g_r2_early_count;
         if (g_r2_probe) {   // not charged to the previous actor: recorded as the level's own pair
             R2Tick& r = g_r2_ring[g_ls_T % 128];
             if (r.ch.size() < kR2Cap) r.ch.push_back({0xFFFF0000u + L, x, 0});
@@ -18766,6 +18828,232 @@ void r2_view(bool post) {   // rng2probe: the main view block (0x1552280, 0x340)
     if (r.tick != g_ls_T || r.epoch != g_ls_epoch) { r.tick = g_ls_T; r.epoch = g_ls_epoch; r.ch.clear(); r.view_pre = r.view_post = 0; }
     uint32_t h = fnv(g_base + 0x1552280, 0x340);
     if (post) r.view_post = h; else { r.view_pre = h; std::memcpy(r.cam, g_base + 0x1552350, 16); std::memcpy(r.cam + 4, g_base + 0x17DF1A8, 16); }
+}
+// ---- olgaseed / olgadiag (Boss Survival run5 f2: Olga parted at tick 383 with every hashed part equal
+// until then; the fingerprint holds only her position w+0x40 and the target byte) ----
+// olgaseed: see g_olga_seed. Outside a lockstep tick (g_ls_active false: the update in the frame
+// before the epoch start, VERIFIED in run5 f2's logs on both copies: "first update ... step 227B20"
+// before "epoch 1 starts") her update draws each copy's own effect RNG (the guest takes the host's
+// value only in ls_guest_apply, after it). Her reset step 0x227B20 calls 0x22A0B0, which draws it at
+// 0x22A262..0x22A2A9 (VERIFIED, text.asm) and sets the cover node w+0x1520, the side bits w+0x13E0
+// 0x800 / 0x1000, 0x400, 0x8000, the destination w+0x14B0 and the node history w+0x1500 / +0x1508;
+// step 0x223570 turns her to w+0x14B0 (w+0x6A) and step 0x223790 walks to it (0x229080), and the
+// think's next 0x22A0B0 (0x228B16) masks its choice by that history. None of it is hashed.
+// Both copies count these updates from the same point (g_ls_epoch changes on both at the epoch start)
+// and seed update n with r2_mix(session nonce, epoch + 1, n); this copy's value is put back after, so
+// the rest of the frame (per copy anyway, the guest's value is replaced at tick 0) is unchanged.
+uint64_t g_olga_seed_ep = ~0ull; uint32_t g_olga_seed_n = 0, g_olga_out_n = 0;   // the session nonce and epoch count the counters belong to; seeded / all updates outside lockstep
+uint64_t olga_ep_key(uint32_t ep) { return (static_cast<uint64_t>(g_session_nonce) << 32) | ep; }
+uint32_t g_olga_seed_val = 0;
+uint32_t olga_seed_in(unsigned char* w, bool* seeded) {
+    (void)w;
+    uint32_t saved = at<uint32_t>(0x98AE08);
+    *seeded = false;
+    if (g_ls_active) return saved;   // a lockstep tick: r2_mid reseeds (rng2actor, rng2early)
+    if (g_olga_seed_ep != olga_ep_key(g_ls_epoch)) { g_olga_seed_ep = olga_ep_key(g_ls_epoch); g_olga_seed_n = 0; g_olga_out_n = 0; }
+    ++g_olga_out_n;
+    if (!g_olga_seed || !g_session || !g_ls_role || !boss_outside()) return saved;
+    uint32_t x = r2_mix(g_session_nonce ^ ((g_ls_epoch + 1) * 0x85EBCA6Bu) ^ ((g_olga_seed_n + 1) * 0x27D4EB2Fu) ^ 0x01A5EED5u);
+    ++g_olga_seed_n;
+    g_olga_seed_val = x;
+    at<uint32_t>(0x98AE08) = x;
+    *seeded = true;
+    return saved;
+}
+// Olga's work size: her ctor 0x1FAD80 asks the allocator 0xA89E0 for 0x1560 bytes (0x1FAD9B, VERIFIED);
+// nothing past it is hers, so the diagnostics never read beyond it
+constexpr size_t kOlgaWork = 0x1560;
+// A pointer Olga holds as a value both copies can compare: 0 null; 0x1000_0000 | offset into her cover
+// nodes [w+0x1510]; 0x3000_0000 | offset into her work; 0x5000_0000 | offset into her model [w+0x270];
+// 0x4000_k000 | n: player k's bone n (0xF00 control, 0xF01 camera); 0x6k00_0000 | offset into player k's
+// control; 0x2000_0000 | RVA in the image; 0xFFFFFFFF anything else (heap, per copy).
+uint32_t olga_pref(unsigned char* w, unsigned char* p, const BossSide (&s)[3]) {
+    if (!p) return 0;
+    uintptr_t q = reinterpret_cast<uintptr_t>(p);
+    auto in = [q](const unsigned char* b, uintptr_t n) { uintptr_t a = reinterpret_cast<uintptr_t>(b); return b && q >= a && q < a + n; };
+    auto* nodes = *reinterpret_cast<unsigned char**>(w + 0x1510);
+    if (in(nodes, 0x1000)) return 0x10000000u | static_cast<uint32_t>(q - reinterpret_cast<uintptr_t>(nodes));
+    if (in(w, kOlgaWork)) return 0x30000000u | static_cast<uint32_t>(q - reinterpret_cast<uintptr_t>(w));
+    auto* m = *reinterpret_cast<unsigned char**>(w + 0x270);
+    if (in(m, 0x2000)) return 0x50000000u | static_cast<uint32_t>(q - reinterpret_cast<uintptr_t>(m));
+    for (uint32_t k = 1; k <= 2; ++k) {
+        if (s[k].ctl && p == s[k].ctl) return 0x40000000u | (k << 12) | 0xF00;
+        if (s[k].cam && p == s[k].cam) return 0x40000000u | (k << 12) | 0xF01;
+        int b = olga_bone_idx(s[k].bones, p);
+        if (b >= 0) return 0x40000000u | (k << 12) | static_cast<uint32_t>(b);
+        if (in(s[k].ctl, 0x2000)) return 0x60000000u | (k << 24) | static_cast<uint32_t>(q - reinterpret_cast<uintptr_t>(s[k].ctl));
+    }
+    if (in(g_base, 0x2000000)) return 0x20000000u | static_cast<uint32_t>(q - reinterpret_cast<uintptr_t>(g_base));
+    return 0xFFFFFFFFu;
+}
+unsigned char* olga_ptr(unsigned char* w, uint32_t off) { return *reinterpret_cast<unsigned char**>(w + off); }
+// her cover choice in one line (no pointer values): node, destination, history, flags
+std::string olga_brief(unsigned char* w, const BossSide (&s)[3]) {
+    char b[200];
+    std::snprintf(b, sizeof b, "step %06X seq %X node %X dest %X hist %X %X flags %08X %08X %08X",
+                  olga_step(w), olga_pref(w, olga_ptr(w, 0x13F8), s), olga_pref(w, olga_ptr(w, 0x1520), s), olga_pref(w, olga_ptr(w, 0x14B0), s),
+                  olga_pref(w, olga_ptr(w, 0x1500), s), olga_pref(w, olga_ptr(w, 0x1508), s),
+                  *reinterpret_cast<uint32_t*>(w + 0x13E0), *reinterpret_cast<uint32_t*>(w + 0x13E4), *reinterpret_cast<uint32_t*>(w + 0x13E8));
+    return b;
+}
+void olga_seed_out(unsigned char* w, uint32_t saved) {
+    uint32_t after = at<uint32_t>(0x98AE08);
+    if (g_olga_seed_n <= 6) {
+        BossSide s[3]; boss_sides(s);
+        uint32_t st = r2_steps(g_olga_seed_val, after);
+        char sb[16]; if (st == kR2NoSteps) std::snprintf(sb, sizeof sb, "?"); else std::snprintf(sb, sizeof sb, "%u", st);
+        logf("olgaseed: before epoch %u, Olga's update %u outside lockstep ran on the shared effect RNG %08X (%s draw(s)); after it: %s (this copy's own value %08X put back)",
+             g_ls_epoch + 1, g_olga_seed_n, g_olga_seed_val, sb, olga_brief(w, s).c_str(), saved);
+    }
+    at<uint32_t>(0x98AE08) = saved;
+}
+// gpOsContext+0x1C (Engine.dll data import at 0x722118, read by 0x25970 to set [0x1659B40]); -1: unreadable
+int os_ctx_1c() {
+    auto* iat = at<unsigned char*>(0x722118);
+    if (!iat || mem_readable(reinterpret_cast<uint64_t>(iat)) < 8) return -1;
+    auto* ctx = *reinterpret_cast<unsigned char**>(iat);
+    if (!ctx || mem_readable(reinterpret_cast<uint64_t>(ctx + 0x1C)) < 4) return -1;
+    return *reinterpret_cast<int*>(ctx + 0x1C);
+}
+// olgadiag (config "olgadiag", default 1, this copy's log only, read-only, after each lockstep tick):
+// Olga's decision state, pointers as olga_pref values, so the two logs compare line by line.
+// - "olgadiag: e E t T h H cam0 C cam1 C bones1 B bones2 B fc F": every tick up to 31, then every 8th tick up
+//   to 2047, then every 128th. h: the decision fields below; cam0 / cam1: camera slot 0 [0x17DF6A0] / slot 1
+//   [0x17DF6A8] +0..0xF (0x21D5D9 reads slot 0's +4 with no first-person test; slot 1 is P2's, whose camera
+//   twins differ per copy from P2's spawn, so it is kept apart); bones1 / bones2: P1's / P2's bones 0 and
+//   0xB (+0x140, +0x11C0: her aim height and sight point); fc: the frame counter [0x17DBC78] (her taunt /
+//   phase timers, 0x21E8DA).
+// - "olgadiag: e E t T event: ...": whenever her step, sequence, flags, node, destination, history, look /
+//   target class or talking flag change (up to 600 lines an epoch).
+// - At a DESYNC (ls_log_parts, the first 3 an epoch): the last 12 ticks field by field.
+// The first tick whose line differs between the logs names the field, without a packet change.
+struct OlgaRec {
+    uint32_t ep = 0, tick = 0xFFFFFFFFu;
+    float pos[3], vel[3]; int16_t r62, r6a;
+    uint32_t f0, f4, f8, seq, step, talk, c139c, c153c; uint16_t c152c, c1540;
+    unsigned char c1420[16], c14ec[12], aim[32], own[32];
+    uint32_t p1460, p1468, n14b0, n14b8, n1500, n1508, n1520, n1510;
+    uint32_t h, cam, cam1, bones, bones2, fc;   // cam: slot 0 [0x17DF6A0], cam1: slot 1 [0x17DF6A8]; bones: P1's, bones2: P2's
+};
+OlgaRec g_olga_ring[64];
+int g_olga_dumps = 0; uint64_t g_olga_dump_ep = ~0ull;
+void olga_rec_read(unsigned char* w, OlgaRec& r) {
+    BossSide s[3]; boss_sides(s);
+    r.ep = g_ls_epoch; r.tick = g_ls_T;
+    std::memcpy(r.pos, w + 0x40, 12); std::memcpy(r.vel, w + 0x50, 12);
+    std::memcpy(&r.r62, w + 0x62, 2); std::memcpy(&r.r6a, w + 0x6A, 2);
+    auto u32 = [w](uint32_t o) { uint32_t v; std::memcpy(&v, w + o, 4); return v; };
+    auto u16 = [w](uint32_t o) { uint16_t v; std::memcpy(&v, w + o, 2); return v; };
+    r.f0 = u32(0x13E0); r.f4 = u32(0x13E4); r.f8 = u32(0x13E8); r.talk = u32(0x1380); r.c139c = u32(0x139C); r.c153c = u32(0x153C);
+    r.c152c = u16(0x152C); r.c1540 = u16(0x1540);
+    r.seq = olga_pref(w, olga_ptr(w, 0x13F8), s); r.step = olga_step(w);
+    std::memcpy(r.c1420, w + 0x1420, 16); std::memcpy(r.c14ec, w + 0x14EC, 12);
+    std::memcpy(r.aim, w + 0x1440, 32); std::memcpy(r.own, w + 0x1470, 32);
+    r.p1460 = olga_pref(w, olga_ptr(w, 0x1460), s); r.p1468 = olga_pref(w, olga_ptr(w, 0x1468), s);
+    r.n14b0 = olga_pref(w, olga_ptr(w, 0x14B0), s); r.n14b8 = olga_pref(w, olga_ptr(w, 0x14B8), s);
+    r.n1500 = olga_pref(w, olga_ptr(w, 0x1500), s); r.n1508 = olga_pref(w, olga_ptr(w, 0x1508), s);
+    r.n1520 = olga_pref(w, olga_ptr(w, 0x1520), s);
+    {   // the node table itself: an image RVA, or "heap" (per copy)
+        uintptr_t q = reinterpret_cast<uintptr_t>(olga_ptr(w, 0x1510)), a = reinterpret_cast<uintptr_t>(g_base);
+        r.n1510 = !q ? 0 : (q >= a && q < a + 0x2000000) ? 0x20000000u | static_cast<uint32_t>(q - a) : 0xFFFFFFFFu;
+    }
+    uint32_t h = 2166136261u;
+    auto mix = [&h](const void* p, size_t n) { auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 16777619u; } };
+    mix(r.pos, 12); mix(r.vel, 12); mix(&r.r62, 2); mix(&r.r6a, 2);
+    mix(&r.f0, 4); mix(&r.f4, 4); mix(&r.f8, 4); mix(&r.seq, 4); mix(&r.step, 4); mix(&r.talk, 4); mix(&r.c139c, 4); mix(&r.c153c, 4);
+    mix(&r.c152c, 2); mix(&r.c1540, 2); mix(r.c1420, 16); mix(r.c14ec, 12); mix(r.aim, 32); mix(r.own, 32);
+    mix(&r.p1460, 4); mix(&r.p1468, 4); mix(&r.n14b0, 4); mix(&r.n14b8, 4); mix(&r.n1500, 4); mix(&r.n1508, 4); mix(&r.n1520, 4); mix(&r.n1510, 4);
+    r.h = h;
+    auto span = [](unsigned char* p, size_t n, uint32_t& x) {
+        unsigned char z[16] = {};
+        const unsigned char* b = p && readable_span(p, n) >= n ? p : z;
+        for (size_t i = 0; i < n; ++i) { x ^= b[i]; x *= 16777619u; }
+    };
+    r.cam = 2166136261u; span(at<unsigned char*>(0x17DF6A0), 16, r.cam);
+    r.cam1 = 2166136261u; span(at<unsigned char*>(0x17DF6A8), 16, r.cam1);
+    r.bones = r.bones2 = 2166136261u;
+    for (int k = 1; k <= 2; ++k) { uint32_t& bh = k == 1 ? r.bones : r.bones2; span(s[k].bones ? s[k].bones + 0x140 : nullptr, 16, bh); span(s[k].bones ? s[k].bones + 0x11C0 : nullptr, 16, bh); }
+    r.fc = at<uint32_t>(0x17DBC78);
+}
+// olgadump: one record per lockstep tick (ticks 0..g_olga_dump-1 of an epoch with a live Olga), read-only,
+// after the tick: "OLGA", epoch, tick, then 10 qwords of this copy's pointer bases (image, her work, her
+// nodes [w+0x1510], her model [w+0x270], P1 control / bones / camera, P2 control / bones / camera) so an
+// offline compare can turn her pointers into offsets; her work 0..0x1600; the camera slots' 0x10 bytes;
+// both players' bones 0 and 0xB (+0x140, +0x11C0, 16 bytes each); [0x1659B40], [0x17DBC78], [0x98AE08].
+void olga_dump_tick(unsigned char* w) {
+    static FILE* f = nullptr; static uint64_t key = ~0ull;
+    if (key != olga_ep_key(g_ls_epoch)) {
+        if (f) { std::fclose(f); f = nullptr; }
+        key = olga_ep_key(g_ls_epoch);
+        if (g_olga_dump > 0) {
+            wchar_t name[64]; std::swprintf(name, 64, L"\\mgs2coop_olga_e%u.bin", g_ls_epoch);
+            f = _wfopen((g_plugin_dir + name).c_str(), L"wb");
+            logf("olgadump: epoch %u: Olga's first %d ticks to plugins\\mgs2coop_olga_e%u.bin%s", g_ls_epoch, g_olga_dump, g_ls_epoch, f ? "" : " (could not open)");
+        }
+    }
+    if (!f) return;
+    if (g_ls_T >= static_cast<uint32_t>(std::max(0, g_olga_dump))) { std::fclose(f); f = nullptr; return; }
+    BossSide s[3]; boss_sides(s);
+    uint32_t hd[3] = {0x41474C4Fu, g_ls_epoch, g_ls_T};
+    std::fwrite(hd, 4, 3, f);
+    const void* bases[10] = {g_base, w, olga_ptr(w, 0x1510), olga_ptr(w, 0x270), s[1].ctl, s[1].bones, s[1].cam, s[2].ctl, s[2].bones, s[2].cam};
+    for (auto* b : bases) { uint64_t v = reinterpret_cast<uint64_t>(b); std::fwrite(&v, 8, 1, f); }
+    {   // her work 0..0x1560, then zeros up to 0x1600 (the record layout olgacmp.py reads)
+        unsigned char pad[0x1600 - kOlgaWork] = {};
+        std::fwrite(w, 1, kOlgaWork, f); std::fwrite(pad, 1, sizeof pad, f);
+    }
+    auto put = [](FILE* o, unsigned char* p, size_t n) { unsigned char z[16] = {}; std::fwrite(p && readable_span(p, n) >= n ? p : z, 1, n, o); };
+    put(f, at<unsigned char*>(0x17DF6A0), 16); put(f, at<unsigned char*>(0x17DF6A8), 16);
+    for (int k = 1; k <= 2; ++k) { put(f, s[k].bones ? s[k].bones + 0x140 : nullptr, 16); put(f, s[k].bones ? s[k].bones + 0x11C0 : nullptr, 16); }
+    uint32_t tl[3] = {at<uint32_t>(0x1659B40), at<uint32_t>(0x17DBC78), at<uint32_t>(0x98AE08)};
+    std::fwrite(tl, 4, 3, f);
+    if (g_ls_T % 32 == 31) std::fflush(f);
+}
+std::string hexs(const unsigned char* p, size_t n) { std::string s; char b[4]; for (size_t i = 0; i < n; ++i) { std::snprintf(b, sizeof b, "%02X", p[i]); s += b; } return s; }
+void olga_diag_tick() {
+    if (g_olga_diag <= 0 || !g_ls_active) return;
+    static uint64_t ep = ~0ull; static int events = 0; static OlgaRec prev; static bool have_prev = false;
+    if (ep != olga_ep_key(g_ls_epoch)) {
+        ep = olga_ep_key(g_ls_epoch); events = 0; have_prev = false;
+        bool before = g_olga_seed_ep == olga_ep_key(g_ls_epoch - 1);
+        logf("olgadiag: epoch %u tick %u: region [0x1659B40] %d, os context +0x1C %d; Olga's updates outside lockstep before this epoch %u (seeded %u); olgaseed %d, rng2early %d",
+             g_ls_epoch, g_ls_T, at<int>(0x1659B40), os_ctx_1c(), before ? g_olga_out_n : 0, before ? g_olga_seed_n : 0, g_olga_seed ? 1 : 0, g_r2_early ? 1 : 0);
+    }
+    unsigned char* w = boss_live(0x1FAC70);
+    if (!w) { have_prev = false; return; }
+    olga_dump_tick(w);
+    OlgaRec& r = g_olga_ring[g_ls_T % 64];
+    olga_rec_read(w, r);
+    if (g_ls_T < 32 || (g_ls_T < 2048 && g_ls_T % 8 == 0) || g_ls_T % 128 == 0)
+        logf("olgadiag: e%u t%u h %08X cam0 %08X cam1 %08X bones1 %08X bones2 %08X fc %u", r.ep, r.tick, r.h, r.cam, r.cam1, r.bones, r.bones2, r.fc);
+    bool ch = !have_prev || r.seq != prev.seq || r.step != prev.step || r.f0 != prev.f0 || r.f4 != prev.f4 || r.f8 != prev.f8 || r.talk != prev.talk ||
+              r.n14b0 != prev.n14b0 || r.n14b8 != prev.n14b8 || r.n1500 != prev.n1500 || r.n1508 != prev.n1508 || r.n1520 != prev.n1520 ||
+              r.p1460 != prev.p1460 || r.p1468 != prev.p1468;
+    if (ch && events < 600) {
+        ++events;
+        logf("olgadiag: e%u t%u event: step %06X seq %X flags %08X %08X %08X talk %X node %X dest %X %X hist %X %X look %X tgt %X pos %.2f %.2f %.2f rot %d %d",
+             r.ep, r.tick, r.step, r.seq, r.f0, r.f4, r.f8, r.talk, r.n1520, r.n14b0, r.n14b8, r.n1500, r.n1508, r.p1460, r.p1468,
+             r.pos[0], r.pos[1], r.pos[2], r.r62, r.r6a);
+    }
+    prev = r; have_prev = true;
+}
+void olga_diag_dump(uint32_t tick) {
+    if (g_olga_diag <= 0) return;
+    if (g_olga_dump_ep != olga_ep_key(g_ls_epoch)) { g_olga_dump_ep = olga_ep_key(g_ls_epoch); g_olga_dumps = 0; }
+    if (g_olga_dumps >= 3) return;
+    bool any = false;
+    for (uint32_t t = tick >= 11 ? tick - 11 : 0; t <= tick; ++t) {
+        const OlgaRec& r = g_olga_ring[t % 64];
+        if (r.tick != t || r.ep != g_ls_epoch) continue;
+        any = true;
+        logf("olgadiag:   tick %u: pos %08X %08X %08X vel %08X %08X %08X rot %d %d step %06X seq %X flags %08X %08X %08X talk %X node %X dest %X %X hist %X %X base %X look %X tgt %X",
+             t, *reinterpret_cast<const uint32_t*>(&r.pos[0]), *reinterpret_cast<const uint32_t*>(&r.pos[1]), *reinterpret_cast<const uint32_t*>(&r.pos[2]),
+             *reinterpret_cast<const uint32_t*>(&r.vel[0]), *reinterpret_cast<const uint32_t*>(&r.vel[1]), *reinterpret_cast<const uint32_t*>(&r.vel[2]),
+             r.r62, r.r6a, r.step, r.seq, r.f0, r.f4, r.f8, r.talk, r.n1520, r.n14b0, r.n14b8, r.n1500, r.n1508, r.n1510, r.p1460, r.p1468);
+        logf("olgadiag:   tick %u: 1420 %s 14EC %s 152C %04X 153C %08X 1540 %04X 139C %08X aim %s own %s | h %08X cam0 %08X cam1 %08X bones1 %08X bones2 %08X fc %u",
+             t, hexs(r.c1420, 16).c_str(), hexs(r.c14ec, 12).c_str(), r.c152c, r.c153c, r.c1540, r.c139c, hexs(r.aim, 32).c_str(), hexs(r.own, 32).c_str(), r.h, r.cam, r.cam1, r.bones, r.bones2, r.fc);
+    }
+    if (any) ++g_olga_dumps;
 }
 void ls_post_tick() {
     r2_view(true);
@@ -18917,6 +19205,7 @@ void ls_post_tick() {
     if (g_fp_sound) mix(&parts.snd, 4);   // config "fpsound 1" (diagnostic): flag real-time sound state differences too
     FpSlot& f = g_fp_local[g_ls_T % kRing];
     f.epoch = g_ls_epoch; f.tick = g_ls_T; f.have = true; f.fp = h;
+    olga_diag_tick();   // olgadiag: before ls_check_fp, so a DESYNC found now can dump this tick too
     ls_check_fp(g_ls_T);
     ++g_ls_T;
     dl_control();   // host: adapt the guest delay (announces a change for a later tick)
@@ -20837,7 +21126,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
