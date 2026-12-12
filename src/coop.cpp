@@ -11113,8 +11113,11 @@ int peer_delay() { return g_ls_role == 1 ? guest_delay() : host_delay(); }   // 
 int g_ls_gd0 = 3;
 int my_first() { return g_ls_role == 1 ? host_delay() : std::max(1, g_ls_gd0); }
 int peer_first() { return g_ls_role == 1 ? std::max(1, g_ls_gd0) : host_delay(); }
-// adaptive guest delay (host): config "adaptdelay 0|1", "adaptmin N", "adaptmax N", "adaptlo MS"
-bool g_dl_adapt_cfg = true; int g_dl_min = 1, g_dl_max = 15, g_dl_lo_ms = 25;
+// adaptive guest delay (host): config "adaptdelay 0|1", "adaptmin N", "adaptmax N", "adaptlo MS".
+// adaptmax 8 (133 ms for P2) bounds the raises the session's pings do not back (a link worse than
+// they show): past that first-person aiming is not playable. A round trip the pings do show gets its
+// need (dl_ceiling, up to 15, as the lobby would pick for it): held frames there cost more than lag.
+bool g_dl_adapt_cfg = true; int g_dl_min = 1, g_dl_max = 8, g_dl_lo_ms = 25;
 bool g_fixed_time_cfg = false;   // the config's fixedtime (lobby sessions force it on; restored when one ends)
 bool g_delay_explicit = false;   // config "delay N": no automatic choice in lobby sessions
 std::wstring g_plugin_dir;
@@ -11938,7 +11941,8 @@ const unsigned char kNeutral[kIn] = {3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 // The guest delay (g_ls_delay, the guest's input for T + delay) is chosen once per session from the
 // lobby's pings; a slower or jittery link then ran held (60+-60 ms at delay 3: 33 ticks/s). The host
 // measures the slack of the guest's inputs (lat_ready -> dl_observe) and raises the delay quickly when
-// ticks wait for them, lowers it slowly when they arrive well ahead (dl_control). A change is announced
+// ticks lose frames waiting for them (up to what the round trip justifies), lowers it when they arrive
+// well ahead or when the delay is above what the round trip needs (dl_control). A change is announced
 // like a warp: the host picks a tick S past every input in flight (dl_announce) and sends it in every
 // lockstep packet; both copies switch g_ls_delay at the start of S (ls_pre_tick -> dl_apply).
 // Tick T still uses slot T on both copies (the guest's g_ls_local[T], the host's g_ls_remote[T]); only
@@ -11969,11 +11973,35 @@ struct DlObs { float slack; bool held; int64_t q; };
 constexpr uint32_t kDlObsN = 600;
 DlObs g_dl_obs[kDlObsN]; uint32_t g_dl_obs_n = 0;
 uint32_t g_dl_settle = 0, g_dl_settle_epoch = 0;
-ULONGLONG g_dl_outage_ms = 0, g_dl_last_raise_ms = 0, g_dl_frozen_until = 0;   // frozen: ~0 = until the late ticks clear, a lowering or a new epoch
+ULONGLONG g_dl_outage_ms = 0, g_dl_last_raise_ms = 0, g_dl_last_lower_ms = 0;
+ULONGLONG g_dl_frozen_until = 0;   // no raise before this (an undone raise: kDlFreezeMs)
 int g_dl_raise_run = 0, g_dl_noimp = 0;   // raises in the current run; windows after the last raise that showed no gain
-int g_dl_base_late = 0; float g_dl_base_p5 = 0; double g_dl_base_rate = 0;   // the window that triggered the last raise
-bool g_dl_slow_logged = false;
-uint32_t g_dl_ctl_seq = 0;   // the controller's latest change (dl_apply notes it as this session's adapted delay)
+int g_dl_raise_from = 0;     // the delay before the last raise (a raise without gain goes back to it)
+int g_dl_unconf = 0;         // the last raise while not yet confirmed (kDlObsN observations after it): not this session's delay yet
+int g_dl_base_late = 0, g_dl_base_waits = 0; float g_dl_base_p5 = 0; double g_dl_base_rate = 0;   // the window that triggered the last raise
+int g_dl_osc_floor = 0; ULONGLONG g_dl_osc_until = 0;   // a lowering drew a raise soon after it: no lowering below this until then
+ULONGLONG g_dl_osc_hold = 0;  // the guard's current hold (kDlOscHoldMs, doubled when it engages again soon after the last one ended)
+int g_dl_osc_need = 0;        // the pings' need when the guard engaged: it ends early once they need 2 ticks less (the episode is over)
+uint32_t g_dl_undo_seq = 0;   // the controller's last undo: not a lowering for the guard (the raise after it is no cycle)
+// Slow raise (the 600 window, see dl_control): the unconfirmed raise came from it (its held count
+// before), and a confirmed one that cleared those holds is a floor for the walk-down this epoch.
+bool g_dl_creep = false; int g_dl_creep_held = 0; int g_dl_keep_floor = 0, g_dl_keep_need = 0; ULONGLONG g_dl_creep_frozen = 0;
+bool g_dl_slow_logged = false, g_dl_pace_logged = false, g_dl_ceil_logged = false;
+uint32_t g_dl_ctl_seq = 0;   // the controller's latest change (dl_apply notes a lowering as this session's adapted delay)
+// A late tick: an INPUT hold, or a wait in the hold check past dl_late_ms. The check's short spin
+// (holdspin, 4 ms of Sleep(1) laps, about 1.1 ms each under Proton) takes an input that arrives a lap
+// or two after the frame start without losing a frame; the arrival is also only read at the frame
+// start, in ls_pads and in the spin, so a slack of -1.1 means "late by up to 1.1 ms". Counting those
+// (the old rule, slack < 0) raised the delay on a link that never cost a frame (real1: every raise was
+// "6 late of 60, p5 -1.1", 0 held, and none of them helped). The spin loops while under holdspin ms
+// on a floored millisecond count, so its last Sleep(1) lap can end near holdspin + 2: dl_late_ms is
+// past that (6.5 ms with holdspin 4), so a wait the spin absorbed is not late.
+float dl_late_ms() { return static_cast<float>(g_holdspin_ms) + 2.5f; }
+bool dl_late(const DlObs& o) { return o.held || o.slack < -dl_late_ms(); }
+// The read points quantise the slack (the frame start, the spin laps, ls_pads): an input read at
+// slack -s arrived up to a spin lap (about 1.1 ms) earlier. A raise covers -s less that lap (by_slack
+// in dl_control): one held frame (-16.7 .. -17.8) needs one tick, not two.
+constexpr float kDlReadQuantMs = 1.5f;
 // The guest's own pass cost (its packets' gpass1, the mean of its last 60 passes in ms): at
 // kDlSlowPassMs or more it cannot keep 60 ticks/s itself (a vsync-bound pass, about 17 ms, still
 // can), and when the ticks also run near what that pass allows (rate * pass >= 900: within 10 % of
@@ -11983,25 +12011,83 @@ int g_dl_gpass = -1; ULONGLONG g_dl_gpass_ms = 0;
 constexpr int kDlSlowPassMs = 18;
 bool dl_guest_report(ULONGLONG now) { return g_dl_gpass >= 0 && g_dl_gpass_ms && now - g_dl_gpass_ms < 2000; }
 bool dl_guest_slow(ULONGLONG now, double rate) { return dl_guest_report(now) && g_dl_gpass >= kDlSlowPassMs && rate * g_dl_gpass >= 900.0; }
+// The guest's lead on the host's data (host, from the guest's packets; sound sync only): the host's
+// sound samples the guest holds past the tick it is running (need_snd - 2 - my_T; -1: it waits for
+// one). The guest runs tick t only with the host's sample of t, so while the link sets the pace it
+// waits for each sample (a lead of about 0, at any delay). When the host waits for the guest's
+// inputs while the guest sits on kDlPaceAhead or more of the host's ticks it has not run, the guest's
+// own frames set the pace: its display runs slower than the host's frame limiter (59.94 against
+// 60.00 Hz is enough) or its pass is slow. The faster host then catches up until it lives off each
+// guest input as it arrives, at any delay: a raise only buys a margin that the clock difference
+// drains again (real1: 0.5-1 ms/s, the next "late" 5-60 s later), and P2 pays for it on every
+// input. The median of the last 64 packets; -9 = unknown (sound sync off, too few packets).
+// kDlPaceAhead 1: when the guest's frames set the pace its lead is about the delay less the round
+// trip in ticks (2 at delay 4 with real1's 33 ms), so a threshold of 3 only fired from delay 5 on,
+// after a needless raise; a link-limited guest waits for each sample (its held-frame resends report
+// -1), so its median stays at 0 or below at any delay.
+int8_t g_dl_gahead[64]; uint32_t g_dl_gahead_n = 0;
+constexpr int kDlPaceAhead = 1;
+void dl_note_guest(const LsPacket& pk) {   // ls_receive (host): a guest packet of the running epoch
+    if (g_ls_role != 1 || !pk.need_snd || !pk.my_T) return;
+    int a = static_cast<int>(pk.need_snd) - 2 - static_cast<int>(pk.my_T);
+    g_dl_gahead[g_dl_gahead_n++ % 64] = static_cast<int8_t>(std::clamp(a, -1, 9));
+}
+int dl_guest_ahead() {
+    uint32_t n = std::min<uint32_t>(g_dl_gahead_n, 64);
+    if (n < 16) return -9;
+    int8_t v[64];
+    for (uint32_t i = 0; i < n; ++i) v[i] = g_dl_gahead[(g_dl_gahead_n - 1 - i) % 64];
+    std::nth_element(v, v + n / 2, v + n);
+    return v[n / 2];
+}
+// What the round trip needs now (host): auto_delay's rule on the session's own pings (the lobby's
+// PING / PONG goes on every second in game; the last 16 samples), -1 without samples (config-mode
+// lockstep). dl_base: that, but not under the lobby's pick for this session (g_dl_pick; a ping
+// 1 ms lower must not flip the need from 4 to 3). The controller raises at most kDlCeilMargin past
+// the base (dl_ceiling), unless held frames really cut the ticks (a link worse than the pings show
+// yet), and walks back down to it.
+int rtt_pct(int pct);
+constexpr int kDlCeilMargin = 2;
+int g_dl_pick = 0;   // host_pick_delay: auto_delay's pick for this session (before the session's adapted delay)
+int dl_rtt_need() { int r = rtt_pct(90); return r < 0 ? -1 : std::clamp(static_cast<int>(std::ceil(r / (1000.0 / 60.0))) + 1, 3, 15); }
+int dl_base() { int need = dl_rtt_need(); return need > 0 ? std::max(need, g_dl_pick) : -1; }
+// adaptmax bounds what the pings do not back: a ceiling never under the pings' own need (a round trip
+// that grew mid-session gets what the lobby would have picked for it) nor under the base.
+int dl_ceiling() {
+    int b = dl_base();
+    if (b <= 0) return g_dl_max;
+    return std::max(b, std::min(std::max(g_dl_max, dl_rtt_need()), b + kDlCeilMargin));
+}
 // The largest single raise: a raise by n writes n + 1 slots in the guest's pass S, and an ordinary
 // packet carries the newest 8 inputs; past 7 the oldest filled slots reach the host only through a
 // held host's need reply (a hold of a round trip at the switch).
 constexpr int kDlRaiseStepMax = 7;
-// This session's adapted delay (host): the controller's last raise (noted when announced, so one an
-// epoch end dropped still counts) or its last applied lowering. An epoch start (ls_epoch_begin) and
-// the next game's pick (host_pick_delay) start from it when it is higher.
+constexpr ULONGLONG kDlFreezeMs = 60000;       // no raise after an undone raise
+constexpr ULONGLONG kDlOscMs = 90000, kDlOscHoldMs = 180000;   // a raise within 90 s of a lowering: no lowering below it for 3 minutes
+constexpr ULONGLONG kDlOscHoldMaxMs = 4 * kDlOscHoldMs;          // doubled each time it engages again within a hold of the last one's end, up to 12 minutes
+constexpr int kDlWalkStep = 3, kDlWalkLate = 3;   // walk down: at most 3 ticks a step, at most 3 late ticks in the last 600
+constexpr int kDlCreepHeld = 6;   // slow raise: at least this many INPUT holds in the last 600 (1 %; the 60-tick trigger needs 10 %)
+// This session's adapted delay (host): a raise once confirmed (kDlObsN observations after it, so a
+// raise that only bought a margin the guest's slower frames drain again is not carried) or an applied
+// lowering. An epoch start (ls_epoch_begin) and the next game's pick (host_pick_delay) start from it
+// when it is higher, capped at the round trip's ceiling (dl_sess_start).
 int g_dl_sess_val = 0; uint32_t g_dl_sess_nonce = 0;
 void dl_sess_note(int v) { g_dl_sess_val = v; g_dl_sess_nonce = g_session_nonce; }
 int dl_sess_value() { return g_dl_sess_val > 0 && g_dl_sess_nonce == g_session_nonce ? g_dl_sess_val : 0; }
+int dl_sess_start() { return std::min(dl_sess_value(), dl_ceiling()); }
 int64_t qpc_now(); int64_t qpc_freq();
 void dl_ctl_reset() {
     g_dl_obs_n = 0; g_dl_settle = 0; g_dl_settle_epoch = 0; g_dl_outage_ms = 0;
-    g_dl_raise_run = g_dl_noimp = 0; g_dl_frozen_until = 0; g_dl_slow_logged = false;
+    g_dl_raise_run = g_dl_noimp = 0; g_dl_frozen_until = 0; g_dl_unconf = 0;
+    g_dl_slow_logged = g_dl_pace_logged = g_dl_ceil_logged = false;
+    g_dl_gahead_n = 0;
+    g_dl_creep = false; g_dl_creep_held = 0; g_dl_keep_floor = 0; g_dl_keep_need = 0; g_dl_creep_frozen = 0;
 }
 // Lobby start, resync restart, rejoin: nothing pending survives a new numbering.
 void dl_reset() {
     g_dl = DelayChange{}; g_dl_tx = DelayChange{}; g_dl_done = g_dl_done_epoch = 0; g_dl_seen = 0;
-    g_dl_carry_have = false; dl_ctl_reset(); g_dl_frozen_until = 0; g_dl_last_raise_ms = 0;
+    g_dl_carry_have = false; dl_ctl_reset(); g_dl_frozen_until = 0; g_dl_last_raise_ms = g_dl_last_lower_ms = 0;
+    g_dl_osc_floor = 0; g_dl_osc_until = 0; g_dl_osc_hold = 0; g_dl_osc_need = 0; g_dl_undo_seq = 0;
     g_dl_gpass = -1; g_dl_gpass_ms = 0;   // (g_dl_sess_val stays: it belongs to the session, see dl_sess_value)
 }
 // "" when scheduled, else why not. min_ticks (test tool ls.delay): S at least that far ahead.
@@ -12033,8 +12119,7 @@ void dl_apply() {
         g_dl_prev = from; g_ls_delay = std::max(1, g_dl.value);
         g_dl_hist[g_dl_hist_n++ % 16] = DlHist{g_ls_epoch, g_ls_T, from, g_ls_delay};
         if (g_ls_delay > from) ++g_dl_ups; else if (g_ls_delay < from) ++g_dl_downs;
-        if (g_ls_role == 1 && g_ls_delay < from) g_dl_frozen_until = 0;   // a lowering: raises may resume
-        if (g_ls_role == 1 && g_dl.seq == g_dl_ctl_seq) dl_sess_note(g_ls_delay);
+        if (g_ls_role == 1 && g_dl.seq == g_dl_ctl_seq && g_ls_delay < from) { dl_sess_note(g_ls_delay); if (g_dl.seq != g_dl_undo_seq) g_dl_last_lower_ms = GetTickCount64(); }   // a raise is noted once confirmed (dl_control)
         logf("delay: guest delay %d -> %d at epoch %u tick %u", from, g_ls_delay, g_ls_epoch, g_ls_T);
         if (g_ls_role == 1) { g_dl_settle = g_ls_T + static_cast<uint32_t>(g_ls_delay) + 30; g_dl_settle_epoch = g_ls_epoch; g_dl_obs_n = 0; }
     }
@@ -12046,9 +12131,10 @@ void dl_observe(uint32_t T, float slack, bool held) {
     if (g_dl_settle_epoch == g_ls_epoch && T < g_dl_settle) return;
     g_dl_obs[g_dl_obs_n++ % kDlObsN] = DlObs{slack, held, qpc_now()};
 }
-// lo2: the second-smallest slack; p5: the 5th percentile (with 60: the third-smallest); rate_t: ticks/s
-// without the two longest gaps (a single stall does not read as a hold-limited rate).
-struct DlWin { uint32_t n = 0; int held = 0, late = 0; float p10 = 0, p5 = 0, lo2 = 0; double rate = 0, rate_t = 0; };
+// lo2: the second-smallest slack; p5: the 5th percentile (with 60: the fourth-smallest); rate_t:
+// ticks/s without the two longest gaps (a single stall does not read as a hold-limited rate); late:
+// dl_late; waits: any wait in the hold check (slack < 0).
+struct DlWin { uint32_t n = 0; int held = 0, late = 0, waits = 0; float p10 = 0, p5 = 0, lo2 = 0; double rate = 0, rate_t = 0; };
 DlWin dl_window(uint32_t last) {
     DlWin w; w.n = std::min({last, g_dl_obs_n, kDlObsN});
     if (!w.n) return w;
@@ -12056,7 +12142,7 @@ DlWin dl_window(uint32_t last) {
     int64_t q0 = 0, q1 = 0, prev = 0, gap1 = 0, gap2 = 0;   // the two longest gaps between observations
     for (uint32_t i = g_dl_obs_n - w.n; i < g_dl_obs_n; ++i) {
         const DlObs& o = g_dl_obs[i % kDlObsN];
-        s.push_back(o.slack); if (o.held) ++w.held; if (o.slack < 0) ++w.late;
+        s.push_back(o.slack); if (o.held) ++w.held; if (dl_late(o)) ++w.late; if (o.slack < 0) ++w.waits;
         if (i == g_dl_obs_n - w.n) q0 = o.q;
         else { int64_t g = o.q - prev; if (g > gap1) { gap2 = gap1; gap1 = g; } else if (g > gap2) gap2 = g; }
         prev = o.q; q1 = o.q;
@@ -12070,26 +12156,44 @@ DlWin dl_window(uint32_t last) {
     else w.rate_t = w.rate;
     return w;
 }
-// ls_post_tick (host, after ++g_ls_T): raise fast, lower slowly.
-// Raise: in the last 60 observations >= 6 late (an INPUT-held tick counts: its slack is negative; a
-// 2-3 frame guest stutter is not latency), straight to the delay that covers the lateness, capped at
-// adaptmax: the current delay + ticks of the 5th-percentile slack + 1; when INPUT holds limited the
-// ticks (>= 6 held, under 56 ticks/s), at least what a hold-limited lockstep needs: it runs about
-// delay ticks per round trip (the guest runs tick T after the host's sample of T arrives, and its
-// input for T + delay reaches the host a trip later), so the round trip is delay / rate and 60/s
-// needs delay * 60 / rate + 1 (the slack alone understates it: it is measured against ticks the
-// holds already slowed). The next window (from the settle tick) may raise again while still late.
-// No raise while the guest reports its own pass at kDlSlowPassMs or more and the ticks run near what
-// that pass allows (a slow guest: no delay helps; dl_guest_slow). Each raise is at most
-// kDlRaiseStepMax. Without that report (an older guest): when the first window after a raise shows
-// no gain over the window that triggered it (late count down by a quarter, the 5th percentile up by
-// 12 ms, or the rate up by 15 %), one more window is waited for; no gain there either: no raise until
-// the late ticks clear (under 3 of 60), a lowering, a new epoch or a report. The delay is never
-// lowered for it.
-// Lower: 600 observations (10 s) with no INPUT hold, p10 >= adaptlo and the second-smallest slack >=
-// one tick + 5 ms, 20 s after the last raise, by 1. No cycling: the lowering moves the slack by 16.7
-// ms, so at most one observation in 600 can turn late (about 1 late tick per 10 s), far below the
-// raise trigger's 6 in 60.
+// ls_post_tick (host, after ++g_ls_T): raise fast when the link costs frames, lower back soon.
+// Raise trigger, on the last 60 observations: >= 6 late (dl_late: held, or a wait past the spin), or
+// >= 6 waits with the ticks under 57/s (each tick waits a little: the trip is just longer than the delay).
+// Then, in order:
+// - a slow guest (dl_guest_slow): no raise while it is;
+// - the guest's frames set the pace (dl_guest_ahead >= kDlPaceAhead): no raise while they do, a raise
+//   made just before loses its oscillation guard, and the walk-down below may go on (no delay helps);
+// - the ceiling: the round trip's need (at least the lobby's pick) + kDlCeilMargin (dl_ceiling);
+//   only when INPUT holds limit the ticks (>= 6 held, under 56 ticks/s; the guest is not ahead, so
+//   the link sets the pace) up to adaptmax, or the pings' own need when that is higher;
+// - after a raise, a window that is still late must show a gain over the window that triggered it
+//   (late count down by a quarter, or for a raise on slow ticks the waits down by a quarter or the
+//   ticks back at 57/s; the 5th percentile up by 12 ms, or the rate up by 15 %); no gain twice: the
+//   raise is undone (back to the delay before it) and raises stop for kDlFreezeMs, except hold-limited
+//   ones the pings back;
+// - the raise goes straight to what covers the lateness: the current delay + ticks of the 5th
+//   percentile slack (less a read lap) + 1, or what a hold-limited lockstep needs (it runs about delay
+//   ticks per round trip, so 60/s needs delay * 60 / rate + 1), at most kDlRaiseStepMax and the cap.
+// Slow raise, on the last 600 observations (10 s) when the 60 are not late: >= kDlCreepHeld INPUT
+// holds, the guest not ahead, under the ceiling: + 1. Confirmed only if the holds drop to a third
+// (else undone, and no slow raise for kDlFreezeMs); a confirmed one is the walk-down's floor this
+// epoch unless the guest is 2 or more ticks ahead (link spikes that 1 % of ticks hit; the pings' p90
+// misses them; the one tick of lead the raise bought is what absorbs them).
+// A raise is this session's delay (dl_sess_note) only after kDlObsN observations past it. A raise
+// within kDlOscMs of a lowering (not an undo) keeps the delay at the raised value for kDlOscHoldMs,
+// doubled (up to kDlOscHoldMaxMs) when that happens again within a hold of the last guard's end (no
+// cycling); the guard, and a slow raise's floor, end early once the pings need 2 ticks less than when
+// they were set (the episode is over). A still-late window that is hold-limited while the pings need
+// more than the delay counts as a gain (the raise goes on up, not back).
+// Lower, once kDlObsN observations (10 s) have passed since the last change:
+// - by the slack: no INPUT hold in 600, p10 >= adaptlo and the second-smallest slack >= one tick + 5
+//   ms, 20 s after the last raise: by what the slack allows, 1..4 (it can go below the round trip's
+//   need: a copy ahead of the other shows the real margin);
+// - walk down: while the delay is above the round trip's need (at least the lobby's pick, dl_base, and
+//   a confirmed slow raise), with at most kDlWalkLate late ticks in 600 or the guest ahead: down to
+//   it, by at most kDlWalkStep. The slack cannot show that headroom when the host lives off the
+//   guest's inputs as they arrive (a faster host: the slack sits near 0 at any delay); a needless tick
+//   costs P2 16.7 ms on every input, and a step down costs at most a held host frame per tick.
 // Outage (no packet for 150 ms, or one INPUT hold past 750 ms): silence, not latency; the window is
 // cleared until 3 s after it.
 void dl_control() {
@@ -12099,65 +12203,151 @@ void dl_control() {
     if (g_dl_settle_epoch == g_ls_epoch && T < g_dl_settle) return;
     ULONGLONG now = GetTickCount64();
     if (g_dl_outage_ms && now - g_dl_outage_ms < 3000) { g_dl_obs_n = 0; return; }
+    if (g_dl_frozen_until && now >= g_dl_frozen_until) { g_dl_frozen_until = 0; logf("delay: raises allowed again (%llu s after an undone raise)", kDlFreezeMs / 1000); }
+    if (g_dl_creep_frozen && now >= g_dl_creep_frozen) g_dl_creep_frozen = 0;
     int d = guest_delay();
+    int need = dl_rtt_need(), base = dl_base(), ceil_d = dl_ceiling();
+    if (g_dl_unconf && d != g_dl_unconf) { g_dl_unconf = 0; g_dl_creep = false; }
+    if (g_dl_keep_floor > d) g_dl_keep_floor = 0;   // the slack rule went below it (a real margin)
+    // The guard and the slow raise's floor answer a link worse than the pings show; once the pings need
+    // 2 ticks less than when they were set, the episode they answered is over.
+    if (g_dl_osc_until && now < g_dl_osc_until && need > 0 && need + 2 <= g_dl_osc_need) {
+        logf("delay: the round trip's need is down to %d (%d when the guard engaged): lowering below %d allowed again", need, g_dl_osc_need, g_dl_osc_floor);
+        g_dl_osc_until = 0;
+    }
+    if (g_dl_keep_floor && need > 0 && need + 2 <= g_dl_keep_need) g_dl_keep_floor = 0;
+    // A raise announced: the bookkeeping for the gain check, the confirmation and the guard.
+    auto raised = [&](int to, const DlWin& w, bool creep) {
+        g_dl_ctl_seq = g_dl.seq; g_dl_unconf = to; g_dl_raise_from = d; g_dl_creep = creep; g_dl_creep_held = creep ? w.held : 0;
+        g_dl_base_late = w.late; g_dl_base_waits = w.waits; g_dl_base_p5 = w.p5; g_dl_base_rate = w.rate_t;
+        if (!creep) ++g_dl_raise_run;
+        g_dl_noimp = 0; g_dl_last_raise_ms = now; g_dl_ceil_logged = false;
+        if (g_dl_last_lower_ms && now - g_dl_last_lower_ms < kDlOscMs) {
+            bool again = g_dl_osc_until && g_dl_osc_hold && now < g_dl_osc_until + kDlOscHoldMs;
+            g_dl_osc_hold = again ? std::min(g_dl_osc_hold * 2, kDlOscHoldMaxMs) : kDlOscHoldMs;
+            g_dl_osc_floor = to; g_dl_osc_until = now + g_dl_osc_hold; g_dl_osc_need = need;
+            logf("delay: this raise comes %llu s after a lowering: no lowering below %d for %llu s", (now - g_dl_last_lower_ms) / 1000, to, g_dl_osc_hold / 1000);
+        }
+    };
+    if (g_dl_unconf && g_dl_obs_n >= kDlObsN) {
+        DlWin w = dl_window(kDlObsN);
+        if (g_dl_creep && w.held * 3 > g_dl_creep_held) {   // a slow raise that did not clear the holds: they are not the link's
+            g_dl_unconf = 0; g_dl_creep = false; g_dl_creep_frozen = now + kDlFreezeMs;
+            char why[200];
+            std::snprintf(why, sizeof why, "undo: the slow raise to %d did not clear the held ticks (%d held in the 600 since, %d before it); no slow raise for %llu s",
+                          d, w.held, g_dl_creep_held, kDlFreezeMs / 1000);
+            if (g_dl_raise_from >= 1 && g_dl_raise_from < d && !*dl_announce(g_dl_raise_from, why)) g_dl_ctl_seq = g_dl_undo_seq = g_dl.seq;
+            else logf("delay: %s (the delay stays %d)", why, d);
+            return;
+        }
+        dl_sess_note(std::min(d, ceil_d)); g_dl_unconf = 0;
+        if (g_dl_creep) { g_dl_creep = false; g_dl_keep_floor = d; g_dl_keep_need = need; }
+        logf("delay: the raise to %d holds (%d late, %d held in the 600 ticks since): this session's delay%s", d, w.late, w.held,
+             g_dl_keep_floor == d ? "; the walk-down's floor this epoch (unless the guest gets 2 ticks ahead)" : "");
+    }
+    bool paced = false;   // late ticks while the guest's own frames set the pace: no raise, the walk-down may go on
     if (g_dl_obs_n >= 60) {
         DlWin w = dl_window(60);
-        if (g_dl_frozen_until && w.late < 3) {
-            logf("delay: the late ticks cleared (%d of 60 at delay %d): raises allowed again", w.late, d);
-            g_dl_frozen_until = 0; g_dl_raise_run = g_dl_noimp = 0;
-        }
-        bool report = dl_guest_report(now);   // the guest reports its pass cost: the no-gain fallback is not needed
-        if (report && g_dl_frozen_until == ~0ULL) {
-            logf("delay: the guest reports its pass at %d ms (not a slow guest): raises allowed again", g_dl_gpass);
-            g_dl_frozen_until = 0; g_dl_raise_run = g_dl_noimp = 0;
-        }
-        if (w.late >= 6) {
+        bool hold_limited = w.held >= 6 && w.rate_t > 0 && w.rate_t < 56;
+        bool slow_ticks = w.waits >= 6 && w.rate_t > 0 && w.rate_t < 57;
+        if (w.late >= 6 || slow_ticks) {
             if (dl_guest_slow(now, w.rate_t)) {
                 if (!g_dl_slow_logged) { g_dl_slow_logged = true; logf("delay: %d of 60 late at delay %d, but the guest's own pass takes %d ms (it cannot keep 60 ticks/s): no raise while it does", w.late, d, g_dl_gpass); }
                 g_dl_raise_run = g_dl_noimp = 0;   // a later raise is not judged against windows from before
                 return;
             }
             if (g_dl_slow_logged) { g_dl_slow_logged = false; logf("delay: the guest's pass is down to %d ms: raises allowed again", g_dl_gpass); }
-            if (now < g_dl_frozen_until || d >= g_dl_max) return;
-            if (g_dl_raise_run > 0 && !report) {   // no report from the guest: a window after the last raise, still late: did the raise help?
-                bool gain = w.late * 4 <= g_dl_base_late * 3 || w.p5 >= g_dl_base_p5 + 12.0f || w.rate_t >= g_dl_base_rate * 1.15;
-                if (!gain) {
-                    if (++g_dl_noimp >= 2) {
-                        g_dl_frozen_until = ~0ULL; g_dl_noimp = 0; g_dl_raise_run = 0;
-                        logf("delay: the raise to %d did not lower the late ticks (%d of 60 late, p5 %.1f ms, %.1f ticks/s; before it %d, %.1f ms, %.1f ticks/s), twice: a slow guest, not latency? No raise until they clear, a lowering or a new epoch (delay stays %d)",
-                             d, w.late, w.p5, w.rate_t, g_dl_base_late, g_dl_base_p5, g_dl_base_rate, d);
-                        return;
+            int ahead = dl_guest_ahead();
+            if (ahead >= kDlPaceAhead) {
+                if (!g_dl_pace_logged) {
+                    g_dl_pace_logged = true;
+                    logf("delay: %d of 60 late at delay %d (%d held, %.1f ticks/s), but the guest holds %d ticks of the host's data it has not run: it is not waiting on the link, its own frames run slower than the host's (a slower display, or a slow guest): no raise while they do",
+                         w.late, d, w.held, w.rate_t, ahead);
+                }
+                g_dl_raise_run = g_dl_noimp = 0;
+                if (g_dl_unconf) g_dl_osc_until = 0;   // the raise just made did not answer the link: no guard holds it
+                paced = true;
+            } else {
+                if (g_dl_pace_logged) { g_dl_pace_logged = false; logf("delay: the guest waits on the host's data again (%d ticks ahead): raises allowed", ahead); }
+                if (now < g_dl_frozen_until && !(hold_limited && need > d)) return;
+                int cap = hold_limited ? std::max(ceil_d, std::min(15, std::max(g_dl_max, need))) : ceil_d;
+                if (d >= cap) {
+                    if (!g_dl_ceil_logged) {
+                        g_dl_ceil_logged = true;
+                        if (hold_limited) logf("delay: %d of 60 late at delay %d (%d held, %.1f ticks/s): at %d (adaptmax %d, ping p90 %d ms needs %d), no raise", w.late, d, w.held, w.rate_t, cap, g_dl_max, rtt_pct(90), need);
+                        else logf("delay: %d of 60 late at delay %d (%d held, %.1f ticks/s), but the round trip (ping p90 %d ms) needs %d (lobby pick %d): no raise past %d while held frames do not cut the ticks",
+                                  w.late, d, w.held, w.rate_t, rtt_pct(90), need, g_dl_pick, cap);
                     }
-                    logf("delay: no gain yet from the raise to %d (%d of 60 late, p5 %.1f ms; before it %d, %.1f ms): one more window before the next raise", d, w.late, w.p5, g_dl_base_late, g_dl_base_p5);
-                    g_dl_obs_n = 0;   // a fresh window
+                    g_dl_raise_run = g_dl_noimp = 0;
                     return;
                 }
-                g_dl_noimp = 0;
+                if (g_dl_raise_run > 0) {   // still late after the last raise: did it help?
+                    bool gain = w.p5 >= g_dl_base_p5 + 12.0f || w.rate_t >= g_dl_base_rate * 1.15;
+                    if (g_dl_base_late >= 6) gain = gain || w.late * 4 <= g_dl_base_late * 3;
+                    else gain = gain || w.waits * 4 <= g_dl_base_waits * 3 || w.rate_t >= 57;   // a raise on slow ticks (late 0 then): judged on the waits
+                    gain = gain || (hold_limited && need > d);   // the pings need more than this delay: go on up, not back
+                    if (!gain) {
+                        if (++g_dl_noimp >= 2) {
+                            g_dl_noimp = 0; g_dl_raise_run = 0; g_dl_unconf = 0; g_dl_frozen_until = now + kDlFreezeMs;
+                            char why[256];
+                            std::snprintf(why, sizeof why, "undo: the raise to %d did not lower the late ticks (%d of 60 late, %d waits, p5 %.1f ms, %.1f ticks/s; before it %d, %d, %.1f ms, %.1f ticks/s), twice; no raise for %llu s",
+                                          d, w.late, w.waits, w.p5, w.rate_t, g_dl_base_late, g_dl_base_waits, g_dl_base_p5, g_dl_base_rate, kDlFreezeMs / 1000);
+                            if (g_dl_raise_from >= 1 && g_dl_raise_from < d && !*dl_announce(g_dl_raise_from, why)) g_dl_ctl_seq = g_dl_undo_seq = g_dl.seq;
+                            else logf("delay: %s (the delay stays %d)", why, d);
+                            return;
+                        }
+                        logf("delay: no gain yet from the raise to %d (%d of 60 late, %d waits, p5 %.1f ms; before it %d, %d, %.1f ms): one more window", d, w.late, w.waits, w.p5, g_dl_base_late, g_dl_base_waits, g_dl_base_p5);
+                        g_dl_obs_n = 0;   // a fresh window
+                        return;
+                    }
+                    g_dl_noimp = 0;
+                }
+                int by_slack = d + static_cast<int>(std::ceil(std::max(0.0f, -std::min(w.p5, 0.0f) - kDlReadQuantMs) / (1000.0f / 60.0f))) + 1;
+                int by_rate = (hold_limited || slow_ticks) ? static_cast<int>(std::ceil(d * 60.0 / w.rate_t)) + 1 : 0;
+                int to = std::clamp(std::max(by_slack, by_rate), d + 1, std::min(cap, d + kDlRaiseStepMax));
+                char why[288];
+                std::snprintf(why, sizeof why, "raise: %d held, %d late of 60 (held or waited > %.1f ms), %d waits, p5 %.1f p10 %.1f ms, %.1f ticks/s; covers: slack %d, rate %d; ping p90 %d ms needs %d, ceiling %d%s; guest ahead %d",
+                              w.held, w.late, dl_late_ms(), w.waits, w.p5, w.p10, w.rate_t, by_slack, by_rate, rtt_pct(90), need, ceil_d, hold_limited ? " (held frames cut the ticks: up to adaptmax or the pings' need)" : "", ahead);
+                if (!*dl_announce(to, why)) raised(to, w, false);
+                return;
             }
-            int by_slack = d + static_cast<int>(std::ceil(-std::min(w.p5, 0.0f) / (1000.0f / 60.0f))) + 1;
-            int by_rate = w.held >= 6 && w.rate_t > 0 && w.rate_t < 56 ? static_cast<int>(std::ceil(d * 60.0 / w.rate_t)) + 1 : 0;
-            int to = std::clamp(std::max(by_slack, by_rate), d + 1, std::min(g_dl_max, d + kDlRaiseStepMax));
-            char why[160]; std::snprintf(why, sizeof why, "raise: %d held, %d late of 60, p5 %.1f p10 %.1f ms, %.1f ticks/s; covers: slack %d, rate %d", w.held, w.late, w.p5, w.p10, w.rate_t, by_slack, by_rate);
-            if (!*dl_announce(to, why)) {
-                g_dl_ctl_seq = g_dl.seq; dl_sess_note(to);
-                g_dl_base_late = w.late; g_dl_base_p5 = w.p5; g_dl_base_rate = w.rate_t;
-                ++g_dl_raise_run; g_dl_noimp = 0; g_dl_last_raise_ms = now;
-            }
-            return;
+        } else {
+            if (g_dl_slow_logged) { g_dl_slow_logged = false; logf("delay: the late ticks cleared (guest pass %d ms)", g_dl_gpass); }
+            if (g_dl_pace_logged) { g_dl_pace_logged = false; logf("delay: the late ticks cleared (%d of 60 at delay %d)", w.late, d); }
+            g_dl_ceil_logged = false;
+            g_dl_raise_run = 0; g_dl_noimp = 0;
         }
-        if (g_dl_slow_logged) { g_dl_slow_logged = false; logf("delay: the late ticks cleared (guest pass %d ms)", g_dl_gpass); }
-        g_dl_raise_run = 0; g_dl_noimp = 0;
     }
-    if (g_dl_obs_n >= kDlObsN && d > std::max(1, g_dl_min) && (!g_dl_last_raise_ms || now - g_dl_last_raise_ms >= 20000)) {
-        DlWin w = dl_window(kDlObsN);
-        if (w.held == 0 && w.p10 >= static_cast<float>(g_dl_lo_ms) && w.lo2 >= 1000.0f / 60 + 5) {
-            // Lower in proportion to the headroom: after k ticks less, the second-smallest slack of the
-            // last 600 must still be >= 5 ms, with one more tick kept in hand (jitter); 1..4 per step.
-            int k = std::clamp(static_cast<int>(std::floor((w.lo2 - 5.0f) / (1000.0f / 60.0f))) - 1, 1, 4);
-            int to = std::max(std::max(1, g_dl_min), d - k);
-            char why[112]; std::snprintf(why, sizeof why, "lower: no hold in 600, p10 %.1f lo2 %.1f ms, %.1f ticks/s; by %d", w.p10, w.lo2, w.rate, d - to);
-            if (!*dl_announce(to, why)) g_dl_ctl_seq = g_dl.seq;
-        }
+    if (g_dl_obs_n < kDlObsN) return;
+    DlWin w = dl_window(kDlObsN);
+    int ahead = dl_guest_ahead();
+    bool guest_paced = paced || ahead >= kDlPaceAhead;
+    if (!guest_paced && w.held >= kDlCreepHeld && d < ceil_d && !g_dl_unconf && !g_dl_creep_frozen && now >= g_dl_frozen_until && !dl_guest_slow(now, w.rate_t)) {
+        char why[200];
+        std::snprintf(why, sizeof why, "slow raise: %d held in the last 600 (%.1f ticks/s), guest ahead %d; ping p90 %d ms needs %d, ceiling %d", w.held, w.rate_t, ahead, rtt_pct(90), need, ceil_d);
+        if (!*dl_announce(d + 1, why)) raised(d + 1, w, true);
+        return;
+    }
+    int lo = std::max(1, g_dl_min);
+    if (g_dl_osc_until && now < g_dl_osc_until) lo = std::max(lo, g_dl_osc_floor);
+    if (d <= lo) return;
+    if (!paced && (!g_dl_last_raise_ms || now - g_dl_last_raise_ms >= 20000) && w.held == 0 && w.p10 >= static_cast<float>(g_dl_lo_ms) && w.lo2 >= 1000.0f / 60 + 5) {
+        // Lower in proportion to the headroom: after k ticks less, the second-smallest slack of the
+        // last 600 must still be >= 5 ms, with one more tick kept in hand (jitter); 1..4 per step.
+        int k = std::clamp(static_cast<int>(std::floor((w.lo2 - 5.0f) / (1000.0f / 60.0f))) - 1, 1, 4);
+        int to = std::max(lo, d - k);
+        char why[112]; std::snprintf(why, sizeof why, "lower: no hold in 600, p10 %.1f lo2 %.1f ms, %.1f ticks/s; by %d", w.p10, w.lo2, w.rate, d - to);
+        if (!*dl_announce(to, why)) g_dl_ctl_seq = g_dl.seq;
+        return;
+    }
+    int wlo = std::max(lo, base);
+    if (ahead < kDlPaceAhead + 1) wlo = std::max(wlo, g_dl_keep_floor);   // a lead of 1 is the margin the slow raise bought: past it the guest's frames set the pace
+    if (base > 0 && d > wlo && (w.late <= kDlWalkLate || guest_paced)) {
+        int to = std::max(wlo, d - kDlWalkStep);
+        char why[220];
+        std::snprintf(why, sizeof why, "walk down: the round trip (ping p90 %d ms) needs %d (lobby pick %d), %d late (%d held) in 600, slack p10 %.1f ms, guest ahead %d%s; by %d",
+                      rtt_pct(90), need, g_dl_pick, w.late, w.held, w.p10, ahead, guest_paced && w.late > kDlWalkLate ? " (its own frames set the pace)" : "", d - to);
+        if (!*dl_announce(to, why)) g_dl_ctl_seq = g_dl.seq;
     }
 }
 Value dl_value() {
@@ -12188,14 +12378,20 @@ Value dl_value() {
         w.set("n", static_cast<double>(std::min(g_dl_obs_n, kDlObsN)));
         w.set("p10", static_cast<double>(w600.p10)); w.set("lo2", static_cast<double>(w600.lo2)); w.set("held", static_cast<double>(w600.held));
         w.set("p10_60", static_cast<double>(w60.p10)); w.set("p5_60", static_cast<double>(w60.p5)); w.set("rateT60", w60.rate_t); w.set("held60", static_cast<double>(w60.held)); w.set("late60", static_cast<double>(w60.late)); w.set("rate60", w60.rate);
+        w.set("late600", static_cast<double>(w600.late)); w.set("held600", static_cast<double>(w600.held)); w.set("waits60", static_cast<double>(w60.waits));
         o.set("window", w);
         o.set("settleTick", static_cast<double>(g_dl_settle));
-        o.set("frozenMs", g_dl_frozen_until == ~0ULL ? -1.0 : static_cast<double>(g_dl_frozen_until > now ? g_dl_frozen_until - now : 0));   // -1: until the late ticks clear, a lowering or a new epoch
+        o.set("frozenMs", static_cast<double>(g_dl_frozen_until > now ? g_dl_frozen_until - now : 0));   // no raise for this long (an undone raise)
         o.set("outageAgoMs", g_dl_outage_ms ? static_cast<double>(now - g_dl_outage_ms) : -1.0);
         o.set("lastRaiseAgoMs", g_dl_last_raise_ms ? static_cast<double>(now - g_dl_last_raise_ms) : -1.0);
         o.set("raiseRun", static_cast<double>(g_dl_raise_run)); o.set("noGain", static_cast<double>(g_dl_noimp));
         o.set("guestPassMs", g_dl_gpass_ms ? static_cast<double>(g_dl_gpass) : -1.0); o.set("slowGuest", dl_guest_slow(now, w60.rate_t));
         o.set("sessionDelay", static_cast<double>(dl_sess_value()));
+        o.set("rttNeed", static_cast<double>(dl_rtt_need())); o.set("pick", static_cast<double>(g_dl_pick)); o.set("ceiling", static_cast<double>(dl_ceiling())); o.set("ping90", static_cast<double>(rtt_pct(90)));
+        o.set("guestAhead", static_cast<double>(dl_guest_ahead())); o.set("unconfirmed", static_cast<double>(g_dl_unconf));
+        o.set("oscFloor", g_dl_osc_until && now < g_dl_osc_until ? static_cast<double>(g_dl_osc_floor) : 0.0);
+        o.set("oscHoldMs", static_cast<double>(g_dl_osc_hold)); o.set("keepFloor", static_cast<double>(g_dl_keep_floor)); o.set("slowRaise", g_dl_creep);
+        o.set("lateMs", static_cast<double>(dl_late_ms()));
     }
     return o;
 }
@@ -12683,9 +12879,12 @@ void lat_minute() {
         if (g_holds_by[i] != holds0[i] || g_hold_frames_by[i] != frames0[i])
             n += std::snprintf(hb + n, sizeof hb - n, " %s %llu/%llu", kHrName[i], static_cast<unsigned long long>(g_holds_by[i] - holds0[i]), static_cast<unsigned long long>(g_hold_frames_by[i] - frames0[i]));
     if (!n) std::snprintf(hb, sizeof hb, " none");
-    logf("latency: %.0f s, %s ticks; delays host %d guest %d (changes up %llu down %llu); pass ms p10/p50/p90/max %s; holds/frames%s; slack ms p10/p50/p90/min input %s sound %s",
+    char rt[96];   // the session's pings (dl_rtt_need) and, on the host, the guest's lead on its data (dl_guest_ahead)
+    std::snprintf(rt, sizeof rt, "; ping ms p50/p90 %d/%d", rtt_pct(50), rtt_pct(90));
+    if (g_ls_role == 1) std::snprintf(rt + std::strlen(rt), sizeof rt - std::strlen(rt), "; guest ahead %d ticks", dl_guest_ahead());
+    logf("latency: %.0f s, %s ticks; delays host %d guest %d (changes up %llu down %llu); pass ms p10/p50/p90/max %s; holds/frames%s; slack ms p10/p50/p90/min input %s sound %s%s",
          (now - last) / 1000.0, epoch0 == g_ls_epoch ? std::to_string(g_ls_T - tick0).c_str() : "(new epoch)", host_delay(), guest_delay(),
-         static_cast<unsigned long long>(g_dl_ups), static_cast<unsigned long long>(g_dl_downs), pass, hb, sin, ssnd);
+         static_cast<unsigned long long>(g_dl_ups), static_cast<unsigned long long>(g_dl_downs), pass, hb, sin, ssnd, rt);
     logf("rng2: rng2actor %d, rng2level %d, rng2reseed %d; reseeds actor %llu level %llu; life ledger %zu live, %llu buried, %llu allocs", g_r2_actor ? 1 : 0, g_r2_level ? 1 : 0, g_r2_reseed ? 1 : 0,
          static_cast<unsigned long long>(g_r2_act_count), static_cast<unsigned long long>(g_r2_lv_count), g_life.size(), static_cast<unsigned long long>(g_grave_n), static_cast<unsigned long long>(g_alloc_n));
     last = now; std::memcpy(holds0, g_holds_by, sizeof holds0); std::memcpy(frames0, g_hold_frames_by, sizeof frames0); tick0 = g_ls_T; epoch0 = g_ls_epoch; pass0 = g_lat_pass.n; sin0 = g_lat_slack_in.n; ssnd0 = g_lat_slack_snd.n;
@@ -12899,6 +13098,7 @@ void ls_receive() {
         }
         if (pk.epoch != g_ls_epoch || !g_ls_active) continue;
         if (g_ls_role == 1 && pk.gpass1) { g_dl_gpass = pk.gpass1 - 1; g_dl_gpass_ms = GetTickCount64(); }   // the guest's own pass cost (dl_guest_slow)
+        if (g_ls_role == 1) dl_note_guest(pk);   // the guest's lead on the host's data (dl_guest_ahead)
         if (pk.delay1 && pk.delay1 - 1 != peer_delay()) {   // the peer's own input delay differs from what this copy expects
             static uint32_t warned_epoch = 0; extern bool g_clock0_gaveup;
             if (g_ls_role == 2 && !g_ls_have_clock0 && !g_clock0_gaveup && g_ls_T == 0) {   // before the guest's tick 0 (its CLOCK0 hold): take the host's
@@ -13941,18 +14141,25 @@ int auto_delay() {
 }
 // A PONG to one of our PINGs: one round-trip sample (the lobby's PONG case, and rejoin_handle while a
 // rejoin request waits on the host).
+// A PING sent before the end of an outage the host's lockstep saw (g_dl_outage_ms, + 3 s as the
+// controller's own window) is not a sample: a link that buffered through the stall answers it seconds
+// late, and two such samples set the p90 (the controller's need, ceiling and walk-down floor) to 15.
 void rtt_take_pong(int seq) {
     if (seq > 0 && g_ping_sent_seq[seq & 7] == seq) {
-        g_rtt.push_back(static_cast<int>(GetTickCount64() - g_ping_sent[seq & 7]));
-        if (g_rtt.size() > 16) g_rtt.erase(g_rtt.begin());
+        uint64_t sent = g_ping_sent[seq & 7];
         g_ping_sent_seq[seq & 7] = 0;
+        if (g_dl_outage_ms && sent < g_dl_outage_ms + 3000) return;
+        g_rtt.push_back(static_cast<int>(GetTickCount64() - sent));
+        if (g_rtt.size() > 16) g_rtt.erase(g_rtt.begin());
     }
 }
 void host_pick_delay(LobbyPacket& ng) {
+    g_dl_pick = 0;   // an explicit delay or no samples: no pick (dl_base is then the pings' need alone)
     if (!g_delay_explicit && !g_rtt.empty()) {
         int d = auto_delay();
+        g_dl_pick = d;   // the controller's floor and ceiling start from it (dl_base)
         logf("lobby: round trip median %d ms, 90%% %d ms (%zu samples): input delay %d (host delay %d)", rtt_pct(50), rtt_pct(90), g_rtt.size(), d, host_delay());
-        if (int sv = std::min(dl_sess_value(), g_dl_max); dl_adapt_on() && sv > d) { logf("lobby: input delay %d, this session's adapted delay (higher than the pick)", sv); d = sv; }
+        if (int sv = dl_sess_start(); dl_adapt_on() && sv > d) { logf("lobby: input delay %d, this session's adapted delay (higher than the pick)", sv); d = sv; }
         g_ls_delay = d;
     }
     ng.pad_[0] = static_cast<uint8_t>(g_ls_delay);
@@ -14253,6 +14460,7 @@ void lobby_leave(const char* why) {
 void rejoin_off(const char* why);
 void lobby_start(bool host) {
     rejoin_off("a new lobby");   // the panel owns the socket from here
+    g_rtt.clear(); g_dl_pick = 0;   // an earlier peer's round trips and pick are not this one's
     session_disconnect();   // an earlier session's peer must not filter this one's HELLO
     g_refused_since = 0; g_bye_left = 0;   // nor may its last BYEs reach the new peer
     g_name[host ? 0 : 1] = g_my_name; g_name[host ? 1 : 0].clear();   // this player's name goes out in HELLO / WELCOME
@@ -16874,7 +17082,7 @@ void ls_epoch_begin() {
             ls_keep_prev();
             g_ls_newest_in = 0; g_ls_flags = 0;
             g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;   // anything stored for the new number is stale
-            if (int sv = std::min(dl_sess_value(), g_dl_max); g_ls_role == 1 && dl_adapt_on() && sv > guest_delay()) {   // the session's adapted delay (a raise the epoch end dropped); the guest adopts gd0_1 before its tick 0
+            if (int sv = dl_sess_start(); g_ls_role == 1 && dl_adapt_on() && sv > guest_delay()) {   // the session's adapted delay (a confirmed raise or the last lowering, at most the round trip's ceiling); the guest adopts gd0_1 before its tick 0
                 logf("delay: epoch %u starts at this session's adapted guest delay %d (was %d)", g_ls_epoch + 1, sv, guest_delay());
                 g_ls_delay = sv;
             }
@@ -18249,6 +18457,7 @@ void session_end(int why, bool send_bye) {
     notice_off(now);
     g_ls_role = 0; g_session = false; g_session_played = false; g_end_pending = SE_NONE;
     g_lobby_state = 0; g_lobby_open = false;
+    g_rtt.clear();   // this peer's round trips: not a later config-mode lockstep's (a rejoin request clears them anyway)
     g_lobby_pending_newgame = g_lobby_pending_load = g_lobby_blob_sending = false;
     boss_fight_override_drop("session ended");   // a test override is the session's: not put in solo, nor in a later session
     sync_reset("session ended");
@@ -19248,7 +19457,7 @@ void register_ls_methods(coopbridge::Server& s) {
     s.Register("ls.adapt", [](const Value& p) {   // {on: true|false|null (null: back to the config), min, max, lo}: the host's controller; returns ls.state's "adapt"
         if (p.find("on")) g_dl_override = p.get("on").isNull() ? -1 : p.get("on").asBool(false) ? 1 : 0;
         if (!p.get("min").isNull()) g_dl_min = std::clamp(static_cast<int>(p.get("min").asNumber(1)), 1, 15);
-        if (!p.get("max").isNull()) g_dl_max = std::clamp(static_cast<int>(p.get("max").asNumber(15)), 1, 15);
+        if (!p.get("max").isNull()) g_dl_max = std::clamp(static_cast<int>(p.get("max").asNumber(8)), 1, 15);
         if (!p.get("lo").isNull()) g_dl_lo_ms = std::clamp(static_cast<int>(p.get("lo").asNumber(25)), 0, 200);
         if (p.get("unfreeze").asBool(false)) g_dl_frozen_until = 0;
         return dl_value();
