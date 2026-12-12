@@ -10,7 +10,13 @@ SNAKE at difficulty row --diff instead, and the run checks the Boss Survival sta
 started, both copies in the same first fight with the boss resident and GM_GameStatus bit 24, the same
 world, difficulty ($SB_10), option bits and fight index, P2 spawned, then --ticks of lockstep with no
 mismatch (exit codes 6..10, see boss_checks).
-Usage: python3 -I lobby_test.py [--chapter tanker-plant|tanker|plant|bossraiden|bosssnake] [--diff 0|1|2] [--ticks N] [--load [--up N] [--area AREA]] [--p2look LABEL] [--p1look LABEL|area]"""
+--fight N (boss chapters): before the boss menu, the host's Boss Survival fight index $V0_1512 is set to N
+with the bridge's boss.fight (the boss menu's start relays it to the guest). The first stage is always
+'boss' (Olga) whatever N is: N picks that stage's card and loadout and the fight after it (N + 1), so
+N 0 is a clean Olga run (it also undoes an index an earlier run left in this game session). N 7 ends
+the run after Olga (the final results; no next fight) and N 6 takes another fade branch: a warning is
+printed for them. The mod refuses boss.fight once the lobby session's first epoch has run.
+Usage: python3 -I lobby_test.py [--chapter tanker-plant|tanker|plant|bossraiden|bosssnake] [--diff 0|1|2] [--fight N] [--ticks N] [--load [--up N] [--area AREA]] [--p2look LABEL] [--p1look LABEL|area]"""
 import argparse
 import os
 import struct
@@ -217,6 +223,8 @@ def boss_checks(host, guest, a, logpos):
         print(f"FAILED: option bits (blk+6 & 0x2EC) host {bs[0].get('opt'):04X} guest {bs[1].get('opt'):04X}"); return 10
     if bs[0].get("fight") != bs[1].get("fight"):
         print(f"FAILED: fight index $V0_1512 host {bs[0].get('fight')} guest {bs[1].get('fight')} (Risk B)"); return 10
+    if a.fight is not None and bs[0].get("fight") != a.fight:
+        print(f"FAILED: fight index $V0_1512 {bs[0].get('fight')} on both, --fight {a.fight} was set"); return 10
     print(f"fight index $V0_1512 {bs[0].get('fight')} on both; $V0 hash host {bs[0].get('v0hash')} guest {bs[1].get('v0hash')}"
           f"{'' if bs[0].get('v0hash') == bs[1].get('v0hash') else ' (differ: other GCL variables are not the same; watch the later fights)'}", flush=True)
     for c in cs: c.shot("bossstart")
@@ -246,6 +254,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chapter", default="plant", choices=sorted(CHAPTER_ROW) + sorted(BOSS_CH))
     ap.add_argument("--diff", type=int, default=1, choices=(0, 1, 2), help="Boss Survival difficulty row (the list opens on row 1)")
+    ap.add_argument("--fight", type=int, default=None, choices=range(8), metavar="0..7",
+                    help="boss chapters: set the host's fight index $V0_1512 (bridge boss.fight) before the boss menu; "
+                    "the first stage is still Olga's ('boss'), see the docstring")
     ap.add_argument("--p2wait", type=float, default=90, help="Boss Survival: seconds to wait for P2's spawn after both players exist")
     ap.add_argument("--ticks", type=int, default=600, help="lockstep ticks to watch after P2 spawns")
     ap.add_argument("--p2look", default="any", help="look label the guest picks in the P2 LOOK row's list (see the bridge's lobby.looks, e.g. dvr sna tng gtk; "
@@ -312,6 +323,17 @@ def main():
             if host.lobby()["state"] == 4: break
             if i == 2: print(f"loading: host '{host.lobby()['msg']}' guest '{guest.lobby()['msg']}'", flush=True)
     elif boss:
+        if a.fight is not None:
+            try:
+                r = host.mod.call("boss.fight", {"n": a.fight})
+            except Exception as e:   # an older build without the command, or lockstep running
+                print(f"FAILED: boss.fight {a.fight} on the host: {e}"); return 1
+            print(f"host fight index $V0_1512 {r.get('old')} -> {r.get('new')} (boss.fight)"
+                  f"{'; the first stage is still Olga' if a.fight else ''}", flush=True)
+            if a.fight == 7:
+                print("WARNING: --fight 7 ends the Boss Survival run after Olga (final results, no next fight)", flush=True)
+            elif a.fight == 6:
+                print("WARNING: --fight 6 takes the Olga stage's other fade branch after her results", flush=True)
         if not boss_menu_start(host, a): return 1
     else:
         host.pad("UP")   # NEW GAME is the top row

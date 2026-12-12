@@ -1781,7 +1781,16 @@ void guard_view_xchg(bool full);
 // The same for P2's Nikita missile exchanged into a guard update (see "Guards notice P2's missile").
 bool g_missile_x = false;
 void missile_view_xchg();
+// A boss update aimed at P2 (bossnear, see "bosses target either player") runs with the guard exchange
+// (g_guard_x / g_guard_x_full set) plus a few extra ranges (boss_extra_xchg, mask g_boss_xmask); a swap
+// nested inside it undoes the extras first and redoes them last, so it saves and loads true P1 / P2
+// values (hb_in would otherwise save P2's weapon bits as P1's, zoomcam_mid take slot 1 = P1's camera).
+// None is known; it would show as the "guards: swap inside a guard update" line (g_guard_x is set).
+bool g_boss_x = false;
+uint32_t g_boss_xmask = 0;
+void boss_extra_xchg(uint32_t m);
 void swap_in() {
+    if (g_boss_x) boss_extra_xchg(g_boss_xmask);
     if (g_guard_x) { guard_view_xchg(g_guard_x_full); if (g_guard_nested++ < 5) logf("guards: swap inside a guard update (tick %u)", g_ls_T); }
     if (g_missile_x) missile_view_xchg();
     save_globals(g_p1_saved); load_globals(g_p2_saved); if (!g_xglobals.empty()) { x_save(g_x_p1); x_load(g_x_p2); } hb_in(); g_p2_swapped = true;
@@ -1790,6 +1799,7 @@ void swap_out() {
     save_globals(g_p2_saved); load_globals(g_p1_saved); if (!g_xglobals.empty()) { x_save(g_x_p2); x_load(g_x_p1); } hb_out(); g_p2_swapped = false;
     if (g_missile_x) missile_view_xchg();
     if (g_guard_x) guard_view_xchg(g_guard_x_full);
+    if (g_boss_x) boss_extra_xchg(g_boss_xmask);
 }
 
 // "Enemy view" experiment: run the whole actor-system tick with P2's player pointers in the
@@ -3398,6 +3408,7 @@ void p2_destroy_twins();
 void p2_shadow_release(unsigned char* p2);
 void p2_doors_release();
 void p2_team_release();
+void boss_p2_gone();   // bossnear: Olga's cached pointers into P2's objects move to P1's (see "bosses target either player")
 void hooked_player_die(unsigned char* actor) {
     if (g_view_active) {
         if (actor && actor == g_p2) {
@@ -3428,6 +3439,7 @@ void hooked_player_die(unsigned char* actor) {
     }
     if (actor && actor == g_p2) {
         logf("P2 die (after %llu updates, %llu helper dies so far)", static_cast<unsigned long long>(g_p2_updates), static_cast<unsigned long long>(g_p2h_dies));
+        boss_p2_gone();   // P1's globals live, P2's in its saved copy, g_p2 still set: before anything of P2's is freed
         p2_doors_release();
         p2_team_release();   // queues the team's leaves; they run after P1's update, not in here
         p2_unlink("removed");   // a guard it holds lets go (see "bodies"); reads no globals
@@ -6778,6 +6790,418 @@ template <int I> void hooked_sensor(unsigned char* actor) { sensor_update(I, act
 template <int... I> constexpr std::array<void (*)(unsigned char*), sizeof...(I)> sensor_fns(std::integer_sequence<int, I...>) { return {&hooked_sensor<I>...}; }
 constexpr auto kSensorFns = sensor_fns(std::make_integer_sequence<int, kSensorTypeCount>{});
 
+// ---- bosses target either player (bossnear 1, default on; Boss Survival) --------------------------
+// The bosses read "the player" globals, which hold P1's values outside P2's update, so every boss
+// hunted P1 only. A boss update now runs with the chosen player's view exchanged in, like a guard's:
+// kGuardView + kGuardViewFull (guard_view_xchg, with g_guard_x / g_guard_x_full set, so a nested swap,
+// p1_work() and the bullet owner tag ff_bullet_mid behave as in a guard update) plus per-boss extras
+// (boss_extra_xchg; each part is its own inverse, disjoint from kGuardView / kGuardViewFull /
+// kMissileView, and undone / redone around a nested swap: swap_in / swap_out). The target is a
+// per-boss record (g_boss_tgt) kept while the boss is mid-attack (each boss's own "free" test, read
+// from its state at update entry); it switches at a decision point only when the other player is
+// nearer (horizontal distance, std::sqrt on sim floats: the same DLL and CRT on both copies, IEEE sqrt
+// is correctly rounded) by the boss's margin and the target was held at least the boss's hold (counted
+// in the boss's own hooked updates, not g_ls_T, which stands still outside lockstep), at a decision
+// point when the target is out (status bit 0x8000, as guard_update_inner / p2_dying), and at once when
+// P2 is gone. Sim values only (positions, statuses, boss state fields, update counts; g_ls_T only in
+// the record's 'since' for logs and the bridge); the
+// candidates are read outside every exchange (boss_outside: P2's saved copy holds P1's values inside
+// one). The records are cleared at P2's spawn and each epoch start (boss_reset from squad_reset), are
+// keyed by the actor address (per copy: never compared across copies, never iterated for a decision),
+// and their owner byte is in the fingerprint's "boss" part with the boss position.
+// The first-person camera table [0x17DF6A0 + slot*8] (slot 0 P1, 1 P2: the player init stores its camera
+// at [0x17DF6A0 + [0x17DF7E8]*8], 0x52F867..0x52F87C; the die clears it at 0x52B497) is not in
+// kPlayerGlobals and is never swapped by the mod: zoomcam_mid / stgcam_mid / nik_start_mid pick the slot
+// by g_p2_updating / g_p2h_active. A boss reading [0x17DF6A0] as "the player's" camera gets slot 1's
+// exchanged in (BX_CAM) when it aims at P2, only when both slots are set. Slot 1 is P2's own camera
+// object (0x52F7EA..0x52F803: the 0x6BAF0 result, also work+0xD28), and Olga reads its eye (cam+4 at
+// 0x21E08A) and takes the pointer itself as her target (0x21E0CE), so it must update the same way on both
+// copies. The per-copy camera experiments wrap camera objects with cw_thunk, which runs their update
+// with P2's player values and keeps what it writes (cw_pre_tick, every camfollow mode but 3 / 6 / 7:
+// every table camera, slot 0 included; cam6_wrap_p2, camfollow 6 / 7: P2's camera object; cam.wrap: any
+// level): a copy with one of those on leaves SH_BOSSNEAR out of its hook mask (cam_wraps_objects), so
+// the agreement turns bossnear off on both. Camfollow 3 alone wraps nothing (its dual pass puts the
+// camera state back at the start of the next tick, dual_restore).
+bool g_boss_near = true;   // sim setting "bossnear"
+enum : uint32_t { BX_CAM = 1, BX_HANDS = 2, BX_BODYHIT = 4, BX_LIFE = 8, BX_WBITS = 0x10, BX_BLOCK = 0x20 };
+void boss_extra_xchg(uint32_t m) {   // each part is its own inverse
+    if (m & BX_CAM) xchg_bytes(g_base + 0x17DF6A0, g_base + 0x17DF6A8, 8);   // first-person camera slots 0 / 1 (not in kPlayerGlobals)
+    if (m & BX_HANDS) if (auto* s = p2_saved_global(0x17DF698)) xchg_bytes(g_base + 0x17DF698, s, 8);   // first-person hands (aimed-at test 0x21D653)
+    if (m & BX_BODYHIT) if (auto* s = p2_saved_global(0x17DF660)) xchg_bytes(g_base + 0x17DF660, s, 8);   // body hit record work+0x7D0
+    if (m & BX_LIFE) if (auto* s = p2_saved_global(0x16E9950)) xchg_bytes(g_base + 0x16E9950, s, 4);     // pending lethal life delta
+    if (m & BX_WBITS) {   // weapon bits 0x1 (Stinger missile flying) / 0x4 (Nikita missile flying) of [0x17DF7D0]
+        auto& b = *reinterpret_cast<uint32_t*>(g_base + 0x17DF7D0);
+        uint32_t l = b & 5u, p = g_wb_p2 & 5u;
+        b = (b & ~5u) | p; g_wb_p2 = (g_wb_p2 & ~5u) | l;
+    }
+    if (m & BX_BLOCK) if (auto* blk = state_block()) { xchg_bytes(blk + 0xE8, g_p2_saved.block + 0xE8, 0x10); xchg_bytes(blk + 0xFA, g_p2_saved.block + 0xFA, 2); }
+}
+void boss_view_in(bool full, uint32_t m) {
+    g_guard_p1w = at<unsigned char*>(kPlayerWorkRva);
+    guard_view_xchg(full); g_guard_x = true; g_guard_x_full = full;
+    boss_extra_xchg(m); g_boss_xmask = m; g_boss_x = true;
+}
+void boss_view_out(bool full) {
+    g_boss_x = false; boss_extra_xchg(g_boss_xmask); g_boss_xmask = 0;
+    g_guard_x = false; guard_view_xchg(full); g_guard_x_full = false;
+}
+// a boss wrapper acts only outside every other exchange (P2's saved copy then holds P2's values; in
+// the p2.view experiment the live globals are P2's, so not there either)
+bool boss_outside() { return !g_p2_updating && !g_p2h_active && !g_p2_swapped && !g_guard_x && !g_missile_x && !g_boss_x && !g_view_active; }
+
+// One player as a boss candidate (index 1 / 2; 0 unused). ok: control, body and bone array set and not out.
+struct BossSide { bool ok; float x, z; uint64_t st; unsigned char *ctl, *body, *bones, *cam; };
+// since: g_ls_T of the last switch (logs, bridge); upd / upd_at: the boss's hooked updates counted in
+// this record and that count at the last switch (the hold: g_ls_T stands still outside lockstep, e.g.
+// a local P2 or after lockstep gave up); p2*: P2's last-seen non-null control / bones / camera.
+struct BossTgt { uint8_t who = 1; uint32_t since = 0, upd = 0, upd_at = 0; unsigned char *p2ctl = nullptr, *p2bones = nullptr, *p2cam = nullptr; };
+struct BossRule { float margin; uint32_t hold; };
+std::map<unsigned char*, BossTgt> g_boss_tgt;   // boss actor -> target record
+std::map<unsigned char*, uint8_t> g_boss_sub;   // projectile actor -> owner fixed at its spawn (later phases)
+uint8_t g_boss_ctx_who = 1;                     // the wrapped boss update's target (for nested ctors; later phases)
+enum { BN_OLGA, BN_FATMAN, BN_VAMP, BN_SOLIDUS, BN_RAY, BN_HARRIER, BN_CTL, BN_COUNT };
+const char* const kBossNames[BN_COUNT] = {"olga", "fatman", "vamp", "solidus", "ray", "harrier", "squad"};
+const uint32_t kBossUpdates[BN_COUNT] = {0x1FAC70, 0x367310, 0x3F80A0, 0x568D50, 0x592EF0, 0x3B2320, 0x45C0F0};   // only Olga's is hooked (phase 1)
+uint64_t g_bn_calls[BN_COUNT], g_bn_p2[BN_COUNT], g_bn_switches[BN_COUNT], g_bn_held[BN_COUNT];
+uint64_t g_bn_gone = 0, g_bn_gun_p2 = 0, g_bn_obs_p2 = 0;   // P2-gone re-points; Olga's gun / sight helper updates run with P2's view
+bool g_bn_logged[BN_COUNT];
+int g_bn_logs = 0;
+void boss_reset() {   // from squad_reset (P2 spawn, epoch start); the log limits too, so both copies log the same lines
+    g_boss_tgt.clear(); g_boss_sub.clear(); g_boss_ctx_who = 1;
+    for (auto& b : g_bn_logged) b = false;
+    g_bn_logs = 0;
+}
+
+unsigned char* bones_of(unsigned char* body) { return body ? *reinterpret_cast<unsigned char**>(body) : nullptr; }
+// Both players' candidate values, read outside every exchange: P1 live, P2 from its saved copy (its
+// camera from the live slot 1); s[2] stays empty without P2.
+void boss_sides(BossSide (&s)[3]) {
+    s[0] = s[1] = s[2] = BossSide{};
+    auto& a = s[1];
+    a.ctl = at<unsigned char*>(0x1552088); a.body = at<unsigned char*>(0x1552090); a.st = at<uint64_t>(0x1552098);
+    a.cam = at<unsigned char*>(0x17DF6A0); a.x = at<float>(0x16E9AE0); a.z = at<float>(0x16E9AE8);
+    if (g_p2) {
+        auto& b = s[2];
+        auto* pc = p2_saved_global(0x1552088); auto* pb = p2_saved_global(0x1552090); auto* ps = p2_saved_global(0x1552098); auto* pp = p2_saved_global(0x16E9AE0);
+        if (pc && pb && ps && pp) {
+            std::memcpy(&b.ctl, pc, 8); std::memcpy(&b.body, pb, 8); std::memcpy(&b.st, ps, 8);
+            std::memcpy(&b.x, pp, 4); std::memcpy(&b.z, pp + 8, 4);
+            b.cam = at<unsigned char*>(0x17DF6A8);
+        }
+    }
+    for (int k = 1; k <= 2; ++k) {
+        s[k].bones = bones_of(s[k].body);
+        s[k].ok = s[k].ctl && s[k].body && s[k].bones && !(s[k].st & 0x8000);   // 0x8000 = out, as guard_update_inner / p2_dying
+    }
+}
+// The target this tick (see "bosses target either player"); free: the boss is at a decision point.
+int boss_pick(const BossTgt& r, const BossSide (&s)[3], float bx, float bz, bool free, const BossRule& rule) {
+    int cur = r.who == 2 ? 2 : 1, oth = 3 - cur;
+    if (cur == 2 && (!g_p2 || !s[2].ctl || !s[2].body || !s[2].bones)) return 1;   // P2 gone (or no control / body): P1 at once
+    if (!free || !s[oth].ok) return cur;
+    if (!s[cur].ok) return oth;                                                    // the target is out: the other one at a decision point
+    if (r.upd - r.upd_at < rule.hold) return cur;
+    auto d = [&](int k) { float x = s[k].x - bx, z = s[k].z - bz; return std::sqrt(x * x + z * z); };
+    return d(oth) + rule.margin < d(cur) ? oth : cur;   // ties keep the target
+}
+// the switch line: sim values and g_ls_T only, so host and guest logs diff clean
+void bn_log(int b, int from, int to, float bx, float bz, const BossSide (&s)[3], uint32_t extra) {
+    if (g_bn_logs >= 300) return;
+    ++g_bn_logs;
+    auto d = [&](int k) { float x = s[k].x - bx, z = s[k].z - bz; return static_cast<int>(std::sqrt(x * x + z * z)); };
+    logf("bossnear: %s P%d -> P%d at (%d %d), d1 %d d2 %d, step %06X, tick %u", kBossNames[b], from, to, static_cast<int>(bx), static_cast<int>(bz),
+         d(1), s[2].ctl ? d(2) : -1, extra, g_ls_T);
+}
+uint64_t node_update(unsigned char* p);
+// The live actor whose real update is rva (nullptr: none). A boss singleton global may outlive its actor
+// (Olga's [0x16CC530] is written only by her ctor helper 0x22296A, never cleared), so readers that
+// dereference a boss go through the actor lists.
+unsigned char* boss_live(uint32_t rva) {
+    for (auto* a : all_actors()) {
+        uint64_t u = node_update(a);
+        if (u && u - reinterpret_cast<uint64_t>(g_base) == rva) return a;
+    }
+    return nullptr;
+}
+
+// Olga (Boss Survival fight 0, the 'boss' stage: proc EBE05B builds #7798F6 unconditionally; update
+// 0x1FAC70, level 5, actor = her work, singleton [0x16CC530]). VERIFIED in text.asm: her update
+// (0x1FAC70..0x1FACDA) runs the mailbox 0x221D30, then (unless [w+0x1425] counts down) move 0x229E40,
+// perception 0x21E5F0, puts the reset sequence 0x954C90 in when [w+0x13F8] is 0 (0x1FACA5), calls the
+// current step [[w+0x13F8]], the voice 0x229D20 and tail-jumps to 0x22ADF0 (anim, head look).
+// [w+0x13F8] points into a qword table of step functions; the steps advance it by 8, and the decision
+// step 0x2232B0 (last entry of each sequence, e.g. 0x954E40 = {0x223570 .. 0x2230D0, 0x2232B0}) calls
+// the think [0x9584F8 + ([w+0x13E0] & 3)*8] = {0x228A70, 0x227E30, 0x227D60, 0x227D60} and stores the
+// chosen sequence (0x2233BB / 0x223438 / 0x22347D); it may also keep itself for a tick (0x22331D). The
+// reset sequence 0x954C90 = {0x227B20, 0}: its one step stores 0x954E40 (0x227BAA). 0x954C90 is also
+// stored at 0x21D203, 0x21D557 and the mailbox 0x221F57; the other interrupts store their own short
+// sequences, each ending in the decision step: 0x954C40 = {0x227B00, 0x2232B0} (0x21EEF3, 0x2234D5,
+// 0x2258F6, 0x225CCC, 0x2274C5, 0x227A18, 0x22A3DE) and 0x954CA0 = {0x227BC0, 0x227C60, 0x2232B0}
+// (mailbox 0x221EC3, lea at 0x221D87); steps also chain straight into 0x954DA0 (0x22510A / 0x225428) and
+// 0x957250 (0x229D02), which end in 0x2232B0 too, and 0x957298 (0x229B80), which never reaches it (no
+// switch by distance from there; P2 gone still switches at once). Each sequence samples the target
+// in its steps (w+0x1468 / +0x1460 / +0x1440 / +0x1450), so the target changes only where the current
+// entry is the decision step or the reset sequence (olga_free, read at update entry; the decision step
+// then runs in this same update with the new view). w+0x1460 (head look, read every tick at 0x22A7ED)
+// and w+0x1468 (aim point 0x21D580) are pointers into the target's control ([0x1552088]: 0x224F41..
+// 0x224F4F, 0x225F59; the ctor 0x222A40..0x222A4F; perception 0x21E519..0x21E573), first-person camera
+// ([0x17DF6A0]: 0x21E077 / 0x21E0CE) or bone array ([[0x1552090]] + 0x140 + n*0x180: bone 0 at
+// 0x21E0B8 / 0x21E54D, 0x21E0E6..0x21E0FA), or Olga's own: &w+0x1480 (last known, 0x21E058), &w+0x1470
+// (0x21E87E, 0x2295CC), her model [w+0x270] + 0xA40 (0x225344), or the tables 0x94FAA0..0x94FCF0
+// (0x223C58, 0x225F87, 0x2256D8, 0x22577E, 0x22978E, 0x2259FA, the 0x94FCD8 / 0x94FCE0 loop 0x229392 /
+// 0x2294F0). VERIFIED bone indices: the 28 callers of 0x21E030 / 0x21E070 pass 1, 0xB, 0xC or 0x15 (the
+// control; 0x1F7E2C lea ecx,[rdi+0xA] with rdi 1 = 0xB, 0x22326C / 0x222A40 lea ecx,[r+0x15] = 0x15),
+// plus bone 0: only bones + 0x140 + n*0x180 with n <= 0xC (olga_bone_idx matches those grid points only,
+// so a pointer just past a shorter array is never taken for a bone). Written inside the exchanged update they
+// keep following that player after it ends, so on a switch (and when P2 goes, boss_p2_gone) the ones
+// into the old target's objects are moved to the new target's (olga_repoint). Her gun (0x2780C0, made
+// by 0x278950 from 0x222702 with [gun+0x60] = &w+0x1440, 0x2226DD / 0x278A1A) reads only the status
+// (bit 0x10 at 0x27861D: no spread, after both RNG draws) and takes her target (kGuardView). Not
+// covered (no effect expected in this fight): the actor the gun spawns at 0x27851B (ctor 0x295EC0,
+// update 0x295B60, level 6) runs unwrapped, so it reads P1's control (0x295D6A, 0x295E4E, 0x295E68) and
+// may clear P1's status bit 49 (or bit 40 with work+0x13DC) through 0x551260; bit 49's only setter
+// 0x5512D0 is Solidus code (0x56AFAD), bit 40 is set by guard code. Later phases give that actor the
+// shooter's owner. The shot sound 0x6FD90 (0x27879B) reads [0x17DF780] through 0x70530 -> 0x576260,
+// which the GV-only wrap does not exchange (sound only). The
+// crates' sight helper (0x1F7DF0, level 6) takes the target's head through 0x21E070 (0x1F7E2F) and
+// messages Olga hidden / visible: full view plus the camera slot, her target. Extras around her update:
+// the camera slots (BX_CAM, 0x21E077 and more) and the hands pointer 0x17DF698 (BX_HANDS: the aimed-at
+// test 0x21D640 dereferences it with no null test at 0x21D667, so only when P2's is set). Left shared:
+// the first-person mode [0x16E9AD0] (no P2 copy; deterministic, sometimes the other player's).
+// No store to a player global or through a player pointer was found in her code (scan; INFERRED complete).
+SafetyHookInline g_olga_hook, g_olgagun_hook, g_olgaobs_hook;
+constexpr BossRule kOlgaRule{2000.0f, 180};   // INFERRED values (tune live)
+unsigned char* olga_actor() { return at<unsigned char*>(0x16CC530); }   // compared only, never dereferenced (may be stale)
+bool olga_hooked() { return g_olga_hook && g_olgagun_hook && g_olgaobs_hook; }
+bool bossnear_hooked() { return olga_hooked(); }   // every bossnear hook of this build (later bosses add theirs)
+uint32_t olga_step(unsigned char* w) {   // the RVA of the current step function (0: none)
+    auto* seq = *reinterpret_cast<uint64_t**>(w + 0x13F8);
+    return seq && *seq ? static_cast<uint32_t>(*seq - reinterpret_cast<uint64_t>(g_base)) : 0;
+}
+bool olga_free(unsigned char* w) {
+    auto* seq = *reinterpret_cast<uint64_t**>(w + 0x13F8);
+    if (!seq || reinterpret_cast<unsigned char*>(seq) == g_base + 0x954C90) return true;   // none yet (0x1FACA5 puts the reset sequence) / the reset sequence
+    return *seq == reinterpret_cast<uint64_t>(g_base + 0x2232B0);                           // the decision step
+}
+// The bone index n when p is exactly bones + 0x140 + n*0x180 with n < kOlgaBones (the game's own
+// 0x21E0B8 / 0x21E54D / 0x21E0E6..0x21E0FA results; VERIFIED n <= 0xC, see above), else -1. Only those
+// grid points: a range test could take a pointer just past a shorter array (another object, laid out
+// differently on each copy) for a bone. Pointer values only, nothing is dereferenced.
+constexpr int kOlgaBones = 0xD;
+int olga_bone_idx(const unsigned char* bones, const unsigned char* p) {
+    if (!bones || !p) return -1;
+    uintptr_t b0 = reinterpret_cast<uintptr_t>(bones) + 0x140, q = reinterpret_cast<uintptr_t>(p);
+    if (q < b0 || (q - b0) % 0x180 != 0 || (q - b0) / 0x180 >= static_cast<uintptr_t>(kOlgaBones)) return -1;
+    return static_cast<int>((q - b0) / 0x180);
+}
+// Olga's own targets, never moved: &w+0x1480 (last known), &w+0x1470, her model [w+0x270] + 0xA40 and
+// the .data tables 0x94FA00..0x94FE00 (w is a live Olga)
+const char* olga_own_class(unsigned char* w, unsigned char* p) {
+    if (p == w + 0x1480) return "last";
+    if (p == w + 0x1470) return "own";
+    if (p >= g_base + 0x94FA00 && p < g_base + 0x94FE00) return "table";
+    auto* m = *reinterpret_cast<unsigned char**>(w + 0x270);
+    if (m && p == m + 0xA40) return "model";
+    return nullptr;
+}
+// w+0x1460 / +0x1468 into a's control, camera or bone array -> b's matching object (b's control when b
+// has none; nothing when b has no control). Pointer values only: a's objects are never dereferenced
+// (they may be freed).
+int olga_repoint(unsigned char* w, const BossSide& a, const BossSide& b) {
+    int n = 0;
+    for (uint32_t off : {0x1460u, 0x1468u}) {
+        auto& p = *reinterpret_cast<unsigned char**>(w + off);
+        if (!p || !b.ctl || olga_own_class(w, p)) continue;
+        unsigned char* q = p;
+        int k = -1;
+        if (a.ctl && p == a.ctl) q = b.ctl;
+        else if (a.cam && p == a.cam) q = b.cam ? b.cam : b.ctl;
+        else if ((k = olga_bone_idx(a.bones, p)) >= 0) q = b.bones ? b.bones + 0x140 + k * 0x180 : b.ctl;
+        if (q != p) { p = q; ++n; }
+    }
+    return n;
+}
+// how many of w+0x1460 / +0x1468 point into a's control, camera or bones (pointer values only)
+int olga_points_into(unsigned char* w, const BossSide& a) {
+    int n = 0;
+    for (uint32_t off : {0x1460u, 0x1468u}) {
+        auto* p = *reinterpret_cast<unsigned char**>(w + off);
+        if (p && !olga_own_class(w, p) && ((a.ctl && p == a.ctl) || (a.cam && p == a.cam) || olga_bone_idx(a.bones, p) >= 0)) ++n;
+    }
+    return n;
+}
+BossSide p2_last(const BossTgt& r) { BossSide x{}; x.ctl = r.p2ctl; x.bones = r.p2bones; x.cam = r.p2cam; return x; }
+// P2's last-seen objects, field by field: a field read null this tick keeps the earlier one, so a
+// pointer Olga still holds into it can be moved later
+void p2_note(BossTgt& r, const BossSide& s2) { if (s2.ctl) r.p2ctl = s2.ctl; if (s2.bones) r.p2bones = s2.bones; if (s2.cam) r.p2cam = s2.cam; }
+// Olga's pointers into P2's objects -> to's: P2's this tick (null fields from the record), then the
+// record's last-seen ones (an object P2 replaced)
+int olga_off_p2(unsigned char* w, const BossSide& s2, const BossTgt* r, const BossSide& to) {
+    BossSide a = s2;
+    if (r) { if (!a.ctl) a.ctl = r->p2ctl; if (!a.bones) a.bones = r->p2bones; if (!a.cam) a.cam = r->p2cam; }
+    int n = olga_repoint(w, a, to);
+    if (r) n += olga_repoint(w, p2_last(*r), to);
+    return n;
+}
+const char* olga_ptr_class(unsigned char* w, unsigned char* p, const BossSide (&s)[3]) {   // bridge / logs: where w+0x1460 / +0x1468 point
+    if (!p) return "null";
+    if (const char* c = olga_own_class(w, p)) return c;
+    static const char* const kc[3][3] = {{"", "", ""}, {"ctl1", "cam1", "bones1"}, {"ctl2", "cam2", "bones2"}};
+    for (int k = 1; k <= 2; ++k) {
+        if (s[k].ctl && p == s[k].ctl) return kc[k][0];
+        if (s[k].cam && p == s[k].cam) return kc[k][1];
+        if (olga_bone_idx(s[k].bones, p) >= 0) return kc[k][2];
+    }
+    return "other";
+}
+void hooked_olga(unsigned char* w) {
+    if (!g_boss_near || !boss_outside()) { g_olga_hook.call<void>(w); return; }
+    auto it = g_boss_tgt.find(w);
+    BossSide s[3]; boss_sides(s);
+    if (!g_bn_logged[BN_OLGA]) {   // once per epoch: sim values only
+        g_bn_logged[BN_OLGA] = true;
+        float* q = reinterpret_cast<float*>(w + 0x40);
+        logf("bossnear: olga (1FAC70) first update: at (%d %d %d), step %06X, look %s, target %s, P2 %s, tick %u", static_cast<int>(q[0]), static_cast<int>(q[1]),
+             static_cast<int>(q[2]), olga_step(w), olga_ptr_class(w, *reinterpret_cast<unsigned char**>(w + 0x1460), s),
+             olga_ptr_class(w, *reinterpret_cast<unsigned char**>(w + 0x1468), s), g_p2 ? "present" : "absent", g_ls_T);
+    }
+    if (!g_p2) {   // no P2 (yet / any more): P1, with any pointer into P2's last-seen objects moved to P1's
+        if (it != g_boss_tgt.end()) {
+            auto& r = it->second;
+            int n = olga_repoint(w, p2_last(r), s[1]);
+            if (r.who == 2 || n) { ++g_bn_gone; if (g_bn_logs++ < 300) logf("bossnear: olga P2 gone, target P1, %d pointers moved (tick %u)", n, g_ls_T); }
+            r.who = 1;
+            // kept while a pointer still points into P2's last-seen objects (P1 has no control yet), so
+            // a later update can still move it
+            if (!olga_points_into(w, p2_last(r))) g_boss_tgt.erase(it);
+        }
+        g_olga_hook.call<void>(w);
+        return;
+    }
+    ++g_bn_calls[BN_OLGA];
+    bool fresh = it == g_boss_tgt.end();
+    BossTgt& r = fresh ? g_boss_tgt[w] : it->second;
+    if (fresh) { r.who = 1; r.since = g_ls_T - kOlgaRule.hold; r.upd = 0; r.upd_at = 0u - kOlgaRule.hold; }   // free to switch at once
+    bool free = fresh || olga_free(w);
+    float bx = *reinterpret_cast<float*>(w + 0x40), bz = *reinterpret_cast<float*>(w + 0x48);   // 0x224F5F / 0x224F64
+    int who = boss_pick(r, s, bx, bz, free, kOlgaRule);
+    if (who != r.who) {
+        if (r.who == 2) olga_off_p2(w, s[2], &r, s[1]);
+        else olga_repoint(w, s[1], s[who]);
+        bn_log(BN_OLGA, r.who, who, bx, bz, s, olga_step(w));
+        r.who = static_cast<uint8_t>(who); r.since = g_ls_T; r.upd_at = r.upd; ++g_bn_switches[BN_OLGA];
+    } else if (!free) ++g_bn_held[BN_OLGA];
+    p2_note(r, s[2]);
+    ++r.upd;
+    uint32_t m = 0;
+    if (who == 2) {
+        unsigned char* h2 = nullptr;
+        if (auto* q = p2_saved_global(0x17DF698)) std::memcpy(&h2, q, 8);
+        if (h2 && at<unsigned char*>(0x17DF698)) m |= BX_HANDS;   // 0x21D667 dereferences it unchecked
+        if (s[1].cam && s[2].cam) m |= BX_CAM;
+        ++g_bn_p2[BN_OLGA];
+        boss_view_in(true, m);
+    }
+    g_olga_hook.call<void>(w);
+    if (who == 2) boss_view_out(true);   // INFERRED: an actor is not freed inside its own update (as the guards' records)
+}
+int olga_who() {   // Olga's current target for her gun and the sight helper (1 when unknown or P2 has no control / body)
+    auto* o = olga_actor();
+    if (!o || !g_p2) return 1;
+    auto it = g_boss_tgt.find(o);
+    if (it == g_boss_tgt.end() || it->second.who != 2) return 1;
+    auto* pc = p2_saved_global(0x1552088); auto* pb = p2_saved_global(0x1552090);
+    unsigned char *c = nullptr, *b = nullptr;
+    if (pc) std::memcpy(&c, pc, 8);
+    if (pb) std::memcpy(&b, pb, 8);
+    return c && b && bones_of(b) ? 2 : 1;
+}
+void hooked_olgagun(unsigned char* gun) {   // level 6; aims at Olga's w+0x1440 ([gun+0x60]); reads the status (bit 0x10, 0x27861D)
+    int who = 1;
+    if (g_boss_near && g_p2 && boss_outside()) {
+        auto* o = olga_actor();
+        if (o && *reinterpret_cast<unsigned char**>(gun + 0x60) == o + 0x1440) who = olga_who();
+    }
+    if (who == 2) { ++g_bn_gun_p2; boss_view_in(false, 0); }
+    g_olgagun_hook.call<void>(gun);
+    if (who == 2) boss_view_out(false);
+}
+void hooked_olgaobs(unsigned char* a) {   // level 6; the target's head (0x21E070(0xB) at 0x1F7E2F) to Olga's eye vs the crates
+    int who = g_boss_near && g_p2 && boss_outside() ? olga_who() : 1;
+    uint32_t m = at<unsigned char*>(0x17DF6A0) && at<unsigned char*>(0x17DF6A8) ? static_cast<uint32_t>(BX_CAM) : 0u;
+    if (who == 2) { ++g_bn_obs_p2; boss_view_in(true, m); }
+    g_olgaobs_hook.call<void>(a);
+    if (who == 2) boss_view_out(true);
+}
+// From hooked_player_die's P2 branch, before g_p2 = nullptr (P2's saved copy still holds its pointers,
+// P1's globals are live): Olga's cached pointers into P2's objects move to P1's now, not at her next
+// update (the head look reads w+0x1460 every tick). Whatever her record says (a record dropped at an
+// epoch start may leave pointers into P2's objects with no record); only a live Olga (actor lists).
+// Gated on bossnear like every other entry point (a copy with the hooks but bossnear off by the
+// agreement must not move anything). When P1 has no control now nothing moves: the record (made here
+// when there was none) keeps P2's last-seen objects for the lazy fix at her next update.
+void boss_p2_gone() {
+    if (!g_boss_near || !g_p2 || !olga_hooked() || !boss_outside()) return;
+    auto* o = boss_live(0x1FAC70);
+    if (!o) return;
+    BossSide s[3]; boss_sides(s);
+    auto it = g_boss_tgt.find(o);
+    BossTgt* r = it != g_boss_tgt.end() ? &it->second : nullptr;
+    int n = olga_off_p2(o, s[2], r, s[1]);
+    bool was2 = r && r->who == 2;
+    if (was2) { r->who = 1; r->since = g_ls_T; r->upd_at = r->upd; }
+    if (!r && olga_points_into(o, s[2])) { r = &g_boss_tgt[o]; r->who = 1; r->since = g_ls_T; }
+    if (r) p2_note(*r, s[2]);
+    if (n || was2) { ++g_bn_gone; if (g_bn_logs++ < 300) logf("bossnear: olga P2 removed, target P1, %d pointers moved (tick %u)", n, g_ls_T); }
+}
+// ls.state "bossnear": the setting, the hooks, per boss {name, update, hooked, calls (with P2 present),
+// p2 (updates run with P2's view), switches, held (updates kept off a decision point)}, both players'
+// life (state block +0xFA; P2's from its saved copy, -1 without P2) and, only while a live actor runs
+// Olga's update (actor lists; [0x16CC530] may be stale), "olga": who / since / free, step (the RVA of
+// the current step), pos (w+0x40), aim (w+0x1440, the gun's point), look / target (where w+0x1460 /
+// +0x1468 point: ctl1 / ctl2 / cam1 / cam2 / bones1 / bones2 / last (&w+0x1480) / own (&w+0x1470) /
+// model ([w+0x270] + 0xA40) / table / null / other).
+Value bossnear_value() {
+    Value v = Value::object();
+    v.set("on", g_boss_near); v.set("hooks", bossnear_hooked());
+    v.set("gone", static_cast<double>(g_bn_gone)); v.set("gunP2", static_cast<double>(g_bn_gun_p2)); v.set("obsP2", static_cast<double>(g_bn_obs_p2));
+    v.set("records", static_cast<double>(g_boss_tgt.size()));
+    Value t = Value::array();
+    for (int b = 0; b < BN_COUNT; ++b) {
+        Value e = Value::object();
+        char u[16]; std::snprintf(u, sizeof u, "%06X", kBossUpdates[b]);
+        e.set("name", std::string(kBossNames[b])); e.set("update", std::string(u)); e.set("hooked", b == BN_OLGA && olga_hooked());
+        e.set("calls", static_cast<double>(g_bn_calls[b])); e.set("p2", static_cast<double>(g_bn_p2[b]));
+        e.set("switches", static_cast<double>(g_bn_switches[b])); e.set("held", static_cast<double>(g_bn_held[b]));
+        t.push(e);
+    }
+    v.set("bosses", t);
+    {
+        Value l = Value::array();
+        int16_t h1 = -1, h2 = -1;
+        if (auto* blk = state_block()) std::memcpy(&h1, (g_p2_swapped ? g_p1_saved.block : blk) + 0xFA, 2);
+        if (g_p2) std::memcpy(&h2, (g_p2_swapped ? state_block() : g_p2_saved.block) + 0xFA, 2);
+        l.push(Value(static_cast<double>(h1))); l.push(Value(static_cast<double>(h2)));
+        v.set("life", l);
+    }
+    if (auto* o = boss_live(0x1FAC70)) {
+        BossSide s[3]; boss_sides(s);   // the bridge runs between ticks (no exchange active)
+        Value w = Value::object();
+        auto it = g_boss_tgt.find(o);
+        w.set("who", static_cast<double>(it == g_boss_tgt.end() ? 0 : it->second.who));
+        w.set("since", static_cast<double>(it == g_boss_tgt.end() ? 0 : it->second.since));
+        w.set("free", olga_free(o));
+        char b[16]; std::snprintf(b, sizeof b, "%06X", olga_step(o)); w.set("step", std::string(b));
+        auto vec3 = [](const unsigned char* p) { Value a = Value::array(); float f[3]; std::memcpy(f, p, 12); for (float x : f) a.push(Value(static_cast<double>(x))); return a; };
+        w.set("pos", vec3(o + 0x40)); w.set("aim", vec3(o + 0x1440));
+        w.set("look", std::string(olga_ptr_class(o, *reinterpret_cast<unsigned char**>(o + 0x1460), s)));
+        w.set("target", std::string(olga_ptr_class(o, *reinterpret_cast<unsigned char**>(o + 0x1468), s)));
+        w.set("singleton", olga_actor() == o);
+        v.set("olga", w);
+    }
+    return v;
+}
+
 // ---- claymores: the other player's contact handled like the live player's (claymorep2 1, default on)
 // The claymore (#78D685, update 0x4B7420) contact callback 0x4B7E00 (registered at 0x4B866D by
 // 0x4B8520) tests the collider's id [rdx+0xE8] against the live control's [[0x1552088]+0x50]; for that
@@ -7073,7 +7497,7 @@ SquadRec g_squad{};
 bool g_guard_squad = true;
 uint64_t g_squad_updates = 0, g_squad_snaps = 0, g_squad_swaps = 0, g_squad_seeds = 0;
 SafetyHookInline g_squad_hook;
-void squad_reset() { g_squad.on = false; g_hold_owner.clear(); g_missile_owner.clear(); }   // also the hold-up and missile-watch owners (same events)
+void squad_reset() { g_squad.on = false; g_hold_owner.clear(); g_missile_owner.clear(); boss_reset(); }   // also the hold-up and missile-watch owners and the bossnear records (same events)
 unsigned char* squad_field(uint32_t off) {
     size_t o = 0;
     for (auto& f : kSquadFields) { if (f.off == off) return g_squad.f + o; o += f.size; }
@@ -9201,6 +9625,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "guardmissile %d", &v) == 1) g_guard_missile = v != 0;   // shared (sim setting): guards notice P2's Nikita missile
         else if (std::sscanf(line, "cammissile %d", &v) == 1) g_cam_missile = v != 0;       // shared (sim setting): cameras notice P2's Nikita missile
         else if (std::sscanf(line, "sensornear %d", &v) == 1) g_sensor_near = v != 0;       // shared (sim setting): cameras and the Cypher see the chosen player
+        else if (std::sscanf(line, "bossnear %d", &v) == 1) g_boss_near = v != 0;           // shared (sim setting): Boss Survival bosses target either player
         else if (std::sscanf(line, "claymorep2 %d", &v) == 1) g_clay_p2 = v != 0;           // shared (sim setting): P2's claymore contact handled like P1's
         else if (std::sscanf(line, "boxp2 %d", &v) == 1) g_box_p2 = v != 0;                 // shared (sim setting): a guard's box lift aimed at P2 acts on P2
         else if (std::sscanf(line, "p2unlink %d", &v) == 1) g_p2_unlink = v != 0;           // shared (sim setting): a guard P2 holds lets go when P2 is removed
@@ -10271,7 +10696,7 @@ void snd_log(uint32_t t0, uint32_t t1) {
 // Fingerprint parts per tick, logged by each copy at the first desync so the two logs can be compared.
 // head: the state block's first 0x200 bytes (the hashed part "block"), logged as hex for the desync
 // tick and the one before, so the two logs name the differing offset (256 KB for the ring).
-struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, snd, status[2]; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; std::vector<unsigned char*> node[12]; unsigned char head[0x200]; };   // node: list's nodes (life ledger lookups)
+struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, boss, snd, status[2]; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; std::vector<unsigned char*> node[12]; unsigned char head[0x200]; };   // node: list's nodes (life ledger lookups)
 void inert_update(unsigned char*);
 FpParts g_fp_parts[kRing];
 void r2_log_tick(uint32_t t);
@@ -10311,7 +10736,7 @@ void ls_log_parts(uint32_t tick) {
     for (uint32_t t = tick >= 2 ? tick - 2 : 0; t <= tick; ++t) {
         const FpParts& f = g_fp_parts[t % kRing];
         if (f.tick != t) continue;
-        logf("lockstep: parts tick %u: actors %08X rng %08X %08X %08X block %08X p1 %08X p2 %08X guard %08X status %08X %08X", t, f.actors, f.rng0, f.rng1, f.rng2, f.block, f.p1, f.p2, f.guard, f.status[0], f.status[1]);
+        logf("lockstep: parts tick %u: actors %08X rng %08X %08X %08X block %08X p1 %08X p2 %08X guard %08X status %08X %08X boss %08X", t, f.actors, f.rng0, f.rng1, f.rng2, f.block, f.p1, f.p2, f.guard, f.status[0], f.status[1], f.boss);
         char lv[400] = {}; size_t n = 0;
         for (int i = 0; i < 12 && n < sizeof lv - 24; ++i) n += std::snprintf(lv + n, sizeof lv - n, " L%d:%u/%08X", i, f.cnt[i], f.lv[i]);
         logf("lockstep:   levels tick %u:%s", t, lv);
@@ -11525,9 +11950,13 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // still reads its own mouse: logged loudly at install). rng2level and rng2actor need the actor pass head
 // mid hook (0x0A8E30, also the rng2probe's): a copy without it would not reseed at the level starts /
 // before each actor. A peer without the SH_RNG2ACTOR bit (an older build) turns rng2actor off on both.
+// bossnear needs the Olga update, gun and sight-helper hooks (0x1FAC70, 0x2780C0, 0x1F7DF0), all or
+// none (bossnear_hooked; each later boss adds its set to the same bit); a peer without SH_BOSSNEAR (an
+// older build, or a copy whose hook bytes differ, or one whose camera experiment wraps camera objects:
+// cam_wraps_objects) turns bossnear off on both.
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
-             SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000 };
+             SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -11545,6 +11974,10 @@ Value ml_state_value() {   // ls.state "mouse" (counters; [P1, P2] pairs)
     return v;
 }
 int g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: not sent)
+// this copy updates camera objects with P2's player values (cw_thunk): every camfollow mode but 3
+// (cw_pre_tick wraps the table cameras for any mode but 3 / 6 / 7, cam6_wrap_p2 P2's object for 6 / 7)
+// and cam.wrap (g_cw_level)
+bool cam_wraps_objects() { return (g_cam_follow_p2 && g_cam_follow_mode != 3) || g_cw_level >= 0; }
 extern SafetyHookMid g_r2_mid;
 int sim_hook_mask() {
     int m = 0;
@@ -11567,6 +12000,7 @@ int sim_hook_mask() {
     if (g_readwait_hook) m |= SH_READWAIT;
     if (ml_hooks() == 0xFF && g_ml_tables_ok) m |= SH_MOUSELOOK;
     if (g_r2_mid) m |= SH_RNG2LEVEL | SH_RNG2ACTOR;
+    if (bossnear_hooked() && !cam_wraps_objects()) m |= SH_BOSSNEAR;   // all or nothing: one bit cannot describe a partial set; no per-copy camera wrap (see "bosses target either player")
     return m;
 }
 void sim_hooks_agree() {
@@ -11579,7 +12013,8 @@ void sim_hooks_agree() {
                            {SH_P2SPLASH, "p2splash", &g_p2_splash, false}, {SH_DOORLEDGER, "doorledger", &g_door_ledger, false},
                            {SH_P2LIFT, "p2lift", &g_p2_lift, false}, {SH_IRBEAMP2, "irbeamp2", nullptr, false, &g_irbeam_p2},
                            {SH_READWAIT, "readwait", nullptr, false, &g_read_wait}, {SH_MOUSELOOK, "mouselook", &g_ml_on, false},
-                           {SH_RNG2LEVEL, "rng2level", &g_r2_level, false}, {SH_RNG2ACTOR, "rng2actor", &g_r2_actor, false}};
+                           {SH_RNG2LEVEL, "rng2level", &g_r2_level, false}, {SH_RNG2ACTOR, "rng2actor", &g_r2_actor, false},
+                           {SH_BOSSNEAR, "bossnear", &g_boss_near, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -11595,9 +12030,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -11617,7 +12052,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"modelswitch", 'i', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
         {"radarscreens", 'b', &g_radar_screens, false},
         {"nikmouse", 'b', &g_nik_mouse_on, false}, {"mouselook", 'b', &g_ml_on, false}, {"guardmissile", 'b', &g_guard_missile, false}, {"cammissile", 'b', &g_cam_missile, false},
-        {"sensornear", 'b', &g_sensor_near, false}, {"claymorep2", 'b', &g_clay_p2, false},
+        {"sensornear", 'b', &g_sensor_near, false}, {"claymorep2", 'b', &g_clay_p2, false}, {"bossnear", 'b', &g_boss_near, false},
         {"boxp2", 'b', &g_box_p2, false}, {"p2unlink", 'b', &g_p2_unlink, false},
         {"pickupbox", 'b', &g_pickup_box, false}, {"p2ckpt", 'b', &g_p2_ckpt_on, false},
         {"p2splash", 'b', &g_p2_splash, false}, {"doorledger", 'b', &g_door_ledger, false}, {"p2hang", 'b', &g_p2_hang, false},
@@ -15675,11 +16110,15 @@ void ls_post_tick() {
     // players and the positions of every actor running one of the nine guard updates (kGuardTypes,
     // position at +0x60), plus P2's squad record (guardsquad) while it exists. The guards also make the logged part "guard", as do
     // the sensors' seen bits (sensornear). The Nikita and Stinger missiles' positions too (a throttle
-    // desync showed nowhere else).
+    // desync showed nowhere else). bossnear: the boss's position and its target record make the logged
+    // part "boss" (Olga: w+0x40 and the owner byte). Boss state was not hashed before, so a mismatch in
+    // the boss part may also expose older per-copy boss logic (e.g. Fatman's camera-based voice chooser).
     uint32_t h = 2166136261u;
     auto mix = [&h](const void* p, size_t n) { auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 16777619u; } };
     uint32_t gh = 2166136261u;
     auto mixg = [&mix, &gh](const void* p, size_t n) { mix(p, n); auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { gh ^= b[i]; gh *= 16777619u; } };
+    uint32_t bh = 2166136261u;   // the logged part "boss" (bossnear): hashed into h too
+    auto mixb = [&mix, &bh](const void* p, size_t n) { mix(p, n); auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { bh ^= b[i]; bh *= 16777619u; } };
     uint32_t lvh[12]; uint16_t lvc[12];
     FpParts& parts = g_fp_parts[g_ls_T % kRing];
     for (auto& l : parts.list) l.clear();
@@ -15712,6 +16151,14 @@ void ls_post_tick() {
                         uint8_t o = it == g_missile_owner.end() ? 0 : it->second;
                         mixg(&o, 1);
                     }
+                }
+                // bossnear: Olga's position (w+0x40, 0x224F5F / 0x224F64) and her target record (0 = none);
+                // sim state made the same way on both copies. Per-copy fields are left out.
+                if (g_boss_near && u == 0x1FAC70) {
+                    mixb(p + 0x40, 12);
+                    auto it = g_boss_tgt.find(p);
+                    uint8_t o = it == g_boss_tgt.end() ? 0 : it->second.who;
+                    mixb(&o, 1);
                 }
                 // missiles: the Nikita's position (+0x40, as diag.nikita) and throttle word +0x6A (INFERRED),
                 // the Stinger's position (+0x60; INFERRED: 0x4A89AA lea rsi,[rcx+0x60])
@@ -15754,7 +16201,7 @@ void ls_post_tick() {
     parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(p1b, 16) : 0;
     parts.p2 = g_p2 ? fnv(p2b, 16) : 0;
     if (g_squad.on) mixg(g_squad.f, sizeof g_squad.f);   // P2's squad record: sim state, made the same way on both copies
-    parts.guard = gh;
+    parts.guard = gh; parts.boss = bh;
     mix(g_base + 0x85278C, 4); mix(g_base + 0x16CB9C4, 4);   // the effect RNG [0x98AE08] is a logged part only (see sync_restart)
     mix(g_base + 0x1540048, 8);   // game-status word (the camera director writes bit 0x40)
     std::memcpy(parts.status, g_base + 0x1540048, 8);   // logged with the parts (it is hashed, so a difference there shows)
@@ -15907,6 +16354,45 @@ void register_ls_methods(coopbridge::Server& s) {
     // cache can already hold a model the other's does not yet, so a refusal here could queue the give
     // on one copy only. The reply's 'model' is what this copy's cache holds now, for information;
     // force:1 gives it anyway, the model guard then skips the build.
+    // Test (host, on the main menu before BOSS SURVIVAL starts): {n 0..7} sets the Boss Survival fight index
+    // $V0_1512 (boss_fight_index: gcl_v0() + 0x1512) on this copy; reply {old, new}. Refused while a
+    // lockstep epoch runs and anywhere in a lobby session once its first epoch ran (g_session_played):
+    // g_ls_active is false at every area load between fights, after lockstep gave up and while paused for
+    // a rejoin, and a write there would change one copy's index only (the relay is only at the boss
+    // menu's start), so 586FED would load a different next stage on each copy. hooked_bossdie reads it before the boss menu's proc and sends it to the guest
+    // (LP_NEWGAME kNgBoss arg[2]), which sets its own before the same proc. From the scripts: nothing
+    // resets $V0_1512 at a new Boss Survival start. Proc 0B7FA4 only sets $SB_10, then 77D713 / 421F95
+    // set $V0_1FC and run load 'boss' -r 'r_rai_b' / 'r_sna_b' -c #scenerio; the load command (0x7E860..
+    // 0x7E8D4) puts no -s bit 0x100 (so no checkpoint restore 0xA6120 at 0x69F81) and, with no -n, bit
+    // 0x10 (the area-start snapshot 0xA61C0 at 0x69F74 copies the live $V0 into its checkpoint copy). The
+    // 'boss' stage only increments it (586FED, after each fight's results). The only clears of the $V0
+    // area are the command #053DA0 (0x5C42A0 -> 0xA5DD0) in the story new-game procs 7CF0E5 / BBE96D and
+    // the boot init 0xA5C00 -> 0xA5F20. BUT the first stage is always 'boss', whose main builds Olga
+    // unconditionally (proc EBE05B); the index there picks only the stage card (EA0DF1), the loadout
+    // (C23D91), P2's fresh loadout (p2_spawn) and the next fight (586FED: n + 1 -> B0EA7F). So n = 0 is a
+    // clean Olga run (it also undoes an index left by an earlier run in this game session); n > 0 is NOT
+    // fight n first. Also for n > 0 in the Olga fight: the result goes to $V0_1518[9,n] / $V0_153C[8,n]
+    // (23877F @1BAE..), n == 6 takes the other fade branch (@1AD9), and n == 7 ends the run after Olga
+    // (results #35804E @1F0D; 586FED does not increment, its <= 6 test fails). Other $V0 clears: #053DA0
+    // is also in the 'select' script (main @3A1E2, procs 7CF0E5 @8731, 81F809 @87C7) and 'sselect'
+    // (@95EC), neither on the Boss Survival path. Other restores: 0xA6120 is also called by the GCL
+    // command handlers 0xDA4A0 (0xDA4E2) and 0xDB1F0 (0xDB232), from the snapshot taken at the 'boss'
+    // load, which holds the same relayed value on both copies. Starting at fight n would need its stage loaded from inside 'boss': $V0_1512 = n and
+    // the stage proc B0EA7F run through 0xA7920 on both copies at the same lockstep tick (relayed like the
+    // start); not done.
+    s.Register("boss.fight", [](const Value& p) {
+        int n = static_cast<int>(p.get("n").asNumber(-1));
+        if (n < 0 || n > 7) throw coopbridge::Error(-32602, "n 0..7");
+        if (g_ls_active) throw coopbridge::Error(-32000, "a lockstep epoch is running: only on the main menu, before BOSS SURVIVAL starts");
+        if (g_session && g_session_played) throw coopbridge::Error(-32000, "this lobby session has started: only on the main menu, before BOSS SURVIVAL starts");
+        unsigned char* gv = gcl_v0();
+        if (!gv) throw coopbridge::Error(-32000, "no GCL variable area");
+        auto& f = *reinterpret_cast<uint16_t*>(gv + 0x1512);
+        uint16_t old = f;
+        f = static_cast<uint16_t>(n);
+        logf("boss: fight index $V0_1512 %u -> %d (test command boss.fight)", old, n);
+        Value v = Value::object(); v.set("old", static_cast<double>(old)); v.set("new", static_cast<double>(f)); return v;
+    });
     s.Register("ls.place", [](const Value& p) {   // test: {who, x, y, z, tick} on both copies
         PlaceReq r{static_cast<int>(p.get("who").asNumber(2)), static_cast<float>(p.get("x").asNumber(0)), static_cast<float>(p.get("y").asNumber(0)),
                    static_cast<float>(p.get("z").asNumber(0)), g_ls_epoch, static_cast<uint32_t>(p.get("tick").asNumber(0))};
@@ -16329,6 +16815,7 @@ void register_ls_methods(coopbridge::Server& s) {
         scene_cam_fields(v);   // scenecam / camguard counters (sim), camNet: the camview safety net (this copy)
         v.set("cam6Shown", static_cast<double>(g_c6_shown)); v.set("cam6Changed", static_cast<double>(g_c6_changed.size()));
         v.set("guards", guards_value());   // guardnear / guardsquad counters per guard update type, sensornear per sensor type
+        v.set("bossnear", bossnear_value());   // bossnear: per boss counters, both lives, Olga's target record while she lives
         v.set("claymore", claymore_value());   // claymorep2: the other player's claymore contacts
         v.set("irbeam", irbeam_value());       // irbeamp2: P2's IR beam trips; screens: irbeamscreens (this copy)
         v.set("fx", fx_value());               // fxscreens: view-0-only effects folded into the guest's P2 draw (this copy)
@@ -17245,6 +17732,24 @@ DWORD WINAPI worker(LPVOID) {
              ok != kSensorTypeCount ? " removed" : "", g_sensor_near ? "on" : "off");
     }
     {
+        // bosses target either player (see "bosses target either player"): Olga's update, her gun and the
+        // crates' sight helper, all three or none. Each RVA begins its .pdata entry (code_matches); none of
+        // the checked bytes is RIP-relative or a branch (the call rel32 at 0x1FAC79 is past the 6 bytes a
+        // 5-byte E9 detour takes there; a 14-byte fallback detour would take 0x1FAC70..0x1FAC7D, call
+        // included, and SafetyHook relocates that call). MGSHDFix patterns: none overlap 0x1FAC70+24 / 0x2780C0+24 / 0x1F7DF0+24
+        // (hdchk/chk.py, 0 overlaps each).
+        static const unsigned char ob[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9};   // push rbx; sub rsp,0x20; mov rbx,rcx (call 0x221D30 follows)
+        static const unsigned char gb[] = {0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x10, 0x57};         // mov r11,rsp; mov [r11+0x10],rbx; push rdi
+        static const unsigned char hb[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57};   // mov [rsp+0x10..0x20],rbx/rbp/rsi; push rdi
+        const char* r1 = hook(g_olga_hook, 0x1FAC70, ob, sizeof ob, &hooked_olga);
+        const char* r2 = hook(g_olgagun_hook, 0x2780C0, gb, sizeof gb, &hooked_olgagun);
+        const char* r3 = hook(g_olgaobs_hook, 0x1F7DF0, hb, sizeof hb, &hooked_olgaobs);
+        bool ok = olga_hooked();
+        if (!ok) { g_olga_hook = {}; g_olgagun_hook = {}; g_olgaobs_hook = {}; }
+        logf("bossnear: Olga update 0x1FAC70 %s, gun 0x2780C0 %s, sight helper 0x1F7DF0 %s%s; bosses target either player %s", r1, r2, r3,
+             ok ? "" : " (all removed)", g_boss_near ? "on" : "off");
+    }
+    {
         // claymores: the other player's contact (see "claymores"). The whole decision block 0x4B7E41..0x4B7E7C
         // is checked (MGSHDFix: only the generic any-call pattern matches, on the E8 of cmp [rdx+0xE8] at 0x4B7E52)
         static const unsigned char cb[] = {0x48, 0x8B, 0x05, 0x40, 0xA2, 0x09, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x68,   // mov rax,[0x1552088]; test; je 0x4B7EB5
@@ -17391,7 +17896,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
