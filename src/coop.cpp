@@ -9620,7 +9620,7 @@ void autostart_pre_tick() {
 // own pad flags at +0x24 are kept). If the peer's input for T has not arrived, the game thread
 // waits for it. P2 is spawned on the same tick in both copies. After each tick both copies hash
 // all actors (minus the two clock actors) and compare hashes: the first mismatch is a desync.
-constexpr uint32_t kLsMagic = 0x354C324D;   // 'M2L5' (2: need fields; 3: need_in as tick + 1, delay1; 4: gd0_1, dl_*; 5: entry bytes 0xA..0xF = mouse block)
+constexpr uint32_t kLsMagic = 0x364C324D;   // 'M2L6' (2: need fields; 3: need_in as tick + 1, delay1; 4: gd0_1, dl_*; 5: entry bytes 0xA..0xF = mouse block; 6: p2look)
 constexpr int kRing = 512;
 constexpr size_t kIn = 0x24;                // pad entry input fields
 #pragma pack(push, 1)
@@ -9654,7 +9654,8 @@ struct LsPacket {
     uint32_t dl_seq, dl_epoch, dl_tick;   // host: the latest guest delay change (dl_announce), applied at dl_tick on both copies
     uint8_t dl_value;
     uint8_t gpass1;           // guest: the mean cost of its last 60 passes in ms + 1 (dl_guest_pass1; 0: not sent), for the host's controller
-    uint8_t dlpad_[2];
+    uint8_t p2look;           // the sender's g_ls_p2tag: P2's look this epoch builds P2 with (1 + look index; 0: not fixed yet; host: the guest adopts it before its tick 0)
+    uint8_t dlpad_[1];
 };
 #pragma pack(pop)
 struct InSlot { uint32_t epoch, tick; bool have; unsigned char e[kIn]; };
@@ -9689,8 +9690,22 @@ bool g_ls_active = false, g_ls_dead = false;
 uint32_t g_ls_world = 0, g_ls_peer_world = 0;
 char g_ls_area[16] = {}, g_ls_peer_area[16] = {};
 bool g_ls_off = false;
+// P2's look at an epoch start: each copy builds P2 at the epoch's model tick (g_p2cv2_tick) from its
+// own g_p2_model_label, which only lockstep ticks change (look_req_result) and HELLO / rejoin set
+// (the host adopts the guest's). A pick outside lockstep (between epochs) is queued on the guest
+// (g_look_pending) and asked for as an in-game pick once P2 is in play again, never applied on one
+// copy. Backstop: the host fixes the epoch's look when its epoch begins (g_ls_p2tag, 1 + the look
+// index) and sends it in every lockstep packet (p2look); the guest adopts it before its tick 0 (with
+// the host's clock, ls_guest_apply) and sends its own from then on. Each copy compares the peer's
+// with its own; a difference pauses co-op as the world check does (ls_refuse; the guest's restart
+// from the host's save then starts an epoch with the host's look on both).
+uint8_t g_ls_p2tag = 0;        // this copy's P2 look for this epoch (1 + index, 0xFF: not a catalogue look; 0: not fixed yet)
+uint8_t g_ls_peer_p2tag = 0;   // guest: the host's, from its first packet of the epoch
+bool g_ls_p2_agreed = false;   // host: the guest's packets showed the same look (logged once per epoch)
+uint8_t p2_look_tag() { int i = look_find(g_p2_model_label); return i >= 0 ? static_cast<uint8_t>(i + 1) : 0xFF; }
+const char* p2_tag_label(uint8_t t) { return t >= 1 && t <= kLookCount ? (*kLooks[t - 1].label ? kLooks[t - 1].label : "P1's") : t == 0xFF ? "(not in the catalogue)" : "(none)"; }
 int g_sync = 0;   // loading the host's save: 1 guest asked, 2 host sending it, 3 host sent the start, 4 restarted (until the next epoch)
-uint64_t g_ls_refusals = 0;
+uint64_t g_ls_refusals = 0, g_ls_refusals_look = 0;   // ls_refuse calls (this copy), and those for P2's look (ls.state)
 uint32_t fnv(const void* p, size_t n);
 uint32_t ls_world(char* area16) {
     auto* blk = state_block();
@@ -9716,14 +9731,20 @@ void boss_log(const char* when) {
          (at<uint32_t>(0x1540048) >> 24) & 1, v ? fnv(v, 0x1C00) : 0);
 }
 std::string g_sync_msg, g_sync_hint;
-void ls_refuse(const char* peer_area, uint32_t peer_world) {
+// peer_p2tag: refused for P2's look (the peer's g_ls_p2tag differs from this copy's), 0: for the world.
+void ls_refuse(const char* peer_area, uint32_t peer_world, uint8_t peer_p2tag = 0) {
     if (g_ls_off) return;
-    g_ls_off = true; g_ls_active = false; g_ls_dead = true; ++g_ls_refusals;
+    g_ls_off = true; g_ls_active = false; g_ls_dead = true; ++g_ls_refusals; if (peer_p2tag) ++g_ls_refusals_look;
     g_ls_peer_world = peer_world; std::memcpy(g_ls_peer_area, peer_area, 15); g_ls_peer_area[15] = 0;
-    logf("lockstep: REFUSED at epoch %u: the peer's game (%s, world %08X) is not this one (%s, world %08X); co-op is paused",
-         g_ls_epoch, g_ls_peer_area, g_ls_peer_world, g_ls_area, g_ls_world);
     char b[96];
-    std::snprintf(b, sizeof b, "CO-OP PAUSED: %s HAS A DIFFERENT GAME (%s, HERE %s)", g_ls_role == 1 ? "PLAYER 2" : "THE HOST", g_ls_peer_area, g_ls_area);
+    if (peer_p2tag) {
+        logf("lockstep: REFUSED at epoch %u: the peer builds P2 as %s, this copy as %s; co-op is paused", g_ls_epoch, p2_tag_label(peer_p2tag), p2_tag_label(g_ls_p2tag));
+        std::snprintf(b, sizeof b, "CO-OP PAUSED: P2'S LOOK DIFFERS ON THE TWO PCS");
+    } else {
+        logf("lockstep: REFUSED at epoch %u: the peer's game (%s, world %08X) is not this one (%s, world %08X); co-op is paused",
+             g_ls_epoch, g_ls_peer_area, g_ls_peer_world, g_ls_area, g_ls_world);
+        std::snprintf(b, sizeof b, "CO-OP PAUSED: %s HAS A DIFFERENT GAME (%s, HERE %s)", g_ls_role == 1 ? "PLAYER 2" : "THE HOST", g_ls_peer_area, g_ls_area);
+    }
     g_sync_msg = b;
     g_sync_hint = g_ls_role == 2 ? "F8 OR L1+R1+SELECT: LOAD THE HOST'S SAVE" : "PLAYER 2 CAN LOAD YOUR SAVE (YOU RESTART FROM IT)";
 }
@@ -10563,6 +10584,7 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
         pk.clock0 = g_ls_clock0; pk.frame0 = g_ls_frame0; pk.rng2 = g_ls_rng2; pk.world = g_ls_world; std::memcpy(pk.area, g_ls_area, 16);
         pk.rng2k = g_ls_rng2k; pk.rng2k_have = g_ls_rng2k_have && g_ls_role == 1;
         pk.p1look = g_p1_look_tag;
+        pk.p2look = g_ls_p2tag;
         if (g_ls_role == 1 && g_wp_tx.seq) { pk.wp_seq = g_wp_tx.seq; pk.wp_epoch = g_wp_tx.epoch; pk.wp_tick = g_wp_tx.tick; std::memcpy(pk.wp_area, g_wp_tx.area, sizeof pk.wp_area); pk.wp_has_pos = g_wp_tx.has_pos; std::memcpy(pk.wp_pos, g_wp_tx.pos, sizeof pk.wp_pos); }
         if (g_ls_role == 1) {   // the guest delay this epoch started with, and the latest guest delay change
             pk.gd0_1 = static_cast<uint8_t>(std::clamp(g_ls_gd0, 1, 30) + 1);
@@ -10735,6 +10757,7 @@ void ls_receive() {
             logf("delay: the host's guest delay change %d -> %d at epoch %u tick %u (now %u)", guest_delay(), g_dl.value, g_dl.epoch, g_dl.tick, g_ls_T);
         }
         if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_peer_world = pk.world; std::memcpy(g_ls_peer_area, pk.area, 16); g_ls_peer_area[15] = 0; g_ls_have_clock0 = true; }
+        if (g_ls_role == 2 && pk.p2look && !g_ls_peer_p2tag) g_ls_peer_p2tag = pk.p2look;   // the host's P2 look for this epoch (adopted in ls_guest_apply)
         if (g_ls_role == 2 && pk.rng2k_have && !g_ls_rng2k_have) { g_ls_rng2k = pk.rng2k; g_ls_rng2k_have = true; }
         if (g_ls_role == 2 && pk.wp_seq && pk.wp_seq != g_wp.seq && pk.wp_seq != g_wp_done && pk.wp_tick) {
             g_wp = WarpReq{}; g_wp.seq = pk.wp_seq; g_wp.epoch = pk.wp_epoch; g_wp.tick = pk.wp_tick; std::memcpy(g_wp.area, pk.wp_area, sizeof g_wp.area); g_wp.area[7] = 0; g_wp.have = true;
@@ -10746,6 +10769,11 @@ void ls_receive() {
             logf("save: the host's op %u result %d for tick %u (epoch %u)", pk.sv_op, pk.sv_res, pk.sv_tick, pk.sv_epoch);
         }
         if (g_ls_role == 1 && pk.world && g_ls_world && pk.world != g_ls_world) { char a[16]; std::memcpy(a, pk.area, 16); a[15] = 0; ls_refuse(a, pk.world); return; }
+        if (pk.p2look && g_ls_p2tag && pk.p2look != g_ls_p2tag) { char a[16]; std::memcpy(a, pk.area, 16); a[15] = 0; ls_refuse(a, pk.world, pk.p2look); return; }
+        if (g_ls_role == 1 && pk.p2look && pk.p2look == g_ls_p2tag && !g_ls_p2_agreed) {
+            g_ls_p2_agreed = true;
+            logf("look: epoch %u: the guest builds P2 as %s too (tick %u)", g_ls_epoch, p2_tag_label(g_ls_p2tag), g_ls_T);
+        }
         if (pk.p1look) p1_look_peer(pk.p1look);
         int64_t rx_qpc = (pk.count || pk.snd_count) ? qpc_now() : 0;   // arrival (slack, see "latency instrumentation")
         for (int k = 0; k < pk.count; ++k) {
@@ -11266,7 +11294,8 @@ constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
 // 7: lockstep 'M2L5' (input entry bytes 0xA..0xF are the mouse block; the "mouselook" setting)
 // 8: NEWGAME pad_[1] is the start kind (kNgBoss = Boss Survival: arg[0] character, arg[1] difficulty
 //    row, arg[2] the fight index $V0_1512, arg[3] 1 when arg[2] is set; blk6 is blk+6 & 0x02EC)
-constexpr uint32_t kLobbyProto = 8;
+// 9: lockstep 'M2L6' (p2look: the host's P2 look for the epoch, adopted by the guest before its tick 0)
+constexpr uint32_t kLobbyProto = 9;
 constexpr uint8_t kNgStory = 0, kNgBoss = 1;   // LP_NEWGAME pad_[1]
 enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK,
                  LP_RJPROBE, LP_RJSTATE, LP_RJGO };   // 18..20: rejoin after a drop (rejoin_handle)
@@ -11361,11 +11390,15 @@ int g_lobby_seq = 0, g_lobby_acked = -1;
 std::string g_pref_p2look;   // the file's p2look ("" none, "p1" P1's look, "random", or a model label)
 bool g_p2_random = false;     // P2 LOOK: RANDOM (the guest picks one of the tested looks, not P1's, when it joins)
 // RANDOM: picked on this copy when it joins; the pick travels in HELLO like any chosen look
-void p2_random_pick() {
-    if (!g_p2_random) return;
+// This copy's own draw (not simulation state: the result travels as a label or a look index).
+const char* look_random_label() {
     static uint32_t r = static_cast<uint32_t>(GetTickCount64() * 2654435761u) | 1u;
     r ^= r << 13; r ^= r >> 17; r ^= r << 5;
-    g_p2_model_label = look_tested_nth(static_cast<int>(r % static_cast<uint32_t>(look_tested_count()))); g_p2_model.clear();
+    return look_tested_nth(static_cast<int>(r % static_cast<uint32_t>(look_tested_count())));
+}
+void p2_random_pick() {
+    if (!g_p2_random) return;
+    g_p2_model_label = look_random_label(); g_p2_model.clear();
     logf("lobby: P2 look RANDOM -> %s", model_display_name(g_p2_model_label));
 }
 void lobby_prefs_load(const std::wstring& dir) {
@@ -12450,6 +12483,8 @@ uint64_t g_look_closed_ms = 0;
 uint16_t g_look_req_out = 0;     // this copy's pick (0x8000 | look index), taken into the next captured entry
 bool g_look_inflight = false;    // the guest: a pick stamped into a captured entry whose tick has not run yet
 int g_look_req = -1;             // the guest's pick read from tick T's input (both copies), applied at the next tick
+int g_look_pending = -1;         // the guest: a pick made outside lockstep in a session (look index), asked for once P2 is in play (look_pending_tick)
+int g_look_last_ask = -1;        // the guest: the look of its last request (look_game_pick), asked for again when an epoch end dropped it
 uint64_t g_look_picks = 0, g_look_applied = 0, g_look_refused = 0;
 bool look_blocks_input() { return g_session && (g_lp_game.open || g_look_release); }
 std::vector<PickLine> look_lines(const LookPicker& p) {
@@ -12553,10 +12588,35 @@ void picker_draw(const LookPicker& p, int x, int y, int chosen) {
     if (p.top + p.window < n) chat_text(x, y + 16 + p.window * 16, 0x50, 0x50, 0x50, 0x80, "  ...");
 }
 // The panel's pick (the list, the row's left / right, the bridge's lobby.pickLook): "random" or a label.
-void panel_look_pick(const std::string& lab) {
+// "" taken, else why not. In a session (the panel between epochs: an area load, a pause) P2's look is
+// lockstep state that only a lockstep tick may change on both copies (see g_ls_p2tag): the guest's
+// pick is queued (RANDOM drawn now) and asked for as an in-game pick once P2 is in play again; the
+// host does not pick P2's look.
+std::string panel_look_pick(const std::string& lab) {
+    if (g_session) {
+        if (g_ls_role != 2) { logf("lobby: P2 look %s not taken: the guest picks P2's look", lab.c_str()); return "ONLY PLAYER 2 PICKS P2'S LOOK"; }
+        if (g_model_switch != 2) { logf("lobby: P2 look %s not taken: the look picker is off (modelswitch %d)", lab.c_str(), g_model_switch); return "LOOK: OFF (MODELSWITCH)"; }
+        int i = look_find(lab == "random" ? std::string(look_random_label()) : lab);
+        if (i < 0) return "LOOK: NO SUCH LOOK";
+        g_p2_random = lab == "random";
+        // a request the ended epoch dropped (look_requeue_dropped) is replaced by this newer pick, also
+        // a "keep": only between epochs (no tick runs until ls_epoch_begin, so neither copy reads it)
+        if (!g_ls_active) { g_look_req = -1; g_look_inflight = false; g_look_req_out = 0; }
+        if (i == look_find(g_p2_model_label)) {   // the look P2 wears now: nothing to ask for (a queued pick is dropped)
+            g_look_pending = -1;
+            logf("look: P2 keeps %s (picked outside lockstep at epoch %u)", *kLooks[i].label ? kLooks[i].label : "P1's model", g_ls_epoch);
+            return "";
+        }
+        g_look_pending = i;
+        logf("look: P2 -> %s%s queued (picked outside lockstep at epoch %u; asked for once P2 is in play)", g_p2_random ? "RANDOM: " : "",
+             *kLooks[i].label ? kLooks[i].label : "P1's model", g_ls_epoch);
+        toast("P2 LOOK: CHANGES WHEN PLAYER 2 IS BACK");
+        return "";
+    }
     g_p2_random = lab == "random";
     if (!g_p2_random) { g_p2_model_label = lab; g_p2_model.clear(); }
     logf("lobby: P2 look -> %s", g_p2_random ? "RANDOM" : model_display_name(g_p2_model_label));
+    return "";
 }
 // The host's P1 LOOK (TEST) pick ("" = the area's model, else an LF_P1 label): this copy's own choice,
 // remembered in the lobby file (p1look), sent to the guest in WELCOME (p1modellabel); also solo.
@@ -12618,7 +12678,11 @@ void lobby_input() {
         if (g_lp_panel.open && !(g_lobby_state == 0 && g_lobby_mode == (g_lp_panel.p1 ? 0 : 1))) g_lp_panel.open = false;
         if (g_lp_panel.open) {
             int act = picker_input(g_lp_panel, *reinterpret_cast<uint32_t*>(dp + 4), press, keys, edge, confirm, cancel, 0);
-            if (act == 1) { if (g_lp_panel.p1) panel_p1_look_pick(picker_label(g_lp_panel)); else panel_look_pick(picker_label(g_lp_panel)); g_lp_panel.open = false; }
+            if (act == 1) {
+                if (g_lp_panel.p1) panel_p1_look_pick(picker_label(g_lp_panel));
+                else if (std::string why = panel_look_pick(picker_label(g_lp_panel)); !why.empty()) toast(why.c_str());
+                g_lp_panel.open = false;
+            }
             else if (act == 2) g_lp_panel.open = false;
             press = 0; listed = true;
         } else if (g_lobby_state == 0 && g_lobby_row == ROW_LOOK && ((press & confirm) || edge(0x0D))) {
@@ -12642,7 +12706,7 @@ void lobby_input() {
             g_lobby_mode ^= 1;
             // a host adopted its guest's look from HELLO: joining starts again from this copy's own remembered pick
             extern std::string g_pref_p2look;
-            if (g_lobby_mode == 1 && !g_pref_p2look.empty()) {
+            if (g_lobby_mode == 1 && !g_pref_p2look.empty() && !g_session) {   // (in a session P2's look is lockstep state)
                 g_p2_random = g_pref_p2look == "random";
                 if (!g_p2_random) { g_p2_model_label = g_pref_p2look == "p1" ? "" : g_pref_p2look; g_p2_model.clear(); }
             }
@@ -12651,9 +12715,9 @@ void lobby_input() {
         // P2 LOOK: the guest picks its model before joining (sent in HELLO, the host adopts it); left /
         // right step through the catalogue, then RANDOM (the list above is the main way)
         if (editable && g_lobby_row == ROW_LOOK && g_lobby_mode == 1 && (press & 0xA000)) {
-            int n = kLookCount + 1, cur = g_p2_random ? kLookCount : std::max(0, look_find(g_p2_model_label));
+            int n = kLookCount + 1, cur = g_session && g_look_pending >= 0 ? g_look_pending : g_p2_random ? kLookCount : std::max(0, look_find(g_p2_model_label));
             cur = (cur + ((press & 0x2000) ? 1 : n - 1)) % n;
-            panel_look_pick(cur == kLookCount ? std::string("random") : std::string(kLooks[cur].label));
+            if (std::string why = panel_look_pick(cur == kLookCount ? std::string("random") : std::string(kLooks[cur].label)); !why.empty()) toast(why.c_str());
         }
         // P1 LOOK (TEST), HOST mode: left / right step through AREA DEFAULT and the LF_P1 looks
         if (editable && g_lobby_row == ROW_LOOK && g_lobby_mode == 0 && (press & 0xA000)) {
@@ -12800,7 +12864,9 @@ void lobby_draw() {
         std::snprintf(line, sizeof line, "%s NAME: %s%s", sel(ROW_NAME), g_my_name.empty() && !g_name_edit ? "-" : g_my_name.c_str(), g_name_edit ? "_" : (g_lobby_row == ROW_NAME && g_lobby_state == 0 ? "  (ENTER)" : "")); row(ROW_NAME, line);
         std::snprintf(line, sizeof line, "%s IP:   %s%s", sel(ROW_IP), g_lobby_mode == 0 ? "(any)" : g_lobby_ip.c_str(), g_lobby_row == ROW_IP && g_lobby_state == 0 ? "_" : ""); row(ROW_IP, line);
         std::snprintf(line, sizeof line, "%s PORT: %s%s", sel(ROW_PORT), g_lobby_port.c_str(), g_lobby_row == ROW_PORT && g_lobby_state == 0 ? "_" : ""); row(ROW_PORT, line);
-        if (g_lobby_mode == 1 || g_lobby_state == 3 || g_lobby_state == 4)
+        if (g_session && g_look_pending >= 0 && g_lobby_mode == 1)   // a pick between epochs: the look now -> the queued one (asked for once P2 is in play)
+            std::snprintf(line, sizeof line, "%s P2 LOOK: %s -> %s%s", sel(ROW_LOOK), model_display_name(g_p2_model_label), kLooks[g_look_pending].name, g_lobby_row == ROW_LOOK && g_lobby_state == 0 ? "  <>" : "");
+        else if (g_lobby_mode == 1 || g_lobby_state == 3 || g_lobby_state == 4)
             std::snprintf(line, sizeof line, "%s P2 LOOK: %s%s%s", sel(ROW_LOOK), g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? "RANDOM" : g_p2_random && g_lobby_mode == 1 ? "RANDOM: " : "",
                           g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? "" : model_display_name(g_p2_model_label), g_lobby_row == ROW_LOOK && g_lobby_state == 0 && g_lobby_mode == 1 ? "  <>" : "");
         else   // HOST mode: the row is P1's look (experimental); P2's look shows under the status once connected
@@ -13583,7 +13649,9 @@ void p2_model_switch_tick() {
 // p2_model_switch_tick changes P2's look on both (p2_look_apply) or refuses it on both with the same
 // reason (its checks and model_load read simulation state), logged as "look: P2 -> <label> at tick
 // T" / "look: <label> refused at tick T: <why>" and shown on both screens. A request in an entry of
-// an epoch that ends first is dropped on both (g_look_req is reset at each epoch start). The guest
+// an epoch that ends first is dropped on both (g_look_req is reset at each epoch start); the guest
+// asks for it again in the next epoch (look_requeue_dropped). A pick outside lockstep in a session
+// (the panel between epochs) is queued the same way (panel_look_pick, look_pending_tick). The guest
 // reads the look's files (model_prepare) when it picks, outside the tick; the host reads them inside
 // its tick on its first use of a look (a one-off stall, well under the 10 s dead limit). The previous
 // look is taken out of memory when P2 is built again (looks_unload_unused), so picks are unlimited; a
@@ -13626,10 +13694,42 @@ const char* look_game_pick(int i) {
         if (!P.ok) { logf("look: %s cannot be prepared: %s", kLooks[i].label, P.error.c_str()); return "LOOK: CANNOT LOAD IT (SEE THE LOG)"; }
     }
     g_look_req_out = static_cast<uint16_t>(0x8000u | static_cast<uint32_t>(i));
+    g_look_last_ask = i;
     ++g_look_picks;
     logf("look: P2 asks for %s (%s)", *kLooks[i].label ? kLooks[i].label : "P1's model", kLooks[i].name);
     toast("CHANGING LOOK...");
     return "";
+}
+// look_input, every frame: the guest's pick queued outside lockstep (panel_look_pick, or a request an
+// epoch end dropped) is asked for as an in-game pick once P2 is in play and settled; a refusal then
+// is final (logged). When the session ends first it becomes the panel's P2 LOOK (this copy's own).
+void look_pending_tick() {
+    if (g_look_pending < 0) return;
+    int i = g_look_pending;
+    if (!g_session || g_ls_role != 2) {
+        g_look_pending = -1;
+        if (!g_session && i < kLookCount) { g_p2_model_label = kLooks[i].label; g_p2_model.clear(); logf("look: the queued %s is P2 LOOK for the next session", model_display_name(g_p2_model_label)); }
+        return;
+    }
+    if (!look_menu_allowed() || !g_p2 || p2_age() < 120 || g_switch_wait > 0 || g_look_req >= 0 || g_look_req_out || g_look_inflight || gameover_running() || p2_dying()) return;
+    g_look_pending = -1;
+    logf("look: asking for the queued %s at epoch %u tick %u", *kLooks[i].label ? kLooks[i].label : "P1's model", g_ls_epoch, g_ls_T);
+    if (const char* why = look_game_pick(i); *why) {
+        logf("look: the queued %s not asked for: %s", *kLooks[i].label ? kLooks[i].label : "P1's model", why);
+        if (std::strcmp(why, "LOOK: ALREADY WEARING IT") != 0) toast(why);
+    }
+}
+// ls_epoch_begin: the guest's request that the ended epoch dropped (picked but not stamped, stamped
+// but its tick never ran, or read but not applied) was dropped on both copies, so P2's look is the
+// same on both; it is queued to be asked for again in the new epoch, unless a newer pick was made
+// between epochs (panel_look_pick clears the dropped request, a "keep" included).
+void look_requeue_dropped() {
+    bool dropped = g_look_inflight || g_look_req >= 0 || g_look_req_out;
+    int i = g_look_req >= 0 ? g_look_req : (g_look_req_out & 0x8000u) ? (g_look_req_out & 0x7FFF) : g_look_last_ask;
+    g_look_req_out = 0;
+    if (g_ls_role != 2 || !g_session || !dropped || g_look_pending >= 0 || i < 0 || i >= kLookCount) return;
+    g_look_pending = i;
+    logf("look: the request for %s was dropped with epoch %u: asked for again once P2 is in play", *kLooks[i].label ? kLooks[i].label : "P1's model", g_ls_epoch - 1);
 }
 // "/LOOK", "/LOOK <label>" or "/LOOK <the start of a name>" (the chat box already closed).
 void look_chat_command(const std::string& arg) {
@@ -13650,6 +13750,7 @@ void look_input() {
     g_look_prev_raw = raw;
     auto kedge = [&](int vk) { return keys[vk] && !g_look_prevkey[vk]; };
     uint64_t now = GetTickCount64();
+    look_pending_tick();
     LookPicker& p = g_lp_game;
     if (!g_session) { p.open = false; g_look_release = false; }
     else if (p.open && !look_menu_allowed()) look_game_close("co-op paused");
@@ -13988,7 +14089,9 @@ void ls_epoch_begin() {
                 g_ls_delay = sv;
             }
             ++g_ls_epoch; g_ls_gd0 = guest_delay(); g_dl_carry_have = false; dl_ctl_reset(); g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_stretch_logs = 0; g_ls_remote_max = 0; g_ls_remote_any = false; lat_epoch_reset();
+            look_requeue_dropped();   // the guest: its pick that the ended epoch dropped (on both copies) is asked for again
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0; g_look_req = -1; g_look_inflight = false;
+            g_ls_p2tag = 0; g_ls_peer_p2tag = 0; g_ls_p2_agreed = false;   // P2's look for this epoch: fixed below (host) / in ls_guest_apply (guest)
             p2_guard_reset(nullptr); g_p2ps.logs = 0; g_p1_out_seen = false;   // P2's out-of-world guard: a new epoch has no last good spot
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             g_p2_in_scene = true;   // scenecam: with the exit gate state, on both copies
@@ -14022,6 +14125,8 @@ void ls_epoch_begin() {
                 g_ls_rng2 = at<uint32_t>(0x98AE08);
                 g_ls_world = ls_world(g_ls_area);
                 g_ls_have_clock0 = true;
+                g_ls_p2tag = p2_look_tag();   // before the first packet: the guest adopts it before its tick 0
+                logf("look: epoch %u starts with P2 as %s (this copy's, sent to the guest)", g_ls_epoch, p2_tag_label(g_ls_p2tag));
                 ls_build_packet(0); ls_send();
             } else {
                 g_ls_clock0_applied = false; g_clock0_gaveup = false;
@@ -14056,12 +14161,29 @@ void ls_guest_apply() {
         at<uint32_t>(0x98AE08) = g_ls_rng2;
         logf("lockstep: guest clock set to the host's %u", g_ls_clock0);
     } else logf("lockstep: no clock from the host; this epoch runs on the guest's own clock");
+    // P2's look: the host's for this epoch (see g_ls_p2tag), before the model tick (g_p2cv2_tick)
+    if (g_ls_peer_p2tag >= 1 && g_ls_peer_p2tag <= kLookCount && g_p2_model_label != kLooks[g_ls_peer_p2tag - 1].label) {
+        logf("look: epoch %u: P2 is built as the host's %s, not this copy's %s", g_ls_epoch, p2_tag_label(g_ls_peer_p2tag), p2_tag_label(p2_look_tag()));
+        // only this copy changed its look since the two last agreed (a pick out of lockstep the queue
+        // did not see, e.g. during a rejoin): it is this player's newer choice, asked for in game
+        if (int own = look_find(g_p2_model_label); g_session && g_model_switch == 2 && g_look_pending < 0 && own >= 0) {
+            g_look_pending = own;
+            logf("look: this copy's %s queued (asked for once P2 is in play)", p2_tag_label(static_cast<uint8_t>(own + 1)));
+        }
+        g_p2_model_label = kLooks[g_ls_peer_p2tag - 1].label;
+    }
+    g_ls_p2tag = p2_look_tag();
+    logf("look: epoch %u starts with P2 as %s (the host's %s)", g_ls_epoch, p2_tag_label(g_ls_p2tag), g_ls_peer_p2tag ? p2_tag_label(g_ls_peer_p2tag) : "not known");
     g_ls_world = ls_world(g_ls_area);
     logf("lockstep: world %08X (%s), the host's %08X (%s)", g_ls_world, g_ls_area, g_ls_peer_world, g_ls_peer_area);
     if (g_ls_have_clock0 && g_ls_peer_world && g_ls_peer_world != g_ls_world) {
         char a[16]; std::memcpy(a, g_ls_peer_area, 16);
         ls_build_packet(0); ls_send();   // the host learns it from our world id
         ls_refuse(a, g_ls_peer_world);
+    } else if (g_ls_peer_p2tag && g_ls_peer_p2tag != g_ls_p2tag) {   // the host's look is not one this build can wear
+        char a[16]; std::memcpy(a, g_ls_peer_area, 16);
+        ls_build_packet(0); ls_send();   // the host learns it from our p2look
+        ls_refuse(a, g_ls_peer_world, g_ls_peer_p2tag);
     }
 }
 // P2's out-of-world guard ("p2guard", shared, default on), once per tick in ls_pre_tick after the
@@ -15702,7 +15824,9 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("idle", main_menu_idle()); v.set("open", g_lobby_open); v.set("suppress", g_lobby_suppress);
         v.set("state", static_cast<double>(g_lobby_state)); v.set("row", static_cast<double>(g_lobby_row)); v.set("mode", static_cast<double>(g_lobby_mode));
         v.set("name", g_my_name); v.set("nameEdit", g_name_edit); v.set("p1name", g_name[0]); v.set("p2name", g_name[1]);
-        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? std::string("random") : g_p2_model_label); v.set("p2lookNow", g_p2_model_label); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay)); v.set("hostDelay", static_cast<double>(host_delay())); v.set("session", g_session);
+        v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? std::string("random") : g_p2_model_label); v.set("p2lookNow", g_p2_model_label);
+        v.set("p2lookPending", g_look_pending >= 0 ? std::string(kLooks[g_look_pending].label) : std::string()); v.set("p2lookPendingSet", g_look_pending >= 0);
+        v.set("p2lookEpoch", std::string(p2_tag_label(g_ls_p2tag))); v.set("p2lookEpochTag", static_cast<double>(g_ls_p2tag)); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay)); v.set("hostDelay", static_cast<double>(host_delay())); v.set("session", g_session);
         v.set("role", static_cast<double>(g_ls_role)); v.set("active", g_ls_active); v.set("draws", static_cast<double>(g_lobby_draws));
         v.set("nonce", static_cast<double>(g_session_nonce)); v.set("sockConnected", g_sock_connected); v.set("sockOpen", g_sock != INVALID_SOCKET);
         { extern std::string g_end_reason; v.set("endReason", g_end_reason); }
@@ -15756,8 +15880,10 @@ void register_ls_methods(coopbridge::Server& s) {
         }
         if (g_ls_active || g_lobby_state != 0) throw coopbridge::Error(-32000, "only on the panel before hosting or joining, or in game as the guest with modelswitch 2");
         if (lab != "random" && look_find(lab) < 0) throw coopbridge::Error(-32602, "no such look: " + lab);
-        panel_look_pick(lab);
-        v.set("ingame", false); v.set("p2look", g_p2_random ? std::string("random") : g_p2_model_label);
+        // in a session (between epochs) the guest's pick is queued, the host's refused (panel_look_pick)
+        if (std::string why = panel_look_pick(lab); !why.empty()) throw coopbridge::Error(-32000, why);
+        v.set("ingame", false); v.set("queued", g_session); v.set("p2look", g_p2_random ? std::string("random") : g_p2_model_label);
+        v.set("pending", g_look_pending >= 0 ? std::string(kLooks[g_look_pending].label) : std::string());
         return v;
     });
     // Test: the host's P1 LOOK (TEST) pick by label ("" or "area": the area's model), as the panel's
@@ -16176,7 +16302,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("dualPasses", static_cast<double>(g_dual_passes)); v.set("dualKilled", static_cast<double>(g_dual_killed));
         v.set("dualDataQwords", static_cast<double>(g_dual_p2data.size()));
         v.set("savesBlocked", static_cast<double>(g_saves_blocked)); v.set("saveSeq", static_cast<double>(g_sv_seq));
-        v.set("off", g_ls_off); v.set("sync", static_cast<double>(g_sync)); v.set("syncMsg", g_sync_msg);
+        v.set("off", g_ls_off); v.set("refusals", static_cast<double>(g_ls_refusals)); v.set("refusalsLook", static_cast<double>(g_ls_refusals_look)); v.set("sync", static_cast<double>(g_sync)); v.set("syncMsg", g_sync_msg);
         v.set("syncRestarts", static_cast<double>(g_sync_restarts)); v.set("syncBase", static_cast<double>(g_sync_base)); v.set("frames", static_cast<double>(g_frames));
         v.set("rejoin", rejoin_state());
         { char b[16]; std::snprintf(b, sizeof b, "%08X", g_ls_world); v.set("world", b); std::snprintf(b, sizeof b, "%08X", g_ls_peer_world); v.set("peerWorld", b); }
