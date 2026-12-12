@@ -6834,7 +6834,7 @@ void boss_extra_xchg(uint32_t m) {   // each part is its own inverse
         uint32_t l = b & 5u, p = g_wb_p2 & 5u;
         b = (b & ~5u) | p; g_wb_p2 = (g_wb_p2 & ~5u) | l;
     }
-    if (m & BX_BLOCK) if (auto* blk = state_block()) { xchg_bytes(blk + 0xE8, g_p2_saved.block + 0xE8, 0x10); xchg_bytes(blk + 0xFA, g_p2_saved.block + 0xFA, 2); }
+    if (m & BX_BLOCK) if (auto* blk = state_block()) xchg_bytes(blk + 0xFA, g_p2_saved.block + 0xFA, 2);   // state block life (+0xE8 position: only the rocket pods read it, 0x3C4CBD / 0x3C4EE0, and the gate mids handle them)
 }
 void boss_view_in(bool full, uint32_t m) {
     g_guard_p1w = at<unsigned char*>(kPlayerWorkRva);
@@ -6855,13 +6855,15 @@ struct BossSide { bool ok; float x, z; uint64_t st; unsigned char *ctl, *body, *
 // this record and that count at the last switch (the hold: g_ls_T stands still outside lockstep, e.g.
 // a local P2 or after lockstep gave up); p2*: P2's last-seen non-null control / bones / camera.
 struct BossTgt { uint8_t who = 1; uint32_t since = 0, upd = 0, upd_at = 0; unsigned char *p2ctl = nullptr, *p2bones = nullptr, *p2cam = nullptr; };
-struct BossRule { float margin; uint32_t hold; };
+// margin: absolute; frac: a further part of the current target's distance (Vamp's 25%; 0 adds exactly 0.0f);
+// maxof: the larger of the two instead of their sum (Solidus: max(2000, 25%))
+struct BossRule { float margin; uint32_t hold; float frac = 0.0f; bool maxof = false; };
 std::map<unsigned char*, BossTgt> g_boss_tgt;   // boss actor -> target record
-std::map<unsigned char*, uint8_t> g_boss_sub;   // projectile actor -> owner fixed at its spawn (later phases)
-uint8_t g_boss_ctx_who = 1;                     // the wrapped boss update's target (for nested ctors; later phases)
+std::map<unsigned char*, uint8_t> g_boss_sub;   // projectile actor -> owner fixed at its spawn (Solidus' arm missiles, RAY missiles; the Harrier's AMRAAMs: on the pylon / at a contact)
+uint8_t g_boss_ctx_who = 1;                     // the wrapped boss update's target (for nested ctors: the RAY missile)
 enum { BN_OLGA, BN_FATMAN, BN_VAMP, BN_SOLIDUS, BN_RAY, BN_HARRIER, BN_CTL, BN_COUNT };
 const char* const kBossNames[BN_COUNT] = {"olga", "fatman", "vamp", "solidus", "ray", "harrier", "squad"};
-const uint32_t kBossUpdates[BN_COUNT] = {0x1FAC70, 0x367310, 0x3F80A0, 0x568D50, 0x592EF0, 0x3B2320, 0x45C0F0};   // only Olga's is hooked (phase 1)
+const uint32_t kBossUpdates[BN_COUNT] = {0x1FAC70, 0x367310, 0x3F80A0, 0x568D50, 0x592EF0, 0x3B2320, 0x45C0F0};   // all hooked but the w03b squad controller (bn_hooked; see "squad controllers")
 uint64_t g_bn_calls[BN_COUNT], g_bn_p2[BN_COUNT], g_bn_switches[BN_COUNT], g_bn_held[BN_COUNT];
 uint64_t g_bn_gone = 0, g_bn_gun_p2 = 0, g_bn_obs_p2 = 0;   // P2-gone re-points; Olga's gun / sight helper updates run with P2's view
 bool g_bn_logged[BN_COUNT];
@@ -6902,7 +6904,8 @@ int boss_pick(const BossTgt& r, const BossSide (&s)[3], float bx, float bz, bool
     if (!s[cur].ok) return oth;                                                    // the target is out: the other one at a decision point
     if (r.upd - r.upd_at < rule.hold) return cur;
     auto d = [&](int k) { float x = s[k].x - bx, z = s[k].z - bz; return std::sqrt(x * x + z * z); };
-    return d(oth) + rule.margin < d(cur) ? oth : cur;   // ties keep the target
+    float dc = d(cur), m = rule.maxof ? std::max(rule.margin, rule.frac * dc) : rule.margin + rule.frac * dc;   // frac 0 (Olga, Fatman, RAY): m == margin exactly
+    return d(oth) + m < dc ? oth : cur;   // ties keep the target
 }
 // the switch line: sim values and g_ls_T only, so host and guest logs diff clean
 void bn_log(int b, int from, int to, float bx, float bz, const BossSide (&s)[3], uint32_t extra) {
@@ -6973,7 +6976,7 @@ SafetyHookInline g_olga_hook, g_olgagun_hook, g_olgaobs_hook;
 constexpr BossRule kOlgaRule{2000.0f, 180};   // INFERRED values (tune live)
 unsigned char* olga_actor() { return at<unsigned char*>(0x16CC530); }   // compared only, never dereferenced (may be stale)
 bool olga_hooked() { return g_olga_hook && g_olgagun_hook && g_olgaobs_hook; }
-bool bossnear_hooked() { return olga_hooked(); }   // every bossnear hook of this build (later bosses add theirs)
+bool bossnear_hooked();   // every bossnear hook of this build (Olga's, Fatman's, Vamp's, Solidus', RAY's, the Harrier's: defined after the last boss)
 uint32_t olga_step(unsigned char* w) {   // the RVA of the current step function (0: none)
     auto* seq = *reinterpret_cast<uint64_t**>(w + 0x13F8);
     return seq && *seq ? static_cast<uint32_t>(*seq - reinterpret_cast<uint64_t>(g_base)) : 0;
@@ -7154,23 +7157,1016 @@ void boss_p2_gone() {
     if (r) p2_note(*r, s[2]);
     if (n || was2) { ++g_bn_gone; if (g_bn_logs++ < 300) logf("bossnear: olga P2 removed, target P1, %d pointers moved (tick %u)", n, g_ls_T); }
 }
+
+// The record step of a boss that keeps no pointer into a player's objects (Fatman, Vamp): the target
+// this update (boss_pick; force1: P1 at once, Vamp's shadow pin), the switch log and the counters.
+// from: the target before this update (the caller's switch fixes). Called with P2 present, outside
+// every exchange; pos: the boss's x / y / z (sim floats).
+int boss_choose(int bn, unsigned char* w, const BossRule& rule, const float* pos, bool free, bool force1, const BossSide (&s)[3], uint32_t state, int& from) {
+    auto it = g_boss_tgt.find(w);
+    bool fresh = it == g_boss_tgt.end();
+    BossTgt& r = fresh ? g_boss_tgt[w] : it->second;
+    if (fresh) { r.who = 1; r.since = g_ls_T - rule.hold; r.upd = 0; r.upd_at = 0u - rule.hold; }   // free to switch at once
+    ++g_bn_calls[bn];
+    from = r.who;
+    free = free || fresh;
+    float bx = pos[0], bz = pos[2];
+    int who = force1 ? 1 : boss_pick(r, s, bx, bz, free, rule);
+    if (who != r.who) {
+        bn_log(bn, r.who, who, bx, bz, s, state);
+        r.who = static_cast<uint8_t>(who); r.since = g_ls_T; r.upd_at = r.upd; ++g_bn_switches[bn];
+    } else if (!free) ++g_bn_held[bn];
+    p2_note(r, s[2]);
+    ++r.upd;
+    return who;
+}
+// No P2 (yet / any more): the record goes (these bosses cache no pointer into P2's objects)
+void boss_drop_record(int bn, unsigned char* w) {
+    auto it = g_boss_tgt.find(w);
+    if (it == g_boss_tgt.end()) return;
+    if (it->second.who == 2 && g_bn_logs++ < 300) logf("bossnear: %s P2 gone, target P1 (tick %u)", kBossNames[bn], g_ls_T);
+    g_boss_tgt.erase(it);
+}
+// once per epoch (boss_reset clears it): sim values only, so host and guest log the same line
+void boss_first_log(int bn, const float* q, bool free, uint32_t state) {
+    if (g_bn_logged[bn]) return;
+    g_bn_logged[bn] = true;
+    if (q) logf("bossnear: %s (%06X) first update: at (%d %d %d), free %d, state %06X, P2 %s, tick %u", kBossNames[bn], kBossUpdates[bn], static_cast<int>(q[0]),
+                static_cast<int>(q[1]), static_cast<int>(q[2]), free ? 1 : 0, state, g_p2 ? "present" : "absent", g_ls_T);
+    else logf("bossnear: %s (%06X) first update: no position (control null), P2 %s, tick %u", kBossNames[bn], kBossUpdates[bn], g_p2 ? "present" : "absent", g_ls_T);
+}
+
+// Fatman (Boss Survival fight 2, w20c; ctor 0x378E60, update 0x367310, die 0x36F830; actor = his work W).
+// VERIFIED in text.asm: the update (0x367310..0x36756F, tail jmp 0x7A100) runs the shared enemy
+// dispatcher 0x153FC0 (think override [ctrl+0x178] = [W+0x558]: ctrl = W+0x3E0, setter 0x154770; the
+// think is called from 0x1566ED / 0x15676B / 0x15681D / 0x1568B2, not from 0x153FC0 itself), the
+// script mailbox 0x36F030, perception 0x377E60, sounds 0x37FC50, the brain 0x3798E0, misc 0x36BDA0. His
+// position is the enemy control [W+0x3E8] (= ctrl+8): perception subtracts [[W+0x3E8]+0/4/8/C] from the
+// player's 0x16E9AE0.. (0x377F23..0x377F6F) and the update copies it to W+0x2350 (0x36735F..0x367377,
+// through rsi = [W+0x5D0], loaded at 0x367343 as [rdi+0x1F0] with rdi = W+0x3E0).
+// NOT actor+0x60 as the design guessed: [W+0x60] is a pointer (0x3674D9..0x3674F1 or [rdx+0x58]).
+// The brain: mode [W+0x8CC4] (dword; 0 normal: phase [W+0x8CC8] dispatch 0x379C20 / 0x37A150 / 0x37AB60;
+// 1 reaction; 2), behaviour step [W+0x8CD0] (dword, cleared with +0x8CD4 by a qword store when a new
+// behaviour is picked: 0x379B94, 0x379A9D, 0x36F2B4, 0x371A18, and counted up by the behaviour:
+// 0x379975), so [W+0x8CD0] == 0 at update entry is a new behaviour's first update (its decision point,
+// run in this same update with the new view). Perception sets the think every tick from W+0x404 bits 20 /
+// 17 / 18 / 19: 0x36CC20 (hang-stomp, 0x37827B), 0x36CF20 (0x378315), 0x36C690 (0x37832A), 0x36C930
+// (0x378349), else 0x36DF60 (normal, 0x378303 / 0x3783F9; init 0x377C1C). Hold (not free) while: a
+// behaviour runs ([W+0x8CD0] != 0), the 16-tick push ([W+0x238C] > 0: set 0x36FFD2, counted down
+// 0x37020C), a reaction think, brain mode 1, or a burst ([W+0x23F4] rounds > 0, dec at 0x376B86) in a
+// firing action [W+0x410] (dword; jump table 0x379548): 9, 0xA (0x3696D0 fires too: added to the design's
+// list), 0xB, 0xC, 0xD, 0xE, 0x17, 0x19, 0x1A, 0x29, 0x2B. No pointer to a player object is stored in W
+// (fatman.md, scan); the value caches (last-known +0x24A0, timers +0x2450 / +0x244C / +0x2474, route
+// node +0x8C8C) follow the exchange; +0x24A0 is kept on a switch, so he searches the old spot until he
+// sees the new target (the timers are kept too: not reset, as fatman.md's optional item). Extras: the
+// body hit record 0x17DF660 (BX_BODYHIT): the hang-stomp tests it at 0x372376 and hits it explicitly
+// through 0x7A870 at 0x37245E, so without it a stomp aimed at P2 would hit P1. The push 0x36FFF0 clears
+// status bit 41 every tick (0x370016, `and [0x1552098],~(1<<41)`) and sets it with the move added to
+// [[0x1552088]+0x10..0x1C] (0x370084..0x3700DD): both follow the exchange, so on a switch bit 41 is
+// cleared on the dropped player (nothing clears it there any more; INFERRED meaning "being pushed").
+// Not exchanged: the life-gauge list 0x16E9B20 (ctor / die only) and the bullet ctor's 0x16E8958 write.
+// Left per copy (pre-existing, fatman.md hazard 1): the voice chooser's main-view frustum / LOS
+// (0x3741A0 / 0x3751B0) sets the firing window [W+0x8CD8]; the "boss" fingerprint part may show it.
+SafetyHookInline g_fatman_hook;
+constexpr BossRule kFatmanRule{1500.0f, 180};   // INFERRED values (design A.3; tune live)
+uint64_t g_bn_fat_bit41 = 0;   // bit 41 cleared on a dropped player
+bool fatman_hooked() { return static_cast<bool>(g_fatman_hook); }
+const float* fatman_pos(unsigned char* w) { return *reinterpret_cast<float**>(w + 0x3E8); }   // the enemy control's x / y / z (null: none)
+uint32_t fatman_think(unsigned char* w) {   // the RVA of the think override [W+0x558] (0: none / outside the image)
+    uint64_t t = *reinterpret_cast<uint64_t*>(w + 0x558), b = reinterpret_cast<uint64_t>(g_base);
+    return t > b && t - b < 0x1000000 ? static_cast<uint32_t>(t - b) : 0;
+}
+bool fatman_free(unsigned char* w) {
+    auto i32 = [w](uint32_t o) { return *reinterpret_cast<int32_t*>(w + o); };
+    if (i32(0x8CD0) != 0 || i32(0x238C) > 0 || i32(0x8CC4) == 1) return false;
+    switch (fatman_think(w)) { case 0x36CC20: case 0x36CF20: case 0x36C690: case 0x36C930: return false; default: break; }
+    if (i32(0x23F4) > 0) switch (i32(0x410)) {
+        case 0x9: case 0xA: case 0xB: case 0xC: case 0xD: case 0xE: case 0x17: case 0x19: case 0x1A: case 0x29: case 0x2B: return false;
+        default: break;
+    }
+    return true;
+}
+void boss_clear_bit41(int who) {   // status bit 41 of a player Fatman no longer targets (P1 live, P2 its saved copy)
+    constexpr uint64_t b41 = 1ull << 41;
+    unsigned char* st = who == 1 ? g_base + 0x1552098 : p2_saved_global(0x1552098);
+    if (!st) return;
+    uint64_t v; std::memcpy(&v, st, 8);
+    if (v & b41) { v &= ~b41; std::memcpy(st, &v, 8); ++g_bn_fat_bit41; }
+}
+void hooked_fatman(unsigned char* w) {
+    if (!g_boss_near || !boss_outside()) { g_fatman_hook.call<void>(w); return; }
+    const float* q = fatman_pos(w);
+    bool free = fatman_free(w);
+    boss_first_log(BN_FATMAN, q, free, static_cast<uint32_t>(*reinterpret_cast<int32_t*>(w + 0x410)));
+    if (!g_p2 || !q) { if (!g_p2) boss_drop_record(BN_FATMAN, w); g_fatman_hook.call<void>(w); return; }
+    BossSide s[3]; boss_sides(s);
+    int from = 1;
+    int who = boss_choose(BN_FATMAN, w, kFatmanRule, q, free, false, s, static_cast<uint32_t>(*reinterpret_cast<int32_t*>(w + 0x410)), from);
+    if (who != from) boss_clear_bit41(from);
+    if (who == 2) { ++g_bn_p2[BN_FATMAN]; boss_view_in(true, BX_BODYHIT); }
+    g_fatman_hook.call<void>(w);
+    if (who == 2) boss_view_out(true);   // INFERRED: an actor is not freed inside its own update (as the guards' records)
+}
+
+// Vamp (Boss Survival fight 4, w31c; ctor 0x3F9A70, init 0x3F8C70, update 0x3F80A0, die 0x3F8BA0; actor
+// = his work W, singleton [0x16E7CF0], cleared by the die at 0x3F8C5C). VERIFIED in text.asm: the update
+// calls the current state [W+0x1278] (0x3F8306), then 0x43BF10, the perception pass 0x43D540 (rcx = W:
+// it reads his position W+0x60 / +0x64 / +0x68 against the player's 0x16E9AE0.. at 0x43D5B1..0x43D5E5)
+// and the brain 0x4454A0 (skipped while word [W+0x1418] != 0; mode word [W+0x141A] through the tables
+// 0x4460EC / 0x44606C: mode 0x10 -> 0x43DE10, 0x12 -> 0x43EFC0, 0x19 -> 0x443820, 0x1A -> 0x4446F0, the
+// modes that set the move / lunge destination W+0x14B0 from the player, with substep word [W+0x141C]).
+// States come from the action -> state table in 0x43CD30 (0x43D1E5) or are stored by the states. Hold
+// (not free) while the state is a knife / throw state that reads the aim point (0x437B70, 0x438370,
+// 0x438900, 0x438C40, 0x4391A0, 0x439990, 0x439F10, 0x43A4D0, 0x43B510 (stored at 0x43B4F9 / 0x43B8E0)),
+// the W+0x14B0 user 0x4395D0 (0x43CCDF) or the dive / leap entries 0x436C80 (0x436C56) and 0x436B30
+// (vamp.md's INFERRED pair, added to the design's list: holding longer only delays a switch), or the
+// brain is in mode 0x10 / 0x12 / 0x19 / 0x1A with substep != 0. The shadow pin ([0x16E7D10]: set by its
+// ctor 0x3FB83C, cleared by its die 0x3FB46B; word +0x60 bit 0 = pinned, set by the shadow-knife hit
+// 0x3FAE24 with the stitch message to P1's control 0x3FAE1F -> 0x567F30, tested by its update 0x3FA1C0)
+// forces P1 at once: only P1 can be pinned (the pin projects P1's body, vamp.md section 6), and the pin
+// release 0x3FB8F0 (called inside the update) clears 0x15520A0 bits (kGuardView) with the rest of the
+// stitch state on P1's live globals. Extras: the camera slots (BX_CAM: the knife aim reads [0x17DF6A0]
+// when the target is in first person, 0x4384F0..), the weapon bits [0x17DF7D0] & 5 (BX_WBITS: missile
+// flying, 0x43DA05). Write fix: the defeat in the damage processing 0x43C580 (called only from the state
+// functions, inside the update: 33 calls 0x436E52..0x43BDF1 plus 2 tail jumps 0x43B9A5 / 0x43BAEF, all
+// in state code) sets status bit 49 (`or
+// [0x1552098],1<<49` at 0x43CB35 / 0x43CC15), which lands on P2's status when he targets P2; the die
+// clears it on live P1 only (0x3F8C55), so a bit 49 P2's copy gained in a P2-targeted update moves to P1
+// (today's behaviour). No pointer to a player object is stored in W (vamp.md, scan). Not covered: the
+// level-10 callbacks (sound), the pad-0 read 0x3F85AE (P1's pad, lockstepped), the shadow stitch of P2.
+// The hit callback 0x3F9B30 (registered by the init at 0x3F8EAD: 0x7A330 stores rdx at +0xD8 and r8 = the
+// actor at +0xE0, so rbx = r8 = W at 0x3F9B4A) stores live P1's position into W+0x1770..0x177C on a bit-33
+// hit (0x3F9D84..0x3F9DBC; read by 0x43DB40 at 0x43DD9E: the hitter's side). VERIFIED in text.asm: the
+// callback keeps the hit manager's rcx = A in rbp (0x3F9B52) and rdx = B in r14 (0x3F9B42), neither written
+// again before 0x3F9DC4 (0x79320 calls A's callback at 0x79570 and B's at 0x795B6, both with rcx = A,
+// rdx = B); Vamp's collider is W+0x350 (registered at 0x3F8EA6..0x3F8EAD), so the other one is the hitter,
+// which the game itself uses as such (its damage record [rbp+0xB8] copied at 0x3F9D5A; the bullet branch's
+// hit point [rbp+0x60] + [rbp+0x70], 0x3F9EF9..0x3F9F3C). A player's bit-33 collider is work+0x8F0
+// (0x52CB2F..0x52CB53 with attack bits 0x200000000, 0x542544..0x54254B). The mid hook at 0x3F9DC4 (cmp
+// word [rbx+0x183C],0; no branch into 0x3F9DC5..0x3F9DCB) puts P2's position there when the hitter lies in
+// P2's work (hr_toucher), leaves the game's (P1's) when it lies in P1's, and only when it lies in neither
+// (a collider outside both works) falls back to the nearer player to Vamp (ties: his current target).
+SafetyHookInline g_vamp_hook;
+SafetyHookMid g_vamphit_mid;
+constexpr BossRule kVampRule{0.0f, 90, 0.25f};   // switch when the other is nearer than 75% of the target's distance (INFERRED; tune live)
+uint64_t g_bn_vamp_pin = 0, g_bn_vamp_b49 = 0, g_bn_vamp_hit = 0, g_bn_vamp_hit_near = 0;   // updates forced to P1 by the pin; bit 49 moved to P1; hit positions set to P2's; hitters in neither work (nearest player)
+bool vamp_hooked() { return g_vamp_hook && g_vamphit_mid; }
+uint32_t vamp_state(unsigned char* w) {   // the RVA of the current state [W+0x1278] (0: none / outside the image)
+    uint64_t t = *reinterpret_cast<uint64_t*>(w + 0x1278), b = reinterpret_cast<uint64_t>(g_base);
+    return t > b && t - b < 0x1000000 ? static_cast<uint32_t>(t - b) : 0;
+}
+bool vamp_pinned() {   // the shadow pin holds its player (P1)
+    auto* pin = at<unsigned char*>(0x16E7D10);
+    return pin && (*reinterpret_cast<uint16_t*>(pin + 0x60) & 1);
+}
+bool vamp_free(unsigned char* w) {
+    switch (vamp_state(w)) {
+        case 0x437B70: case 0x438370: case 0x438900: case 0x438C40: case 0x4391A0: case 0x439990: case 0x439F10: case 0x43A4D0: case 0x43B510:
+        case 0x4395D0: case 0x436C80: case 0x436B30: return false;
+        default: break;
+    }
+    int16_t mode = *reinterpret_cast<int16_t*>(w + 0x141A), sub = *reinterpret_cast<int16_t*>(w + 0x141C);
+    return !((mode == 0x10 || mode == 0x12 || mode == 0x19 || mode == 0x1A) && sub != 0);
+}
+bool p2_status_bit(int bit) { auto* st = p2_saved_global(0x1552098); uint64_t v = 0; if (st) std::memcpy(&v, st, 8); return (v >> bit) & 1; }
+void hooked_vamp(unsigned char* w) {
+    if (!g_boss_near || !boss_outside()) { g_vamp_hook.call<void>(w); return; }
+    const float* q = reinterpret_cast<const float*>(w + 0x60);
+    bool pinned = vamp_pinned();
+    bool free = !pinned && vamp_free(w);
+    boss_first_log(BN_VAMP, q, free, vamp_state(w));
+    if (!g_p2) { boss_drop_record(BN_VAMP, w); g_vamp_hook.call<void>(w); return; }
+    BossSide s[3]; boss_sides(s);
+    int from = 1;
+    int who = boss_choose(BN_VAMP, w, kVampRule, q, free, pinned, s, vamp_state(w), from);
+    if (pinned) ++g_bn_vamp_pin;
+    bool b49 = who == 2 && p2_status_bit(49);
+    uint32_t m = BX_WBITS | (s[1].cam && s[2].cam ? static_cast<uint32_t>(BX_CAM) : 0u);
+    if (who == 2) { ++g_bn_p2[BN_VAMP]; boss_view_in(true, m); }
+    g_vamp_hook.call<void>(w);
+    if (who == 2) {
+        boss_view_out(true);   // INFERRED: an actor is not freed inside its own update (as the guards' records)
+        if (!b49 && p2_status_bit(49)) {   // 0x43CB35 / 0x43CC15 set it on P2's (exchanged-in) status: it is P1's, as before
+            constexpr uint64_t b = 1ull << 49;
+            uint64_t v; auto* st = p2_saved_global(0x1552098);
+            std::memcpy(&v, st, 8); v &= ~b; std::memcpy(st, &v, 8);
+            at<uint64_t>(0x1552098) |= b;
+            ++g_bn_vamp_b49;
+            if (g_bn_logs++ < 300) logf("bossnear: vamp defeat bit 49 moved from P2's status to P1's (tick %u)", g_ls_T);
+        }
+    }
+}
+int hr_toucher(const unsigned char* t);   // the player whose work holds collider t (0: neither; see "Harrier")
+void vamphit_mid(SafetyHookContext& c) {   // 0x3F9DC4, level 10 (hit callback 0x3F9B30), rbx = Vamp, rbp = A (rcx), r14 = B (rdx)
+    auto* w = reinterpret_cast<unsigned char*>(c.rbx);
+    if (!g_boss_near || !g_p2 || !w || !boss_outside()) return;
+    auto* t = reinterpret_cast<unsigned char*>(c.rbp == reinterpret_cast<uintptr_t>(w + 0x350) ? c.r14 : c.rbp);   // the collider that is not Vamp's
+    int who = hr_toucher(t);
+    if (!who) {   // neither player's work holds it: the nearer player (the earlier guess)
+        BossSide s[3]; boss_sides(s);
+        if (!s[2].ctl) return;
+        auto it = g_boss_tgt.find(w);
+        int own = it != g_boss_tgt.end() && it->second.who == 2 ? 2 : 1, oth = 3 - own;
+        float bx = *reinterpret_cast<float*>(w + 0x60), bz = *reinterpret_cast<float*>(w + 0x68);
+        auto d = [&](int k) { float x = s[k].x - bx, z = s[k].z - bz; return std::sqrt(x * x + z * z); };
+        who = d(oth) < d(own) ? oth : own;
+        ++g_bn_vamp_hit_near;
+    }
+    if (who != 2) return;   // the game stored P1's (live) position
+    auto* pp = p2_saved_global(0x16E9AE0);
+    if (!pp) return;
+    std::memcpy(w + 0x1770, pp, 16);   // 0x3F9D84..0x3F9DBC copied 0x16E9AE0..0x16E9AEC
+    ++g_bn_vamp_hit;
+}
+
+// P2's work (its saved [0x17DF780], kGuardViewFull's "work"; nullptr without P2), read outside every exchange
+unsigned char* p2_work() {
+    unsigned char* w = nullptr;
+    if (g_p2) if (auto* s = p2_saved_global(kPlayerWorkRva)) std::memcpy(&w, s, 8);
+    return w;
+}
+// P2 has a control, a body and a bone array (its saved copy; what olga_who requires too)
+bool p2_built() {
+    if (!g_p2) return false;
+    unsigned char *c = nullptr, *b = nullptr;
+    if (auto* pc = p2_saved_global(0x1552088)) std::memcpy(&c, pc, 8);
+    if (auto* pb = p2_saved_global(0x1552090)) std::memcpy(&b, pb, 8);
+    return c && b && bones_of(b);
+}
+bool status_bit(int who, int bit) { return who == 1 ? (at<uint64_t>(0x1552098) >> bit) & 1 : p2_status_bit(bit); }
+void status_set(int who, int bit) {   // P1 live, P2 its saved copy (outside every exchange)
+    const uint64_t b = 1ull << bit;
+    if (who == 1) { at<uint64_t>(0x1552098) |= b; return; }
+    if (auto* st = p2_saved_global(0x1552098)) { uint64_t v; std::memcpy(&v, st, 8); v |= b; std::memcpy(st, &v, 8); }
+}
+// A projectile's owner fixed at its spawn (g_boss_sub; 1 when none, bossnear off, inside another exchange
+// or P2 not built): 2 runs its update with P2's kGuardView
+int boss_sub_owner(unsigned char* a) {
+    if (!g_boss_near || !g_p2 || !boss_outside()) return 1;
+    auto it = g_boss_sub.find(a);
+    return it != g_boss_sub.end() && it->second == 2 && p2_built() ? 2 : 1;
+}
+
+// Solidus (Boss Survival fight 7, w61a; ctor 0x56EE20 (level 4), init 0x56D300, update 0x568D50, die
+// 0x56BA50; actor = his work W, singleton [0x17DF648]: stored by the init at 0x56D924, cleared by the die
+// at 0x56BB39). VERIFIED in text.asm: the update (0x568D50..0x56901A) takes the pending damage W+0x1764 /
+// +0x1768 (dwords) off his life / stamina words W+0x3A8 / +0x3B8 (0x568D80..0x568DD1), moves his control
+// W+0x60 (0x568EDC; his position W+0x60 / +0x64 / +0x68, which the think subtracts from the player's at
+// 0x56906A..0x56909B: the design's actor+0x60 holds) and calls the think 0x569020 (0x568F25). The think
+// reads "the player" first: [0x1552088] minus W+0x60 into W+0x15A0.., its angles W+0x15B0 / +0x15B2 and the
+// distance W+0x15B8 (0x569052..0x5690C8), which the states use; then the interrupt handler 0x56AD40
+// (0x56923F: hits, knock-downs, the defeat) and the current state [W+0x1610] (0x569278). The neutral states
+// 0x571750 / 0x571480 / 0x571BD0 pick every attack and every attack returns to them (solidus.md section 6),
+// so he is free only while [W+0x1610] is one of them at update entry (a knock-down the handler puts in then
+// runs with the view chosen here), no arm grab has landed ([0x17DF804] bit 0, set at 0x5804B1) and neither
+// player is in the grabbed action ([work+0xC60] == 0x57E320, the game's own test 0x57ED90). No pointer to
+// a player object is stored in W (solidus.md section 3); the dash / leap snapshots are covered by the hold.
+// The full view plus BX_BLOCK: 0x17DF660, the camera slots and the life delta are read by the arm
+// callbacks, the blades and the player library, not by his update; his think reads "the player's" life
+// (state block +0xFA against max +0xFC / 3 at 0x569515..0x56953C) to pick a voice line from 0x97FE08
+// (the RNG 0x98AE08 is drawn in both branches), so BX_BLOCK gives it the target's life. His updates in the
+// defeat state 0x56B490 run as P1 (force1): its clear proc [W+0x400] (0x56B561..0x56B56D, after its first
+// update) then sees P1's values, not P2's exchanged in. Write fixes, by transition across his update: the
+// phase change 0x569640 sets and clears bit 57 of [[0x17DF780]+0xC90] (0x56971D -> 0x551240, 0x569940 ->
+// 0x5515B0; their only other caller is player code 0x516A84), which lands on the target's work, so a change
+// of the target's bit is copied to the other player's work (both held for the event, as the one player
+// was; a switch between set and clear then leaves nothing stuck). The defeat (0x56AFAD in 0x56AD40 ->
+// 0x5512D0, its only caller) sets status bit 49 on "the player": gained by the target, it is set on the
+// other too (design B.4; its consumers 0x551260 clear it). Left on the target only: the push-out
+// (0x56949A..0x5694BC, [[0x1552088]+0x10 / +0x18]) and the parry recoil (0x51A0A0: control +0x2A and the
+// shared flag 0x16E8D24). Not covered: the blades' hanging-player target (0x57F386, update 0x57EF10, level
+// 6) and his own damage callback 0x56B590 see P1.
+// The arm missile (ctor 0x581100, called only by the snake arms' update 0x57F820 at 0x57FD9D, level 4 after
+// Solidus, so not inside his exchange; update 0x580910, level 8; init 0x580D10) homes on "the player's"
+// foot position 0x16E9B00..0x16E9B0C (kGuardView) each tick in its homing state (0x580AC3..0x580AFB); the
+// init's read of it goes to +0x260 and the distance +0x45C, neither read again (+0x45C is rewritten each
+// homing tick). Its owner is Solidus' target when it is made (the record of [0x17DF648], compared only),
+// fixed for its life (g_boss_sub, written by the ctor hook for every missile, so a reused address never
+// keeps an old owner); its update runs with kGuardView exchanged while that owner is P2.
+// The arm whip (0x5800E0, registered at 0x58062B) and slam (0x580870, a leaf, registered at 0x5807AF) are
+// contact callbacks of the arm colliders, run by the hit manager at level 10 outside every update and swap
+// (0x79320: rcx = the arm collider A, rdx = the touched collider B, r8 = [A+0xE0]; A's callback at 0x79570
+// runs before B's at 0x795B6, which runs only while B still holds A's attack bits, 0x79584..0x7959B). Both
+// keep the hit only when rdx is "the player's" body hit record [0x17DF660] and the status has none of
+// 0x10010000000620 (the whip also: not deflecting, 0x51A080 = [work+0xB94] bit 14; in blade stance,
+// 0x51A0D0 = [work+0xC60] 0x517D90 / 0x5182D0, it draws the effect RNG for a sound 0x6FD90 instead), set
+// [0x17DF804] 0x100 / 0x80 and return; anything else goes to 0x7A750, which strips A's bits from B (+0xA0 /
+// +0xA8) and zeroes B's damage record [B+0xB8], so B's own callback never runs: P2 could never take a whip
+// or a slam. Now, when rdx is P2's body hit record (its saved 0x17DF660, work+0x7D0), the callback runs
+// with the full view and BX_BODYHIT, so P2 is judged as P1 is (its status, deflect bit and stance); its own
+// hit callback then runs as P2 (hit_call).
+// TODO (phase 4b, not done): the arm grab 0x580420 ignores rdx and grabs "the player" (status test, then
+// message 0x11 to [[0x1552088]+0x50] through 0xAF910, or 0x519FF0 in blade stance), so P1 is grabbed when
+// P2 touches the arm. Running it as P2 is not verified: the message 0x11 handler 0x57EE20 (list 0x16E9C20)
+// must reach P2's update under P2's control name, the grab statics (0x16E9D60..0x16E9D70, 0x16E9C40,
+// 0x17DF720, 0x17DF804 bit 0) are single (a second grab must be refused while one holds) and 0x1540050 |= 3
+// is game-wide; until a live check, the grab takes P1 only.
+SafetyHookInline g_sol_hook, g_solmc_hook, g_solmu_hook, g_solwhip_hook, g_solslam_hook;
+constexpr BossRule kSolidusRule{2000.0f, 180, 0.25f, true};   // switch when the other is nearer by max(2000, 25%) (design A.3; INFERRED values, tune live)
+uint64_t g_bn_sol_b57 = 0, g_bn_sol_b49 = 0, g_bn_solm_own2 = 0, g_bn_solm_p2 = 0, g_bn_whip_p2 = 0, g_bn_slam_p2 = 0;
+bool solidus_hooked() { return g_sol_hook && g_solmc_hook && g_solmu_hook && g_solwhip_hook && g_solslam_hook; }
+uint32_t solidus_state(unsigned char* w) {   // the RVA of the current state [W+0x1610] (0: none / outside the image)
+    uint64_t t = *reinterpret_cast<uint64_t*>(w + 0x1610), b = reinterpret_cast<uint64_t>(g_base);
+    return t > b && t - b < 0x1000000 ? static_cast<uint32_t>(t - b) : 0;
+}
+bool work_grabbed(unsigned char* wk) { return wk && *reinterpret_cast<unsigned char**>(wk + 0xC60) == g_base + 0x57E320; }   // 0x57ED90
+bool work_bit57(unsigned char* wk) { return wk && ((*reinterpret_cast<uint64_t*>(wk + 0xC90) >> 57) & 1); }
+bool solidus_free(unsigned char* w) {
+    switch (solidus_state(w)) { case 0x571750: case 0x571480: case 0x571BD0: break; default: return false; }
+    if (at<uint32_t>(0x17DF804) & 1) return false;   // an arm grab landed (0x5804B1)
+    return !work_grabbed(at<unsigned char*>(kPlayerWorkRva)) && !work_grabbed(p2_work());
+}
+void hooked_solidus(unsigned char* w) {
+    if (!g_boss_near || !boss_outside()) { g_sol_hook.call<void>(w); return; }
+    const float* q = reinterpret_cast<const float*>(w + 0x60);
+    bool free = solidus_free(w);
+    boss_first_log(BN_SOLIDUS, q, free, solidus_state(w));
+    if (!g_p2) { boss_drop_record(BN_SOLIDUS, w); g_sol_hook.call<void>(w); return; }
+    BossSide s[3]; boss_sides(s);
+    int from = 1;
+    // the defeat state 0x56B490 runs the fight's clear proc [W+0x400] (0x56B561..0x56B56D) only after its
+    // first update (time > 0, [W+0x1648] == 1), so its updates run as P1: the script sees P1's values
+    bool ending = solidus_state(w) == 0x56B490;
+    int who = boss_choose(BN_SOLIDUS, w, kSolidusRule, q, free, ending, s, solidus_state(w), from), oth = 3 - who;
+    unsigned char* wk[3] = {nullptr, at<unsigned char*>(kPlayerWorkRva), p2_work()};   // the work objects, not the exchanged globals
+    bool b57 = work_bit57(wk[who]), b49 = status_bit(who, 49);
+    if (who == 2) { ++g_bn_p2[BN_SOLIDUS]; boss_view_in(true, BX_BLOCK); }
+    g_sol_hook.call<void>(w);
+    if (who == 2) boss_view_out(true);   // INFERRED: an actor is not freed inside its own update (as the guards' records)
+    if (wk[2] != p2_work()) wk[2] = nullptr;   // P2 went inside the update (no such path is known): touch no freed work
+    if (wk[who] && wk[oth] && work_bit57(wk[who]) != b57) {   // the phase change set / cleared it on the target's work
+        auto& v = *reinterpret_cast<uint64_t*>(wk[oth] + 0xC90);
+        v = b57 ? v & ~(1ull << 57) : v | (1ull << 57);
+        ++g_bn_sol_b57;
+        if (g_bn_logs++ < 300) logf("bossnear: solidus phase-change bit 57 %s on P%d's work, copied to P%d's (tick %u)", b57 ? "cleared" : "set", who, oth, g_ls_T);
+    }
+    if (!b49 && status_bit(who, 49)) {   // the defeat set it on the target's status
+        if (!status_bit(oth, 49)) status_set(oth, 49);
+        ++g_bn_sol_b49;
+        if (g_bn_logs++ < 300) logf("bossnear: solidus defeat bit 49 on P%d's status, set on P%d's too (tick %u)", who, oth, g_ls_T);
+    }
+}
+// Solidus' current target for his arm missiles (1 when unknown); [0x17DF648] is compared only
+int solidus_who() {
+    auto* o = at<unsigned char*>(0x17DF648);
+    if (!o || !g_p2) return 1;
+    auto it = g_boss_tgt.find(o);
+    return it != g_boss_tgt.end() && it->second.who == 2 ? 2 : 1;
+}
+uint64_t hooked_solmc(uint64_t m, uint64_t k) {   // 0x581100(matrix, kind): the new missile in rax (0 on failure, 0x581183)
+    uint64_t r = g_solmc_hook.call<uint64_t>(m, k);
+    if (r) {
+        uint8_t o = g_boss_near ? static_cast<uint8_t>(solidus_who()) : 1;
+        g_boss_sub[reinterpret_cast<unsigned char*>(r)] = o;
+        if (o == 2) ++g_bn_solm_own2;
+    }
+    return r;
+}
+void hooked_solmu(unsigned char* a) {
+    int who = boss_sub_owner(a);
+    if (who == 2) { ++g_bn_solm_p2; boss_view_in(false, 0); }
+    g_solmu_hook.call<void>(a);
+    if (who == 2) boss_view_out(false);
+}
+// the arm whip / slam with P2 touched: the full view plus BX_BODYHIT (P2's body hit record), else as before
+uint64_t sol_arm_cb(SafetyHookInline& h, uint64_t& n, uint64_t a, uint64_t b, uint64_t c) {
+    bool p2 = false;
+    if (g_boss_near && b && boss_outside() && p2_built() && p2_work()) {
+        unsigned char* r2 = nullptr;
+        if (auto* s = p2_saved_global(0x17DF660)) std::memcpy(&r2, s, 8);
+        p2 = r2 && b == reinterpret_cast<uint64_t>(r2) && r2 != at<unsigned char*>(0x17DF660);
+    }
+    if (!p2) return h.call<uint64_t>(a, b, c);
+    ++n;
+    boss_view_in(true, BX_BODYHIT);
+    uint64_t r = h.call<uint64_t>(a, b, c);
+    boss_view_out(true);
+    return r;
+}
+uint64_t hooked_solwhip(uint64_t a, uint64_t b, uint64_t c) { return sol_arm_cb(g_solwhip_hook, g_bn_whip_p2, a, b, c); }
+uint64_t hooked_solslam(uint64_t a, uint64_t b, uint64_t c) { return sol_arm_cb(g_solslam_hook, g_bn_slam_p2, a, b, c); }
+
+// Metal Gear RAYs (Boss Survival fight 6, w46a; ctor 0x5936C0 (level 6, from the chara table; init
+// 0x593370), update 0x592EF0, die 0x5932F0; several at once, made and freed inside one epoch). VERIFIED in
+// text.asm: the update, unless frozen (0x1540048 bit 0x10 at 0x592F5A with +0x8A0 == 0 and the update
+// count RAY+0x88C & 3 == 0, 0x592F3E..0x592F6E: one update in four at most), runs the distance / angle to "the
+// player" 0x5B1420 (0x592FBD: 0x5BD790 measures from the RAY's position RAY+0x80 / +0x88, embedded, not a
+// pointer: 0x5B1436, 0x5BD7C2, 0x5BD7D3; the decision sub-machine there picks the attack into the request
+// bits [RAY+0x9D0]), the request -> state mapper 0x5B5A00 (0x592FC5; table 0x9844B0: 0x100 / 0x200 / 0x400 /
+// 0x800 / 0x10000 -> state 6 / 7 / 8 / 9 / 12, the next state +0x9E4 through 0x5B1400) and the state
+// machine 0x5B12F0 on RAY+0x9E0 (0x592FD4: current dword +0x9E0, next +0x9E4). Hold (not free) while the
+// current or next state is an attack (6 laser, 7 MG, 8 missiles, 9 leap, 12 collapse), an attack is
+// requested (+0x9D0 & 0xF00), the laser is on (+0xD30: set 0x5B23FC, cleared 0x5B24AA / 0x5B2095), it is
+// airborne (+0x8A0: 0x5B37C6 / 0x5B3A00 and more) or a landing / crush hit is pending (+0x155C / +0x1560:
+// 0x5B3A85, 0x5B455A); otherwise it chooses on every 30th of its hooked updates (design B.5: "held" counts
+// the updates in between too). No pointer to a player object is stored (ray.md section 3); the leg
+// push-out writes [[0x1552088]+0x10 / +0x18] (0x5B6FDF..0x5B6FF5), so the full view. No extra: its
+// damage-taken test polls "the player's" Stinger / Nikita bits [0x17DF7D0] with the shared missile
+// position 0x16E99A0 (0x5B6532..), which stay P1's (BX_WBITS would hide P1's missile from a RAY aimed at
+// P2; P2's missiles hurting RAYs is a separate item). The camera-eye test 0x5B725A (model+0x58, +0x8AC) is
+// per copy and is not hashed. Its missiles (ctor 0x5BF1A0, called only from the missile attack 0x5B2FC0 at
+// 0x5B31AA / 0x5B32D3 / 0x5B332E, inside the RAY update; level 8, update 0x5BDFF0; the init 0x5BED30
+// caches the target's position +0xE0 / +0x130 inside the RAY's exchange) take the RAY's target at their
+// spawn (g_boss_ctx_who, set around the RAY update) for life (g_boss_sub): their update re-reads "the
+// player's" position for homing (0x5BE0BD, 0x5BE25F..0x5BE336, difficulty > 1) with kGuardView exchanged
+// when the owner is P2 (the controller's warning distance 0x5955C0 then measures P2: a sound only). The
+// RAY ctor hook drops a record left at the new RAY's address (a reused address must start fresh, as a new
+// one does on the other copy). Not wrapped: the controller (update 0x5937A0) takes "the player" only for
+// the smoothed heading that turns the surfacing angles and its camera (ray.md 2.2 / 6); the surfacing
+// points are absolute around the arena origin and which RAY attacks comes from their lives, so P1's
+// values (sim state on both copies) change no RAY's target and stay deterministic (design: optional).
+// The landing hit (not in the design or ray.md; VERIFIED in text.asm): the landing damage object RAY+0x11E0
+// is placed at "the player's" position 0x16E9AE0 (0x5B6C08, inside the update: P2's while it targets P2);
+// its contact callback 0x5B6020 (registered at 0x5B7957, a leaf: cmp rdx,[0x17DF660]; jne; mov dword
+// [r8+0x8CC],0x2BC; ret) runs at level 10 outside every exchange, so it matched only P1's body hit record.
+// RAY+0x8CC is a 700-tick no-attack cooldown: the decision node skips attacking while it is non-zero
+// (0x5BDD1C), the update counts it down (0x5B6C5B..0x5B6C71). Now, when rdx is P2's body hit record (its
+// saved 0x17DF660), the callback runs with the full view and BX_BODYHIT (sol_arm_cb), so a RAY that lands
+// on P2 rests as one that lands on P1 does.
+SafetyHookInline g_ray_hook, g_rayctor_hook, g_raymc_hook, g_raymu_hook, g_rayland_hook;
+constexpr BossRule kRayRule{3000.0f, 30};   // INFERRED values (design A.3; tune live)
+constexpr uint32_t kRayEvery = 30;          // a free RAY chooses on every 30th update
+uint64_t g_bn_ray_new = 0, g_bn_raym_own2 = 0, g_bn_raym_p2 = 0, g_bn_ray_land = 0;
+bool ray_hooked() { return g_ray_hook && g_rayctor_hook && g_raymc_hook && g_raymu_hook && g_rayland_hook; }
+bool ray_attack(int32_t s) { return s == 6 || s == 7 || s == 8 || s == 9 || s == 12; }
+bool ray_free(unsigned char* r) {
+    auto i32 = [r](uint32_t o) { return *reinterpret_cast<int32_t*>(r + o); };
+    if (ray_attack(i32(0x9E0)) || ray_attack(i32(0x9E4)) || (i32(0x9D0) & 0xF00)) return false;
+    return i32(0xD30) == 0 && i32(0x8A0) == 0 && i32(0x155C) == 0 && i32(0x1560) == 0;
+}
+void hooked_ray(unsigned char* r) {
+    if (!g_boss_near || !boss_outside()) { g_ray_hook.call<void>(r); return; }
+    const float* q = reinterpret_cast<const float*>(r + 0x80);
+    uint32_t st = *reinterpret_cast<uint32_t*>(r + 0x9E0);
+    bool free = ray_free(r);
+    boss_first_log(BN_RAY, q, free, st);
+    if (!g_p2) { boss_drop_record(BN_RAY, r); g_ray_hook.call<void>(r); return; }   // its missiles: g_boss_ctx_who 1
+    if (auto it = g_boss_tgt.find(r); it != g_boss_tgt.end() && it->second.upd % kRayEvery != 0) free = false;
+    BossSide s[3]; boss_sides(s);
+    int from = 1;
+    int who = boss_choose(BN_RAY, r, kRayRule, q, free, false, s, st, from);
+    g_boss_ctx_who = static_cast<uint8_t>(who);   // read by the missile ctor nested in this update
+    if (who == 2) { ++g_bn_p2[BN_RAY]; boss_view_in(true, 0); }
+    g_ray_hook.call<void>(r);
+    if (who == 2) boss_view_out(true);   // INFERRED: an actor is not freed inside its own update (as the guards' records)
+    g_boss_ctx_who = 1;
+}
+uint64_t hooked_rayctor(uint64_t a, uint64_t b) {   // 0x5936C0: the new RAY in rax (0 on failure, 0x593743)
+    uint64_t r = g_rayctor_hook.call<uint64_t>(a, b);
+    if (r) if (auto it = g_boss_tgt.find(reinterpret_cast<unsigned char*>(r)); it != g_boss_tgt.end()) { g_boss_tgt.erase(it); ++g_bn_ray_new; }
+    return r;
+}
+uint64_t hooked_raymc(uint64_t m, uint64_t k) {   // 0x5BF1A0(matrix, kind): the new missile in rax (0 on failure, 0x5BF223)
+    uint64_t r = g_raymc_hook.call<uint64_t>(m, k);
+    if (r) {
+        uint8_t o = g_boss_near && g_p2 ? g_boss_ctx_who : 1;
+        g_boss_sub[reinterpret_cast<unsigned char*>(r)] = o;
+        if (o == 2) ++g_bn_raym_own2;
+    }
+    return r;
+}
+void hooked_raymu(unsigned char* a) {
+    int who = boss_sub_owner(a);
+    if (who == 2) { ++g_bn_raym_p2; boss_view_in(false, 0); }
+    g_raymu_hook.call<void>(a);
+    if (who == 2) boss_view_out(false);
+}
+uint64_t hooked_rayland(uint64_t a, uint64_t b, uint64_t c) { return sol_arm_cb(g_rayland_hook, g_bn_ray_land, a, b, c); }   // 0x5B6020(A, B, RAY), level 10
+
+// Harrier (Boss Survival fight 3, w25a; ctor 0x3B7D80, init 0x3B2B60 (stores the actor in [0x16E7A30] at
+// 0x3B2BC1, never cleared: compared only), update 0x3B2320, die 0x3B2160; actor = his work W). VERIFIED in
+// text.asm: the update copies his position W+0x660 (vec4; x / y / z at +0x660 / +0x664 / +0x668, the body
+// callback reads +0x664 / +0x668 at 0x3C693B) to W+0x100 (0x3B2442..0x3B24A4), runs the damage step 0x3BCC20
+// unless he is down (W+0x249, 0x3B24AB..0x3B24BF), the script mailbox 0x3B18D0 (0x3B24D7; it may start a
+// vulcan burst W+0x42B6, 0x3B1A5B), caches "the player's" foot position 0x16E9B00.. into W+0x5F0.. every
+// tick (0x3B250A..0x3B254F), dispatches the state word W+0x50E (byte table 0x3B2AC0 -> 0x3B2A98: 0 0x3C2220,
+// 1 0x3BBBC0, 2 the script wait, 4 0x3BD800, 5 the jet wash 0x3BD500, 6 the sweep 0x3BC380, 7 0x3BB8A0, 8
+// 0x3BDB70; sub-state word W+0x510), fires the vulcan 0x3C24F0 (0x3B2945: bullets aimed at 0x16E9B00 when
+// made), the engine sound 0x3B63C0, and the drain: while W+0x164 > 0, `dec [0x16E9950]` on every 16th count
+// (0x3B2A12..0x3B2A78). Hold (not free) while a vulcan burst runs (W+0x42B6 & 0xF: bullets are made only
+// then, 0x3C2C48), the jet wash (W+0x50E 5 with W+0x510 1..3: approach 0x3C18D0, the wash 0x3B9E00 in
+// sub-state 2 (0x3BD603), the leave 0x3BE7B0 in sub-state 3, which after it returns aims at 0x16E9B00
+// through 0x3D5A00, 0x3BD574), the sweep (W+0x50E 6: its helper and the catch message), the drain
+// (W+0x164 > 0: it decrements the target's 0x16E9950, BX_LIFE) and state 8's life check: sub-state 5, from
+// the snapshot of "the player's" life (state block +0xFA into [0x16E78C0] at 0x3BDEC8, as sub-state 4 ends,
+// 0x3BDEB0) to the compare (0x3BE063, as sub-state 5 ends, 0x3BE039; design: "between the snapshot and the
+// compare"). Rule: the other is nearer than 75% of the target's distance (design A.3), and the roof: a
+// player whose foot height 0x16E9B04 is below -1000.0 (the game's own test: the wash callback 0x3B1791, state
+// 1 0x3BC10D) is no candidate while the other is on the roof (counted as out: switch at a decision point).
+// The full view plus BX_LIFE (the drain; 0x16E9950 is in neither view) and BX_BLOCK (state block +0xFA, the
+// life: state 8's snapshot and compare, the state 6 end 0x3BC79A; the block position +0xE8 is not read by
+// the update, design B.6: in his code only the rocket pods' gates read it, 0x3C4CBD / 0x3C4EE0, so BX_BLOCK
+// swaps the life alone). The update in which his damage step runs the death proc [W+0x60C] (the fight's
+// clear script through 0xA7920 at 0x3BCF5D: life <= 0 at entry, or a lethal pending damage with the phase
+// flag set) runs as P1 (force1), so the script sees P1's values, not P2's exchanged in. No pointer to a player object is stored in W (harrier.md section 3). Sub-actors and callbacks:
+// - the sweep helper (ctor 0x6C98D0, only caller 0x3BC5B5 in state 6; update 0x6C8C60, level 9) tests "the
+//   player's" position 0x16E9AE0.. (0x6C8F73..0x6C91A2) and writes the catch through [h+0x78] = &W+0x3E90 /
+//   [h+0x80] = &W+0x3EA0 (0x6C9952 / 0x6C9956): it runs with its Harrier's target (the record of [h+0x78] -
+//   0x3E90, compared only; the Harrier holds through all of state 6), full view.
+// - the jet-wash callback 0x3B1780 (registered for W+0x250 and W+0x340 at 0x3B2F88, a loop of 2; the hit
+//   manager 0x79320 at level 10 calls A's callback at 0x79570 and B's at 0x795B6, both with rcx = A, rdx = B,
+//   r8 = the callback owner's [+0xE0] = W, so the touched collider is rdx unless rdx is the wash target itself)
+//   tests the foot height 0x16E9B04 (0x3B1791) and status & 0x3010000000000 (0x3B1808) and decrements
+//   0x16E9950 (0x3B1819): P1's life whoever touched it. When the touched collider lies in P2's work (its body
+//   target work+0x7D0, as ff_filter_mid), it runs with kGuardView and BX_LIFE: P2 is drained, not P1. The
+//   accumulator W+0x478 is shared (both players in the wash fill it, as two contacts did before).
+// - the rocket pods (update 0x3B7570: not hooked, its prologue overlaps a generic MGSHDFix pattern). The impact
+//   gates 0x3C4C97 and 0x3C4EBA (one function, 0x3C4990..0x3C50C5): no blast while the status has bit 52
+//   (0x3C4CA1 / 0x3C4EC4 -> 0x3C4FB3); a blast (damage target +0x1280+i*0xF0 at the impact, 0x3C4F8B..
+//   0x3C4FAE) when "the player's" state block x or z (+0xE8 / +0xF0, ints) is 2500.0 or more from the impact
+//   ([rsp+0x40] / [rsp+0x48]; 0x752D80 = 2500.0); else only when the ray 0xBB720 (map [[0x1552088]+0xC4],
+//   mask 0xF, 4, 4) from the impact to the foot position 0x16E9B00 is clear (gate 1, 0x3C4CFF -> 0x3C4F6A),
+//   or that ray or the one to the bone [[0x1552090]]+0x1340 (gate 2, 0x3C4F1E..0x3C4F89). So the game skips a
+//   blast only for a player in the bit-52 state or near it behind cover (harrier.md read it as "P2 alone near
+//   an impact takes nothing"; it is the other way: P1 far means a blast, which then reaches P2 through any
+//   cover). Two players: a blast when either is exposed (bit 52 clear, near, a ray clear), none when one is
+//   protected (bit 52, or near behind cover) and none is exposed, a blast when both are far. The mid hooks
+//   test P2 only (P2's saved status, its saved block x / z, its control's map, its foot position and bone; the
+//   rays run on aligned copies, with the query result 0x1693FA0..+0x1570 the ray fills saved and put back, so
+//   the game's own result is unchanged) and jump to the blast (0x3C4F8B) when P2 is exposed, or skip it
+//   (0x3C4FB3) when P2 is protected and P1 far (bit 52 clear, not near); otherwise the game's own P1 gate runs.
+//   Both targets read neither rax nor rbx (0x3C4F92 sets rbx; 0x3C4FB3 is also reached with rbx unchanged).
+// - the vulcan bullet (made in 0x3C24F0 at 0x3C2E40, update 0x3B90D0) pushes its damage segment (0x3B97F1..
+//   0x3B980E) unless the status has bit 52 (0x3B97DE..0x3B97EF): the mid hook takes the push when P1 has bit
+//   52 and P2 (built) has not (rax is not read after 0x3B97F1).
+// - the AMRAAM missiles (ctor 0x3B8150, 2 made with the pilot 0x3B8D10; update 0x3B6FF0): state word M+0x3F2
+//   (0 on the pylon, 0x3C2480; launch message 0xAA2x through 0x3B7480 at 0x3B74CA: 1, or 2 directly; 1 -> 5
+//   after 200 (0x3B70E5); 5 0x3BA7D0; 2 the flight: homing 0x3BAFB0 on 0x16E9B00 (0x3BB03B), or, with the
+//   contact byte M+0x3F6, the damage target placed at "the player's" foot position 0x16E9B00 (0x3B706A..
+//   0x3B708D) and the blast 0x3B7500 (state 0xF, 0x3B7515)). The contact callback 0x3C68A0 (registered for
+//   M+0x2D0 at 0x3B7275; a leaf: mov byte [r8+0x3F6],1; xor eax,eax; ret) ignores who touched it, so P2
+//   touched meant P1 hurt. Owner (g_boss_sub): the Harrier's target ([0x16E7A30]'s record) while on the pylon
+//   (state 0) or when none is recorded, kept from the launch on; the contact callback sets it to the player
+//   whose work holds the touched collider. The update runs with the full view (homing, the blast point; the
+//   world-hit sight test 0x3BB559.. reads the control's map and a bone) while the owner is P2 (design 6b).
+// Not covered: the pilot's head look-at (0x3B82B0) and the partner NPC's ammo throw (P1 only), the boss
+// gauge list 0x16E9B20 (P1's HUD), the sound distance delta W+0x500 at a switch, procs the update runs
+// (0xA7920 at 0x3B2435 / 0x3B2691) with the exchanged view.
+SafetyHookInline g_hr_hook, g_hrsweep_hook, g_hrwash_hook, g_hrmis_hook, g_hrtouch_hook;
+SafetyHookMid g_hrgate1_mid, g_hrgate2_mid, g_hrvul_mid;
+constexpr BossRule kHarrierRule{0.0f, 300, 0.25f};   // switch when the other is nearer than 75% of the target's distance (design A.3; INFERRED values, tune live)
+uint64_t g_bn_hr_sweep = 0, g_bn_hr_wash = 0, g_bn_hr_blast = 0, g_bn_hr_noblast = 0, g_bn_hr_vul = 0, g_bn_hr_mis_own2 = 0, g_bn_hr_mis_touch = 0, g_bn_hr_mis_p2 = 0;
+bool harrier_hooked() { return g_hr_hook && g_hrsweep_hook && g_hrwash_hook && g_hrmis_hook && g_hrtouch_hook && g_hrgate1_mid && g_hrgate2_mid && g_hrvul_mid; }
+int16_t hr16(const unsigned char* w, uint32_t o) { return *reinterpret_cast<const int16_t*>(w + o); }
+uint32_t harrier_state(const unsigned char* w) { return static_cast<uint32_t>(static_cast<uint16_t>(hr16(w, 0x50E))) << 16 | static_cast<uint16_t>(hr16(w, 0x510)); }   // state << 16 | sub-state
+bool harrier_free(const unsigned char* w) {
+    int16_t st = hr16(w, 0x50E), sub = hr16(w, 0x510);
+    if ((w[0x42B6] & 0xF) || st == 6 || (st == 5 && sub >= 1 && sub <= 3) || (st == 8 && sub == 5)) return false;
+    return *reinterpret_cast<const int32_t*>(w + 0x164) <= 0;
+}
+bool on_roof(float y) { return !(-1000.0f > y); }   // comiss -1000.0, y; ja: off the roof (0x3B1791)
+// the roof preference: a player off the roof is no candidate while the other (also a candidate) is on it
+void harrier_roof(BossSide (&s)[3]) {
+    if (!s[1].ok || !s[2].ok) return;
+    float y2 = 0.0f;
+    if (auto* q = p2_saved_global(0x16E9B04)) std::memcpy(&y2, q, 4); else return;
+    bool r1 = on_roof(at<float>(0x16E9B04)), r2 = on_roof(y2);
+    if (r1 && !r2) s[2].ok = false;
+    else if (r2 && !r1) s[1].ok = false;
+}
+void hooked_harrier(unsigned char* w) {
+    if (!g_boss_near || !boss_outside()) { g_hr_hook.call<void>(w); return; }
+    const float* q = reinterpret_cast<const float*>(w + 0x660);
+    bool free = harrier_free(w);
+    uint32_t st = harrier_state(w);
+    boss_first_log(BN_HARRIER, q, free, st);
+    if (!g_p2) { boss_drop_record(BN_HARRIER, w); g_hr_hook.call<void>(w); return; }
+    BossSide s[3]; boss_sides(s);
+    harrier_roof(s);
+    int from = 1;
+    // his damage step of this update runs the death proc (the fight's clear script, through 0xA7920):
+    // life <= 0 already (a body-part hit 0x3C6D30, boss.kill), or a pending damage >= life with the phase
+    // flag set (0x3BCDC2..0x3BCE7D: without it a whole-life hit only halves him); that update runs as P1
+    // so the script sees P1's values, not P2's exchanged in
+    int32_t pend = *reinterpret_cast<const int32_t*>(w + 0x508);
+    bool ending = !w[0x249] && (hr16(w, 0x78) <= 0 || (pend > 0 && pend >= hr16(w, 0x78) && *reinterpret_cast<const uint32_t*>(w + 0x3E80) != 0));
+    int who = boss_choose(BN_HARRIER, w, kHarrierRule, q, free, ending, s, st, from);
+    if (who == 2) { ++g_bn_p2[BN_HARRIER]; boss_view_in(true, BX_LIFE | BX_BLOCK); }
+    g_hr_hook.call<void>(w);
+    if (who == 2) boss_view_out(true);   // INFERRED: an actor is not freed inside its own update (as the guards' records)
+}
+int harrier_who() {   // the Harrier's current target (1 when unknown); [0x16E7A30] is compared only
+    auto* o = at<unsigned char*>(0x16E7A30);
+    if (!o || !g_p2) return 1;
+    auto it = g_boss_tgt.find(o);
+    return it != g_boss_tgt.end() && it->second.who == 2 ? 2 : 1;
+}
+void hooked_hrsweep(unsigned char* h) {   // level 9; [h+0x78] = &W+0x3E90 of its Harrier (0x6C9952)
+    int who = 1;
+    if (g_boss_near && g_p2 && boss_outside() && p2_built()) {
+        auto* f = *reinterpret_cast<unsigned char**>(h + 0x78);
+        if (f) if (auto it = g_boss_tgt.find(f - 0x3E90); it != g_boss_tgt.end() && it->second.who == 2) who = 2;
+    }
+    if (who == 2) { ++g_bn_hr_sweep; boss_view_in(true, 0); }
+    g_hrsweep_hook.call<void>(h);
+    if (who == 2) boss_view_out(true);
+}
+// the player whose work holds collider t (0: neither); level 10 runs outside every exchange
+int hr_toucher(const unsigned char* t) {
+    if (!t) return 0;
+    if (g_p2 && t >= g_p2 && t < g_p2 + 0x14D0) return 2;
+    const unsigned char* p1w = p1_work();
+    return p1w && t >= p1w && t < p1w + 0x14D0 ? 1 : 0;
+}
+uint64_t hooked_hrwash(uint64_t a, uint64_t b, uint64_t c) {   // 0x3B1780(A, B, W), hit manager (level 10)
+    auto* w = reinterpret_cast<unsigned char*>(c);
+    bool p2 = false;
+    if (g_boss_near && g_p2 && w && boss_outside() && p2_built()) {
+        auto* bb = reinterpret_cast<unsigned char*>(b);
+        p2 = hr_toucher(bb == w + 0x250 || bb == w + 0x340 ? reinterpret_cast<unsigned char*>(a) : bb) == 2;
+    }
+    if (!p2) return g_hrwash_hook.call<uint64_t>(a, b, c);
+    ++g_bn_hr_wash;
+    boss_view_in(false, BX_LIFE);
+    uint64_t r = g_hrwash_hook.call<uint64_t>(a, b, c);
+    boss_view_out(false);
+    return r;
+}
+// The rocket impact gates (see "Harrier"): G 1 = 0x3C4C97 (the ray to the foot position), 2 = 0x3C4EBA (that
+// ray, then the one to the bone)
+using HrRayFn = int (*)(uint32_t, const float*, const float*, int, int, int);
+alignas(16) unsigned char g_hr_query[0x1570];   // the ray query result 0x1693FA0 (memset to 0x1570 by 0xBB720 at 0xBB74E)
+bool hr_near(const unsigned char* blk, const float* imp) {   // 0x3C4CBD..0x3C4CF9: x and z (ints) within 2500.0 of the impact
+    int32_t x, z; std::memcpy(&x, blk + 0xE8, 4); std::memcpy(&z, blk + 0xF0, 4);
+    float dx = static_cast<float>(x) - imp[0], dz = static_cast<float>(z) - imp[2];
+    return 2500.0 > std::fabs(static_cast<double>(dx)) && 2500.0 > std::fabs(static_cast<double>(dz));
+}
+int hr_ray(uint32_t map, const float* from, const unsigned char* to) {   // 0xBB720 reads both points with movaps (0xBB04D / 0xBB06F)
+    alignas(16) float a[4], b[4];
+    std::memcpy(a, from, 16); std::memcpy(b, to, 16);
+    return reinterpret_cast<HrRayFn>(g_base + 0xBB720)(map, a, b, 0xF, 4, 4);
+}
+template <int G> void hrgate_mid(SafetyHookContext& c) {
+    if (!g_boss_near || !g_p2 || !boss_outside() || !p2_built()) return;
+    auto* blk = state_block();
+    auto *pc = p2_saved_global(0x1552088), *pb = p2_saved_global(0x1552090), *pf = p2_saved_global(0x16E9B00);
+    if (!blk || !pc || !pb || !pf) return;
+    const float* imp = reinterpret_cast<const float*>(c.rsp + 0x40);
+    bool b52 = p2_status_bit(52);
+    if (!b52 && !hr_near(g_p2_saved.block, imp)) return;   // P2 far: the game's own gate decides for P1, as before
+    bool exposed = false;
+    if (!b52) {
+        unsigned char *ctl = nullptr, *body = nullptr;
+        std::memcpy(&ctl, pc, 8); std::memcpy(&body, pb, 8);
+        uint32_t map = *reinterpret_cast<uint32_t*>(ctl + 0xC4);
+        std::memcpy(g_hr_query, g_base + 0x1693FA0, sizeof g_hr_query);
+        exposed = hr_ray(map, imp, pf) == 0;
+        if (!exposed && G == 2) exposed = hr_ray(map, imp, bones_of(body) + 0x1340) == 0;
+        std::memcpy(g_base + 0x1693FA0, g_hr_query, sizeof g_hr_query);
+    }
+    if (exposed) { c.rip = reinterpret_cast<uintptr_t>(g_base + 0x3C4F8B); ++g_bn_hr_blast; return; }
+    // P2 protected: no blast when P1 is far either (the game would make it, and it would reach P2)
+    if (!((at<uint64_t>(0x1552098) >> 52) & 1) && !hr_near(blk, imp)) { c.rip = reinterpret_cast<uintptr_t>(g_base + 0x3C4FB3); ++g_bn_hr_noblast; }
+}
+void hrvul_mid(SafetyHookContext& c) {   // 0x3B97DE: the bullet's damage segment when either player's status lacks bit 52
+    if (!g_boss_near || !g_p2 || !boss_outside() || !p2_built()) return;
+    if (!((at<uint64_t>(0x1552098) >> 52) & 1) || p2_status_bit(52)) return;   // P1's clear: the game pushes it; both set: it does not
+    c.rip = reinterpret_cast<uintptr_t>(g_base + 0x3B97F1);
+    ++g_bn_hr_vul;
+}
+void hooked_hrmis(unsigned char* m) {
+    if (g_boss_near && g_p2 && boss_outside()) {
+        auto it = g_boss_sub.find(m);
+        if (it == g_boss_sub.end() || hr16(m, 0x3F2) == 0) {   // on the pylon (or not recorded): the Harrier's target
+            uint8_t o = static_cast<uint8_t>(harrier_who());
+            if (it == g_boss_sub.end()) it = g_boss_sub.emplace(m, 0).first;
+            if (o == 2 && it->second != 2) ++g_bn_hr_mis_own2;
+            it->second = o;
+        }
+    }
+    int who = boss_sub_owner(m);
+    if (who == 2) { ++g_bn_hr_mis_p2; boss_view_in(true, 0); }
+    g_hrmis_hook.call<void>(m);
+    if (who == 2) boss_view_out(true);
+}
+uint64_t hooked_hrtouch(uint64_t a, uint64_t b, uint64_t c) {   // 0x3C68A0(A, B, missile), hit manager (level 10)
+    auto* m = reinterpret_cast<unsigned char*>(c);
+    if (g_boss_near && g_p2 && m && boss_outside()) {
+        auto* bb = reinterpret_cast<unsigned char*>(b);
+        if (int o = hr_toucher(bb == m + 0x2D0 ? reinterpret_cast<unsigned char*>(a) : bb)) {
+            auto& e = g_boss_sub[m];
+            if (e != o) { e = static_cast<uint8_t>(o); ++g_bn_hr_mis_touch; }
+        }
+    }
+    return g_hrtouch_hook.call<uint64_t>(a, b, c);
+}
+
+// The w03b and w44a squad controllers (#C7280A update 0x45C0F0, #18F412 the Tengus' 0x45E7A0; design B.7,
+// controllers.md) are NOT wrapped, on purpose. They choose no attack and hurt nobody: no actor is made in
+// their call graphs (no 0xA89E0), no player global is written and no store goes through a player pointer
+// (controllers.md section 4), and the waves come from the kill counters 0x16C9530+0x164 / +0x166 and script
+// messages, not from the player. Every shot, grenade and blade comes from the guards' own updates (0x45A700,
+// 0x4659C0), which guardnear already runs with the chosen player's view, so P2 is seen, chased and hit and
+// the fights end as before. What stays P1-based is squad bookkeeping: the target nav / point block+0x458, the
+// route distances record+0x28, the ranks and leader chain, the contact bits block+0x374 and the Tengus'
+// alert origin (0x45EADE), so a guard fighting P2 may be steered toward P1's area. The vote rule of the
+// design would also need a per-guard choice stored by guard_update_inner (the guardnear code), a 60-tick
+// streak, the engaging hold, and the shared 0x17DF7EC patched around the Tengu update; every flip of the
+// squad target reads as a nav change (block+0x3A4 at 0x454174: bit 0x40 cleared, ranks and the chain
+// rebuilt), and the command actor's alert origin (0x136D88, the existing "left P1-based" item) would keep
+// the squad's no-contact target on P1 anyway. Not needed for the fights to work, and not risk-free in fights
+// that already work: left for a later phase. BN_CTL ("squad") stays in the tables unhooked (bridge: hooked
+// false; boss.kill refuses it by name).
+
+bool bossnear_hooked() { return olga_hooked() && fatman_hooked() && vamp_hooked() && solidus_hooked() && ray_hooked() && harrier_hooked(); }   // all or nothing (SH_BOSSNEAR)
+bool bn_hooked(int b) {
+    switch (b) {
+        case BN_OLGA: return olga_hooked();
+        case BN_FATMAN: return fatman_hooked();
+        case BN_VAMP: return vamp_hooked();
+        case BN_SOLIDUS: return solidus_hooked();
+        case BN_RAY: return ray_hooked();
+        case BN_HARRIER: return harrier_hooked();
+        default: return false;
+    }
+}
+// The hooked boss types for the fingerprint and the bridge: update RVA -> BN index and where its x / y /
+// z are (Olga w+0x40, Fatman [W+0x3E8] (the enemy control, null-checked), Vamp W+0x60, Solidus W+0x60,
+// a RAY RAY+0x80, the Harrier W+0x660; see above)
+int boss_type(uint32_t u) {
+    switch (u) {
+        case 0x1FAC70: return BN_OLGA;
+        case 0x367310: return BN_FATMAN;
+        case 0x3F80A0: return BN_VAMP;
+        case 0x568D50: return BN_SOLIDUS;
+        case 0x592EF0: return BN_RAY;
+        case 0x3B2320: return BN_HARRIER;
+        default: return -1;
+    }
+}
+const unsigned char* boss_pos(int b, unsigned char* a) {
+    if (b == BN_OLGA) return a + 0x40;
+    if (b == BN_FATMAN) return reinterpret_cast<const unsigned char*>(fatman_pos(a));
+    if (b == BN_VAMP || b == BN_SOLIDUS) return a + 0x60;
+    if (b == BN_RAY) return a + 0x80;
+    if (b == BN_HARRIER) return a + 0x660;
+    return nullptr;
+}
+// the projectiles with an owner record (owner byte hashed): Solidus' arm missiles, RAY missiles, the Harrier's AMRAAMs
+bool boss_sub_type(uint32_t u) { return u == 0x580910 || u == 0x5BDFF0 || u == 0x3B6FF0; }
+
+// Test (bridge boss.kill {tick, epoch}; {check} and {cancel}: see the handler): the live boss is defeated
+// at lockstep tick 'tick' of this epoch, on both copies (queued like ls.place; applied in ls_pre_tick,
+// before the actor pass), through the game's own lethal damage path, so the fight is cleared by the game's
+// own script. VERIFIED for Olga, Solidus and the Harrier (the bosses supported; the others are refused by name: their damage reaches the life through pending
+// hit codes and states, e.g. Vamp's W+0x12AC consumed by 0x43C580, Fatman's through the shared enemy code;
+// the RAYs come in waves the controller runs, so killing the live ones need not end the fight). Olga:
+// her hit callbacks 0x276BD0 / 0x276C40 (registered at 0x222C38 / 0x222D83, level 10) gate on the hit
+// and the player's first-person bits, then call the damage apply 0x2769F0(w, her hit record, the
+// attacker's record): it takes [hit+0x14] (dword, its low word) from her life word w+0x142A (or from her
+// stamina w+0x142C when the attack flags [attacker+0xA0] have a 0x400000000802 bit, 0x276A80..0x276AA3;
+// only when they have a 0x8402300068BFE bit, 0x276A3A; bit 43 skips the end test, 0x276AD3). When life or
+// stamina is <= 0 it clamps them, and unless a game over runs (0x6A5A0, 0x276B26) it runs the GCX proc
+// [w+0x1308] through 0xA7920 with one argument (life == 0), sets w+0x13E0 bit 27 and w+0x14F4 =
+// 0xC0000000 and starts her defeat (0x229B20). Her ctor reads the chara's 0x19 -h procs into w+0x1304..
+// (0x2225E5..0x22260E: 0xA7730 / 0xA6BD0), and the 'boss' stage builds her with -h #CE8BB3 #E5EE1F ...
+// (boss.txt main @57F9), so [w+0x1308] is proc E5EE1F (the "down" cut CE8BB3 is [w+0x1304]): it runs
+// 520A2C, 8CB14C, #4610F8 $V0_C08.., sets $V0_C40, #6A725A -r, 3F8DA0, #F2EEDC and CALLs 23877F, the
+// clear every fight stage has (w03b .. w61a scripts each define and call their own 23877F): if
+// #FBEB7F == 0 (INFERRED: no game over / continue pending) it fades (fight 6: the other branch @1AD9),
+// stores the result in $V0_1518[9,n] / $V0_153C[8,n] (n = $V0_1512) and builds the results screen
+// #F466B6 -m 2 -n #586FED (fight 7: -m 3, then the final results #35804E). Leaving the results screen
+// runs 586FED: $V0_1512 + 1 while <= 6, prefetch of the next area and the stage card #F466B6 -m 0 -b
+// $V0_1512 -n #B0EA7F, whose exit runs B0EA7F: load the next area by $V0_1512 (1 w03b, 2 w20c, 3 w25a,
+// 4 w31c, 5 w44a, 6 w46a, 7 w61a). Olga's update reads her life (perception 0x21E608 stops at <= 0, the
+// decision step 0x2232D7) but runs no proc; its own stamina drain (0x21E6AA..0x21E6D3 -> 0x276BB0) stops
+// above 0x10, so the end is reported only by the damage apply. boss.kill calls 0x2769F0 with a zeroed hit record whose +0x14 is her life (so it ends at
+// exactly 0, the killed argument 1) and an attacker record with flags 4 (a life bit, no stamina bit, not
+// bit 1: no hit sound 0x86, no difficulty-gated +0x14FA write); its one RNG draw (0x276A5A, the hit
+// sound) happens on both copies at the same tick. Refused at the tick when she is already down (life or
+// stamina <= 0, or w+0x13E0 bit 27). The prologue, the life sub and the proc load are checked at install.
+// Solidus (see "Solidus"): his hit callbacks add the damage to the pending dwords W+0x1764 (life) / +0x1768
+// (stamina) and set W+0x1640 bit 17 (0x56B830 / 0x56B67A, 0x56B912); his update takes the pending damage
+// off the life / stamina words W+0x3A8 / +0x3B8 and clamps them at 0 (0x568D80..0x568DD1), then the think's
+// interrupt handler 0x56AD40 (0x56923F) acts on bit 17 (0x56AD75): unless a game over runs (0x6A5A0,
+// 0x56ADE7: then both are clamped to 1) a life or stamina <= 0 (0x56AE2C..0x56AE40) puts the defeat state
+// 0x56B490 in (0x56AF85), sets status bit 49 (0x56AFAD) and 0x1540050 bit 3. The defeat state runs the
+// proc [W+0x400] through 0x6A670 (0x56B561..0x56B56D) after its delays; the init loads the chara's 'O'
+// procs into W+0x400.. (0x56D76B..0x56D7AE), and the w61a stage builds him with -O #D10D84 #131756 ...
+// (boss_stage_w61a @3F2E), so it is proc D10D84 = CALL 23877F, the fight's clear (fight 7: results -m 3,
+// then the final results #35804E). boss.kill adds his life to W+0x1764 and sets bit 17, as a lethal hit
+// would, before the actor pass, so his own update of this tick defeats him on both copies. Refused at the
+// tick when he is already down (life or stamina <= 0, or the defeat state). These bytes are checked at
+// install too (g_bkill_sol_ok).
+// The Harrier (see "Harrier"): his life is the word W+0x78 (max W+0x7A). His body-part callback 0x3C6D30
+// (registered 23 times, 0x3B4F41..0x3B5C85) takes a hit with attack bits 0x800000004801C straight off it
+// (0x3C6DB5..0x3C6DC0: sub word [W+0x78], [[A+0xB8]+0x14], so it can go to 0 or below); the other hits only
+// store a pending damage in the dword W+0x508 (0x3C6E96, 0x3C6F35, 0x3C7017), which his update's damage
+// step takes off (a whole-life hit only halves him until the state-6 phase flag W+0x3E80 is set,
+// 0x3BCE3A..0x3BCE53). The damage step 0x3BCC20 (0x3B24BF, every update while W+0x249 is 0) then tests the
+// life (0x3BCEF1): at <= 0 it clamps it to 0 and, unless a game over runs (0x6A5A0, 0x3BCF21) or "the player"
+// has [0x15520A0] & 0x8000000000000001 with |foot x| > 2500.0 (0x3BCF2E..0x3BCF5B; either way it tries again
+// next update, W+0x249 still 0), runs the proc [W+0x60C] through 0xA7920 (0x3BCF5D..0x3BCF7E), counts
+// block+0x158 and sets W+0x249 = 1. The init loads the chara's 'd' proc into W+0x60C (0x3B2E84..0x3B2E8D),
+// and the w25a stage builds him with -d #13ABFB (boss_stage_w25a @4EF8): proc 13ABFB = CALL 23877F (@A03D),
+// the fight's clear. boss.kill sets his life to 0, as a whole-life hit of 0x3C6D30 leaves it, before the
+// actor pass, so his own damage step of this tick runs the proc on both copies (the phase flag W+0x3E80 is
+// left alone). Refused at the tick when he is already down (life <= 0 or W+0x249). These bytes are checked
+// at install too (g_bkill_hr_ok).
+struct BossKillReq { bool have = false; uint32_t epoch = 0, tick = 0; };
+BossKillReq g_bkill;
+bool g_bkill_olga_ok = false;   // 0x2769F0's bytes as read (install)
+bool g_bkill_sol_ok = false;    // Solidus' pending-damage, hit-bit, defeat and proc bytes as read (install)
+bool g_bkill_hr_ok = false;     // the Harrier's damage-step call, death test and death proc bytes as read (install)
+bool boss_kill_supported(int b) { return b == BN_OLGA || b == BN_SOLIDUS || b == BN_HARRIER; }
+bool boss_kill_bytes_ok(int b) { return b == BN_OLGA ? g_bkill_olga_ok : b == BN_SOLIDUS ? g_bkill_sol_ok : b == BN_HARRIER ? g_bkill_hr_ok : false; }
+std::string g_bkill_last;       // the last result (bridge)
+// The first live hooked-or-known boss in the actor lists: BN index (-1 none), its actor in *out
+int boss_live_any(unsigned char** out) {
+    for (auto* a : all_actors()) {
+        uint64_t u = node_update(a);
+        if (!u) continue;
+        uint32_t r = static_cast<uint32_t>(u - reinterpret_cast<uint64_t>(g_base));
+        for (int b = 0; b < BN_COUNT; ++b) if (kBossUpdates[b] == r) { if (out) *out = a; return b; }
+    }
+    return -1;
+}
+void boss_kill_apply() {
+    bool late = g_ls_T != g_bkill.tick;
+    g_bkill.have = false;
+    unsigned char* a = nullptr;
+    int b = boss_live_any(&a);
+    char buf[200];
+    if (b < 0) std::snprintf(buf, sizeof buf, "no live boss at tick %u", g_ls_T);
+    else if (!boss_kill_supported(b)) std::snprintf(buf, sizeof buf, "unsupported boss %s (update %06X) at tick %u", kBossNames[b], kBossUpdates[b], g_ls_T);
+    else if (!boss_kill_bytes_ok(b)) std::snprintf(buf, sizeof buf, "%s: checked bytes differ, nothing done (tick %u)", kBossNames[b], g_ls_T);
+    else if (b == BN_SOLIDUS) {
+        int16_t life = *reinterpret_cast<int16_t*>(a + 0x3A8), stam = *reinterpret_cast<int16_t*>(a + 0x3B8);
+        uint32_t st = solidus_state(a);
+        if (life <= 0 || stam <= 0 || st == 0x56B490) std::snprintf(buf, sizeof buf, "solidus already down (life %d stamina %d state %06X) at tick %u", life, stam, st, g_ls_T);
+        else {
+            *reinterpret_cast<int32_t*>(a + 0x1764) += life;     // pending life damage (0x568D80), as 0x56B830 adds it
+            *reinterpret_cast<uint32_t*>(a + 0x1640) |= 0x20000;   // hit this tick (0x56AD75), as 0x56B67A sets it
+            std::snprintf(buf, sizeof buf, "solidus killed: pending damage %d for his update (life %d stamina %d state %06X), proc %08X, tick %u",
+                          *reinterpret_cast<int32_t*>(a + 0x1764), life, stam, st, *reinterpret_cast<uint32_t*>(a + 0x400), g_ls_T);
+        }
+    } else if (b == BN_HARRIER) {
+        auto& life = *reinterpret_cast<int16_t*>(a + 0x78);
+        int16_t l0 = life, mx = *reinterpret_cast<int16_t*>(a + 0x7A);
+        if (l0 <= 0 || a[0x249]) std::snprintf(buf, sizeof buf, "harrier already down (life %d of %d, down %d) at tick %u", l0, mx, a[0x249], g_ls_T);
+        else {
+            life = 0;   // as a whole-life hit of 0x3C6D30 (0x3C6DC0) leaves it; his damage step 0x3BCC20 ends the fight
+            std::snprintf(buf, sizeof buf, "harrier killed: life %d of %d -> 0 for his update (state %06X, pending %d, phase flag %u), proc %08X, tick %u", l0, mx,
+                          harrier_state(a), *reinterpret_cast<int32_t*>(a + 0x508), *reinterpret_cast<uint32_t*>(a + 0x3E80), *reinterpret_cast<uint32_t*>(a + 0x60C), g_ls_T);
+        }
+    } else {
+        auto& life = *reinterpret_cast<int16_t*>(a + 0x142A);
+        int16_t stam = *reinterpret_cast<int16_t*>(a + 0x142C);
+        uint32_t fl = *reinterpret_cast<uint32_t*>(a + 0x13E0);
+        if (life <= 0 || stam <= 0 || (fl & 0x8000000)) std::snprintf(buf, sizeof buf, "olga already down (life %d stamina %d flags %08X) at tick %u", life, stam, fl, g_ls_T);
+        else {
+            alignas(16) unsigned char hit[0x100] = {}, atk[0x100] = {};
+            int32_t dmg = life;
+            uint64_t flags = 4;
+            std::memcpy(hit + 0x14, &dmg, 4);
+            std::memcpy(atk + 0xA0, &flags, 8);
+            int16_t l0 = life;
+            reinterpret_cast<void (*)(unsigned char*, unsigned char*, unsigned char*)>(g_base + 0x2769F0)(a, hit, atk);
+            std::snprintf(buf, sizeof buf, "olga killed: life %d -> %d, stamina %d, defeat bit %d, proc %08X, tick %u", l0, life, stam,
+                          (*reinterpret_cast<uint32_t*>(a + 0x13E0) >> 27) & 1, *reinterpret_cast<uint32_t*>(a + 0x1308), g_ls_T);
+        }
+    }
+    g_bkill_last = buf;
+    // a copy that got the request after its tick applies it later than the other copy: a desync
+    logf("test: boss.kill: %s%s", buf, late ? " (LATE: the copies may differ)" : "");
+}
+
 // ls.state "bossnear": the setting, the hooks, per boss {name, update, hooked, calls (with P2 present),
 // p2 (updates run with P2's view), switches, held (updates kept off a decision point)}, both players'
 // life (state block +0xFA; P2's from its saved copy, -1 without P2) and, only while a live actor runs
 // Olga's update (actor lists; [0x16CC530] may be stale), "olga": who / since / free, step (the RVA of
 // the current step), pos (w+0x40), aim (w+0x1440, the gun's point), look / target (where w+0x1460 /
 // +0x1468 point: ctl1 / ctl2 / cam1 / cam2 / bones1 / bones2 / last (&w+0x1480) / own (&w+0x1470) /
-// model ([w+0x270] + 0xA40) / table / null / other).
+// model ([w+0x270] + 0xA40) / table / null / other), hp (her life w+0x142A and stamina w+0x142C).
+// "fatman" / "vamp" likewise only while a live actor runs that update: who / since / free, pos and
+// Fatman's think (RVA of [W+0x558]), action [W+0x410], behaviour step [W+0x8CD0] / Vamp's state (RVA of
+// [W+0x1278]), brain mode / substep, pinned. "solidus" (live actor with update 0x568D50): who / since /
+// free, pos (W+0x60), state (RVA of [W+0x1610]), hp (life W+0x3A8, stamina W+0x3B8), grab ([0x17DF804]).
+// "rays": one entry per live RAY (update 0x592EF0): who / since / free, pos (RAY+0x80), state / next
+// (+0x9E0 / +0x9E4), req (+0x9D0). Counters: fatBit41, vampPin, vampBit49, vampHit / vampHitNear (hit
+// positions set to P2's / hitters in neither player's work, the nearer player used), solBit57 / solBit49
+// (bits copied to the other player), solMisOwn2 / solMisP2 (arm missiles owned by P2 / their updates run
+// with P2's view), whipP2 / slamP2 (arm callbacks run as P2), rayNew (RAY records dropped by the ctor: per
+// copy, it follows the heap's address reuse; never compare it between the copies), rayLandP2 (RAY landing
+// contacts with P2 run as P2: the attack cooldown),
+// rayMisOwn2 / rayMisP2, hrSweepP2 (sweep helper updates run as P2), hrWashP2 (jet-wash contacts drained
+// P2), hrBlastP2 / hrNoBlast (rocket blasts made for an exposed P2 / skipped for a protected P2 with P1
+// far), hrVulcanP2 (bullet segments pushed for P2 while P1 has status bit 52), hrMisOwn2 / hrMisTouch /
+// hrMisP2 (AMRAAMs taking P2 on the pylon / owners set by a contact / updates run as P2), records / subs
+// (boss / projectile owner records: per copy, entries at reused addresses are overwritten and fresh ones
+// added, so the sizes follow each copy's heap; never compare them between the copies). "harrier" (live actor with update 0x3B2320): who / since / free, pos
+// (W+0x660), state / sub (W+0x50E / +0x510), burst (W+0x42B6), drain (W+0x164), hp (life W+0x78, max
+// W+0x7A), pending (W+0x508), phase (W+0x3E80), down (W+0x249); "amraams": per live missile (update
+// 0x3B6FF0) its state (M+0x3F2), contact byte (M+0x3F6) and owner (0 none). "kill": the boss.kill test
+// request (pending, epoch, tick), the last result on this copy and the install byte checks (olgaOk,
+// solidusOk, harrierOk).
 Value bossnear_value() {
     Value v = Value::object();
     v.set("on", g_boss_near); v.set("hooks", bossnear_hooked());
     v.set("gone", static_cast<double>(g_bn_gone)); v.set("gunP2", static_cast<double>(g_bn_gun_p2)); v.set("obsP2", static_cast<double>(g_bn_obs_p2));
-    v.set("records", static_cast<double>(g_boss_tgt.size()));
+    v.set("fatBit41", static_cast<double>(g_bn_fat_bit41)); v.set("vampPin", static_cast<double>(g_bn_vamp_pin));
+    v.set("vampBit49", static_cast<double>(g_bn_vamp_b49)); v.set("vampHit", static_cast<double>(g_bn_vamp_hit)); v.set("vampHitNear", static_cast<double>(g_bn_vamp_hit_near));
+    v.set("solBit57", static_cast<double>(g_bn_sol_b57)); v.set("solBit49", static_cast<double>(g_bn_sol_b49));
+    v.set("solMisOwn2", static_cast<double>(g_bn_solm_own2)); v.set("solMisP2", static_cast<double>(g_bn_solm_p2));
+    v.set("whipP2", static_cast<double>(g_bn_whip_p2)); v.set("slamP2", static_cast<double>(g_bn_slam_p2));
+    v.set("rayNew", static_cast<double>(g_bn_ray_new)); v.set("rayLandP2", static_cast<double>(g_bn_ray_land)); v.set("rayMisOwn2", static_cast<double>(g_bn_raym_own2)); v.set("rayMisP2", static_cast<double>(g_bn_raym_p2));
+    v.set("hrSweepP2", static_cast<double>(g_bn_hr_sweep)); v.set("hrWashP2", static_cast<double>(g_bn_hr_wash));
+    v.set("hrBlastP2", static_cast<double>(g_bn_hr_blast)); v.set("hrNoBlast", static_cast<double>(g_bn_hr_noblast)); v.set("hrVulcanP2", static_cast<double>(g_bn_hr_vul));
+    v.set("hrMisOwn2", static_cast<double>(g_bn_hr_mis_own2)); v.set("hrMisTouch", static_cast<double>(g_bn_hr_mis_touch)); v.set("hrMisP2", static_cast<double>(g_bn_hr_mis_p2));
+    v.set("records", static_cast<double>(g_boss_tgt.size())); v.set("subs", static_cast<double>(g_boss_sub.size()));
+    {
+        Value k = Value::object();
+        k.set("pending", g_bkill.have); k.set("epoch", static_cast<double>(g_bkill.epoch)); k.set("tick", static_cast<double>(g_bkill.tick));
+        k.set("last", g_bkill_last); k.set("olgaOk", g_bkill_olga_ok); k.set("solidusOk", g_bkill_sol_ok); k.set("harrierOk", g_bkill_hr_ok);
+        v.set("kill", k);
+    }
+    auto vec3 = [](const unsigned char* p) { Value a = Value::array(); float f[3]; std::memcpy(f, p, 12); for (float x : f) a.push(Value(static_cast<double>(x))); return a; };
+    auto hex6 = [](uint32_t x) { char b[16]; std::snprintf(b, sizeof b, "%06X", x); return std::string(b); };
+    auto rec = [](Value& w, unsigned char* a) {
+        auto it = g_boss_tgt.find(a);
+        w.set("who", static_cast<double>(it == g_boss_tgt.end() ? 0 : it->second.who));
+        w.set("since", static_cast<double>(it == g_boss_tgt.end() ? 0 : it->second.since));
+    };
+    if (auto* f = boss_live(0x367310)) {
+        Value w = Value::object();
+        rec(w, f);
+        w.set("free", fatman_free(f));
+        if (const float* q = fatman_pos(f)) w.set("pos", vec3(reinterpret_cast<const unsigned char*>(q)));
+        w.set("think", hex6(fatman_think(f)));
+        w.set("action", static_cast<double>(*reinterpret_cast<int32_t*>(f + 0x410)));
+        w.set("step", static_cast<double>(*reinterpret_cast<int32_t*>(f + 0x8CD0)));
+        v.set("fatman", w);
+    }
+    if (auto* p = boss_live(0x3F80A0)) {
+        Value w = Value::object();
+        rec(w, p);
+        w.set("free", !vamp_pinned() && vamp_free(p));
+        w.set("pos", vec3(p + 0x60));
+        w.set("state", hex6(vamp_state(p)));
+        w.set("mode", static_cast<double>(*reinterpret_cast<int16_t*>(p + 0x141A)));
+        w.set("sub", static_cast<double>(*reinterpret_cast<int16_t*>(p + 0x141C)));
+        w.set("pinned", vamp_pinned());
+        v.set("vamp", w);
+    }
+    if (auto* s = boss_live(0x568D50)) {
+        Value w = Value::object();
+        rec(w, s);
+        w.set("free", solidus_free(s));
+        w.set("pos", vec3(s + 0x60));
+        w.set("state", hex6(solidus_state(s)));
+        Value hp = Value::array();
+        hp.push(Value(static_cast<double>(*reinterpret_cast<int16_t*>(s + 0x3A8)))); hp.push(Value(static_cast<double>(*reinterpret_cast<int16_t*>(s + 0x3B8))));
+        w.set("hp", hp);
+        w.set("grab", static_cast<double>(at<uint32_t>(0x17DF804)));
+        v.set("solidus", w);
+    }
+    {
+        Value rs = Value::array();
+        for (auto* a : all_actors()) {
+            uint64_t u = node_update(a);
+            if (!u || u - reinterpret_cast<uint64_t>(g_base) != 0x592EF0) continue;
+            Value w = Value::object();
+            rec(w, a);
+            w.set("free", ray_free(a));
+            w.set("pos", vec3(a + 0x80));
+            w.set("state", static_cast<double>(*reinterpret_cast<int32_t*>(a + 0x9E0))); w.set("next", static_cast<double>(*reinterpret_cast<int32_t*>(a + 0x9E4)));
+            w.set("req", static_cast<double>(*reinterpret_cast<uint32_t*>(a + 0x9D0)));
+            rs.push(w);
+        }
+        if (!rs.items().empty()) v.set("rays", rs);
+    }
+    if (auto* h = boss_live(0x3B2320)) {
+        Value w = Value::object();
+        rec(w, h);
+        w.set("free", harrier_free(h));
+        w.set("pos", vec3(h + 0x660));
+        w.set("state", static_cast<double>(hr16(h, 0x50E))); w.set("sub", static_cast<double>(hr16(h, 0x510)));
+        w.set("burst", static_cast<double>(h[0x42B6])); w.set("drain", static_cast<double>(*reinterpret_cast<int32_t*>(h + 0x164)));
+        Value hp = Value::array();
+        hp.push(Value(static_cast<double>(hr16(h, 0x78)))); hp.push(Value(static_cast<double>(hr16(h, 0x7A))));
+        w.set("hp", hp);
+        w.set("pending", static_cast<double>(*reinterpret_cast<int32_t*>(h + 0x508)));
+        w.set("phase", static_cast<double>(*reinterpret_cast<uint32_t*>(h + 0x3E80))); w.set("down", static_cast<double>(h[0x249]));
+        v.set("harrier", w);
+    }
+    {
+        Value ms = Value::array();
+        for (auto* a : all_actors()) {
+            uint64_t u = node_update(a);
+            if (!u || u - reinterpret_cast<uint64_t>(g_base) != 0x3B6FF0) continue;
+            Value w = Value::object();
+            auto it = g_boss_sub.find(a);
+            w.set("state", static_cast<double>(hr16(a, 0x3F2))); w.set("contact", static_cast<double>(a[0x3F6]));
+            w.set("owner", static_cast<double>(it == g_boss_sub.end() ? 0 : it->second));
+            ms.push(w);
+        }
+        if (!ms.items().empty()) v.set("amraams", ms);
+    }
     Value t = Value::array();
     for (int b = 0; b < BN_COUNT; ++b) {
         Value e = Value::object();
         char u[16]; std::snprintf(u, sizeof u, "%06X", kBossUpdates[b]);
-        e.set("name", std::string(kBossNames[b])); e.set("update", std::string(u)); e.set("hooked", b == BN_OLGA && olga_hooked());
+        e.set("name", std::string(kBossNames[b])); e.set("update", std::string(u)); e.set("hooked", bn_hooked(b));
         e.set("calls", static_cast<double>(g_bn_calls[b])); e.set("p2", static_cast<double>(g_bn_p2[b]));
         e.set("switches", static_cast<double>(g_bn_switches[b])); e.set("held", static_cast<double>(g_bn_held[b]));
         t.push(e);
@@ -7191,9 +8187,11 @@ Value bossnear_value() {
         w.set("who", static_cast<double>(it == g_boss_tgt.end() ? 0 : it->second.who));
         w.set("since", static_cast<double>(it == g_boss_tgt.end() ? 0 : it->second.since));
         w.set("free", olga_free(o));
-        char b[16]; std::snprintf(b, sizeof b, "%06X", olga_step(o)); w.set("step", std::string(b));
-        auto vec3 = [](const unsigned char* p) { Value a = Value::array(); float f[3]; std::memcpy(f, p, 12); for (float x : f) a.push(Value(static_cast<double>(x))); return a; };
+        w.set("step", hex6(olga_step(o)));
         w.set("pos", vec3(o + 0x40)); w.set("aim", vec3(o + 0x1440));
+        Value hp = Value::array();
+        hp.push(Value(static_cast<double>(*reinterpret_cast<int16_t*>(o + 0x142A)))); hp.push(Value(static_cast<double>(*reinterpret_cast<int16_t*>(o + 0x142C))));
+        w.set("hp", hp);
         w.set("look", std::string(olga_ptr_class(o, *reinterpret_cast<unsigned char**>(o + 0x1460), s)));
         w.set("target", std::string(olga_ptr_class(o, *reinterpret_cast<unsigned char**>(o + 0x1468), s)));
         w.set("singleton", olga_actor() == o);
@@ -11115,6 +12113,8 @@ void ls_forget_prev() {
     g_peer_need_epoch = g_peer_need_in = g_peer_need_snd = 0;
     g_tail_q.clear();
     dl_reset();   // a pending guest delay change belongs to the old numbering
+    if (g_bkill.have) logf("test: boss.kill for tick %u of epoch %u dropped (epochs restart)", g_bkill.tick, g_bkill.epoch);
+    g_bkill = BossKillReq{};   // a test request of the old numbering (epoch numbers repeat across sessions)
 }
 void ls_receive() {
     // A datagram-sized buffer (save chunks are larger than a lockstep packet) and the sender's
@@ -11950,8 +12950,15 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // still reads its own mouse: logged loudly at install). rng2level and rng2actor need the actor pass head
 // mid hook (0x0A8E30, also the rng2probe's): a copy without it would not reseed at the level starts /
 // before each actor. A peer without the SH_RNG2ACTOR bit (an older build) turns rng2actor off on both.
-// bossnear needs the Olga update, gun and sight-helper hooks (0x1FAC70, 0x2780C0, 0x1F7DF0), all or
-// none (bossnear_hooked; each later boss adds its set to the same bit); a peer without SH_BOSSNEAR (an
+// bossnear needs the Olga update, gun and sight-helper hooks (0x1FAC70, 0x2780C0, 0x1F7DF0), Fatman's
+// update (0x367310), Vamp's update and hit-callback mid hook (0x3F80A0, 0x3F9DC4), Solidus' update, arm
+// missile ctor and update, arm whip and slam (0x568D50, 0x581100, 0x580910, 0x5800E0, 0x580870), the
+// RAY update, ctor, missile ctor, missile update and landing callback (0x592EF0, 0x5936C0, 0x5BF1A0, 0x5BDFF0,
+// 0x5B6020) and the
+// Harrier's update, sweep helper, jet-wash callback, AMRAAM update and contact callback and the rocket /
+// bullet gate mid hooks (0x3B2320, 0x6C8C60, 0x3B1780, 0x3B6FF0, 0x3C68A0, 0x3C4C97, 0x3C4EBA, 0x3B97DE):
+// 24 hooks for six bosses (the w03b / w44a squad controllers are deliberately not wrapped), all or none
+// (bossnear_hooked; a boss whose set fails loses all its hooks, then every boss hook is removed and the bit goes); a peer without SH_BOSSNEAR (an
 // older build, or a copy whose hook bytes differ, or one whose camera experiment wraps camera objects:
 // cam_wraps_objects) turns bossnear off on both.
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
@@ -14712,6 +15719,8 @@ void ls_pre_tick() {
         logf("test: lethal damage to P%d at tick %u", g_kill_who, g_ls_T);
         g_kill_who = 0;
     }
+    if (g_bkill.have && g_bkill.epoch != g_ls_epoch) { logf("test: boss.kill for epoch %u dropped (now epoch %u)", g_bkill.epoch, g_ls_epoch); g_bkill.have = false; }
+    if (g_ls_active && g_bkill.have && g_ls_T >= g_bkill.tick) boss_kill_apply();   // the boss is defeated through its own damage apply (see "boss.kill")
     if (g_ls_active && !g_gear_reqs.empty()) ls_apply_gearloads();
     if (g_ls_active && !g_gives.empty()) ls_apply_gives();
     if (g_ls_active && !g_places.empty()) ls_apply_places();
@@ -16111,7 +17120,8 @@ void ls_post_tick() {
     // position at +0x60), plus P2's squad record (guardsquad) while it exists. The guards also make the logged part "guard", as do
     // the sensors' seen bits (sensornear). The Nikita and Stinger missiles' positions too (a throttle
     // desync showed nowhere else). bossnear: the boss's position and its target record make the logged
-    // part "boss" (Olga: w+0x40 and the owner byte). Boss state was not hashed before, so a mismatch in
+    // part "boss" (Olga w+0x40, Fatman [W+0x3E8], Vamp W+0x60, Solidus W+0x60, each RAY RAY+0x80, the Harrier W+0x660, and the
+    // owner byte), with the owner byte of each owned projectile (Solidus' arm missiles, RAY missiles, the Harrier's AMRAAMs). Boss state was not hashed before, so a mismatch in
     // the boss part may also expose older per-copy boss logic (e.g. Fatman's camera-based voice chooser).
     uint32_t h = 2166136261u;
     auto mix = [&h](const void* p, size_t n) { auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 16777619u; } };
@@ -16152,12 +17162,20 @@ void ls_post_tick() {
                         mixg(&o, 1);
                     }
                 }
-                // bossnear: Olga's position (w+0x40, 0x224F5F / 0x224F64) and her target record (0 = none);
-                // sim state made the same way on both copies. Per-copy fields are left out.
-                if (g_boss_near && u == 0x1FAC70) {
-                    mixb(p + 0x40, 12);
+                // bossnear: a hooked boss's position (boss_pos: Olga w+0x40, 0x224F5F / 0x224F64; Fatman
+                // his enemy control [W+0x3E8], 0x377F23; Vamp W+0x60, 0x43D5BA; Solidus W+0x60, 0x56906A; a
+                // RAY RAY+0x80, 0x5B1436; the Harrier W+0x660, 0x3B2442) and its target record (0 = none); an
+                // owned projectile's owner (g_boss_sub: arm missile 0x580910, RAY missile 0x5BDFF0, AMRAAM
+                // 0x3B6FF0; 0 = none); sim state made the
+                // same way on both copies. Per-copy fields (RAY+0x8AC, its model flags) are left out.
+                if (int bt = g_boss_near ? boss_type(u) : -1; bt >= 0) {
+                    if (const unsigned char* q = boss_pos(bt, p)) mixb(q, 12);
                     auto it = g_boss_tgt.find(p);
                     uint8_t o = it == g_boss_tgt.end() ? 0 : it->second.who;
+                    mixb(&o, 1);
+                } else if (g_boss_near && boss_sub_type(u)) {
+                    auto it = g_boss_sub.find(p);
+                    uint8_t o = it == g_boss_sub.end() ? 0 : it->second;
                     mixb(&o, 1);
                 }
                 // missiles: the Nikita's position (+0x40, as diag.nikita) and throttle word +0x6A (INFERRED),
@@ -16346,6 +17364,58 @@ void register_ls_methods(coopbridge::Server& s) {
     s.Register("ls.kill", [](const Value& p) {   // test: lethal damage to P1 (who 1) or P2 (who 2) at lockstep tick 'tick' of this epoch
         g_kill_who = static_cast<int>(p.get("who").asNumber(1)); g_kill_tick = static_cast<uint32_t>(p.get("tick").asNumber(0)); g_kill_epoch = g_ls_epoch;
         Value v = Value::object(); v.set("epoch", static_cast<double>(g_kill_epoch)); v.set("tick", static_cast<double>(g_kill_tick)); return v;
+    });
+    // Test: {tick, epoch}: the live boss is defeated at lockstep tick 'tick' of this epoch on this copy
+    // (send the same tick and epoch to both copies), through its own damage apply, so the game's script
+    // clears the fight (boss_kill_apply; see "boss.kill" for the path to the results screen and the next
+    // fight's load). Refused now: no lockstep epoch, an 'epoch' other than this copy's, a tick not after
+    // this copy's current tick (it would apply late here and on time on the other copy: a desync), no live
+    // boss, a boss other than Olga, Solidus or the Harrier (named in the error), or its bytes differ. Each
+    // copy decides alone, so a caller first sends {check:true, tick, epoch} to both copies (the same tests,
+    // nothing queued; reply {ok, boss, epoch, now}), then the request, and on any refusal after the first
+    // queue {cancel:true} to every copy (clears a queued request; reply {cancelled, epoch, tick}). Reply
+    // {queued, boss, epoch, tick, now}. At the tick the boss is looked up again; the result is logged
+    // ("test: boss.kill: ...") and in ls.state bossnear.kill. ls_forget_prev drops a queued request at
+    // every epoch renumbering (a lobby start, a sync restart), so it never fires in a later session.
+    s.Register("boss.kill", [](const Value& p) {
+        if (p.get("cancel").asBool(false)) {
+            Value v = Value::object(); v.set("cancelled", g_bkill.have);
+            v.set("epoch", static_cast<double>(g_bkill.epoch)); v.set("tick", static_cast<double>(g_bkill.tick));
+            if (g_bkill.have) logf("test: boss.kill for tick %u of epoch %u cancelled (now epoch %u tick %u)", g_bkill.tick, g_bkill.epoch, g_ls_epoch, g_ls_T);
+            g_bkill = BossKillReq{};
+            return v;
+        }
+        bool check = p.get("check").asBool(false);
+        if (!g_ls_active) throw coopbridge::Error(-32000, "no lockstep epoch is running");
+        if (!p.get("epoch").isNull() && static_cast<uint32_t>(p.get("epoch").asNumber(0)) != g_ls_epoch) {
+            char why[120]; std::snprintf(why, sizeof why, "epoch %u requested, this copy is in epoch %u", static_cast<uint32_t>(p.get("epoch").asNumber(0)), g_ls_epoch);
+            throw coopbridge::Error(-32000, why);
+        }
+        uint32_t tick = static_cast<uint32_t>(p.get("tick").asNumber(0));
+        if (!(check && p.get("tick").isNull()) && tick <= g_ls_T) {
+            char why[120]; std::snprintf(why, sizeof why, "tick %u is not after this copy's tick %u (it would apply late here)", tick, g_ls_T);
+            throw coopbridge::Error(-32000, why);
+        }
+        unsigned char* a = nullptr;
+        int b = boss_live_any(&a);
+        if (b < 0) throw coopbridge::Error(-32000, "no live boss in the actor lists");
+        if (!boss_kill_supported(b)) {
+            char why[140]; std::snprintf(why, sizeof why, "unsupported boss: %s (update %06X); boss.kill supports olga, solidus and harrier only", kBossNames[b], kBossUpdates[b]);
+            throw coopbridge::Error(-32000, why);
+        }
+        if (!boss_kill_bytes_ok(b)) {
+            char why[120]; std::snprintf(why, sizeof why, "%s: the bytes boss.kill relies on differ in this build", kBossNames[b]);
+            throw coopbridge::Error(-32000, why);
+        }
+        if (check) {
+            Value v = Value::object(); v.set("ok", true); v.set("boss", std::string(kBossNames[b]));
+            v.set("epoch", static_cast<double>(g_ls_epoch)); v.set("now", static_cast<double>(g_ls_T)); return v;
+        }
+        if (g_bkill.have) logf("test: boss.kill replaces the request for tick %u of epoch %u", g_bkill.tick, g_bkill.epoch);
+        g_bkill.have = true; g_bkill.epoch = g_ls_epoch; g_bkill.tick = tick;
+        logf("test: boss.kill queued for %s at tick %u of epoch %u (now %u)", kBossNames[b], g_bkill.tick, g_bkill.epoch, g_ls_T);
+        Value v = Value::object(); v.set("queued", true); v.set("boss", std::string(kBossNames[b]));
+        v.set("epoch", static_cast<double>(g_bkill.epoch)); v.set("tick", static_cast<double>(g_bkill.tick)); v.set("now", static_cast<double>(g_ls_T)); return v;
     });
     // test: {who 1|2, kind "weapon"|"item", id, count, tick, force}: applied at that tick of this epoch.
     // Reply: queued, or refused with the reason for a bad who / id (the same on both copies). Whether
@@ -17748,6 +18818,164 @@ DWORD WINAPI worker(LPVOID) {
         if (!ok) { g_olga_hook = {}; g_olgagun_hook = {}; g_olgaobs_hook = {}; }
         logf("bossnear: Olga update 0x1FAC70 %s, gun 0x2780C0 %s, sight helper 0x1F7DF0 %s%s; bosses target either player %s", r1, r2, r3,
              ok ? "" : " (all removed)", g_boss_near ? "on" : "off");
+        // Fatman's update: mov [rsp+8..0x20],rbx/rbp/rsi/rdi; push r14 (22 bytes, whole instructions; the
+        // first RIP-relative operand is at 0x367337, past them). Vamp's update: mov [rsp+0x10..0x20],rbx/rbp/
+        // rsi; push rdi (16; RIP-relative first at 0x3F80BC). Vamp's hit-callback mid hook at 0x3F9DC4: the
+        // last store of P1's position (movss [rbx+0x177C],xmm1 at 0x3F9DBC) and the 8-byte cmp word
+        // [rbx+0x183C],0 the detour takes (no RIP-relative operand, no branch into 0x3F9DC5..0x3F9DCB).
+        // .pdata: 0x367310 and 0x3F80A0 begin their entries (code_matches); 0x3F9DC4 lies in 0x3F9B30's.
+        // MGSHDFix patterns: none overlap 0x367310+24 / 0x3F80A0+24 / 0x3F9DC4+24 (hdchk/chk.py, 0 overlaps each).
+        static const unsigned char fb[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18,
+                                           0x48, 0x89, 0x7C, 0x24, 0x20, 0x41, 0x56};
+        static const unsigned char vb[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57};
+        static const unsigned char vm[] = {0xF3, 0x0F, 0x11, 0x8B, 0x7C, 0x17, 0x00, 0x00,    // 0x3F9DBC movss [rbx+0x177C],xmm1
+                                           0x66, 0x83, 0xBB, 0x3C, 0x18, 0x00, 0x00, 0x00};   // 0x3F9DC4 cmp word [rbx+0x183C],0
+        const char* f1 = hook(g_fatman_hook, 0x367310, fb, sizeof fb, &hooked_fatman);
+        const char* v1 = hook(g_vamp_hook, 0x3F80A0, vb, sizeof vb, &hooked_vamp);
+        bool vmok = std::memcmp(g_base + 0x3F9DBC, vm, sizeof vm) == 0;
+        if (vmok) g_vamphit_mid = safetyhook::create_mid(g_base + 0x3F9DC4, vamphit_mid);
+        const char* v2 = g_vamphit_mid ? "ok" : vmok ? "failed" : "bytes differ; not hooked";
+        bool fok = fatman_hooked(), vok = vamp_hooked();
+        if (!fok) g_fatman_hook = {};
+        if (!vok) { g_vamp_hook = {}; g_vamphit_mid = {}; }   // all of a boss's hooks or none
+        logf("bossnear: Fatman update 0x367310 %s%s; Vamp update 0x3F80A0 %s, hit callback mid 0x3F9DC4 %s%s", f1, fok ? "" : " (removed)", v1, v2, vok ? "" : " (both removed)");
+        // Solidus: update 0x568D50 (mov [rsp+0x10..0x20],rbx/rbp/rsi; push rdi: 16 bytes; RIP-relative first at
+        // 0x568D71), the arm missile ctor 0x581100 (mov [rsp+8],rbx; mov [rsp+0x10],rsi; push rdi; sub rsp,0x20:
+        // 15) and update 0x580910 (mov [rsp+0x20],rsi; push rdi; sub rsp,0x80: 13; the RIP-relative cookie load
+        // at 0x58091D is past them), the arm whip 0x5800E0 (mov [rsp+8],rbx; push rdi; sub rsp,0x20; cmp
+        // rdx,[0x17DF660]: 17; a 5-byte detour takes the first 5, a 14-byte one the RIP-relative cmp too, which
+        // SafetyHook relocates) and the arm slam 0x580870 (a leaf, no .pdata: hook_leaf with cmp rdx,[rip ->
+        // 0x17DF660]; jne: 9 bytes and the ret at +0x26; the detour takes the RIP-relative cmp, relocated by
+        // SafetyHook; int3 padding before it). RAY: update 0x592EF0 (mov [rsp+0x18],rbx; mov [rsp+0x20],rsi;
+        // push rdi; sub rsp,0x30: 15; its .pdata entry 0x592EF0..0x592F04 begins there), ctor 0x5936C0 and
+        // missile ctor 0x5BF1A0 (the same 15 bytes as 0x581100) and missile update 0x5BDFF0 (mov r11,rsp; mov
+        // [r11+0x10..0x20],rbx/rsi/rdi; push rbp: 16). Every RVA but the slam begins its .pdata entry
+        // (code_matches); no branch in text.asm lands inside the first 24 bytes of any of them. MGSHDFix
+        // patterns: none overlap 0x568D50 / 0x581100 / 0x580910 / 0x5800E0 / 0x580870 / 0x592EF0 / 0x5936C0 /
+        // 0x5BF1A0 / 0x5BDFF0 +24 (hdchk/chk.py, 0 overlaps each). All of a boss's hooks or none.
+        static const unsigned char sb[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57};
+        static const unsigned char cb15[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20};   // 0x581100 / 0x5936C0 / 0x5BF1A0
+        static const unsigned char smb[] = {0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00};
+        static const unsigned char swb[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x3B, 0x15, 0x6F, 0xF5, 0x25, 0x01};
+        static const unsigned char ssb[] = {0x48, 0x3B, 0x15, 0xE9, 0xED, 0x25, 0x01, 0x75, 0x1E};
+        static const unsigned char rb[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x30};
+        static const unsigned char rmb[] = {0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x10, 0x49, 0x89, 0x73, 0x18, 0x49, 0x89, 0x7B, 0x20, 0x55};
+        // the RAY landing callback 0x5B6020 (a leaf, no .pdata: hook_leaf; cmp rdx,[rip -> 0x17DF660]; jne
+        // 0x5B6034; mov dword [r8+0x8CC],0x2BC: 0x14 bytes, the ret at +0x14, int3 padding 0x5B6035..0x5B603F;
+        // the detour takes the RIP-relative cmp, relocated by SafetyHook, and the only branch near it is its
+        // own jne to the ret). MGSHDFix patterns: none overlap 0x5B6020+24 (hdchk/chk.py, 0 overlaps).
+        static const unsigned char rlb[] = {0x48, 0x3B, 0x15, 0x39, 0x96, 0x22, 0x01, 0x75, 0x0B, 0x41, 0xC7, 0x80, 0xCC, 0x08, 0x00, 0x00, 0xBC, 0x02, 0x00, 0x00};
+        const char* s1 = hook(g_sol_hook, 0x568D50, sb, sizeof sb, &hooked_solidus);
+        const char* s2 = hook(g_solmc_hook, 0x581100, cb15, sizeof cb15, &hooked_solmc);
+        const char* s3 = hook(g_solmu_hook, 0x580910, smb, sizeof smb, &hooked_solmu);
+        const char* s4 = hook(g_solwhip_hook, 0x5800E0, swb, sizeof swb, &hooked_solwhip);
+        const char* s5 = hook_leaf(g_solslam_hook, 0x580870, ssb, sizeof ssb, 0x26, &hooked_solslam);
+        bool sok = solidus_hooked();
+        if (!sok) { g_sol_hook = {}; g_solmc_hook = {}; g_solmu_hook = {}; g_solwhip_hook = {}; g_solslam_hook = {}; }
+        logf("bossnear: Solidus update 0x568D50 %s, arm missile ctor 0x581100 %s, update 0x580910 %s, arm whip 0x5800E0 %s, arm slam 0x580870 %s%s", s1, s2, s3, s4, s5,
+             sok ? "" : " (all removed)");
+        const char* y1 = hook(g_ray_hook, 0x592EF0, rb, sizeof rb, &hooked_ray);
+        const char* y2 = hook(g_rayctor_hook, 0x5936C0, cb15, sizeof cb15, &hooked_rayctor);
+        const char* y3 = hook(g_raymc_hook, 0x5BF1A0, cb15, sizeof cb15, &hooked_raymc);
+        const char* y4 = hook(g_raymu_hook, 0x5BDFF0, rmb, sizeof rmb, &hooked_raymu);
+        const char* y5 = hook_leaf(g_rayland_hook, 0x5B6020, rlb, sizeof rlb, 0x14, &hooked_rayland);
+        bool rok = ray_hooked();
+        if (!rok) { g_ray_hook = {}; g_rayctor_hook = {}; g_raymc_hook = {}; g_raymu_hook = {}; g_rayland_hook = {}; }
+        logf("bossnear: RAY update 0x592EF0 %s, ctor 0x5936C0 %s, missile ctor 0x5BF1A0 %s, missile update 0x5BDFF0 %s, landing callback 0x5B6020 %s%s", y1, y2, y3, y4, y5,
+             rok ? "" : " (all removed)");
+        // The Harrier (see "Harrier"): update 0x3B2320 (push rbp; push rsi; push r15; lea rbp,[rsp-0x47]; sub
+        // rsp,0xD0: 17 bytes; the first RIP-relative operand is at 0x3B2331), the sweep helper 0x6C8C60 (mov
+        // r11,rsp; mov [r11+0x18],rbx; push rbp; lea rbp,[r11-0x5F]; sub rsp,0xC0: 19; RIP-relative first at
+        // 0x6C8C73), the jet-wash callback 0x3B1780 and the AMRAAM update 0x3B6FF0 (push rbx / rdi; sub rsp: 6;
+        // the RIP-relative movss / mov after them is relocated by SafetyHook if a 14-byte detour takes it), the
+        // AMRAAM contact callback 0x3C68A0 (a leaf, no .pdata: hook_leaf, the ret at +0xA; the next function
+        // starts at 0x3C68B0, past a 14-byte detour too). Mid hooks: the rocket impact gates 0x3C4C97 / 0x3C4EBA
+        // and the bullet gate 0x3B97DE, each the 10-byte movabs rax,0x10000000000000 the detour takes (no
+        // RIP-relative operand; the 7-byte RIP-relative test after it is relocated if a 14-byte one takes it);
+        // the targets they jump to (the blast 0x3C4F8B, its skip 0x3C4FB3, the bullet push 0x3B97F1) and the ray
+        // 0xBB720 (prologue, the 0x1570-byte memset of 0x1693FA0 at 0xBB73E) are checked too. The five entries
+        // begin their .pdata entries except the leaf; the mid hooks lie in 0x3C4990's and 0x3B9704's; no branch
+        // in text.asm lands inside the first 24 bytes of any of the eight. MGSHDFix patterns: none overlap
+        // 0x3B2320 / 0x6C8C60 / 0x3B1780 / 0x3B6FF0 / 0x3C68A0 / 0x3C4C97 / 0x3C4EBA / 0x3B97DE +24 (hdchk/chk.py,
+        // 0 overlaps each); the rocket pod update 0x3B7570 has one (a generic prologue pattern) and is not hooked.
+        static const unsigned char hrb[] = {0x40, 0x55, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xB9, 0x48, 0x81, 0xEC, 0xD0, 0x00, 0x00, 0x00};
+        static const unsigned char hsb[] = {0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x18, 0x55, 0x49, 0x8D, 0x6B, 0xA1, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00};
+        static const unsigned char hwb[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20};
+        static const unsigned char hmb[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x60};
+        static const unsigned char htb[] = {0x41, 0xC6, 0x80, 0xF6, 0x03, 0x00, 0x00, 0x01, 0x33, 0xC0, 0xC3};   // mov byte [r8+0x3F6],1; xor eax,eax; ret
+        static const unsigned char hg1[] = {0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x48, 0x85, 0x05, 0xF0, 0xD3, 0x18, 0x01};   // 0x3C4C97 test [0x1552098],rax
+        static const unsigned char hg2[] = {0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x48, 0x85, 0x05, 0xCD, 0xD1, 0x18, 0x01};   // 0x3C4EBA
+        static const unsigned char hvg[] = {0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x48, 0x85, 0x05, 0xA9, 0x88, 0x19, 0x01};   // 0x3B97DE
+        static const unsigned char hbl[] = {0x44, 0x8B, 0x05, 0xB2, 0xF9, 0x3E, 0x01, 0x49, 0x8D, 0x1C, 0x3E, 0x48, 0x8D, 0x8B, 0x80, 0x12, 0x00, 0x00,   // 0x3C4F8B the blast
+                                            0x48, 0x8D, 0x54, 0x24, 0x40, 0xE8, 0x59, 0x51, 0xCB, 0xFF, 0x48, 0x8D, 0x8B, 0x80, 0x12, 0x00, 0x00, 0xE8, 0x6D, 0x51, 0xCB, 0xFF,
+                                            0x66, 0x44, 0x89, 0xA4, 0x77, 0xEA, 0x26, 0x00, 0x00};                                                    // 0x3C4FB3 its skip
+        static const unsigned char hvp[] = {0x44, 0x8B, 0x0D, 0x48, 0xB1, 0x3F, 0x01, 0x4C, 0x8D, 0x44, 0x24, 0x70, 0x48, 0x8D, 0x55, 0xD0,   // 0x3B97F1 the push
+                                            0x48, 0x8D, 0x4F, 0x60, 0xE8, 0x46, 0x08, 0xCC, 0xFF, 0x48, 0x8D, 0x4F, 0x60, 0xE8, 0x0D, 0x09, 0xCC, 0xFF};
+        static const unsigned char hry[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57};   // 0xBB720
+        static const unsigned char hrq[] = {0x41, 0xB8, 0x70, 0x15, 0x00, 0x00, 0x48, 0x8D, 0x0D, 0x55, 0x88, 0x5D, 0x01};                     // 0xBB73E mov r8d,0x1570; lea rcx,[0x1693FA0]
+        const char* h1 = hook(g_hr_hook, 0x3B2320, hrb, sizeof hrb, &hooked_harrier);
+        const char* h2 = hook(g_hrsweep_hook, 0x6C8C60, hsb, sizeof hsb, &hooked_hrsweep);
+        const char* h3 = hook(g_hrwash_hook, 0x3B1780, hwb, sizeof hwb, &hooked_hrwash);
+        const char* h4 = hook(g_hrmis_hook, 0x3B6FF0, hmb, sizeof hmb, &hooked_hrmis);
+        const char* h5 = hook_leaf(g_hrtouch_hook, 0x3C68A0, htb, sizeof htb, 0xA, &hooked_hrtouch);
+        bool hmok = std::memcmp(g_base + 0x3C4C97, hg1, sizeof hg1) == 0 && std::memcmp(g_base + 0x3C4EBA, hg2, sizeof hg2) == 0 &&
+                    std::memcmp(g_base + 0x3B97DE, hvg, sizeof hvg) == 0 && std::memcmp(g_base + 0x3C4F8B, hbl, sizeof hbl) == 0 &&
+                    std::memcmp(g_base + 0x3B97F1, hvp, sizeof hvp) == 0 && std::memcmp(g_base + 0xBB720, hry, sizeof hry) == 0 &&
+                    std::memcmp(g_base + 0xBB73E, hrq, sizeof hrq) == 0;
+        if (hmok) {
+            g_hrgate1_mid = safetyhook::create_mid(g_base + 0x3C4C97, hrgate_mid<1>);
+            g_hrgate2_mid = safetyhook::create_mid(g_base + 0x3C4EBA, hrgate_mid<2>);
+            g_hrvul_mid = safetyhook::create_mid(g_base + 0x3B97DE, hrvul_mid);
+        }
+        const char* h6 = !hmok ? "bytes differ; not hooked" : g_hrgate1_mid && g_hrgate2_mid && g_hrvul_mid ? "ok" : "failed";
+        bool hok = harrier_hooked();
+        if (!hok) { g_hr_hook = {}; g_hrsweep_hook = {}; g_hrwash_hook = {}; g_hrmis_hook = {}; g_hrtouch_hook = {}; g_hrgate1_mid = {}; g_hrgate2_mid = {}; g_hrvul_mid = {}; }
+        logf("bossnear: Harrier update 0x3B2320 %s, sweep helper 0x6C8C60 %s, jet-wash callback 0x3B1780 %s, AMRAAM update 0x3B6FF0 %s, contact 0x3C68A0 %s, "
+             "rocket / bullet gate mids 0x3C4C97 / 0x3C4EBA / 0x3B97DE %s%s", h1, h2, h3, h4, h5, h6, hok ? "" : " (all removed)");
+        logf("bossnear: hooks %s (Olga %d, Fatman %d, Vamp %d, Solidus %d, RAY %d, Harrier %d; the w03b / w44a squad controllers are not wrapped)%s",
+             bossnear_hooked() ? "complete" : "INCOMPLETE", olga_hooked() ? 1 : 0, fok ? 1 : 0, vok ? 1 : 0, sok ? 1 : 0, rok ? 1 : 0, hok ? 1 : 0,
+             bossnear_hooked() ? "" : ": SH_BOSSNEAR left out of the hook mask, so the session agreement turns bossnear off on both copies");
+        if (!bossnear_hooked()) {   // all or nothing on this copy too: a config-file lockstep runs no hook-mask agreement
+            g_olga_hook = {}; g_olgagun_hook = {}; g_olgaobs_hook = {}; g_fatman_hook = {}; g_vamp_hook = {}; g_vamphit_mid = {};
+            g_sol_hook = {}; g_solmc_hook = {}; g_solmu_hook = {}; g_solwhip_hook = {}; g_solslam_hook = {};
+            g_ray_hook = {}; g_rayctor_hook = {}; g_raymc_hook = {}; g_raymu_hook = {}; g_rayland_hook = {};
+            g_hr_hook = {}; g_hrsweep_hook = {}; g_hrwash_hook = {}; g_hrmis_hook = {}; g_hrtouch_hook = {}; g_hrgate1_mid = {}; g_hrgate2_mid = {}; g_hrvul_mid = {};
+            logf("bossnear: every boss hook removed (the set is incomplete), so no boss is wrapped on this copy");
+        }
+        // boss.kill (test): Olga's damage apply 0x2769F0 is called, so its prologue, the life / stamina
+        // subs (0x276A94..0x276AAA) and the proc load [w+0x1308] (0x276B2F) are checked first
+        static const unsigned char kp[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57};
+        static const unsigned char ks[] = {0x41, 0x8B, 0x4E, 0x14, 0x74, 0x09, 0x66, 0x29, 0x8B, 0x2C, 0x14, 0x00, 0x00, 0xEB, 0x07, 0x66, 0x29, 0x8B, 0x2A, 0x14, 0x00, 0x00};
+        static const unsigned char kc[] = {0x8B, 0x8B, 0x08, 0x13, 0x00, 0x00, 0x85, 0xC9};
+        g_bkill_olga_ok = std::memcmp(g_base + 0x2769F0, kp, sizeof kp) == 0 && std::memcmp(g_base + 0x276A94, ks, sizeof ks) == 0 &&
+                          std::memcmp(g_base + 0x276B2F, kc, sizeof kc) == 0;
+        if (!g_bkill_olga_ok) logf("bossnear: boss.kill test: Olga's damage apply 0x2769F0 bytes differ (boss.kill will refuse)");
+        // boss.kill for Solidus: the pending-damage take (0x568D80), the call of the interrupt handler
+        // (0x56923F), its hit-bit test (0x56AD75), life / stamina test (0x56AE2C), defeat state (0x56AF85) and
+        // the defeat proc call [W+0x400] (0x56B561..0x56B571)
+        static const unsigned char kd[] = {0x8B, 0x81, 0x64, 0x17, 0x00, 0x00, 0x33, 0xFF, 0x48, 0x8B, 0xD9, 0x85, 0xC0, 0x74, 0x1D, 0x66, 0x29, 0x81, 0xA8, 0x03, 0x00, 0x00};
+        static const unsigned char kh[] = {0xE8, 0xFC, 0x1A, 0x00, 0x00};
+        static const unsigned char kb[] = {0x8B, 0x81, 0x40, 0x16, 0x00, 0x00, 0x0F, 0xBA, 0xE0, 0x11};
+        static const unsigned char kl[] = {0x66, 0x39, 0xBB, 0xA8, 0x03, 0x00, 0x00, 0x0F, 0x8E, 0x0A, 0x01, 0x00, 0x00,
+                                           0x66, 0x39, 0xBB, 0xB8, 0x03, 0x00, 0x00, 0x0F, 0x8E, 0xFD, 0x00, 0x00, 0x00};
+        static const unsigned char ke[] = {0x48, 0x8D, 0x05, 0x04, 0x05, 0x00, 0x00};
+        static const unsigned char kq[] = {0x8B, 0x8F, 0x00, 0x04, 0x00, 0x00, 0x85, 0xC9, 0x7E, 0x07, 0x33, 0xD2, 0xE8, 0xFE, 0xF0, 0xAF, 0xFF};
+        g_bkill_sol_ok = std::memcmp(g_base + 0x568D80, kd, sizeof kd) == 0 && std::memcmp(g_base + 0x56923F, kh, sizeof kh) == 0 &&
+                         std::memcmp(g_base + 0x56AD75, kb, sizeof kb) == 0 && std::memcmp(g_base + 0x56AE2C, kl, sizeof kl) == 0 &&
+                         std::memcmp(g_base + 0x56AF85, ke, sizeof ke) == 0 && std::memcmp(g_base + 0x56B561, kq, sizeof kq) == 0;
+        if (!g_bkill_sol_ok) logf("bossnear: boss.kill test: Solidus' damage / defeat bytes differ (boss.kill will refuse him)");
+        // boss.kill for the Harrier: the damage step's call in his update (0x3B24AB..0x3B24C3, while W+0x249 is
+        // 0), the life test and the W+0x249 test of the death (0x3BCEF1..0x3BCF0D) and the death proc call
+        // [W+0x60C] (0x3BCF5D..0x3BCF82)
+        static const unsigned char kr1[] = {0x44, 0x38, 0xBE, 0x49, 0x02, 0x00, 0x00, 0x75, 0x10, 0x48, 0x8B, 0xCE, 0xE8, 0x24, 0x0E, 0x00, 0x00,
+                                            0x48, 0x8B, 0xCE, 0xE8, 0x5C, 0xA7, 0x00, 0x00};
+        static const unsigned char kr2[] = {0x66, 0x44, 0x39, 0x73, 0x78, 0x0F, 0x8F, 0xB8, 0x00, 0x00, 0x00, 0x66, 0x44, 0x89, 0x73, 0x78,
+                                            0x44, 0x38, 0xB3, 0x49, 0x02, 0x00, 0x00, 0x0F, 0x85, 0xA6, 0x00, 0x00, 0x00};
+        static const unsigned char kr3[] = {0x8B, 0x8B, 0x0C, 0x06, 0x00, 0x00, 0x85, 0xC9, 0x74, 0x4D, 0x48, 0x8D, 0x83, 0x00, 0x06, 0x00, 0x00,
+                                            0x66, 0x44, 0x89, 0x7C, 0x24, 0x20, 0x48, 0x8D, 0x54, 0x24, 0x20, 0x48, 0x89, 0x44, 0x24, 0x28, 0xE8, 0x9D, 0xA9, 0xCE, 0xFF};
+        g_bkill_hr_ok = std::memcmp(g_base + 0x3B24AB, kr1, sizeof kr1) == 0 && std::memcmp(g_base + 0x3BCEF1, kr2, sizeof kr2) == 0 &&
+                        std::memcmp(g_base + 0x3BCF5D, kr3, sizeof kr3) == 0;
+        if (!g_bkill_hr_ok) logf("bossnear: boss.kill test: the Harrier's damage step / death bytes differ (boss.kill will refuse him)");
     }
     {
         // claymores: the other player's contact (see "claymores"). The whole decision block 0x4B7E41..0x4B7E7C
@@ -17896,7 +19124,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 

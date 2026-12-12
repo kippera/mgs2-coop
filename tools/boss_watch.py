@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Watch a Boss Survival fight on a lockstep session (host = game, guest = game2, both in the fight with
+P2 built, e.g. after lobby_test.py --fight N-1 and boss_reach.py --fight N) and check bossnear (coop.cpp
+"bosses target either player") on both copies.
+
+Every --every seconds prints, per copy: tick, mismatches, both lives, both positions, and the live boss's
+bossnear object (Fatman / Vamp / Solidus / Harrier / Olga: who, since, free, state; RAYs: who per RAY)
+plus the boss counters (calls, p2, switches, held).
+
+With --p2near D: at --at seconds P2 is placed D units from the boss (on the line from the boss toward
+P2's spot, at the higher player's y plus --ylift) and P1 is left where it is; at --back seconds after that,
+P2 goes back to its spot. ls.place on the same lockstep tick on both copies; no test warp.
+
+Checks (PASS / FAIL at the end): mismatches unchanged on both copies; the boss's who / since equal on both
+copies whenever both samples are past the later 'since' (samples across a switch are skipped); the
+"bossnear:" log lines of this run equal on both copies; boss calls rising; no player under --minlife of
+its start life (stops early). With --want-p2: at least one switch to P2 seen (who 2 on both copies).
+Usage: python3 -I boss_watch.py [--secs 90] [--every 2] [--p2near 2500 --at 10 --back 40] [--want-p2]"""
+import argparse
+import math
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lobby_test import Copy, log_since, log_size  # noqa: E402
+
+BOSS_KEYS = ("olga", "fatman", "vamp", "solidus", "harrier")
+
+
+def st(c):
+    return c.mod.call("ls.state")
+
+
+def fmt(v):
+    return "(" + " ".join(f"{x:.0f}" for x in v) + ")" if v else "-"
+
+
+def boss_of(bn):
+    for k in BOSS_KEYS:
+        if bn.get(k) is not None:
+            return k, bn[k]
+    if bn.get("rays"):
+        return "ray", None
+    return None, None
+
+
+def counts(bn, name):
+    for b in bn.get("bosses", []):
+        if b.get("name") == name:
+            return b
+    return {}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--secs", type=float, default=90)
+    ap.add_argument("--every", type=float, default=2)
+    ap.add_argument("--p2near", type=float, default=0)
+    ap.add_argument("--at", type=float, default=10)
+    ap.add_argument("--back", type=float, default=40)
+    ap.add_argument("--ylift", type=float, default=150)
+    ap.add_argument("--lead", type=int, default=120)
+    ap.add_argument("--minlife", type=float, default=0.3)
+    ap.add_argument("--want-p2", action="store_true")
+    a = ap.parse_args()
+    H, G = Copy("game"), Copy("game2")
+    logpos = [log_size(c.game) for c in (H, G)]
+    s = [st(H), st(G)]
+    mm0 = [x["mismatches"] for x in s]
+    fails = []
+    def fail(w):
+        if w not in fails: fails.append(w)
+        print("FAIL:", w, flush=True)
+    for c, x in zip((H, G), s):
+        bn = x.get("bossnear", {})
+        print(f"{c.game}: area {x.get('area')} tick {x['tick']:.0f} active {x['active']} p2 {bool(x['p2'])} bossnear on {bn.get('on')} hooks {bn.get('hooks')}", flush=True)
+    name, _ = boss_of(s[0].get("bossnear", {}))
+    print("boss:", name, flush=True)
+    if not name:
+        fail("no live boss in the bossnear state")
+    calls0 = counts(s[0].get("bossnear", {}), name or "").get("calls", 0)
+    life0 = None
+    seen_p2 = [False, False]
+    spot2 = s[0]["p2"]
+    placed = back_done = False
+    t0 = time.time(); skipped = 0
+    while time.time() - t0 < a.secs:
+        time.sleep(a.every)
+        el = time.time() - t0
+        s = [st(H), st(G)]
+        rows = []
+        objs = []
+        for lbl, x in (("host", s[0]), ("guest", s[1])):
+            bn = x.get("bossnear", {})
+            k, o = boss_of(bn)
+            c = counts(bn, k or "")
+            life = bn.get("life", [-1, -1])
+            if k == "ray":
+                rs = bn.get("rays", [])
+                desc = "rays " + " ".join(f"{r.get('who', 0):.0f}{'f' if r.get('free') else ''}" for r in rs)
+                objs.append(None)
+                if any(r.get("who") == 2 for r in rs): seen_p2[0 if lbl == "host" else 1] = True
+            elif o is not None:
+                desc = f"{k} who {o.get('who', 0):.0f} since {o.get('since', 0):.0f} free {o.get('free')} state {o.get('state', o.get('step', o.get('think')))} pos {fmt(o.get('pos'))}"
+                objs.append(o)
+                if o.get("who") == 2: seen_p2[0 if lbl == "host" else 1] = True
+            else:
+                desc = "no live boss"; objs.append(None)
+            rows.append(f"{lbl:5} t{x['tick']:.0f} mm {x['mismatches']:.0f} {x.get('area')} | {desc} | calls {c.get('calls', 0):.0f} p2 {c.get('p2', 0):.0f} "
+                        f"sw {c.get('switches', 0):.0f} held {c.get('held', 0):.0f} | life {life} | p1 {fmt(x['p1'])} p2 {fmt(x['p2'])}")
+        print(f"[{el:4.0f}s]\n" + "\n".join(rows), flush=True)
+        o1, o2 = objs
+        if o1 is not None and o2 is not None and (o1.get("who"), o1.get("since")) != (o2.get("who"), o2.get("since")):
+            if max(o1.get("since", 0), o2.get("since", 0)) > min(s[0]["tick"], s[1]["tick"]): skipped += 1
+            else: fail(f"target differs: host {o1.get('who')}/{o1.get('since')} guest {o2.get('who')}/{o2.get('since')}")
+        lives = [x.get("bossnear", {}).get("life", [-1, -1]) for x in s]
+        if life0 is None: life0 = lives[0]
+        low = [lbl for k, lbl in ((0, "P1"), (1, "P2")) if life0[k] > 0 and any(0 <= lv[k] < a.minlife * life0[k] for lv in lives)]
+        if low:
+            print(f"stopping: {', '.join(low)} low life {lives}", flush=True); break
+        if not s[0]["active"] or not s[1]["active"]:
+            print("stopping: lockstep not active", flush=True); break
+        if a.p2near and not placed and el >= a.at and o1 is not None:
+            B, P = o1.get("pos"), s[0]["p2"]
+            d = math.hypot(P[0] - B[0], P[2] - B[2]) or 1
+            N = (B[0] + (P[0] - B[0]) / d * a.p2near, B[2] + (P[2] - B[2]) / d * a.p2near)
+            y = max(s[0]["p1"][1], s[0]["p2"][1]) + a.ylift
+            T = int(max(s[0]["tick"], s[1]["tick"])) + a.lead
+            r = {"who": 2, "x": N[0], "y": y, "z": N[1], "tick": T}
+            print(f"placing P2 at ({N[0]:.0f} {y:.0f} {N[1]:.0f}), {a.p2near:.0f} from the boss (was {d:.0f}), tick {T}: "
+                  f"host {H.mod.call('ls.place', r)} guest {G.mod.call('ls.place', r)}", flush=True)
+            placed, tp = True, el
+        if placed and not back_done and el >= tp + a.back:
+            T = int(max(s[0]["tick"], s[1]["tick"])) + a.lead
+            r = {"who": 2, "x": spot2[0], "y": spot2[1] + a.ylift, "z": spot2[2], "tick": T}
+            print(f"placing P2 back at {fmt(spot2)}, tick {T}: host {H.mod.call('ls.place', r)} guest {G.mod.call('ls.place', r)}", flush=True)
+            back_done = True
+    s = [st(H), st(G)]
+    for lbl, x, m in (("host", s[0], mm0[0]), ("guest", s[1], mm0[1])):
+        print(f"{lbl}: mismatches {m:.0f} -> {x['mismatches']:.0f}, desyncTick {x.get('desyncTick')}", flush=True)
+        if x["mismatches"] > m: fail(f"{lbl} mismatches rose")
+    calls1 = counts(s[0].get("bossnear", {}), name or "").get("calls", 0)
+    if name and calls1 <= calls0: fail(f"{name} calls did not rise ({calls0} -> {calls1})")
+    lines = []
+    for c, p in zip((H, G), logpos):
+        lines.append([l.split(" ", 1)[1] if " " in l else l for l in log_since(c.game, p).splitlines() if "bossnear:" in l and "first update" not in l])
+    print(f"bossnear log lines: host {len(lines[0])} guest {len(lines[1])}", flush=True)
+    for l in lines[0][:30]: print("  host:", l[:200])
+    if lines[0] != lines[1]:
+        fail("bossnear log lines differ between the copies")
+        for l in lines[1][:30]: print("  guest:", l[:200])
+    print(f"who 2 seen: host {seen_p2[0]} guest {seen_p2[1]}; samples across a switch skipped {skipped}", flush=True)
+    if a.want_p2 and not all(seen_p2): fail("no switch to P2 on both copies")
+    print("PASS" if not fails else "FAIL: " + "; ".join(fails), flush=True)
+    return 0 if not fails else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
