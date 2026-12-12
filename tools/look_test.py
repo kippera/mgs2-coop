@@ -124,7 +124,11 @@ def wait_both(H, G, label, limit=4.0):
 
 
 def same_tick(label, sizes):
-    th, tg = log_ticks("game", label, sizes["game"]), log_ticks("game2", label, sizes["game2"])
+    t0 = time.time()   # the log line can land a moment after the switch shows in lobby state: poll up to 3 s
+    while True:
+        th, tg = log_ticks("game", label, sizes["game"]), log_ticks("game2", label, sizes["game2"])
+        if (th and th == tg) or time.time() - t0 > 3.0: break
+        time.sleep(0.2)
     return check(th and th == tg, f"both logs: P2 -> {label} at tick {th} (host) / {tg} (guest)")
 
 
