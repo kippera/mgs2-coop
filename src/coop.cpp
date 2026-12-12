@@ -232,6 +232,27 @@ void logf(const char* fmt, ...) {
 template <class T> T& at(uint32_t rva) { return *reinterpret_cast<T*>(g_base + rva); }
 unsigned char* state_block() { return at<unsigned char*>(kStateBlockPtrRva); }
 
+// ---- Boss Survival (title SPECIAL -> BOSS SURVIVAL)
+// Title proc 0B7FA4 loads 'boss' with the resident r_rai_b (Raiden) or r_sna_b (Snake); each later
+// fight loads its stage with '-c #boss -n 1' (no -r; the boss stage scripts' only loads with a resident
+// are 'n_title' and one 'w25b' -r 'r_plt0') and keeps that resident. Each boss stage's command #99615D (0x548770:
+// or [0x1540048], 0x1000000) sets GM_GameStatus bit 24 (STATE_BOSS_SURVIVAL), but from inside the map
+// setup (its order against the area-start snapshot 0xA61C0 is not known), and nothing seen clears that
+// one bit (only whole-word writes such as 0x6B45F), so it could outlive the run into a story game. The
+// resident is in the state block from the load on and is the gate; bit 24 is logged and shown (ls.state boss).
+bool boss_resident() {
+    unsigned char* blk = state_block();
+    return blk && (std::memcmp(blk + 0x1C, "r_rai_b", 7) == 0 || std::memcmp(blk + 0x1C, "r_sna_b", 7) == 0);
+}
+bool boss_survival() { return boss_resident(); }
+// GCL variable area 0 ($V0_xxx in the decoded scripts): [0x949330] + offset (the variable resolver
+// 0xA5CBF..0xA5CF1: area (code >> 20) & 0xF; 8 -> the state block [0x949340], 1 -> 0x1670320, else
+// [0x949330]; 0x1C00 bytes, its checkpoint copy is [0x949338]). $V0_1512 is the Boss Survival fight
+// index (0 Olga .. 7; the boss stages only increment it, at each fight's results); $V0_1514 follows,
+// so it is at most a word.
+unsigned char* gcl_v0() { return at<unsigned char*>(0x949330); }
+int boss_fight_index() { unsigned char* v = gcl_v0(); return v ? *reinterpret_cast<uint16_t*>(v + 0x1512) : -1; }
+
 uint32_t strcode(const char* s) {
     uint32_t h = 0;
     for (; *s; ++s) h = ((h >> 19) | (h << 5)) + static_cast<unsigned char>(*s);
@@ -415,6 +436,18 @@ void inv_after_p2() {    // after swap_out: P2's in g_p2_saved, P1's live
 // P2 is destroyed and built again at every area change and cutscene cut, from P1's values. Its own
 // life, equipment, inventory and stats are kept across that (not its position).
 bool g_p2_persist_on = true, g_p2_persist_ok = false;
+// Boss Survival: each fight is a new stage that writes its own loadout and life into P1's live block
+// before P1's ctor (boss stage proc C23D91). P2's first spawn of a fight takes them too (P2 is built
+// from P1's values) instead of its own state from the last fight; set at the fight's area-start
+// checkpoint snapshot (hooked_snapshot, 0xA61C0, both copies at the same point), used by the next spawn.
+// Only the 'boss' load (fight 0, and each retry) snapshots: the later fights are loaded by the
+// results screen's proc B0EA7F with `load 'wXXx' -c #boss -n 1`, and a nonzero -n skips the load
+// handler's `or [0x1540058],0x10` (0x7E8B5..0x7E8D4), the flag the sequencer's snapshot call needs
+// (0x69F6A..0x69F74). So a new fight is also found at the epoch start (boss_fight_epoch): the fight
+// index $V0_1512 differs from the last fight's (g_boss_last_fight, -1 at a start: p2_state_reset).
+// Later rebuilds in the same fight (cutscene cuts) keep P2's own state as usual.
+bool g_boss_fresh = false;
+int g_boss_last_fight = -1; char g_boss_last_area[16] = "";
 unsigned char g_p2_persist[kBlockSaveSize];
 void p2_ckpt_restore();
 bool g_p2_ckpt_pending = false;   // CONTINUE chosen while P2 still existed: restore after its teardown save
@@ -499,7 +532,10 @@ void p2_ckpt_restore() {   // no snapshot since the load: the checkpoint is the 
     if (g_p2_ckpt_ok) { std::memcpy(g_p2_persist, g_p2_ckpt, kBlockSaveSize); g_p2_persist_ok = true; }
     else g_p2_persist_ok = false;
 }
-void p2_state_reset() { g_p2_ckpt_ok = false; g_p2_persist_ok = false; g_p2_conf = InvConf{}; g_p2_conf_ckpt = InvConf{}; }
+void p2_state_reset() {
+    g_p2_ckpt_ok = false; g_p2_persist_ok = false; g_p2_conf = InvConf{}; g_p2_conf_ckpt = InvConf{};
+    g_boss_last_fight = -1; g_boss_last_area[0] = 0;   // Boss Survival: the next epoch's fight is a new one (boss_fight_epoch)
+}
 void p2_persist_restore() {
     if (!g_p2_persist_on || g_block_swap_full || !g_p2_persist_ok) return;
     for (auto& r : kBlockPlayerRanges)
@@ -3966,8 +4002,13 @@ Value p2_spawn(const Value& p) {
     save_globals(g_p2_saved);
     load_globals(g_p1_saved);
     if (auto* q = p2_saved_global(0x16E9950)) std::memset(q, 0, 0xC);   // P2 starts with no pending life changes
-    p2_persist_restore();
-    if (g_p2_persist_on && g_p2_persist_ok && !g_block_swap_full) {   // the player's life is work+0x8D2 (the ctor copied P1's)
+    bool boss_fresh = g_boss_fresh && boss_survival();
+    g_boss_fresh = false;
+    if (boss_fresh) {
+        int16_t life; std::memcpy(&life, g_p2_saved.block + 0xFA, 2);
+        logf("P2 spawn: Boss Survival fight %d: P2 takes this fight's loadout and life (%d) from P1's block, not its own from the last fight", boss_fight_index(), life);
+    } else p2_persist_restore();
+    if (!boss_fresh && g_p2_persist_on && g_p2_persist_ok && !g_block_swap_full) {   // the player's life is work+0x8D2 (the ctor copied P1's)
         int16_t life; std::memcpy(&life, g_p2_saved.block + 0xFA, 2);
         if (life < 1) life = 1;
         *reinterpret_cast<int16_t*>(actor + 0x8D2) = life;
@@ -9654,7 +9695,21 @@ uint32_t ls_world(char* area16) {
     std::memset(b + 6, 0, 0x16);   // +6..+0x1B: per-PC fields the start routine keeps from the old block (options)
     if (area16) { std::memcpy(area16, blk + 0x2C, 15); area16[15] = 0; }
     uint32_t h = fnv(b, sizeof b);
+    // Boss Survival: the fight index $V0_1512 (GCL variables, not in the block) picks the next fight's
+    // stage at each results screen; two copies with different values would part after this fight.
+    if (boss_resident()) { int f = boss_fight_index(); h = (h ^ static_cast<uint32_t>(f + 1)) * 16777619u; }
     return h ? h : 1;
+}
+// Boss Survival state on this copy, for the logs (both copies print it at each epoch start: the
+// first-run checks of the fight index, the difficulty and the options, which the world id skips).
+void boss_log(const char* when) {
+    if (!boss_survival()) return;
+    unsigned char* blk = state_block(); unsigned char* v = gcl_v0();
+    char res[16] = "-", area[16] = "-";
+    if (blk) { std::memcpy(res, blk + 0x1C, 15); res[15] = 0; std::memcpy(area, blk + 0x2C, 15); area[15] = 0; }
+    logf("boss survival: %s: fight %d, resident %s, area %s, $SB_10 %d, +6 & 0x2EC %04X, status bit 24 %d, $V0 hash %08X",
+         when, boss_fight_index(), res, area, blk ? *reinterpret_cast<uint16_t*>(blk + 0x10) : -1, blk ? *reinterpret_cast<uint16_t*>(blk + 6) & 0x02EC : 0,
+         (at<uint32_t>(0x1540048) >> 24) & 1, v ? fnv(v, 0x1C00) : 0);
 }
 std::string g_sync_msg, g_sync_hint;
 void ls_refuse(const char* peer_area, uint32_t peer_world) {
@@ -10972,7 +11027,10 @@ constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
 // 5: rejoin RJPROBE / RJSTATE / RJGO, a resync's LOADGO carries the epoch base (blk6) and the delay (pad_[0])
 // 6: player names (p1name in WELCOME / RJGO, p2name in HELLO / RJPROBE settings text)
 // 7: lockstep 'M2L5' (input entry bytes 0xA..0xF are the mouse block; the "mouselook" setting)
-constexpr uint32_t kLobbyProto = 7;
+// 8: NEWGAME pad_[1] is the start kind (kNgBoss = Boss Survival: arg[0] character, arg[1] difficulty
+//    row, arg[2] the fight index $V0_1512, arg[3] 1 when arg[2] is set; blk6 is blk+6 & 0x02EC)
+constexpr uint32_t kLobbyProto = 8;
+constexpr uint8_t kNgStory = 0, kNgBoss = 1;   // LP_NEWGAME pad_[1]
 enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK,
                  LP_RJPROBE, LP_RJSTATE, LP_RJGO };   // 18..20: rejoin after a drop (rejoin_handle)
 #pragma pack(push, 1)
@@ -11600,6 +11658,44 @@ void hooked_ngdie(unsigned char* sm) {
         lobby_send(LP_NEWGAME);
     }
 }
+// Host: Boss Survival (SPECIAL -> BOSS SURVIVAL -> FIGHT AS RAIDEN / SNAKE -> difficulty). The title
+// script's D380D0 builds the boss_menu actor (ctor 0xE2270, 0x180 bytes; command #D44DC7 = 0xE1C70 saved
+// blk+6 to [0x17B49E8] first) with -p 0B7FA4 at +0x5C. Its update 0xE1990 switches on the state dword
+// +0x74 (1 main list, 2 difficulty list, 3 options, 4 closing: 0xA8B30(self) at 0xE1AF9, which runs the
+// die); +0x8C is the main-list row (the ctor sets 3, EXIT: 0xE2413), +0xAC the difficulty row (ctor 1:
+// 0xE2302). A confirmed difficulty copies +0x8C to +0x60 (0xE1B3B) and sets state 4; EXIT sets +0x60 -1
+// (0xE1B8E) and state 4. The die 0xE1D10 rewrites blk+6's option bits 0x02EC from +0x94..+0xA4
+// (0xE1D25..0xE1DC9) and, when +0x5C > 1 (unsigned), calls 0xA7920(+0x5C, {6, {(int64)+0x60,
+// (int64)+0xAC}}) (0xE1DCD..0xE1E03) for EXIT too. Proc 0B7FA4: arg1 -1 back to SPECIAL; else arg2 0 / 1 / 2
+// sets $SB_10 (blk+0x10) 10 / 20 / 40 and arg1 0 / 1 loads 'boss' as Raiden (r_rai_b) / Snake (r_sna_b).
+// A character pick (+0x60 0 or 1, state 4) is sent to the guest as LP_NEWGAME kind kNgBoss.
+SafetyHookInline g_bossdie_hook;
+void hooked_bossdie(unsigned char* a) {
+    uint32_t proc = *reinterpret_cast<uint32_t*>(a + 0x5C);
+    int ch = *reinterpret_cast<int*>(a + 0x60), diff = *reinterpret_cast<int*>(a + 0xAC), st = *reinterpret_cast<int*>(a + 0x74);
+    int fight = boss_fight_index();   // before the proc, as the guest has it before its own
+    g_bossdie_hook.call<void>(a);
+    bool start = proc > 1 && (ch == 0 || ch == 1) && st == 4;   // st 4: closed by its own update, not torn down with the title
+    logf("lobby: boss menu die (proc %X, choice %d, difficulty %d, state %d)%s", proc, ch, diff, st, start ? ": BOSS SURVIVAL starts" : "");
+    if (!start) return;
+    g_last_save.clear(); g_last_save_src = 0; g_saved_since_load = false; sync_reset("boss survival");
+    p2_state_reset();   // P2 does not carry an earlier game's state into the fights
+    if (g_nosave) { g_nosave = false; logf("save: saving is on again (boss survival)"); }
+    if (g_lobby_state == 3 && g_ls_role == 1) {
+        auto* blk = state_block();
+        g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.seq = ++g_lobby_seq; g_lobby_newgame.proc = static_cast<int32_t>(proc);
+        g_lobby_newgame.pad_[1] = kNgBoss;
+        g_lobby_newgame.arg[0] = static_cast<int16_t>(ch); g_lobby_newgame.arg[1] = static_cast<int16_t>(diff);
+        g_lobby_newgame.arg[2] = static_cast<int16_t>(fight); g_lobby_newgame.arg[3] = fight >= 0 ? 1 : 0;
+        host_pick_delay(g_lobby_newgame);   // pad_[0]
+        g_lobby_newgame.blk6 = blk ? *reinterpret_cast<uint16_t*>(blk + 6) & 0x02ECu : 0;   // after the die wrote them
+        g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev();
+        g_lobby_msg = "STARTING";
+        logf("lobby: BOSS SURVIVAL (proc %X, %s, difficulty %d, fight %d, +6 bits %04X, $SB_10 %d) sent to the guest", proc, ch ? "Snake" : "Raiden", diff, fight,
+             g_lobby_newgame.blk6, blk ? *reinterpret_cast<uint16_t*>(blk + 0x10) : -1);
+        lobby_send(LP_NEWGAME);
+    }
+}
 // Guest: start the same game as the host (on the idle main menu).
 // The host's LOAD GAME goes through the title script, which stops the title music (sd_set 0x01FFFF0B,
 // twice) before the start routine 0xDB1F0. The guest (and a resync / rejoin restart, both copies)
@@ -11619,15 +11715,40 @@ void lobby_apply_newgame() {
     g_lobby_pending_newgame = false;
     g_last_save.clear(); g_last_save_src = 0; g_saved_since_load = false; sync_reset("new game");
     auto& n = g_lobby_newgame;
-    if (auto* blk = state_block()) {
-        auto& w6 = *reinterpret_cast<uint16_t*>(blk + 6); w6 = static_cast<uint16_t>((w6 & ~0x0824u) | n.blk6);
-        auto& w = *reinterpret_cast<uint16_t*>(blk + 0x158A); w = static_cast<uint16_t>((w & ~3u) | n.blk158a);
+    if (n.pad_[1] == kNgBoss) {   // Boss Survival: what the host's boss menu die did (hooked_bossdie)
+        p2_state_reset();
+        if (auto* blk = state_block()) {
+            auto& w6 = *reinterpret_cast<uint16_t*>(blk + 6);
+            at<uint16_t>(0x17B49E8) = w6;   // as the host's command #D44DC7 (0xE1C70) when its boss menu opened (read back on EXIT, #5C526A)
+            w6 = static_cast<uint16_t>((w6 & ~0x02ECu) | (n.blk6 & 0x02ECu));
+        }
+        if (n.arg[3] == 1) {
+            if (unsigned char* v = gcl_v0()) {
+                uint16_t& f = *reinterpret_cast<uint16_t*>(v + 0x1512);
+                if (f != static_cast<uint16_t>(n.arg[2])) logf("lobby: boss fight index $V0_1512 %u -> the host's %d", f, n.arg[2]);
+                f = static_cast<uint16_t>(n.arg[2]);
+            }
+        }
+        // the 2-value argv of the die's own call (0xE1DD5..0xE1DFE): word 6 at +0, the values (int64) at +8
+        alignas(16) int64_t vals[2] = {n.arg[0], n.arg[1]};
+        alignas(16) struct { uint16_t count; uint8_t pad_[6]; int64_t* p; } argv{6, {}, vals};
+        logf("lobby: starting the host's BOSS SURVIVAL (proc %X, %s, difficulty %d, fight %d, +6 bits %04X)", n.proc, n.arg[0] ? "Snake" : "Raiden", n.arg[1], n.arg[2], n.blk6);
+        // The host's title song stopped when SPECIAL opened (598DB5: command #F2EEDC -c 0x01FFFF0B);
+        // proc 0B7FA4 and its 77D713 / 421F95 only load 'boss'. The guest is still on its main menu
+        // with the song playing, so stop it as the LOAD relay does (bgm_stop_before_load).
+        bgm_stop_before_load();
+        reinterpret_cast<int64_t (*)(int, void*)>(g_base + 0x0A7920)(n.proc, &argv);
+    } else {
+        if (auto* blk = state_block()) {
+            auto& w6 = *reinterpret_cast<uint16_t*>(blk + 6); w6 = static_cast<uint16_t>((w6 & ~0x0824u) | n.blk6);
+            auto& w = *reinterpret_cast<uint16_t*>(blk + 0x158A); w = static_cast<uint16_t>((w & ~3u) | n.blk158a);
+        }
+        at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000;
+        alignas(16) int64_t vals[5] = {1, n.arg[0], n.arg[1], n.arg[2], n.arg[3]};
+        alignas(16) struct { uint16_t count; uint8_t pad_[6]; int64_t* p; } argv{6, {}, vals};
+        logf("lobby: starting the host's NEW GAME (proc %X, %d %d %d %d)", n.proc, n.arg[0], n.arg[1], n.arg[2], n.arg[3]);
+        reinterpret_cast<int64_t (*)(int, void*)>(g_base + 0x0A7920)(n.proc, &argv);
     }
-    at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000;
-    alignas(16) int64_t vals[5] = {1, n.arg[0], n.arg[1], n.arg[2], n.arg[3]};
-    alignas(16) struct { uint16_t count; uint8_t pad_[6]; int64_t* p; } argv{6, {}, vals};
-    logf("lobby: starting the host's NEW GAME (proc %X, %d %d %d %d)", n.proc, n.arg[0], n.arg[1], n.arg[2], n.arg[3]);
-    reinterpret_cast<int64_t (*)(int, void*)>(g_base + 0x0A7920)(n.proc, &argv);
     reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(g_menu_drv);
     g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev(); g_lobby_open = false; g_lobby_suppress = true;
     g_lobby_msg = "STARTING";
@@ -13399,6 +13520,12 @@ SafetyHookInline g_snapshot_hook;
 void p2_ckpt_take(); void p2_ckpt_restore();
 void hooked_snapshot() {   // 0xA61C0: live -> checkpoint copy
     g_snapshot_hook.call<void>();
+    if (boss_survival()) {   // a Boss Survival fight starts: P2's next spawn takes its loadout (g_boss_fresh)
+        g_boss_fresh = true; g_p2_persist_ok = false; g_p2_conf = InvConf{};   // so the checkpoint below has no P2 state: CONTINUE builds P2 fresh too
+        unsigned char* blk = state_block();
+        logf("boss survival: area start (%.15s), fight %d, P2's next spawn takes this fight's loadout; P2 %s",
+             blk ? reinterpret_cast<const char*>(blk + 0x2C) : "-", boss_fight_index(), g_p2 ? "still built" : "not built");
+    }
     p2_ckpt_take();
 }
 void hooked_goexit(int choice) {
@@ -13582,6 +13709,27 @@ uint32_t holdtest_rand() { g_holdtest_rng ^= g_holdtest_rng << 13; g_holdtest_rn
 // The epoch starts when the player work changes; runs at the hold point every frame. The host
 // captures clock0 / frame0 / rng2 here (reads only); the guest applies the host's at its old place
 // in ls_pre_tick (ls_guest_apply), once the hold has made sure they are here.
+// Boss Survival: a new fight at the epoch start (both copies on the same tick, before P2's spawn;
+// P2's teardown save of the last fight ran at the old stage's end). The index changes at the
+// results screen, so it must change together with the area, else this epoch is still the old fight's
+// stage and the next one is the new fight. P2's next spawn takes this fight's loadout and life, and
+// its checkpoint has no P2 state (as hooked_snapshot does for the 'boss' load).
+void boss_fight_epoch() {
+    if (!boss_survival()) return;
+    int f = boss_fight_index();
+    unsigned char* blk = state_block();
+    char area[16] = "";
+    if (blk) { std::memcpy(area, blk + 0x2C, 15); area[15] = 0; }
+    if (f < 0 || f == g_boss_last_fight) return;
+    if (g_boss_last_fight >= 0 && std::strcmp(area, g_boss_last_area) == 0) {
+        logf("boss survival: fight index %d -> %d still in %s: not a new fight yet", g_boss_last_fight, f, area);
+        return;
+    }
+    logf("boss survival: fight %d starts (%s, last fight %d), P2's next spawn takes this fight's loadout", f, area, g_boss_last_fight);
+    g_boss_last_fight = f; std::memcpy(g_boss_last_area, area, sizeof area);
+    g_boss_fresh = true; g_p2_persist_ok = false; g_p2_conf = InvConf{};
+    p2_ckpt_take();
+}
 void ls_epoch_begin() {
     if (g_ls_delay < 1) g_ls_delay = 1;   // also when it arrived through the shared settings (the guest's delay; the host's may be 0)
     g_ls_delay_host = host_delay();
@@ -13612,6 +13760,8 @@ void ls_epoch_begin() {
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
             logf("lockstep: epoch %u starts (%s, delay %d, host delay %d)", g_ls_epoch, g_ls_role == 1 ? "host" : "guest", guest_delay(), host_delay());
+            boss_log("epoch start");
+            boss_fight_epoch();
             if (g_session) g_session_played = true;
             // The state block clock drifted while loading (a different number of ticks in each
             // copy); the guest takes the host's value before running tick 0.
@@ -15652,6 +15802,15 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("rejoin", rejoin_state());
         { char b[16]; std::snprintf(b, sizeof b, "%08X", g_ls_world); v.set("world", b); std::snprintf(b, sizeof b, "%08X", g_ls_peer_world); v.set("peerWorld", b); }
         v.set("area", g_ls_area); v.set("peerArea", g_ls_peer_area); v.set("lobbyDraws", static_cast<double>(g_lobby_draws));
+        {   // Boss Survival on this copy (boss_log): resident, GM_GameStatus bit 24, fight index $V0_1512, $SB_10, blk+6 option bits, $V0 area hash
+            Value b = Value::object(); unsigned char* blk = state_block(); unsigned char* gv = gcl_v0(); char t[16] = "";
+            b.set("on", boss_survival()); b.set("statusBit", ((at<uint32_t>(0x1540048) >> 24) & 1) != 0);
+            if (blk) std::memcpy(t, blk + 0x1C, 15); t[15] = 0; b.set("resident", std::string(t));
+            b.set("fight", static_cast<double>(boss_fight_index())); b.set("sb10", static_cast<double>(blk ? *reinterpret_cast<uint16_t*>(blk + 0x10) : -1));
+            b.set("opt", static_cast<double>(blk ? *reinterpret_cast<uint16_t*>(blk + 6) & 0x02EC : 0));
+            std::snprintf(t, sizeof t, "%08X", gv ? fnv(gv, 0x1C00) : 0); b.set("v0hash", std::string(t)); b.set("fresh", g_boss_fresh);
+            v.set("boss", b);
+        }
         v.set("renderRng2", static_cast<double>(g_render_rng2_changed)); v.set("rng2", static_cast<double>(at<uint32_t>(0x98AE08)));
         v.set("sceneQuiet", static_cast<double>(g_scene_quiet)); v.set("sceneHeld", g_scene_held); v.set("exitPending", g_exit_pend.on); v.set("exitWaits", static_cast<double>(g_exit_waits)); v.set("exitRuns", static_cast<double>(g_exit_runs)); v.set("exitP2Waiting", g_exit_p2_waiting); v.set("entryHeld", g_entry_held); v.set("p1FreeTicks", static_cast<double>(g_p1_free_ticks)); v.set("p2CharaChecked", static_cast<double>(g_p2_chara_checked)); v.set("p2Blocked", static_cast<double>(g_p2_blocked)); v.set("scenes", static_cast<double>(g_scene_count));
         v.set("teamRelays", static_cast<double>(g_team_relays)); v.set("teamKept", static_cast<double>(g_team_kept)); v.set("teamOpen", static_cast<double>(team_open_count()));
@@ -16190,6 +16349,8 @@ DWORD WINAPI worker(LPVOID) {
         logf("lobby: main menu driver hook (0x0DBD20) %s", hook(g_menudrv_hook, 0x0DBD20, md_bytes, sizeof md_bytes, &hooked_menudrv));
         static const unsigned char ng_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57};
         logf("lobby: NEW GAME submenu die hook (0x0DE1D0) %s", hook(g_ngdie_hook, 0x0DE1D0, ng_bytes, sizeof ng_bytes, &hooked_ngdie));
+        static const unsigned char bd_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x70};   // push rbx; sub rsp,0x70 (the RIP-relative load follows at +6)
+        logf("lobby: boss menu die hook (0x0E1D10) %s", hook(g_bossdie_hook, 0x0E1D10, bd_bytes, sizeof bd_bytes, &hooked_bossdie));
         static const unsigned char sd_bytes[] = {0x40, 0x53, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x28};
         logf("lobby: save decode hook (0x0DA8B0) %s", hook(g_savedec_hook, 0x0DA8B0, sd_bytes, sizeof sd_bytes, &hooked_savedec));
         static const unsigned char ls_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10};
