@@ -10,12 +10,18 @@ SNAKE at difficulty row --diff instead, and the run checks the Boss Survival sta
 started, both copies in the same first fight with the boss resident and GM_GameStatus bit 24, the same
 world, difficulty ($SB_10), option bits and fight index, P2 spawned, then --ticks of lockstep with no
 mismatch (exit codes 6..10, see boss_checks).
---fight N (boss chapters): before the boss menu, the host's Boss Survival fight index $V0_1512 is set to N
-with the bridge's boss.fight (the boss menu's start relays it to the guest). The first stage is always
-'boss' (Olga) whatever N is: N picks that stage's card and loadout and the fight after it (N + 1), so
-N 0 is a clean Olga run (it also undoes an index an earlier run left in this game session). N 7 ends
-the run after Olga (the final results; no next fight) and N 6 takes another fade branch: a warning is
-printed for them. The mod refuses boss.fight once the lobby session's first epoch has run.
+--fight N (boss chapters): before the boss menu, the host asks for the Boss Survival fight index
+$V0_1512 N with the bridge's boss.fight. The 'boss' stage's script zeroes the GCL variables and the
+index after the start (its proc A32546), so the mod puts N in later, on both copies at the first
+fight's epoch start (coop.cpp boss_fight_override; the start relays it to the guest), before the world
+check, which mixes the index in. The check here reads the index after that world check, once neither
+copy has the override pending (ls.state boss.fightOvr -1, boss.fightOvrDone N). The first fight is
+always Olga's (w00b) whatever N is: her stage card and loadout are fight 0's, N picks her results' slot
+and the fight after her (N + 1), so N 0 is a plain Olga run. To reach fight N (1..7), start with
+--fight N-1 and then run boss_reach.py --fight N (it defeats Olga through boss.kill). A retry after a
+death reloads 'boss' and undoes the override. N 7 ends the run after Olga (the final results; no next fight) and N 6 takes
+another fade branch: a warning is printed for them. The mod refuses boss.fight once the lobby
+session's first epoch has run.
 Usage: python3 -I lobby_test.py [--chapter tanker-plant|tanker|plant|bossraiden|bosssnake] [--diff 0|1|2] [--fight N] [--ticks N] [--load [--up N] [--area AREA]] [--p2look LABEL] [--p1look LABEL|area]"""
 import argparse
 import os
@@ -217,6 +223,12 @@ def boss_checks(host, guest, a, logpos):
     print(f"world: guest {gst['world']} ({gst['area']}), host's {gst['peerWorld']} ({gst['peerArea']}); host {hst['world']}; off host {hst['off']} guest {gst['off']}", flush=True)
     if gst["world"] != gst["peerWorld"] or gst["off"] or hst["off"]:
         print("FAILED: the world check refused (Risk A: diff the blocks with tools/state_diff.py; Risk B: compare the fight index above)"); return 8
+    # the fight index after the world check: a --fight override is put in at the epoch start, before the
+    # world id (host: ls_epoch_begin, guest: ls_guest_apply); wait until neither copy still has it pending
+    for _ in range(20 if a.fight is not None else 1):
+        bs = [c.mod.call("ls.state").get("boss", {}) for c in cs]
+        if all(b.get("fightOvr", -1) == -1 for b in bs): break
+        time.sleep(0.5)
     if bs[0].get("sb10") != bs[1].get("sb10") or bs[0].get("sb10") != BOSS_SB10[a.diff]:
         print(f"FAILED: $SB_10 host {bs[0].get('sb10')} guest {bs[1].get('sb10')}, expected {BOSS_SB10[a.diff]} for --diff {a.diff}"); return 10
     if bs[0].get("opt") != bs[1].get("opt"):
@@ -224,7 +236,11 @@ def boss_checks(host, guest, a, logpos):
     if bs[0].get("fight") != bs[1].get("fight"):
         print(f"FAILED: fight index $V0_1512 host {bs[0].get('fight')} guest {bs[1].get('fight')} (Risk B)"); return 10
     if a.fight is not None and bs[0].get("fight") != a.fight:
-        print(f"FAILED: fight index $V0_1512 {bs[0].get('fight')} on both, --fight {a.fight} was set"); return 10
+        print(f"FAILED: fight index $V0_1512 {bs[0].get('fight')} on both, --fight {a.fight} was set "
+              f"(override pending host {bs[0].get('fightOvr')} guest {bs[1].get('fightOvr')}, put in host {bs[0].get('fightOvrDone')} guest {bs[1].get('fightOvrDone')}; "
+              "see the 'boss: fight index' log lines)"); return 10
+    if a.fight is not None and any(b.get("fightOvrDone") != a.fight for b in bs):
+        print(f"FAILED: the --fight {a.fight} override was not put in on both (host {bs[0].get('fightOvrDone')}, guest {bs[1].get('fightOvrDone')})"); return 10
     print(f"fight index $V0_1512 {bs[0].get('fight')} on both; $V0 hash host {bs[0].get('v0hash')} guest {bs[1].get('v0hash')}"
           f"{'' if bs[0].get('v0hash') == bs[1].get('v0hash') else ' (differ: other GCL variables are not the same; watch the later fights)'}", flush=True)
     for c in cs: c.shot("bossstart")
@@ -245,7 +261,7 @@ def boss_checks(host, guest, a, logpos):
     print(f"P2 built on both at tick host {sts[0]['tick']} guest {sts[1]['tick']}", flush=True)
     for c in cs:
         for ln in log_since(c.game, logpos[c.game]).splitlines():
-            if "P2 spawn: Boss Survival" in ln or "boss survival: " in ln or "lockstep: P2 spawn" in ln or "lockstep: REFUSED" in ln or "lockstep: world" in ln:
+            if "P2 spawn: Boss Survival" in ln or "boss survival: " in ln or "lockstep: P2 spawn" in ln or "lockstep: REFUSED" in ln or "lockstep: world" in ln or "boss: fight index" in ln:
                 print(f"{c.game} log: {ln.strip()}", flush=True)
     return 0
 
@@ -255,8 +271,9 @@ def main():
     ap.add_argument("--chapter", default="plant", choices=sorted(CHAPTER_ROW) + sorted(BOSS_CH))
     ap.add_argument("--diff", type=int, default=1, choices=(0, 1, 2), help="Boss Survival difficulty row (the list opens on row 1)")
     ap.add_argument("--fight", type=int, default=None, choices=range(8), metavar="0..7",
-                    help="boss chapters: set the host's fight index $V0_1512 (bridge boss.fight) before the boss menu; "
-                    "the first stage is still Olga's ('boss'), see the docstring")
+                    help="boss chapters: the fight index $V0_1512 for this start (bridge boss.fight on the host before the boss menu, "
+                    "put in on both copies at the first fight's epoch start); the first stage is still Olga's ('boss'): "
+                    "--fight N-1 then boss_reach.py --fight N reaches fight N, see the docstring")
     ap.add_argument("--p2wait", type=float, default=90, help="Boss Survival: seconds to wait for P2's spawn after both players exist")
     ap.add_argument("--ticks", type=int, default=600, help="lockstep ticks to watch after P2 spawns")
     ap.add_argument("--p2look", default="any", help="look label the guest picks in the P2 LOOK row's list (see the bridge's lobby.looks, e.g. dvr sna tng gtk; "
@@ -328,8 +345,8 @@ def main():
                 r = host.mod.call("boss.fight", {"n": a.fight})
             except Exception as e:   # an older build without the command, or lockstep running
                 print(f"FAILED: boss.fight {a.fight} on the host: {e}"); return 1
-            print(f"host fight index $V0_1512 {r.get('old')} -> {r.get('new')} (boss.fight)"
-                  f"{'; the first stage is still Olga' if a.fight else ''}", flush=True)
+            print(f"host fight index override {r.get('new')} asked for (boss.fight; $V0_1512 now {r.get('old')}): "
+                  f"put in on both copies at the first fight's epoch start{'; the first stage is still Olga' if a.fight else ''}", flush=True)
             if a.fight == 7:
                 print("WARNING: --fight 7 ends the Boss Survival run after Olga (final results, no next fight)", flush=True)
             elif a.fight == 6:
@@ -361,7 +378,7 @@ def main():
         print(f"host log: {sent[-1].strip() if sent else 'no BOSS SURVIVAL send line'}", flush=True)
         print(f"guest log: {got[-1].strip() if got else 'no BOSS SURVIVAL start line'}", flush=True)
         for ln in gl.splitlines():
-            if "boss fight index" in ln: print(f"guest log: {ln.strip()}", flush=True)
+            if "boss fight index" in ln or "fight index override" in ln: print(f"guest log: {ln.strip()}", flush=True)
         if not sent or not got:
             print("FAILED: the Boss Survival start was not sent / applied (see the lobby log lines)"); return 6
     time.sleep(3)

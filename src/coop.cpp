@@ -250,8 +250,9 @@ bool boss_survival() { return boss_resident(); }
 // GCL variable area 0 ($V0_xxx in the decoded scripts): [0x949330] + offset (the variable resolver
 // 0xA5CBF..0xA5CF1: area (code >> 20) & 0xF; 8 -> the state block [0x949340], 1 -> 0x1670320, else
 // [0x949330]; 0x1C00 bytes, its checkpoint copy is [0x949338]). $V0_1512 is the Boss Survival fight
-// index (0 Olga .. 7; the boss stages only increment it, at each fight's results); $V0_1514 follows,
-// so it is at most a word.
+// index (0 Olga .. 7; the 'boss' stage's main zeroes the whole area and sets it to 0 at each start,
+// see boss_fight_override; the fight stages only increment it, at each fight's results); $V0_1514
+// follows, so it is at most a word.
 unsigned char* gcl_v0() { return at<unsigned char*>(0x949330); }
 int boss_fight_index() { unsigned char* v = gcl_v0(); return v ? *reinterpret_cast<uint16_t*>(v + 0x1512) : -1; }
 
@@ -450,6 +451,17 @@ bool g_p2_persist_on = true, g_p2_persist_ok = false;
 // Later rebuilds in the same fight (cutscene cuts) keep P2's own state as usual.
 bool g_boss_fresh = false;
 int g_boss_last_fight = -1; char g_boss_last_area[16] = "";
+// Test override of the fight index (bridge boss.fight; put in by boss_fight_override). -1: none.
+int g_boss_fight_req = -1;        // host: boss.fight's n, taken by the next BOSS SURVIVAL start (hooked_bossdie)
+int g_boss_fight_ovr = -1;        // both copies: this start's override (the guest's from LP_NEWGAME pad_[2]), put in once
+int g_boss_fight_ovr_done = -1;   // the override put in since the last start (ls.state boss.fightOvrDone)
+// A story start, a load, the session's end or a lobby left: a test override not yet put in is dropped
+// (it never reaches a later game or session). Both copies pass the same starts and loads.
+void boss_fight_override_drop(const char* why) {
+    if (g_boss_fight_req >= 0 || g_boss_fight_ovr >= 0) logf("boss: fight index override dropped (%s; request %d, pending %d)", why, g_boss_fight_req, g_boss_fight_ovr);
+    g_boss_fight_req = g_boss_fight_ovr = -1;
+    g_boss_fight_ovr_done = -1;   // ls.state shows no override for the game or session that follows
+}
 unsigned char g_p2_persist[kBlockSaveSize];
 void p2_ckpt_restore();
 bool g_p2_ckpt_pending = false;   // CONTINUE chosen while P2 still existed: restore after its teardown save
@@ -12720,7 +12732,9 @@ constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
 // 8: NEWGAME pad_[1] is the start kind (kNgBoss = Boss Survival: arg[0] character, arg[1] difficulty
 //    row, arg[2] the fight index $V0_1512, arg[3] 1 when arg[2] is set; blk6 is blk+6 & 0x02EC)
 // 9: lockstep 'M2L6' (p2look: the host's P2 look for the epoch, adopted by the guest before its tick 0)
-constexpr uint32_t kLobbyProto = 9;
+// 10: NEWGAME kNgBoss pad_[2] is the test fight-index override (bridge boss.fight): 1 + n, 0 none
+//    (boss_fight_override; arg[2] / arg[3] keep their meaning)
+constexpr uint32_t kLobbyProto = 10;
 constexpr uint8_t kNgStory = 0, kNgBoss = 1;   // LP_NEWGAME pad_[1]
 enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK,
                  LP_RJPROBE, LP_RJSTATE, LP_RJGO };   // 18..20: rejoin after a drop (rejoin_handle)
@@ -13190,6 +13204,7 @@ void lobby_leave(const char* why) {
     g_lobby_msg = why;
     g_lobby_state = 0;
     g_lobby_pending_load = g_lobby_pending_newgame = false;   // a start that arrived before leaving must not run later
+    boss_fight_override_drop("lobby left");
     sync_reset("lobby left");
     g_session = false;
     if (!g_ls_work) { g_ls_role = 0; }
@@ -13363,6 +13378,7 @@ void hooked_ngdie(unsigned char* sm) {
     int16_t args[4]; std::memcpy(args, sm + 0x90, 8);
     g_ngdie_hook.call<void>(sm);
     if (result == 1 && proc > 1) { g_last_save.clear(); g_last_save_src = 0; g_saved_since_load = false; sync_reset("new game"); if (g_nosave) { g_nosave = false; logf("save: saving is on again (a new game)"); } }
+    if (result == 1 && proc > 1) boss_fight_override_drop("a story start");   // boss.fight is for Boss Survival only
     if (g_lobby_state == 3 && g_ls_role == 1 && result == 1 && proc > 1) {
         auto* blk = state_block();
         g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.seq = ++g_lobby_seq; g_lobby_newgame.proc = proc;
@@ -13386,7 +13402,9 @@ void hooked_ngdie(unsigned char* sm) {
 // (0xE1D25..0xE1DC9) and, when +0x5C > 1 (unsigned), calls 0xA7920(+0x5C, {6, {(int64)+0x60,
 // (int64)+0xAC}}) (0xE1DCD..0xE1E03) for EXIT too. Proc 0B7FA4: arg1 -1 back to SPECIAL; else arg2 0 / 1 / 2
 // sets $SB_10 (blk+0x10) 10 / 20 / 40 and arg1 0 / 1 loads 'boss' as Raiden (r_rai_b) / Snake (r_sna_b).
-// A character pick (+0x60 0 or 1, state 4) is sent to the guest as LP_NEWGAME kind kNgBoss.
+// A character pick (+0x60 0 or 1, state 4) is sent to the guest as LP_NEWGAME kind kNgBoss. A test
+// override from boss.fight (g_boss_fight_req) becomes this start's g_boss_fight_ovr on the host and
+// travels in pad_[2] (1 + n; 0, as before, for a start without one); boss_fight_override puts it in.
 SafetyHookInline g_bossdie_hook;
 void hooked_bossdie(unsigned char* a) {
     uint32_t proc = *reinterpret_cast<uint32_t*>(a + 0x5C);
@@ -13399,17 +13417,22 @@ void hooked_bossdie(unsigned char* a) {
     g_last_save.clear(); g_last_save_src = 0; g_saved_since_load = false; sync_reset("boss survival");
     p2_state_reset();   // P2 does not carry an earlier game's state into the fights
     if (g_nosave) { g_nosave = false; logf("save: saving is on again (boss survival)"); }
+    g_boss_fight_ovr = g_boss_fight_req; g_boss_fight_req = -1; g_boss_fight_ovr_done = -1;   // this start's test override (-1: none, the usual start)
+    if (g_boss_fight_ovr >= 0) logf("boss: this start takes the fight index override %d (boss.fight): put in at the first fight's epoch start", g_boss_fight_ovr);
     if (g_lobby_state == 3 && g_ls_role == 1) {
         auto* blk = state_block();
         g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.seq = ++g_lobby_seq; g_lobby_newgame.proc = static_cast<int32_t>(proc);
         g_lobby_newgame.pad_[1] = kNgBoss;
+        g_lobby_newgame.pad_[2] = static_cast<uint8_t>(g_boss_fight_ovr + 1);   // 0 without an override, as before
         g_lobby_newgame.arg[0] = static_cast<int16_t>(ch); g_lobby_newgame.arg[1] = static_cast<int16_t>(diff);
         g_lobby_newgame.arg[2] = static_cast<int16_t>(fight); g_lobby_newgame.arg[3] = fight >= 0 ? 1 : 0;
         host_pick_delay(g_lobby_newgame);   // pad_[0]
         g_lobby_newgame.blk6 = blk ? *reinterpret_cast<uint16_t*>(blk + 6) & 0x02ECu : 0;   // after the die wrote them
         g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev();
         g_lobby_msg = "STARTING";
-        logf("lobby: BOSS SURVIVAL (proc %X, %s, difficulty %d, fight %d, +6 bits %04X, $SB_10 %d) sent to the guest", proc, ch ? "Snake" : "Raiden", diff, fight,
+        char ovr[32] = "";
+        if (g_boss_fight_ovr >= 0) std::snprintf(ovr, sizeof ovr, ", override %d", g_boss_fight_ovr);
+        logf("lobby: BOSS SURVIVAL (proc %X, %s, difficulty %d, fight %d%s, +6 bits %04X, $SB_10 %d) sent to the guest", proc, ch ? "Snake" : "Raiden", diff, fight, ovr,
              g_lobby_newgame.blk6, blk ? *reinterpret_cast<uint16_t*>(blk + 0x10) : -1);
         lobby_send(LP_NEWGAME);
     }
@@ -13443,10 +13466,13 @@ void lobby_apply_newgame() {
         if (n.arg[3] == 1) {
             if (unsigned char* v = gcl_v0()) {
                 uint16_t& f = *reinterpret_cast<uint16_t*>(v + 0x1512);
-                if (f != static_cast<uint16_t>(n.arg[2])) logf("lobby: boss fight index $V0_1512 %u -> the host's %d", f, n.arg[2]);
-                f = static_cast<uint16_t>(n.arg[2]);
+                if (f != static_cast<uint16_t>(n.arg[2])) logf("lobby: boss fight index $V0_1512 %u -> the host's %d (the 'boss' stage's main resets it to 0)", f, n.arg[2]);
+                f = static_cast<uint16_t>(n.arg[2]);   // (the 'boss' stage's main zeroes it again: boss_fight_override)
             }
         }
+        // the host's test override (pad_[2] = 1 + n, 0 none), put in at the first fight's epoch start as on the host
+        g_boss_fight_ovr = n.pad_[2] >= 1 && n.pad_[2] <= 8 ? n.pad_[2] - 1 : -1; g_boss_fight_req = -1; g_boss_fight_ovr_done = -1;
+        if (g_boss_fight_ovr >= 0) logf("boss: this start takes the host's fight index override %d (boss.fight): put in at the first fight's epoch start", g_boss_fight_ovr);
         // the 2-value argv of the die's own call (0xE1DD5..0xE1DFE): word 6 at +0, the values (int64) at +8
         alignas(16) int64_t vals[2] = {n.arg[0], n.arg[1]};
         alignas(16) struct { uint16_t count; uint8_t pad_[6]; int64_t* p; } argv{6, {}, vals};
@@ -13457,6 +13483,7 @@ void lobby_apply_newgame() {
         bgm_stop_before_load();
         reinterpret_cast<int64_t (*)(int, void*)>(g_base + 0x0A7920)(n.proc, &argv);
     } else {
+        boss_fight_override_drop("a story start");
         if (auto* blk = state_block()) {
             auto& w6 = *reinterpret_cast<uint16_t*>(blk + 6); w6 = static_cast<uint16_t>((w6 & ~0x0824u) | n.blk6);
             auto& w = *reinterpret_cast<uint16_t*>(blk + 0x158A); w = static_cast<uint16_t>((w & ~3u) | n.blk158a);
@@ -13496,6 +13523,7 @@ void p2_state_reset();
 int hooked_loadstart() {   // 0xDB1F0
     sync_reset("load start");
     p2_state_reset();   // a new load: P2 starts from the loaded state, not from an earlier game
+    boss_fight_override_drop("a load start");   // (not on the Boss Survival start path: proc 0B7FA4 and B0EA7F use the load command)
     auto* blk = state_block();
     logf("lobby: load start 0xDB1F0 from %p (block +6 %04X +8 %08X +0x158A %04X)", __builtin_return_address(0),
          blk ? *reinterpret_cast<uint16_t*>(blk + 6) : 0, blk ? *reinterpret_cast<uint32_t*>(blk + 8) : 0, blk ? *reinterpret_cast<uint16_t*>(blk + 0x158A) : 0);
@@ -15309,8 +15337,19 @@ void hooked_snapshot() {   // 0xA61C0: live -> checkpoint copy
     if (boss_survival()) {   // a Boss Survival fight starts: P2's next spawn takes its loadout (g_boss_fresh)
         g_boss_fresh = true; g_p2_persist_ok = false; g_p2_conf = InvConf{};   // so the checkpoint below has no P2 state: CONTINUE builds P2 fresh too
         unsigned char* blk = state_block();
-        logf("boss survival: area start (%.15s), fight %d, P2's next spawn takes this fight's loadout; P2 %s",
-             blk ? reinterpret_cast<const char*>(blk + 0x2C) : "-", boss_fight_index(), g_p2 ? "still built" : "not built");
+        bool boss_stage = blk && std::memcmp(blk + 0x2C, "boss", 5) == 0;
+        logf("boss survival: area start (%.15s), fight %d%s, P2's next spawn takes this fight's loadout; P2 %s",
+             blk ? reinterpret_cast<const char*>(blk + 0x2C) : "-", boss_fight_index(), boss_stage ? " (before the 'boss' stage's main resets it to 0)" : "",
+             g_p2 ? "still built" : "not built");
+        // The 'boss' stage (a start, and the retry of the fail proc B46FB8: -r #CC18FD -> B87B8E, load
+        // 'boss') always goes on to Olga with index 0 (its main: A32546), so the next epoch's fight is a new
+        // one, as at a start (p2_state_reset). Without this, a retry after a boss.fight override n (put in
+        // at w00b's epoch: last fight n in w00b) logs Olga's 0 as "still in w00b", and the fight after her
+        // (index 1 again) equals the last fight n == 1: boss_fight_epoch returns early, P2 gets its Olga state
+        // instead of the new fight's loadout and no P2 checkpoint is taken. Both copies run the same 'boss'
+        // load and its snapshots (VERIFIED in run3's logs: two "area start (boss)" lines on each copy), and
+        // only the next epoch start reads these. A retry does not put the override in again: it is spent.
+        if (boss_stage) { g_boss_last_fight = -1; g_boss_last_area[0] = 0; }
     }
     p2_ckpt_take();
 }
@@ -15500,6 +15539,41 @@ uint32_t holdtest_rand() { g_holdtest_rng ^= g_holdtest_rng << 13; g_holdtest_rn
 // results screen, so it must change together with the area, else this epoch is still the old fight's
 // stage and the next one is the new fight. P2's next spawn takes this fight's loadout and life, and
 // its checkpoint has no P2 state (as hooked_snapshot does for the 'boss' load).
+// Test override of the fight index (bridge boss.fight). Why not at the title: the 'boss' stage's
+// script (scenerio_stage_boss.gcx, its stage manifest's only GCX) ends its main with CALL
+// A32546($V0_1FC $SB_10) (@7FE), and A32546 runs command #053DA0 (@1D3; 0x5C42A0 -> 0xA5DD0: memset of
+// [0x949330] 0x1C00 at 0xA5E05..0xA5E14, then the live area copied to its checkpoint copy [0x949338] at
+// 0xA5EB4..0xA5EC8), then $V0_1512 = 0 (@1F1), before its chara #F466B6 -b $V0_1512 -n #B0EA7F (@4D7)
+// runs B0EA7F (index 0: load 'w00b' -c #boss -n 1, Olga). That main runs after both of the 'boss' load's
+// area-start snapshots (which still log the relayed index). So the index is put in after that: once,
+// at the epoch start of the first stage with a player (w00b; the 'boss' stage has none), on each copy
+// in ls_epoch_begin right after the epoch number, before self_epoch_reset (P2's epoch-start copy of the
+// variable areas, g_self_a0), boss_log / boss_fight_epoch and the world id (which mixes the index:
+// the host's in ls_epoch_begin, the guest's in ls_guest_apply) and the epoch's tick 0; both copies are
+// at the same epoch of the same area there and have the same n (the host's own, the guest's from
+// LP_NEWGAME pad_[2]). Olga's stage card (EA0DF1) and loadout (C23D91) were already chosen with 0, as
+// in a plain start; her results (23877F) and the next fight (586FED: n + 1 -> B0EA7F) use n. The
+// checkpoint copy [0x949338] gets n too: A32546 copied the reset area there (index 0), and a game-over
+// CONTINUE rebuilds the live area from it (0xA6120: [0x949338] -> [0x949330], 0x1C00 bytes, VERIFIED),
+// so a CONTINUE in Olga's stage keeps n as a start at n would (INFERRED not offered there: her fail proc
+// B46FB8 has retry / title). The fail proc's retry reloads 'boss', whose main resets the index to 0:
+// a retry undoes the override (and hooked_snapshot makes the next fight a new one). Without a session
+// (no lockstep) it is put in when the first player exists. Still in the 'boss' stage (no player; not
+// expected): kept for the next epoch start.
+void boss_fight_override(const char* when) {
+    if (g_boss_fight_ovr < 0) return;
+    unsigned char* blk = state_block();
+    if (!blk || std::memcmp(blk + 0x2C, "boss", 5) == 0) return;
+    int n = g_boss_fight_ovr; g_boss_fight_ovr = -1;
+    unsigned char* v = gcl_v0();
+    if (!boss_survival() || !v) { logf("boss: fight index override %d dropped at %s (not Boss Survival)", n, when); return; }
+    auto& f = *reinterpret_cast<uint16_t*>(v + 0x1512);
+    unsigned char* ck = at<unsigned char*>(0x949338);   // the checkpoint copy (0xA6120 restores from it)
+    logf("boss: fight index $V0_1512 %u -> %d at %s (epoch %u, area %.15s; test override from boss.fight; checkpoint copy %d -> %d)", f, n, when, g_ls_epoch,
+         reinterpret_cast<const char*>(blk + 0x2C), ck ? *reinterpret_cast<uint16_t*>(ck + 0x1512) : -1, ck ? n : -1);
+    f = static_cast<uint16_t>(n); g_boss_fight_ovr_done = n;
+    if (ck) *reinterpret_cast<uint16_t*>(ck + 0x1512) = static_cast<uint16_t>(n);
+}
 void boss_fight_epoch() {
     if (!boss_survival()) return;
     int f = boss_fight_index();
@@ -15531,6 +15605,7 @@ void ls_epoch_begin() {
                 g_ls_delay = sv;
             }
             ++g_ls_epoch; g_ls_gd0 = guest_delay(); g_dl_carry_have = false; dl_ctl_reset(); g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_stretch_logs = 0; g_ls_remote_max = 0; g_ls_remote_any = false; lat_epoch_reset();
+            boss_fight_override("the epoch start");   // test (boss.fight): before self_epoch_reset's variable copy, the logs, boss_fight_epoch and the world id below
             look_requeue_dropped();   // the guest: its pick that the ended epoch dropped (on both copies) is asked for again
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0; g_look_req = -1; g_look_inflight = false;
             g_ls_p2tag = 0; g_ls_peer_p2tag = 0; g_ls_p2_agreed = false;   // P2's look for this epoch: fixed below (host) / in ls_guest_apply (guest)
@@ -16792,6 +16867,7 @@ void session_end(int why, bool send_bye) {
     g_ls_role = 0; g_session = false; g_session_played = false; g_end_pending = SE_NONE;
     g_lobby_state = 0; g_lobby_open = false;
     g_lobby_pending_newgame = g_lobby_pending_load = g_lobby_blob_sending = false;
+    boss_fight_override_drop("session ended");   // a test override is the session's: not put in solo, nor in a later session
     sync_reset("session ended");
     g_ls_work = nullptr;
     g_sv_guest.have = false;
@@ -17424,44 +17500,44 @@ void register_ls_methods(coopbridge::Server& s) {
     // cache can already hold a model the other's does not yet, so a refusal here could queue the give
     // on one copy only. The reply's 'model' is what this copy's cache holds now, for information;
     // force:1 gives it anyway, the model guard then skips the build.
-    // Test (host, on the main menu before BOSS SURVIVAL starts): {n 0..7} sets the Boss Survival fight index
-    // $V0_1512 (boss_fight_index: gcl_v0() + 0x1512) on this copy; reply {old, new}. Refused while a
-    // lockstep epoch runs and anywhere in a lobby session once its first epoch ran (g_session_played):
-    // g_ls_active is false at every area load between fights, after lockstep gave up and while paused for
-    // a rejoin, and a write there would change one copy's index only (the relay is only at the boss
-    // menu's start), so 586FED would load a different next stage on each copy. hooked_bossdie reads it before the boss menu's proc and sends it to the guest
-    // (LP_NEWGAME kNgBoss arg[2]), which sets its own before the same proc. From the scripts: nothing
-    // resets $V0_1512 at a new Boss Survival start. Proc 0B7FA4 only sets $SB_10, then 77D713 / 421F95
-    // set $V0_1FC and run load 'boss' -r 'r_rai_b' / 'r_sna_b' -c #scenerio; the load command (0x7E860..
-    // 0x7E8D4) puts no -s bit 0x100 (so no checkpoint restore 0xA6120 at 0x69F81) and, with no -n, bit
-    // 0x10 (the area-start snapshot 0xA61C0 at 0x69F74 copies the live $V0 into its checkpoint copy). The
-    // 'boss' stage only increments it (586FED, after each fight's results). The only clears of the $V0
-    // area are the command #053DA0 (0x5C42A0 -> 0xA5DD0) in the story new-game procs 7CF0E5 / BBE96D and
-    // the boot init 0xA5C00 -> 0xA5F20. BUT the first stage is always 'boss', whose main builds Olga
-    // unconditionally (proc EBE05B); the index there picks only the stage card (EA0DF1), the loadout
-    // (C23D91), P2's fresh loadout (p2_spawn) and the next fight (586FED: n + 1 -> B0EA7F). So n = 0 is a
-    // clean Olga run (it also undoes an index left by an earlier run in this game session); n > 0 is NOT
-    // fight n first. Also for n > 0 in the Olga fight: the result goes to $V0_1518[9,n] / $V0_153C[8,n]
-    // (23877F @1BAE..), n == 6 takes the other fade branch (@1AD9), and n == 7 ends the run after Olga
-    // (results #35804E @1F0D; 586FED does not increment, its <= 6 test fails). Other $V0 clears: #053DA0
-    // is also in the 'select' script (main @3A1E2, procs 7CF0E5 @8731, 81F809 @87C7) and 'sselect'
-    // (@95EC), neither on the Boss Survival path. Other restores: 0xA6120 is also called by the GCL
-    // command handlers 0xDA4A0 (0xDA4E2) and 0xDB1F0 (0xDB232), from the snapshot taken at the 'boss'
-    // load, which holds the same relayed value on both copies. Starting at fight n would need its stage loaded from inside 'boss': $V0_1512 = n and
-    // the stage proc B0EA7F run through 0xA7920 on both copies at the same lockstep tick (relayed like the
-    // start); not done.
+    // Test (host, on the main menu before BOSS SURVIVAL starts): {n 0..7} asks for the Boss Survival fight
+    // index $V0_1512 (boss_fight_index: gcl_v0() + 0x1512) n in the next start; reply {old (this copy's
+    // index now), new (n), pending true}. Not written here: the 'boss' stage's main zeroes the whole $V0
+    // area and sets $V0_1512 = 0 (A32546, see boss_fight_override), after the boss menu's start and both
+    // of the 'boss' load's area-start snapshots (an index written at the title, relayed or not, was 0 on
+    // both copies by the first epoch: run3, VERIFIED in the logs and the stage's script). The request
+    // (g_boss_fight_req) is taken by the next start (hooked_bossdie: g_boss_fight_ovr), relayed to the
+    // guest in LP_NEWGAME pad_[2], and put in on both copies once, at the first fight's epoch start
+    // (boss_fight_override); a story start, a load, the session's end or leaving the lobby drops it.
+    // Refused on a lobby guest (the host's start carries it), while a lockstep epoch runs and anywhere
+    // in a lobby session once its first epoch ran (g_session_played): g_ls_active is false at every area
+    // load between fights, after lockstep gave up and while paused for a rejoin, and a request there would
+    // reach one copy only. The first stage is still always Olga's (w00b: B0EA7F runs with the reset 0,
+    // and her stage builds her unconditionally, proc EBE05B); her stage card (EA0DF1) and loadout (C23D91)
+    // are 0's (P2's fresh spawn takes P1's block, so Olga's loadout too: p2_spawn only logs n), and n
+    // picks her results' slots and the next fight (586FED: n + 1 -> B0EA7F). A retry of the fail proc
+    // reloads 'boss', which resets the index: the override is spent (hooked_snapshot). So n = 0 is a plain Olga run and n > 0 is NOT fight n first: to reach fight N,
+    // ask for N - 1 and clear Olga (tools/lobby_test.py --fight N-1, then tools/boss_reach.py --fight N).
+    // Also for n > 0 in the Olga fight: the result goes to $V0_1518[9,n] / $V0_153C[8,n] (23877F
+    // @1BAE..), n == 6 takes the other fade branch (@1AD9), and n == 7 ends the run after Olga (results
+    // #35804E @1F0D; 586FED does not increment, its <= 6 test fails). (boss.txt in the notes is boss.gcx,
+    // the #boss category script that w00b loads with; the 'boss' stage is scenerio_stage_boss.gcx.)
+    // Starting at fight n itself would need the index put in between A32546 and B0EA7F on both copies
+    // (B0EA7F would then load fight n's area); not done.
     s.Register("boss.fight", [](const Value& p) {
         int n = static_cast<int>(p.get("n").asNumber(-1));
         if (n < 0 || n > 7) throw coopbridge::Error(-32602, "n 0..7");
         if (g_ls_active) throw coopbridge::Error(-32000, "a lockstep epoch is running: only on the main menu, before BOSS SURVIVAL starts");
         if (g_session && g_session_played) throw coopbridge::Error(-32000, "this lobby session has started: only on the main menu, before BOSS SURVIVAL starts");
-        unsigned char* gv = gcl_v0();
-        if (!gv) throw coopbridge::Error(-32000, "no GCL variable area");
-        auto& f = *reinterpret_cast<uint16_t*>(gv + 0x1512);
-        uint16_t old = f;
-        f = static_cast<uint16_t>(n);
-        logf("boss: fight index $V0_1512 %u -> %d (test command boss.fight)", old, n);
-        Value v = Value::object(); v.set("old", static_cast<double>(old)); v.set("new", static_cast<double>(f)); return v;
+        if (g_session && g_ls_role == 2) throw coopbridge::Error(-32000, "the host's command: the guest takes the override from the host's BOSS SURVIVAL start");
+        // a start in flight: it took its override (or none) already, so a new one would only wait for a
+        // later start (lobby state 4 lasts from the start until the first epoch: lobby_tick resets it then)
+        if (g_lobby_state == 4 || g_boss_fight_ovr >= 0) throw coopbridge::Error(-32000, "a start is in flight (its override, if any, is taken): only on the main menu, before BOSS SURVIVAL starts");
+        int prev = g_boss_fight_req;
+        g_boss_fight_req = n;
+        logf("boss: fight index override %d asked for (test command boss.fight; was %d, $V0_1512 now %d): put in at the next BOSS SURVIVAL start's first epoch",
+             n, prev, boss_fight_index());
+        Value v = Value::object(); v.set("old", static_cast<double>(boss_fight_index())); v.set("new", static_cast<double>(n)); v.set("pending", true); return v;
     });
     s.Register("ls.place", [](const Value& p) {   // test: {who, x, y, z, tick} on both copies
         PlaceReq r{static_cast<int>(p.get("who").asNumber(2)), static_cast<float>(p.get("x").asNumber(0)), static_cast<float>(p.get("y").asNumber(0)),
@@ -17863,13 +17939,15 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("rejoin", rejoin_state());
         { char b[16]; std::snprintf(b, sizeof b, "%08X", g_ls_world); v.set("world", b); std::snprintf(b, sizeof b, "%08X", g_ls_peer_world); v.set("peerWorld", b); }
         v.set("area", g_ls_area); v.set("peerArea", g_ls_peer_area); v.set("lobbyDraws", static_cast<double>(g_lobby_draws));
-        {   // Boss Survival on this copy (boss_log): resident, GM_GameStatus bit 24, fight index $V0_1512, $SB_10, blk+6 option bits, $V0 area hash
+        {   // Boss Survival on this copy (boss_log): resident, GM_GameStatus bit 24, fight index $V0_1512, $SB_10, blk+6 option bits, $V0 area hash, the test override
             Value b = Value::object(); unsigned char* blk = state_block(); unsigned char* gv = gcl_v0(); char t[16] = "";
             b.set("on", boss_survival()); b.set("statusBit", ((at<uint32_t>(0x1540048) >> 24) & 1) != 0);
             if (blk) std::memcpy(t, blk + 0x1C, 15); t[15] = 0; b.set("resident", std::string(t));
             b.set("fight", static_cast<double>(boss_fight_index())); b.set("sb10", static_cast<double>(blk ? *reinterpret_cast<uint16_t*>(blk + 0x10) : -1));
             b.set("opt", static_cast<double>(blk ? *reinterpret_cast<uint16_t*>(blk + 6) & 0x02EC : 0));
             std::snprintf(t, sizeof t, "%08X", gv ? fnv(gv, 0x1C00) : 0); b.set("v0hash", std::string(t)); b.set("fresh", g_boss_fresh);
+            // test override (boss.fight): fightReq the host's request, fightOvr this start's (not put in yet), fightOvrDone the one put in (-1 none)
+            b.set("fightReq", static_cast<double>(g_boss_fight_req)); b.set("fightOvr", static_cast<double>(g_boss_fight_ovr)); b.set("fightOvrDone", static_cast<double>(g_boss_fight_ovr_done));
             v.set("boss", b);
         }
         v.set("renderRng2", static_cast<double>(g_render_rng2_changed)); v.set("rng2", static_cast<double>(at<uint32_t>(0x98AE08)));
@@ -18251,6 +18329,8 @@ void hooked_frame() {
         if (stall_frame()) { session_quit_check(); return; }   // test knob ls.stall
         ls_epoch_begin();
         if (ls_hold_frame()) { banner_held(); session_quit_check(); return; }   // this tick cannot run yet: nothing below runs this frame; the hold banner (render only; its Present can block a vblank) first, then the quit flag again (BYE) last, as the loop's quit check 0xF970 runs right after
+    } else if (g_boss_fight_ovr >= 0 && at<unsigned char*>(kPlayerWorkRva)) {
+        boss_fight_override("the first player (no session)");   // test (boss.fight) without lockstep
     }
     int64_t lat_t0 = g_ls_role && g_ls_active ? qpc_now() : 0;   // pass cost (see "latency instrumentation")
     banner_release();   // not held (or the session just ended): the game's own frame back in the back buffer before the pass presents it

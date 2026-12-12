@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Reach Boss Survival fight N (1..7) for a live test: on a lockstep session already in Olga's fight with
-P2 built (host = game, guest = game2), started with lobby_test.py --chapter bossraiden|bosssnake --fight N-1,
-Olga is defeated through the mod's test command boss.kill (her own damage apply 0x2769F0, so the game's
+P2 built (host = game, guest = game2), started with lobby_test.py --chapter bossraiden|bosssnake --fight N-1
+(lobby_test.py --fight N-1, then this script with --fight N; the 'boss' stage
+resets the index at the start, and the mod puts the asked-for N-1 in on both copies at Olga's epoch start,
+coop.cpp boss_fight_override, so the first stage is Olga's whatever N is), Olga is defeated through the mod's test command boss.kill (her own damage apply 0x2769F0, so the game's
 script clears the fight: proc E5EE1F -> 23877F, the results screen, 586FED: $V0_1512 + 1, the stage card,
 B0EA7F: the next area's load; see coop.cpp "boss.kill"), then the results screen is pressed through and
 the script waits until both copies are in fight N's area with P2 built.
 
 1. Checks: lockstep active and P2 built on both copies, a live Olga on both (ls.state bossnear.olga), and
-   the fight index $V0_1512 (ls.state boss.fight) N-1 on both (586FED loads fight index + 1).
+   the fight index $V0_1512 (ls.state boss.fight) N-1 on both (586FED loads fight index + 1); the failure
+   message shows boss.fightOvr (the override still pending) and boss.fightOvrDone (the one put in, -1 none).
 2. boss.kill {check, tick, epoch} on both copies (nothing queued), then boss.kill {tick, epoch} on both with
    the same tick (the larger current tick + --lead) and epoch; on a refusal after the first queue,
    boss.kill {cancel} on every copy. Then waits until both report the kill (bossnear.kill.last
@@ -69,8 +72,10 @@ def main():
             print(f"FAIL: {c.game}: no live Olga (area {area_work(c)[0]}, fight {s.get('boss', {}).get('fight')}); start with lobby_test.py --fight {a.fight - 1}"); return 1
     fights = [s.get("boss", {}).get("fight") for s in ss]
     if fights[0] != fights[1] or fights[0] != a.fight - 1:
+        bs = [s.get("boss", {}) for s in ss]
         print(f"FAIL: fight index $V0_1512 host {fights[0]} guest {fights[1]}; Olga's results load fight index + 1, so {a.fight - 1} is needed "
-              f"(lobby_test.py --fight {a.fight - 1})"); return 1
+              f"(lobby_test.py --fight {a.fight - 1}; override pending host {bs[0].get('fightOvr')} guest {bs[1].get('fightOvr')}, "
+              f"put in host {bs[0].get('fightOvrDone')} guest {bs[1].get('fightOvrDone')})"); return 1
     start_area = [area_work(c)[0] for c in cs]
     if start_area[0] != start_area[1]:
         print(f"FAIL: the copies are in different areas ({start_area})"); return 1
