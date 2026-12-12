@@ -34,6 +34,7 @@
 #include <deque>
 #include <iterator>
 #include <map>
+#include <unordered_map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -9182,6 +9183,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "rng2probe %d", &v) == 1) g_r2_probe = v != 0;
         else if (std::sscanf(line, "rng2reseed %d", &v) == 1) { extern bool g_r2_reseed; g_r2_reseed = v != 0; }
         else if (std::sscanf(line, "rng2level %d", &v) == 1) { extern bool g_r2_level; g_r2_level = v != 0; }   // shared (sim setting): reseed the effect RNG at the start of every actor level too (see r2_mid)
+        else if (std::sscanf(line, "rng2actor %d", &v) == 1) { extern bool g_r2_actor; g_r2_actor = v != 0; }   // shared (sim setting): reseed the effect RNG before every actor's update (see r2_mid); supersedes rng2level
         else if (std::sscanf(line, "p2guard %d", &v) == 1) g_p2_guard = v != 0;         // shared (sim setting): P2's out-of-world guard
         else if (std::sscanf(line, "spawnplace %d", &v) == 1) g_spawn_place = v != 0;   // shared (sim setting): place_player on every P2 spawn
         else if (std::sscanf(line, "lookbudget %d", &v) == 1) g_look_budget = std::max(v, 0);   // shared (sim setting): bytes of heap 2 the mod's loads may hold per area
@@ -9775,6 +9777,7 @@ constexpr uint32_t kRng2Tick = 20;
 uint32_t g_ls_rng2k = 0; bool g_ls_rng2k_have = false;
 bool g_r2_reseed = true;   // reseed the effect RNG every tick after tick 20 (see ls_pre_tick; shared setting "rng2reseed")
 bool g_r2_level = true;    // with rng2reseed: also reseed it at the start of actor levels 1..11 (see r2_mid; shared setting "rng2level")
+bool g_r2_actor = true;    // with rng2reseed: reseed it before every actor of levels 0..11 instead (see r2_mid; shared setting "rng2actor"; supersedes rng2level)
 // Saving in a session: the host's game writes its save as usual, the guest's never does. The card
 // manager's write handlers (op 8 save 0xFB450, op 4 0xFBA80, op 6 0xF88A0, op 10 0xF8590; rcx =
 // manager) return 0 while busy, then 1 / -1 / -2, and 0xF55A0 runs the game's own epilogue (on a
@@ -10113,19 +10116,153 @@ Value dl_value() {
     return o;
 }
 
+// ---- desync diagnostics: who made an actor, when, and which sounds started (each copy logs its own) ----
+// Creator ring (D4): every actor allocation (0xA89E0(level, flags, size, priority); hooked_alloc) on
+// the actor pass's thread: tick, arguments, the caller's return address, the actor whose update ran
+// then (g_r2_cur_rva, from the pass head hook; 0 outside the pass) and the new node. Life ledger (D3):
+// node -> birth (epoch, tick), level, first and current update, creator; filled by the allocator hook
+// and the fingerprint walk (each tick: nodes seen; one gone is moved to the graveyard ring with the
+// tick it was last missing). At a desync each changed level's added and removed nodes are logged with
+// their birth tick, age and creator (ls_log_level_change), so a split older than the probe's ring
+// (an effect spawned from a different RNG state hundreds of ticks before) names its origin.
+// Sound-start ring (D5): every sound start (hooked_sndset) while lockstep runs, with its id, return
+// address and the running actor; logged around a desync tick.
+extern uint32_t g_r2_cur_rva;
+extern std::atomic<DWORD> g_tick_tid;
+uint32_t rva_of(uintptr_t a) {   // an address in the game image as an rva; 0xFFFFFFFF outside it (the mod's own calls)
+    uintptr_t b = reinterpret_cast<uintptr_t>(g_base);
+    return a >= b && a - b < 0x4000000 ? static_cast<uint32_t>(a - b) : 0xFFFFFFFFu;
+}
+constexpr uint32_t kLifeNone = 0xFFFFFFFFu;
+struct Life {
+    unsigned char* node = nullptr;
+    uint32_t ep = 0, born = kLifeNone, dep = 0, died = kLifeNone;   // (ep, born) / (dep, died): epoch and tick; born kLifeNone: made outside lockstep (load) or before the ledger
+    uint32_t rva0 = 0, rva = 0, ret = 0, by = 0, gen = 0;   // ret / by: creator's return address and running actor (0: not seen by the allocator hook)
+    int32_t L = -1; bool hooked = false;
+};
+std::unordered_map<unsigned char*, Life> g_life;
+constexpr size_t kGrave = 4096;
+Life g_grave[kGrave]; uint64_t g_grave_n = 0;
+uint32_t g_life_gen = 0;
+SafetyHookInline g_alloc_hook;
+struct AllocRec { uint32_t ep, T; int32_t level; uint32_t flags; int32_t size, prio; uint32_t ret, by; unsigned char* res; };
+constexpr size_t kAllocRing = 256;
+AllocRec g_alloc_ring[kAllocRing]; uint64_t g_alloc_n = 0;
+void life_bury(Life& e, uint32_t died) {
+    e.dep = g_ls_epoch; e.died = died;
+    g_grave[g_grave_n++ % kGrave] = e;
+}
+unsigned char* hooked_alloc(int level, uint32_t flags, int size, int prio) {
+    uint32_t ret = rva_of(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    auto* r = g_alloc_hook.call<unsigned char*>(level, flags, size, prio);
+    if (GetCurrentThreadId() != g_tick_tid.load(std::memory_order_relaxed)) return r;   // another thread: not recorded (the ledger is the pass thread's)
+    uint32_t T = g_ls_active ? g_ls_T : kLifeNone;
+    g_alloc_ring[g_alloc_n++ % kAllocRing] = {g_ls_epoch, T, level, flags, size, prio, ret, g_r2_cur_rva, r};
+    if (r && (g_ls_active || g_life.size() < 8192)) {
+        auto it = g_life.find(r);
+        if (it != g_life.end()) { life_bury(it->second, T); g_life.erase(it); }   // freed and reused before the walk saw it gone
+        Life& e = g_life[r];
+        e.node = r; e.ep = g_ls_epoch; e.born = T; e.L = level; e.ret = ret; e.by = g_r2_cur_rva; e.hooked = true;
+    }
+    return r;
+}
+// the fingerprint walk: node p (update rva u) is in level L at the end of this tick
+void life_seen(unsigned char* p, int L, uint32_t u) {
+    Life& e = g_life[p];
+    if (!e.node) { e.node = p; e.ep = g_ls_epoch; e.born = kLifeNone; }   // not from the allocator hook (made before it, or on another thread)
+    e.L = L; e.rva = u; if (!e.rva0) e.rva0 = u;
+    e.gen = g_life_gen;
+}
+// after the walk: nodes not seen died this tick
+void life_sweep() {
+    for (auto it = g_life.begin(); it != g_life.end();) {
+        if (it->second.gen != g_life_gen) { life_bury(it->second, g_ls_T); it = g_life.erase(it); }
+        else ++it;
+    }
+    ++g_life_gen;
+}
+// the record of node p as it was at tick t of this epoch (live or in the graveyard), or null
+const Life* life_at(unsigned char* p, uint32_t t) {
+    auto alive_at = [t](const Life& e) {
+        return e.node && (e.born == kLifeNone || e.ep < g_ls_epoch || (e.ep == g_ls_epoch && e.born <= t)) && (e.died == kLifeNone || (e.dep == g_ls_epoch && e.died >= t));
+    };
+    if (auto it = g_life.find(p); it != g_life.end() && it->second.died == kLifeNone && alive_at(it->second)) return &it->second;
+    for (uint64_t i = g_grave_n, n = 0; i > 0 && n < kGrave; --i, ++n) {
+        const Life& e = g_grave[(i - 1) % kGrave];
+        if (e.node == p && e.died != kLifeNone && alive_at(e)) return &e;
+    }
+    return nullptr;
+}
+std::string life_text(unsigned char* p, uint32_t t) {
+    const Life* e = life_at(p, t);
+    char b[200];
+    if (!e) { std::snprintf(b, sizeof b, "node %p: not in the ledger", static_cast<void*>(p)); return b; }
+    char born[32], died[24] = "", by[48];
+    if (e->born == kLifeNone) std::snprintf(born, sizeof born, "born before lockstep");
+    else if (e->ep != g_ls_epoch) std::snprintf(born, sizeof born, "born epoch %u tick %u", e->ep, e->born);
+    else std::snprintf(born, sizeof born, "born %u (age %u)", e->born, t - e->born);
+    if (e->died != kLifeNone) std::snprintf(died, sizeof died, ", gone %u", e->died);
+    if (!e->hooked) std::snprintf(by, sizeof by, "creator unknown");
+    else if (e->ret == 0xFFFFFFFFu) std::snprintf(by, sizeof by, "by %06X (the mod)", e->by);
+    else std::snprintf(by, sizeof by, "by %06X (ret %06X)", e->by, e->ret);
+    std::snprintf(b, sizeof b, "node %p L%d %s%s %s; first update %06X", static_cast<void*>(p), e->L, born, died, by, e->rva0);
+    return b;
+}
+// at a desync: the allocations of ticks t0..t1 (this epoch), 6 a line
+void alloc_log(uint32_t t0, uint32_t t1) {
+    std::string l; int n = 0, lines = 0;
+    for (uint64_t i = g_alloc_n > kAllocRing ? g_alloc_n - kAllocRing : 0; i < g_alloc_n; ++i) {
+        const AllocRec& a = g_alloc_ring[i % kAllocRing];
+        if (a.ep != g_ls_epoch || a.T == kLifeNone || a.T < t0 || a.T > t1) continue;
+        char b[96];
+        unsigned sz = static_cast<unsigned>(a.size);
+        if (a.ret == 0xFFFFFFFFu) std::snprintf(b, sizeof b, " [%u L%d %X by %06X mod -> %p]", a.T, a.level, sz, a.by, static_cast<void*>(a.res));
+        else std::snprintf(b, sizeof b, " [%u L%d %X by %06X ret %06X -> %p]", a.T, a.level, sz, a.by, a.ret, static_cast<void*>(a.res));
+        l += b;
+        if (++n % 6 == 0) { logf("lockstep:   allocs:%s", l.c_str()); l.clear(); if (++lines >= 12) { logf("lockstep:   allocs: (more not logged)"); return; } }
+    }
+    if (!l.empty()) logf("lockstep:   allocs:%s", l.c_str());
+    else if (n == 0) logf("lockstep:   allocs: none in ticks %u..%u (ring %llu)", t0, t1, static_cast<unsigned long long>(g_alloc_n));
+}
+struct SndRec { uint32_t ep, T, id, ret, by; bool tick_thread; };
+constexpr size_t kSndRing = 128;
+SndRec g_snd_ring[kSndRing]; std::atomic<uint32_t> g_snd_ring_n{0};
+void snd_ring_add(uint32_t id, uintptr_t ra) {
+    if (!g_ls_active) return;
+    uint32_t i = g_snd_ring_n.fetch_add(1, std::memory_order_relaxed);
+    g_snd_ring[i % kSndRing] = {g_ls_epoch, g_ls_T, id, rva_of(ra), g_r2_cur_rva, GetCurrentThreadId() == g_tick_tid.load(std::memory_order_relaxed)};
+}
+// at a desync: the sound starts of ticks t0..t1 (this epoch), 8 a line
+void snd_log(uint32_t t0, uint32_t t1) {
+    uint32_t n = g_snd_ring_n.load(std::memory_order_relaxed);
+    std::string l; int k = 0;
+    for (uint32_t i = n > kSndRing ? n - kSndRing : 0; i < n; ++i) {
+        const SndRec& s = g_snd_ring[i % kSndRing];
+        if (s.ep != g_ls_epoch || s.T < t0 || s.T > t1) continue;
+        char b[64];
+        std::snprintf(b, sizeof b, " [%u %X ret %06X by %06X%s]", s.T, s.id, s.ret, s.by, s.tick_thread ? "" : " other thread");
+        l += b;
+        if (++k % 8 == 0) { logf("lockstep:   sound starts:%s", l.c_str()); l.clear(); }
+    }
+    if (!l.empty()) logf("lockstep:   sound starts:%s", l.c_str());
+    else if (k == 0) logf("lockstep:   sound starts: none in ticks %u..%u", t0, t1);
+}
 // Fingerprint parts per tick, logged by each copy at the first desync so the two logs can be compared.
 // head: the state block's first 0x200 bytes (the hashed part "block"), logged as hex for the desync
 // tick and the one before, so the two logs name the differing offset (256 KB for the ring).
-struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, snd, status[2]; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; unsigned char head[0x200]; };
+struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, snd, status[2]; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; std::vector<unsigned char*> node[12]; unsigned char head[0x200]; };   // node: list's nodes (life ledger lookups)
 void inert_update(unsigned char*);
 FpParts g_fp_parts[kRing];
 void r2_log_tick(uint32_t t);
-// A level list over 40 entries (not logged whole): what changed against the tick before, as multisets
-// of update rvas ("+" added, "-" removed), so the two logs name an actor one copy has and the other not.
-void ls_log_level_change(uint32_t t, int i) {
+// A level's list: what changed against the tick before, as multisets of update rvas ("+" added, "-"
+// removed), so the two logs name an actor one copy has and the other not; then each added and removed
+// node (a node whose update changed, e.g. to the dead marker 0A8800, is both) with its life record:
+// birth tick, age, creator (life ledger). quiet: log nothing when the list did not change (the lists of
+// up to 40 entries, which ls_log_parts also logs whole).
+void ls_log_level_change(uint32_t t, int i, bool quiet) {
     const FpParts& f = g_fp_parts[t % kRing];
     const FpParts& g = g_fp_parts[(t + kRing - 1) % kRing];
-    if (t == 0 || g.tick != t - 1) { logf("lockstep:   L%d tick %u: %zu entries (tick %u not in the ring)", i, t, f.list[i].size(), t - 1); return; }
+    if (t == 0 || g.tick != t - 1) { if (!quiet) logf("lockstep:   L%d tick %u: %zu entries (tick %u not in the ring)", i, t, f.list[i].size(), t - 1); return; }
     std::vector<uint32_t> a = f.list[i], b = g.list[i], add, rem;
     std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
     std::set_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(add));
@@ -10134,7 +10271,20 @@ void ls_log_level_change(uint32_t t, int i) {
     for (auto u : add) { if (++n > 40) break; std::snprintf(x, sizeof x, " +%06X", u); l += x; }
     for (auto u : rem) { if (++n > 40) break; std::snprintf(x, sizeof x, " -%06X", u); l += x; }
     if (n > 40) l += " ...";
+    // the same per node (node, update): also a node that died while another with its update was born
+    using NodeU = std::pair<unsigned char*, uint32_t>;
+    std::vector<NodeU> na, nb, nadd, nrem;
+    for (size_t k = 0; k < f.list[i].size() && k < f.node[i].size(); ++k) na.push_back({f.node[i][k], f.list[i][k]});
+    for (size_t k = 0; k < g.list[i].size() && k < g.node[i].size(); ++k) nb.push_back({g.node[i][k], g.list[i][k]});
+    std::sort(na.begin(), na.end()); std::sort(nb.begin(), nb.end());
+    std::set_difference(na.begin(), na.end(), nb.begin(), nb.end(), std::back_inserter(nadd));
+    std::set_difference(nb.begin(), nb.end(), na.begin(), na.end(), std::back_inserter(nrem));
+    if (quiet && add.empty() && rem.empty() && nadd.empty() && nrem.empty()) return;
     logf("lockstep:   L%d tick %u vs %u (%zu vs %zu entries):%s", i, t, t - 1, f.list[i].size(), g.list[i].size(), add.empty() && rem.empty() ? " no change" : l.c_str());
+    int lines = 0;
+    for (auto& [p, u] : nadd) { if (++lines > 12) break; logf("lockstep:   life L%d tick %u: +%06X %s", i, t, u, life_text(p, t).c_str()); }
+    for (auto& [p, u] : nrem) { if (++lines > 12) break; logf("lockstep:   life L%d tick %u: -%06X %s", i, t, u, life_text(p, t - 1).c_str()); }
+    if (lines > 12) logf("lockstep:   life L%d tick %u: (%zu added, %zu removed nodes; more not logged)", i, t, nadd.size(), nrem.size());
 }
 void ls_log_parts(uint32_t tick) {
     for (uint32_t t = tick >= 2 ? tick - 2 : 0; t <= tick; ++t) {
@@ -10152,7 +10302,7 @@ void ls_log_parts(uint32_t tick) {
                 logf("lockstep:   block tick %u +%03X: %s", t, o, hx);
             }
         if (t + 1 >= tick) {
-            for (int i = 0; i < 12; ++i) if (f.list[i].size() > 40) ls_log_level_change(t, i);
+            for (int i = 0; i < 12; ++i) ls_log_level_change(t, i, f.list[i].size() <= 40);   // the small lists only when they changed
             r2_log_tick(t);   // rng2probe: this tick's effect-RNG changes
         }
         if (t == tick)
@@ -10163,6 +10313,8 @@ void ls_log_parts(uint32_t tick) {
                 logf("lockstep:   L%d tick %u:%s", i, t, l.c_str());
             }
     }
+    alloc_log(tick >= 1 ? tick - 1 : 0, tick);   // who made actors in the desync tick and the one before
+    snd_log(tick >= 1 ? tick - 1 : 0, tick + 1);   // sound starts around it (fpsound: a sound-only mismatch)
 }
 uint32_t fnv(const void* p, size_t n) { uint32_t h = 2166136261u; auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 16777619u; } return h; }
 
@@ -10332,6 +10484,7 @@ Value lat_holds_value(const uint64_t* by) {
     for (int i = 0; i < HR_N; ++i) o.set(kHrName[i], static_cast<double>(by[i]));
     return o;
 }
+extern uint64_t g_r2_lv_count, g_r2_act_count;
 // One summary line a minute while lockstep runs (hooked_frame, once a second).
 void lat_minute() {
     static ULONGLONG last = 0; static uint64_t holds0[HR_N], frames0[HR_N]; static uint32_t tick0 = 0, epoch0 = 0;
@@ -10349,6 +10502,8 @@ void lat_minute() {
     logf("latency: %.0f s, %s ticks; delays host %d guest %d (changes up %llu down %llu); pass ms p10/p50/p90/max %s; holds/frames%s; slack ms p10/p50/p90/min input %s sound %s",
          (now - last) / 1000.0, epoch0 == g_ls_epoch ? std::to_string(g_ls_T - tick0).c_str() : "(new epoch)", host_delay(), guest_delay(),
          static_cast<unsigned long long>(g_dl_ups), static_cast<unsigned long long>(g_dl_downs), pass, hb, sin, ssnd);
+    logf("rng2: rng2actor %d, rng2level %d, rng2reseed %d; reseeds actor %llu level %llu; life ledger %zu live, %llu buried, %llu allocs", g_r2_actor ? 1 : 0, g_r2_level ? 1 : 0, g_r2_reseed ? 1 : 0,
+         static_cast<unsigned long long>(g_r2_act_count), static_cast<unsigned long long>(g_r2_lv_count), g_life.size(), static_cast<unsigned long long>(g_grave_n), static_cast<unsigned long long>(g_alloc_n));
     last = now; std::memcpy(holds0, g_holds_by, sizeof holds0); std::memcpy(frames0, g_hold_frames_by, sizeof frames0); tick0 = g_ls_T; epoch0 = g_ls_epoch; pass0 = g_lat_pass.n; sin0 = g_lat_slack_in.n; ssnd0 = g_lat_slack_snd.n;
 }
 
@@ -10671,6 +10826,7 @@ void hooked_sndset(uint32_t id) {   // 0x05D740: a sound starts; it sets bits in
     // mirrored on either copy (see "radar per screen").
     uintptr_t ra = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(g_base);
     bool radar_se = g_radar_screens && (ra == 0x11CFEB || ra == 0x11CDBE);
+    snd_ring_add(id, reinterpret_cast<uintptr_t>(__builtin_return_address(0)));   // the sound-start ring (logged around a desync)
     g_sndset_hook.call<void>(id);
     if (radar_se && g_snd_active && g_ls_active) ++g_radar.snd_skipped;
     if (g_snd_active && g_ls_active && !radar_se) {
@@ -11333,11 +11489,12 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // first fill) that waits on one copy only opens (dispatches) on different ticks. mouselook needs all seven mouse accessor hooks (0xAB850, 0xAB800, 0xAD1C0,
 // 0xAB750, 0xAB7C0, 0xAB6D0, 0xAB9C0), the slot follow hook (0x075750) and the table check at install;
 // turned off, a copy with the hooks serves 0 to every simulation read (a copy without the 0xAB850 hook
-// still reads its own mouse: logged loudly at install). rng2level needs the actor pass head mid hook
-// (0x0A8E30, also the rng2probe's): a copy without it would not reseed at the level starts.
+// still reads its own mouse: logged loudly at install). rng2level and rng2actor need the actor pass head
+// mid hook (0x0A8E30, also the rng2probe's): a copy without it would not reseed at the level starts /
+// before each actor. A peer without the SH_RNG2ACTOR bit (an older build) turns rng2actor off on both.
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
-             SH_RNG2LEVEL = 65536 };
+             SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -11376,7 +11533,7 @@ int sim_hook_mask() {
     if (g_irbeam_hook) m |= SH_IRBEAMP2;
     if (g_readwait_hook) m |= SH_READWAIT;
     if (ml_hooks() == 0xFF && g_ml_tables_ok) m |= SH_MOUSELOOK;
-    if (g_r2_mid) m |= SH_RNG2LEVEL;
+    if (g_r2_mid) m |= SH_RNG2LEVEL | SH_RNG2ACTOR;
     return m;
 }
 void sim_hooks_agree() {
@@ -11389,7 +11546,7 @@ void sim_hooks_agree() {
                            {SH_P2SPLASH, "p2splash", &g_p2_splash, false}, {SH_DOORLEDGER, "doorledger", &g_door_ledger, false},
                            {SH_P2LIFT, "p2lift", &g_p2_lift, false}, {SH_IRBEAMP2, "irbeamp2", nullptr, false, &g_irbeam_p2},
                            {SH_READWAIT, "readwait", nullptr, false, &g_read_wait}, {SH_MOUSELOOK, "mouselook", &g_ml_on, false},
-                           {SH_RNG2LEVEL, "rng2level", &g_r2_level, false}};
+                           {SH_RNG2LEVEL, "rng2level", &g_r2_level, false}, {SH_RNG2ACTOR, "rng2actor", &g_r2_actor, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -11405,9 +11562,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -11416,7 +11573,7 @@ struct SimSetting { const char* name; char kind; void* p; bool guest_owned; };
 const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
         {"delay", 'i', &g_ls_delay, false}, {"hostdelay", 'i', &g_ls_delay_host, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
-        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false},
+        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"modelguard", 'b', &g_model_guard, false}, {"lookbudget", 'i', &g_look_budget, false}, {"cachereserve", 'i', &g_cache_reserve, false},
@@ -15213,75 +15370,152 @@ extern int g_ff_trace;
 extern std::wstring g_plugin_dir;
 
 // A mid hook on the actor pass's loop head (0x0A8E30: rcx = the next actor, rdi = its level's header
-// 0x1674DA0 + L * 0x78) serves two features:
+// 0x1674DA0 + L * 0x78) serves three features:
 // - Diagnostic (config "rng2probe 1"): which actor updates advance the effect RNG [0x98AE08], per
-//   lockstep tick. Any change since the previous head is charged to the previous actor's update (up to
-//   kR2Cap changes a tick; about 7600 draws a tick in a Boss Survival fight). A level-start reseed
-//   (below) is recorded as the pair (0xFFFF0000 + L, the new value). At a desync both copies log the
-//   pairs of the desync tick and the one before (r2_log_tick): the first pair that differs names the
-//   update that drew on one copy only.
-// - Level-start reseed (shared setting "rng2level", default on; acts only with rng2reseed): the tick-start
-//   reseed (ls_pre_tick) cannot undo draws one copy makes inside the tick (the camera-relative spray
-//   0x2AF880 at level 6 draws per particle respawn, its particles seeded per copy; Boss Survival w00b:
-//   L8 49 actors on the host, 48 on the guest, with the host 46 draws ahead in that tick). At the first
-//   head of each level L = 1..11 a tick (once per level a tick: the head runs before every actor of the
-//   level, and the list's sentinel node makes it run for an empty level too) the effect RNG is set to a
-//   function of the host's tick-20 value, the epoch, the tick and L, the same on both copies, so a draw
-//   one copy made in an earlier level cannot reach a later one. The loop (0xA8DF4..0xA8E57) visits the
-//   levels 0..11 in order on both copies; a paused level (0xA8E10..0xA8E25: [0x17DBC7C] against the
-//   level's +0x70, sim state) never reaches the head and is not reseeded, and the next level's value
-//   does not depend on it. Level 0 keeps the tick-start value (rng2reseed, unchanged). Draws inside a
-//   level still follow that level's actor list, which the fingerprint covers.
-// A copy without the hook turns rng2level off on both (sim hook mask bit SH_RNG2LEVEL).
+//   lockstep tick. Any change since the previous head is charged to the previous actor's update (its
+//   real update: the mod's thunks are unwrapped as the fingerprint does), with the number of LCG steps
+//   from the value it started from (up to 4096; "?" beyond), up to kR2Cap changes a tick (about 7600
+//   draws a tick in a Boss Survival fight). A level-start reseed (rng2level, below) is recorded as the
+//   pair (0xFFFF0000 + L, the new value); a per-actor reseed (rng2actor) records no pair, so each pair
+//   is then that actor's own draws. At a desync both copies log the pairs of the desync tick and the
+//   one before (r2_log_tick): the first actor whose step count differs is the one that drew per copy.
+// - Per-actor reseed (shared setting "rng2actor", default on; acts only with rng2reseed; supersedes
+//   rng2level): the per-level reseed below could not separate the actors inside one level (Boss
+//   Survival w00b, L6: 0x2A9010 / 0x1FAE30 drew a different number of values per copy from equal
+//   inputs, then the lightning controller 0x2B6860 rolled a strike on one copy only and the flash
+//   emitter 0x1F6F80 timed its next flash differently). At every head of levels 0..11 whose node holds
+//   an update (+8 != 0), after the tick-20 hand-over, the effect RNG is set to a function of the host's
+//   tick-20 value, the epoch, the tick, L and k, where k counts the nodes the fingerprint hashes (an
+//   update, not the two clocks L0:0x084C30 / L11:0x084C90) before this one in this run of L's list; a
+//   clock gets the next actor's value. The head is reached once per node, before its update at
+//   0xA8E45, and rbx = [rcx] is read there, so a run of L ends at the node whose next is 0 (the tail
+//   sentinel at header + 0x38, update 0). Every actor's update thus starts from the same value on both
+//   copies, and a draw one copy made (a per-copy particle respawn, the camview / view-setup leaks, a P2
+//   helper) dies at the next head. k depends only on what the fingerprint hashes: nodes without an
+//   update and the clocks are not counted, and the skip flag [+0x10] & 0xF0000 (not hashed) is not
+//   looked at (such a node is counted, reseeded and not run), so an unhashed difference cannot shift
+//   a later actor's ordinal. Actors made during the pass are linked by priority (0xA89E0 -> +0x30) and
+//   visited when they land after the next node read at the current head: the same on both copies
+//   while the lists and the updates agree.
+// - Level-start reseed (shared setting "rng2level", default on; acts only with rng2reseed, and only
+//   with rng2actor off): the tick-start reseed (ls_pre_tick) cannot undo draws one copy makes inside
+//   the tick (the camera-relative spray 0x2AF880 at level 6 draws per particle respawn, its particles
+//   seeded per copy; Boss Survival w00b: L8 49 actors on the host, 48 on the guest, with the host 46
+//   draws ahead in that tick). At the first head of each level L = 1..11 a tick (once per level a tick:
+//   the head runs before every actor of the level, and the list's sentinel node makes it run for an
+//   empty level too) the effect RNG is set to a function of the host's tick-20 value, the epoch, the
+//   tick and L, the same on both copies, so a draw one copy made in an earlier level cannot reach a
+//   later one. Level 0 keeps the tick-start value (rng2reseed, unchanged).
+// The loop (0xA8DF4..0xA8E57) visits the levels 0..11 in order on both copies; a paused level
+// (0xA8E10..0xA8E25: [0x17DBC7C] against the level's +0x70, sim state) never reaches the head and is
+// not reseeded, and the next level's values do not depend on it. The head also keeps the running
+// actor (g_r2_cur_rva, unwrapped; 0 after a level's tail sentinel, so outside the pass) for the
+// creator ring (hooked_alloc) and the sound-start ring (hooked_sndset).
+// A copy without the hook turns rng2level and rng2actor off on both (sim hook mask bits SH_RNG2LEVEL, SH_RNG2ACTOR).
 bool g_r2_probe = false;
 SafetyHookMid g_r2_mid;
-uint32_t g_r2_last = 0, g_r2_prev_rva = 0;
+uint32_t g_r2_last = 0, g_r2_prev_rva = 0, g_r2_cur_rva = 0;
 constexpr size_t kR2Cap = 512;
-struct R2Tick { uint32_t epoch = 0, tick = 0xFFFFFFFF; std::vector<std::pair<uint32_t, uint32_t>> ch; uint32_t view_pre = 0, view_post = 0; float cam[8] = {}; };
+constexpr uint32_t kR2NoSteps = 0xFFFFFFFFu;
+struct R2Ch { uint32_t rva, val, steps; };   // steps: LCG steps from the value the update started from (kR2NoSteps: over 4096)
+struct R2Tick { uint32_t epoch = 0, tick = 0xFFFFFFFF; std::vector<R2Ch> ch; uint32_t view_pre = 0, view_post = 0; float cam[8] = {}; };
 R2Tick g_r2_ring[128];
 uint32_t g_r2_lv_T = 0, g_r2_lv_ep = 0, g_r2_lv_mask = 0;   // rng2level: the levels reseeded in tick (g_r2_lv_ep, g_r2_lv_T)
 uint64_t g_r2_lv_count = 0;
+// rng2actor: the current run of a level's list (L, tick, epoch), its nodes holding an update so far,
+// and whether the previous head's node was the run's last (its next 0)
+uint32_t g_r2_run_L = ~0u, g_r2_run_T = 0, g_r2_run_ep = 0, g_r2_run_n = 0; bool g_r2_run_end = true;
+uint64_t g_r2_act_count = 0;
+// The effect RNG's step: x * 0x5D588B65 + 1. Steps from a to b, up to 4096 (kR2NoSteps beyond).
+uint32_t r2_steps(uint32_t a, uint32_t b) {
+    for (uint32_t i = 0; i <= 4096; ++i) { if (a == b) return i; a = a * 0x5D588B65u + 1; }
+    return kR2NoSteps;
+}
+// A node's real update (the mod's thunks unwrapped, P2's inert hands as their game address), 0 for none.
+uint64_t node_update(unsigned char* p) {
+    uint64_t upd; std::memcpy(&upd, p + 8, 8);
+    if (upd == reinterpret_cast<uint64_t>(&cw_thunk)) {   // a camera-wrapped actor: report its real update
+        auto it = g_cw_orig.find(p); if (it != g_cw_orig.end()) upd = it->second;
+    } else if (upd == reinterpret_cast<uint64_t>(&p2h_thunk)) {
+        auto it = g_p2h_orig.find(p); if (it != g_p2h_orig.end()) upd = it->second;
+    } else if (upd == reinterpret_cast<uint64_t>(&dir_thunk)) {
+        auto it = g_dir_orig.find(p); if (it != g_dir_orig.end()) upd = it->second;
+    } else if (upd == reinterpret_cast<uint64_t>(&l8_thunk)) {
+        auto it = g_l8_orig.find(p); if (it != g_l8_orig.end()) upd = it->second;
+    } else if (upd == reinterpret_cast<uint64_t>(&c7_thunk)) {
+        auto it = g_c7_orig.find(p); if (it != g_c7_orig.end()) upd = it->second;
+    } else if (upd == reinterpret_cast<uint64_t>(&inert_update)) {
+        upd = reinterpret_cast<uint64_t>(g_base) + 0x57C440;   // P2's inert hands (model switch): a mod address differs per copy
+    }
+    return upd;
+}
+uint32_t r2_mix(uint32_t x) { x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16; return x; }
 void r2_mid(SafetyHookContext& ctx) {
+    auto* a = reinterpret_cast<unsigned char*>(ctx.rcx);
+    uint64_t raw = 0, nxt = 0;
+    if (a) { std::memcpy(&raw, a + 8, 8); std::memcpy(&nxt, a, 8); }
+    uint64_t upd = raw ? node_update(a) : 0;
+    uint32_t rva = upd ? static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)) : 0;
     if (g_r2_probe) {
         uint32_t v = at<uint32_t>(0x98AE08);
         R2Tick& r = g_r2_ring[g_ls_T % 128];
         if (r.tick != g_ls_T || r.epoch != g_ls_epoch) { r.tick = g_ls_T; r.epoch = g_ls_epoch; r.ch.clear(); r.view_pre = r.view_post = 0; }
-        if (v != g_r2_last && r.ch.size() < kR2Cap) r.ch.emplace_back(g_r2_prev_rva, v);
+        if (v != g_r2_last && r.ch.size() < kR2Cap) r.ch.push_back({g_r2_prev_rva, v, r2_steps(g_r2_last, v)});
         g_r2_last = v;
-        auto* a = reinterpret_cast<unsigned char*>(ctx.rcx);
-        g_r2_prev_rva = a ? static_cast<uint32_t>(*reinterpret_cast<uint64_t*>(a + 8) - reinterpret_cast<uint64_t>(g_base)) : 0;
+        g_r2_prev_rva = rva;
     }
-    // after the probe's charge to the previous actor, before this level's first update (call rax, 0xA8E45)
-    if (g_r2_level && g_r2_reseed && g_ls_active && g_ls_T > kRng2Tick && g_ls_rng2k_have) {
-        uintptr_t off = static_cast<uintptr_t>(ctx.rdi) - reinterpret_cast<uintptr_t>(g_base + 0x1674DA0);
-        if (off < 12 * 0x78 && off % 0x78 == 0) {
-            uint32_t L = static_cast<uint32_t>(off / 0x78);
-            if (g_r2_lv_T != g_ls_T || g_r2_lv_ep != g_ls_epoch) { g_r2_lv_T = g_ls_T; g_r2_lv_ep = g_ls_epoch; g_r2_lv_mask = 0; }
-            if (L >= 1 && !(g_r2_lv_mask & (1u << L))) {
-                g_r2_lv_mask |= 1u << L;
-                uint32_t x = g_ls_rng2k ^ (g_ls_epoch * 0x85EBCA6Bu) ^ (g_ls_T * 0x9E3779B9u) ^ ((L + 1) * 0xC2B2AE35u);
-                x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16;
-                at<uint32_t>(0x98AE08) = x;
-                ++g_r2_lv_count;
-                if (g_r2_probe) {   // not charged to the previous actor: recorded as the level's own pair
-                    R2Tick& r = g_r2_ring[g_ls_T % 128];
-                    if (r.ch.size() < kR2Cap) r.ch.emplace_back(0xFFFF0000u + L, x);
-                    g_r2_last = x;
-                }
-            }
+    g_r2_cur_rva = rva;
+    uintptr_t off = static_cast<uintptr_t>(ctx.rdi) - reinterpret_cast<uintptr_t>(g_base + 0x1674DA0);
+    if (off >= 12 * 0x78 || off % 0x78 != 0) return;
+    uint32_t L = static_cast<uint32_t>(off / 0x78);
+    // the run of L's list this head belongs to (kept whatever the settings, so it is right when they apply)
+    if (g_r2_run_end || L != g_r2_run_L || g_r2_run_T != g_ls_T || g_r2_run_ep != g_ls_epoch) {
+        g_r2_run_L = L; g_r2_run_T = g_ls_T; g_r2_run_ep = g_ls_epoch; g_r2_run_n = 0;
+    }
+    g_r2_run_end = nxt == 0;   // rbx = [rcx]: the loop leaves L after this node
+    uint32_t k = g_r2_run_n;
+    bool clock = (L == 0 && rva == 0x084C30) || (L == 11 && rva == 0x084C90);   // left out of the fingerprint: not counted
+    if (raw && !clock) ++g_r2_run_n;
+    // after the probe's charge to the previous actor, before this node's update (call rax, 0xA8E45)
+    if (!g_r2_reseed || !g_ls_active || g_ls_T <= kRng2Tick || !g_ls_rng2k_have) return;
+    if (g_r2_actor) {
+        if (!raw) return;   // no update: not hashed, nothing runs
+        uint32_t x = r2_mix(g_ls_rng2k ^ (g_ls_epoch * 0x85EBCA6Bu) ^ (g_ls_T * 0x9E3779B9u) ^ ((L + 1) * 0xC2B2AE35u) ^ ((k + 1) * 0x27D4EB2Fu));
+        at<uint32_t>(0x98AE08) = x;
+        ++g_r2_act_count;
+        if (g_r2_probe) g_r2_last = x;   // the next head charges only this actor's own draws (no pair: kR2Cap)
+        return;
+    }
+    if (!g_r2_level) return;
+    if (g_r2_lv_T != g_ls_T || g_r2_lv_ep != g_ls_epoch) { g_r2_lv_T = g_ls_T; g_r2_lv_ep = g_ls_epoch; g_r2_lv_mask = 0; }
+    if (L >= 1 && !(g_r2_lv_mask & (1u << L))) {
+        g_r2_lv_mask |= 1u << L;
+        uint32_t x = r2_mix(g_ls_rng2k ^ (g_ls_epoch * 0x85EBCA6Bu) ^ (g_ls_T * 0x9E3779B9u) ^ ((L + 1) * 0xC2B2AE35u));
+        at<uint32_t>(0x98AE08) = x;
+        ++g_r2_lv_count;
+        if (g_r2_probe) {   // not charged to the previous actor: recorded as the level's own pair
+            R2Tick& r = g_r2_ring[g_ls_T % 128];
+            if (r.ch.size() < kR2Cap) r.ch.push_back({0xFFFF0000u + L, x, 0});
+            g_r2_last = x;
         }
     }
 }
 // At a desync (ls_log_parts, rng2probe on): the effect-RNG changes of tick t, 32 pairs a line, as
-// "update rva:value after" (FFFF00LL:value = the level-start reseed of level LL).
+// "update rva+steps:value after" (FFFF00LL:value = the level-start reseed of level LL; steps "?" = over 4096).
 void r2_log_tick(uint32_t t) {
     if (!g_r2_probe) return;
     const R2Tick& r = g_r2_ring[t % 128];
     if (r.tick != t || r.epoch != g_ls_epoch) { logf("lockstep:   rng2 tick %u: not in the probe's ring", t); return; }
     logf("lockstep:   rng2 tick %u: %zu changes%s (view %08X -> %08X)", t, r.ch.size(), r.ch.size() >= kR2Cap ? " (cap reached)" : "", r.view_pre, r.view_post);
     for (size_t i = 0; i < r.ch.size(); i += 32) {
-        std::string l; char b[24];
-        for (size_t k = i; k < r.ch.size() && k < i + 32; ++k) { std::snprintf(b, sizeof b, " %06X:%08X", r.ch[k].first, r.ch[k].second); l += b; }
+        std::string l; char b[40];
+        for (size_t k = i; k < r.ch.size() && k < i + 32; ++k) {
+            const R2Ch& c = r.ch[k];
+            if (c.rva >= 0xFFFF0000u) std::snprintf(b, sizeof b, " %06X:%08X", c.rva, c.val);
+            else if (c.steps == kR2NoSteps) std::snprintf(b, sizeof b, " %06X+?:%08X", c.rva, c.val);
+            else std::snprintf(b, sizeof b, " %06X+%u:%08X", c.rva, c.steps, c.val);
+            l += b;
+        }
         logf("lockstep:   rng2 tick %u [%zu]:%s", t, i, l.c_str());
     }
 }
@@ -15327,30 +15561,20 @@ void ls_post_tick() {
     uint32_t lvh[12]; uint16_t lvc[12];
     FpParts& parts = g_fp_parts[g_ls_T % kRing];
     for (auto& l : parts.list) l.clear();
+    for (auto& l : parts.node) l.clear();
     for (int lvl = 0; lvl < 12; ++lvl) {
         lvh[lvl] = 2166136261u; lvc[lvl] = 0;
         auto* p = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + lvl * 0x78);
         for (int k = 0; p && k < 2000; ++k) {
-            uint64_t upd; std::memcpy(&upd, p + 8, 8);
-            if (upd == reinterpret_cast<uint64_t>(&cw_thunk)) {   // a camera-wrapped actor: report its real update
-                auto it = g_cw_orig.find(p); if (it != g_cw_orig.end()) upd = it->second;
-            } else if (upd == reinterpret_cast<uint64_t>(&p2h_thunk)) {
-                auto it = g_p2h_orig.find(p); if (it != g_p2h_orig.end()) upd = it->second;
-            } else if (upd == reinterpret_cast<uint64_t>(&dir_thunk)) {
-                auto it = g_dir_orig.find(p); if (it != g_dir_orig.end()) upd = it->second;
-            } else if (upd == reinterpret_cast<uint64_t>(&l8_thunk)) {
-                auto it = g_l8_orig.find(p); if (it != g_l8_orig.end()) upd = it->second;
-            } else if (upd == reinterpret_cast<uint64_t>(&c7_thunk)) {
-                auto it = g_c7_orig.find(p); if (it != g_c7_orig.end()) upd = it->second;            } else if (upd == reinterpret_cast<uint64_t>(&inert_update)) {
-                upd = reinterpret_cast<uint64_t>(g_base) + 0x57C440;   // P2's inert hands (model switch): a mod address differs per copy
-            }
+            uint64_t upd = node_update(p);   // the real update: the mod's thunks unwrapped (a mod address differs per copy)
             uint32_t u = upd ? static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)) : 0;
+            life_seen(p, lvl, u);   // every node, so one whose update is 0 for a while keeps its record
             bool clock = (lvl == 0 && u == 0x084C30) || (lvl == 11 && u == 0x084C90);
             if (upd && !clock) {
                 mix(&lvl, 4); mix(&u, 4);
                 for (int b = 0; b < 4; ++b) { lvh[lvl] ^= (u >> (8 * b)) & 0xFF; lvh[lvl] *= 16777619u; }
                 ++lvc[lvl];
-                parts.list[lvl].push_back(u);
+                parts.list[lvl].push_back(u); parts.node[lvl].push_back(p);
                 if (int t = lvl == 6 ? guard_type(u) : -1; t >= 0) {
                     mixg(p + 0x60, 12);
                     // the hold-up owner (guardhold) of a held guard; a record left by a freed actor is never
@@ -15384,6 +15608,7 @@ void ls_post_tick() {
             p = *reinterpret_cast<unsigned char**>(p);
         }
     }
+    life_sweep();   // nodes the walk did not see left their lists this tick
     parts.tick = g_ls_T; parts.actors = h;
     std::memcpy(parts.lv, lvh, sizeof lvh); std::memcpy(parts.cnt, lvc, sizeof lvc);
     {   // diagnostic only (not in the hash): sound status word and channel states, written in real time
@@ -15893,12 +16118,18 @@ void register_ls_methods(coopbridge::Server& s) {
         for (auto& r : g_rv_ranges) { char b[40]; std::snprintf(b, sizeof b, "%06X+%X", kDataRva + r.first, r.second); arr.push(Value(std::string(b))); }
         Value v = Value::object(); v.set("ranges", arr); v.set("learning", static_cast<double>(g_rv_learn)); v.set("frames", static_cast<double>(g_rv_frames)); return v;
     });
-    s.Register("diag.rng2", [](const Value& p) {   // effect-RNG changes per tick: [[update rva, value after], ...]
+    s.Register("diag.rng2", [](const Value& p) {   // effect-RNG changes per tick: ["update rva+steps:value after", ...]
         uint32_t t = static_cast<uint32_t>(p.get("tick").asNumber(0));
         const R2Tick& r = g_r2_ring[t % 128];
         Value v = Value::object(); v.set("epoch", static_cast<double>(r.epoch)); v.set("tick", static_cast<double>(r.tick));
         Value arr = Value::array();
-        for (auto& [rva, val] : r.ch) { char b[32]; std::snprintf(b, sizeof b, "%06X:%08X", rva, val); arr.push(Value(std::string(b))); }
+        for (auto& c : r.ch) {   // "rva+steps:value" (steps "?" over 4096; a level reseed FFFF00LL:value)
+            char b[40];
+            if (c.rva >= 0xFFFF0000u) std::snprintf(b, sizeof b, "%06X:%08X", c.rva, c.val);
+            else if (c.steps == kR2NoSteps) std::snprintf(b, sizeof b, "%06X+?:%08X", c.rva, c.val);
+            else std::snprintf(b, sizeof b, "%06X+%u:%08X", c.rva, c.steps, c.val);
+            arr.push(Value(std::string(b)));
+        }
         v.set("changes", arr);
         char b[24]; std::snprintf(b, sizeof b, "%08X", r.view_pre); v.set("viewPre", b); std::snprintf(b, sizeof b, "%08X", r.view_post); v.set("viewPost", b);
         Value cam = Value::array(); for (float f : r.cam) cam.push(Value(static_cast<double>(f))); v.set("cam", cam);
@@ -15936,6 +16167,9 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("readGiveUps", static_cast<double>(g_rw_give_ups)); v.set("readWaitEnds", static_cast<double>(g_rw_ends));
         // rng2level: the setting in force, the head hook, level-start reseeds done (this copy)
         v.set("rng2Level", g_r2_level); v.set("rng2HeadHooked", static_cast<bool>(g_r2_mid)); v.set("rng2LevelReseeds", static_cast<double>(g_r2_lv_count));
+        // rng2actor: the setting in force, per-actor reseeds done (this copy); the creator hook and the life ledger's live nodes
+        v.set("rng2Actor", g_r2_actor); v.set("rng2ActorReseeds", static_cast<double>(g_r2_act_count));
+        v.set("allocHooked", static_cast<bool>(g_alloc_hook)); v.set("lifeLive", static_cast<double>(g_life.size()));
         v.set("stretchLogs", static_cast<double>(g_ls_stretch_logs));
         v.set("mouse", ml_state_value());   // the shared mouse look (see ls.mouse)
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva))); v.set("p2", pos_value(g_p2));
@@ -16194,7 +16428,9 @@ bool g_l8_done = false;
 void l8_thunk(unsigned char* actor) {
     auto it = g_l8_orig.find(actor);
     if (it == g_l8_orig.end()) return;
-    if (!g_l8_done) { g_l8_done = true; dual_pass(); }
+    // The view pass steps the effect RNG on this copy only: put back the value this node's update starts
+    // from (rng2actor reseeds it at the pass head just before this thunk runs).
+    if (!g_l8_done) { g_l8_done = true; uint32_t r = at<uint32_t>(0x98AE08); dual_pass(); at<uint32_t>(0x98AE08) = r; }
     reinterpret_cast<void (*)(unsigned char*)>(it->second)(actor);
 }
 void l8_wrap() {
@@ -16835,9 +17071,14 @@ DWORD WINAPI worker(LPVOID) {
         // this copy's own startup value must not decide whether the session can have it. r2_mid checks both.
         static const unsigned char r2_bytes[] = {0xF7, 0x41, 0x10, 0x00, 0x00, 0x0F, 0x00, 0x48, 0x8B, 0x19};
         if (std::memcmp(g_base + 0x0A8E30, r2_bytes, sizeof r2_bytes) == 0) g_r2_mid = safetyhook::create_mid(g_base + 0x0A8E30, r2_mid);
-        logf("rng2: actor pass head hook (0x0A8E30) %s; rng2probe %d, rng2level %d, rng2reseed %d",
+        logf("rng2: actor pass head hook (0x0A8E30) %s; rng2probe %d, rng2level %d, rng2actor %d, rng2reseed %d",
              g_r2_mid ? "ok" : std::memcmp(g_base + 0x0A8E30, r2_bytes, sizeof r2_bytes) ? "bytes differ; not hooked" : "failed",
-             g_r2_probe ? 1 : 0, g_r2_level ? 1 : 0, g_r2_reseed ? 1 : 0);
+             g_r2_probe ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_r2_reseed ? 1 : 0);
+        // the actor allocator (creator ring and life ledger, diagnostic): mov [rsp+10h],rbp; mov [rsp+18h],rsi;
+        // mov [rsp+20h],rdi; push r14 (all relocatable; checked: no other mod's patch site overlaps it)
+        static const unsigned char alloc_bytes[] = {0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x41, 0x56};
+        g_life.reserve(4096);
+        logf("life: actor allocator hook (0x0A89E0) %s", hook(g_alloc_hook, 0x0A89E0, alloc_bytes, sizeof alloc_bytes, &hooked_alloc));
     }
     {
         int ok = 0;
