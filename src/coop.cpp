@@ -2120,6 +2120,7 @@ extern int g_ls_role;
 unsigned char* g_p1w_cache = nullptr;   // P1's work while P2's update runs ([0x17DF780] is swapped then)
 // P1's work wherever [0x17DF780] may hold P2's: in P2's update and in a guard update with guardview
 unsigned char* p1_work() { return g_p2_updating ? g_p1w_cache : g_guard_x_full ? g_guard_p1w : at<unsigned char*>(kPlayerWorkRva); }
+void zone_cams_area(unsigned char* p1w);   // g_zone_cam_ids per area (see hooked_gclcam)
 uint32_t g_p2_own_name = 0x4E6010;
 bool g_p2_hair_shadow = true;              // P2's hair-shadow actor (see p2_spawn)         // P2's own trap/control name (P1's is lent during P2's update)
 void p2_adopt_equipment(unsigned char* p2);   // P2's weapon / item actors run with P2's globals
@@ -2189,9 +2190,15 @@ void hooked_player_update(unsigned char* actor) {
     const bool sh = g_sh_ticks > 0 && g_p2 && !g_view_active;
     if (g_view_active) {
         if (actor && actor == g_p2) { as_p2_in_view([&] { g_update_hook.call<void>(actor); }); ++g_p2_updates; }
-        else as_p1_in_view([&] { g_update_hook.call<void>(actor); });
+        else as_p1_in_view([&] {
+            if (actor && actor == at<unsigned char*>(kPlayerWorkRva)) zone_cams_area(actor);   // P1's globals are live here
+            g_update_hook.call<void>(actor);
+        });
         return;
     }
+    // P1's globals are live here (P2's branch swaps them below): the zone marks of a new area start
+    // empty before its first zone check, P1's or P2's
+    if (auto* lw = at<unsigned char*>(kPlayerWorkRva); lw && (actor == lw || actor == g_p2)) zone_cams_area(lw);
     if (actor && actor == g_p2) {
         bool diag = g_p2_diag_updates > 0;
         if (diag) snap_data();
@@ -3939,7 +3946,69 @@ int64_t hooked_vecread(int32_t* out) {
     return r;
 }
 
-std::vector<uint32_t> g_zone_cam_ids;   // cameras switched from a player's zone check (0x0730D0)
+std::vector<uint32_t> g_zone_cam_ids;   // cameras switched from a player's zone check (0x0730D0) or by P2's own camera command
+bool zone_cam(uint32_t id) { return std::find(g_zone_cam_ids.begin(), g_zone_cam_ids.end(), id) != g_zone_cam_ids.end(); }
+// Scene twins (sim setting "scenecam", see "scene cameras on P2's slot" by hooked_director): twins of
+// cameras P1's script switches (not zone-driven, not set up by P2's command) on layers 0..5, which
+// outrank P2's zone cameras (the chooser 0x075170 takes the first camera that is on, layers 0..8;
+// layers 2 and 4, the players' own cameras, are never twinned). Their on flag is set by the director
+// hook (scene_twins_apply), not by cam_twin_tick's mirror.
+bool g_scene_cam = true;
+bool twin_is_scene(const unsigned char* src) {
+    if (!src) return false;
+    int layer = *reinterpret_cast<const int*>(src + 0xA8);
+    return layer >= 0 && layer <= 5 && !zone_cam(*reinterpret_cast<const uint32_t*>(src + 0x9C));
+}
+unsigned char* twin_source(const unsigned char* cam) {
+    if (!cam) return nullptr;
+    for (auto& [t, s] : g_twin_pairs) if (t == cam) return s;
+    return nullptr;
+}
+// A view slot 1 may use: finite eye (+0), target (+0x10) and zoom (+0x20), zoom > 0, eye and target
+// apart. A camera is created at mode 0 with all of these zero (0x06B840..0x06B945 reads only id, layer
+// and prio); only the camera command (0x06C7C0's 'c' cases) sets one up. A pure function of the
+// floats, so it decides the same on both copies.
+bool cam_view_ok(const unsigned char* c) {
+    float v[9]; std::memcpy(v, c, sizeof v);
+    for (int i : {0, 1, 2, 4, 5, 6, 8}) if (!std::isfinite(v[i])) return false;
+    if (!(v[8] > 0.01f)) return false;
+    float dx = v[4] - v[0], dy = v[5] - v[1], dz = v[6] - v[2];
+    return dx * dx + dy * dy + dz * dz > 1.0f;
+}
+// A twin switched on from its source (cam_twin_tick's mirror, scene_twins_apply) that was never set
+// up gets its source's setup once (the follow ranges of cam_twin_follow_events); its own update
+// (0x06B5F0) then keeps it from its mode. The blend flag 0x2000000 is cleared: the blend buffer
+// +0xD0 belongs to the source (the twin's stays null).
+uint64_t g_twin_seeds = 0;
+void twin_seed(unsigned char* t, const unsigned char* src) {
+    if (cam_view_ok(t) || !cam_view_ok(src)) return;
+    std::memcpy(t, src, 0x2C);
+    std::memcpy(t + 0x38, src + 0x38, 0xA4 - 0x38);
+    std::memcpy(t + 0xA8, src + 0xA8, 0xD0 - 0xA8);
+    std::memcpy(t + 0xE0, src + 0xE0, 0x110 - 0xE0);
+    *reinterpret_cast<uint32_t*>(t + 0xA0) &= ~0x2000000u;
+    ++g_twin_seeds;
+    static int logs = 0;
+    if (logs < 20) { ++logs; logf("camtwin: twin %06X (layer %d) switched on unset: seeded from its source at tick %u", *reinterpret_cast<const uint32_t*>(src + 0x9C), *reinterpret_cast<const int*>(src + 0xA8), g_ls_T); }
+}
+std::vector<std::pair<uint32_t, int>> g_gclcam_p2_logs;   // P2's camera command log lines per id (first 3 each)
+// g_zone_cam_ids belongs to one area (one P1 player work): ids are reused across areas in other
+// roles (E7CB66 is layer 6 in w01a, layer 3 in w15a), and the list decides sim writes (scene rule,
+// follow copy, mirror, outrank), so a mark left from another area, solo play or an earlier session
+// on one copy would split slot 1 between the copies. Called with P1's live work at every frame start
+// (cam_twin_tick, null between areas) and before each player update (P1's first update in an area
+// runs its first zone check in the very frame its work appears, before ls_epoch_begin can see it:
+// E1E294 in w14a, frame 7990). So the list is empty at P1's first update in every area on both
+// copies and holds only that area's marks, learned on first use as in a fresh process.
+unsigned char* g_zone_cam_work = nullptr;
+void zone_cams_area(unsigned char* p1w) {
+    if (p1w == g_zone_cam_work) return;
+    if (g_p2_swapped || g_p2_updating || g_p2h_active || g_guard_x || g_missile_x) return;   // [0x17DF780] may be P2's: not P1's work
+    if (!g_zone_cam_ids.empty()) logf("camtwin: %zu zone/P2 camera marks of the last area forgotten", g_zone_cam_ids.size());
+    g_zone_cam_work = p1w;
+    g_zone_cam_ids.clear();
+    g_gclcam_p2_logs.clear();
+}
 uint64_t hooked_gclcam(uint32_t id) {
     void* frames[20] = {};
     USHORT n = RtlCaptureStackBackTrace(0, 20, frames, nullptr);
@@ -3965,6 +4034,15 @@ uint64_t hooked_gclcam(uint32_t id) {
         g_zone_cam_ids.push_back(id);
         logf("camtwin: camera %06X is driven by a self-effect trap", id);
     }
+    // P2's own camera command (the lookup answers with P2's twin): P2 sets this twin up itself, so it
+    // is neither mirrored (cam_twin_tick) nor followed from P1's camera (cam_twin_follow_events). A
+    // superset of the zone-check marking (also a command P2's pass runs from elsewhere); marked before
+    // the call, so the first setup is kept. In w15a the exit camera E7CB66 (layer 3, switched by the
+    // exit trap F2C637 in P2's pass) was zeroed every tick by the follow copy from its unused source.
+    if (g_cam_twin && g_p2_updating && !zone_cam(id)) {
+        g_zone_cam_ids.push_back(id);
+        logf("camtwin: camera %06X is driven by P2's own command", id);
+    }
     char stack[300] = {}; size_t sl = 0;
     for (USHORT i = 0; i < n && sl < sizeof stack - 12; ++i) {
         auto a = reinterpret_cast<uint64_t>(frames[i]);
@@ -3973,15 +4051,20 @@ uint64_t hooked_gclcam(uint32_t id) {
     }
     auto* w = at<unsigned char*>(kPlayerWorkRva);
     float p[3] = {0, 0, 0}; if (w) std::memcpy(p, w + 0x60, 12);
-    static int p2logs = 0;
     unsigned char* tw = g_p2_updating ? reinterpret_cast<unsigned char* (*)(uint32_t, int)>(g_base + 0x075560)(id, 1) : nullptr;
     float before[3] = {0, 0, 0}; if (tw) std::memcpy(before, tw + 0x50, 12);
     uint64_t r = g_gclcam_hook.call<uint64_t>(id);
-    if (tw && p2logs < 6) {
-        ++p2logs; float after[3]; std::memcpy(after, tw + 0x50, 12);
-        float e[3]; std::memcpy(e, tw, 12);
-        logf("gclcam P2: id %06X twin %p +50 before %.0f %.0f %.0f after %.0f %.0f %.0f eye %.0f %.0f %.0f (frame %llu)", id, static_cast<void*>(tw),
-             before[0], before[1], before[2], after[0], after[1], after[2], e[0], e[1], e[2], static_cast<unsigned long long>(g_frames));
+    if (tw) {   // the first 3 per id (at most 64 ids): what P2's command set up
+        auto it = std::find_if(g_gclcam_p2_logs.begin(), g_gclcam_p2_logs.end(), [id](auto& e) { return e.first == id; });
+        if (it == g_gclcam_p2_logs.end() && g_gclcam_p2_logs.size() < 64) { g_gclcam_p2_logs.emplace_back(id, 0); it = g_gclcam_p2_logs.end() - 1; }
+        if (it != g_gclcam_p2_logs.end() && it->second < 3) {
+            ++it->second; float after[3]; std::memcpy(after, tw + 0x50, 12);
+            float e[9]; std::memcpy(e, tw, sizeof e);
+            logf("gclcam P2: id %06X twin %p on %d mode %d flags %X +50 before %.0f %.0f %.0f after %.0f %.0f %.0f eye %.0f %.0f %.0f target %.0f %.0f %.0f zoom %.2f%s (frame %llu, tick %u)",
+                 id, static_cast<void*>(tw), *reinterpret_cast<int*>(tw + 0x2C), *reinterpret_cast<int*>(tw + 0x24), *reinterpret_cast<uint32_t*>(tw + 0xA0),
+                 before[0], before[1], before[2], after[0], after[1], after[2], e[0], e[1], e[2], e[4], e[5], e[6], e[8],
+                 cam_view_ok(tw) ? "" : " (not set up)", static_cast<unsigned long long>(g_frames), g_ls_T);
+        }
     }
     static int logs = 0;
     if (++logs > 20) return r;
@@ -4038,10 +4121,17 @@ void cam_twin_tick() {
         [](auto& pr) { return !cam_registered(pr.first) || !cam_registered(pr.second); }), g_twin_pairs.end());
     // Cameras the stage switches on by itself (not from a zone, e.g. the area's default camera
     // 3D568C on the Strut A roof) are on for P2 whenever they are on for P1.
+    // Zone-driven twins and twins P2's own command sets up are P2's (g_zone_cam_ids); scene twins
+    // (layer 0..5, scenecam on) follow their source only while P2 shares P1's scene, set by the
+    // director hook (scene_twins_apply). Each twin's on flag has one owner.
     for (auto& [t, src] : g_twin_pairs) {
         uint32_t id = *reinterpret_cast<uint32_t*>(src + 0x9C);
-        if (std::find(g_zone_cam_ids.begin(), g_zone_cam_ids.end(), id) != g_zone_cam_ids.end()) continue;
-        *reinterpret_cast<int*>(t + 0x2C) = *reinterpret_cast<int*>(src + 0x2C);
+        if (zone_cam(id)) continue;
+        if (g_scene_cam && twin_is_scene(src)) continue;   // scene twins: scene_twins_apply (director)
+        int& on = *reinterpret_cast<int*>(t + 0x2C);
+        int want = *reinterpret_cast<int*>(src + 0x2C);
+        if (want && !on) twin_seed(t, src);   // switched on never set up: the source's setup once
+        on = want;
     }
     cam_twin_watch();
     if (!g_cam_twin || !g_p2 || !at<unsigned char*>(0x1540C40)) return;
@@ -7492,8 +7582,128 @@ alignas(16) float g_pt_d[16];   // block 0 = block 1 * D, kept at this copy's la
 alignas(16) float g_pt_m[16];   // the matrix last handed to 0x07BD30 (block 1 * D)
 bool g_pt_valid = false;
 uint64_t g_pt_captures = 0, g_pt_redirects = 0, g_pt_fallbacks = 0, g_pt_status = 0;
+// ---- camview safety net (display only, guest with camview; config "camviewnet 0|1", default 1) ----
+// render_inner draws slot 1's view (the interp block +0x990 the director filled from the chosen
+// camera +0xBB0) for P2. The net watches it every draw and draws something else when it is unusable:
+//  BAD:   the view is degenerate (cam_view_ok false: never set up, mode 0, zero eye / target / zoom;
+//         the w15a exit camera E7CB66 drew a flat beige screen) for more than cvbadn draws (3);
+//  FAR:   the chosen camera is a zone / P2 twin whose eye is more than cvfar (25000; 0: off) from P2
+//         on x/z, for more than cvfarn draws (60), not while a scripted scene holds P2 (scene_active);
+//  SCENE: the chosen camera is a scene twin (P1's scripted camera) while P2 is outside P1's visible
+//         rooms (render_inner would draw P1's scene with P2's room mask: the w14a elevator's blank
+//         screen), for more than cvscenen draws (30).
+// It draws instead, in order: the first camera in slot 1's own layer lists that is on, registered,
+// usable (not BAD / FAR, not a scene twin while P2 is outside P1's rooms): the camera the chooser
+// 0x075170 would take with the bad one off (read only, walked as the chooser: layers 0..8, head at
+// slot + layer * 0x110 + 0x30, next at cam + 0x30), cut in as the chooser's cut does (its 0x110 bytes
+// into slot + 0x990, 0x75221..0x7529C); else slot 1's last good view (kept each good draw); else P1's
+// view (slot 0, the non-camview path). It ends after 10 good draws in a row. Display only: it runs in
+// render_inner on the guest; the slot block is put back from dsave, the drawn camera's object from
+// its own save, .data by the view-setup restore; its globals are this copy's. P2's stick rotation
+// follows the drawn camera (p2_cam_rotation, guest input, sent rotated: both copies apply the same).
+bool g_cv_net = true;
+int g_cv_far = 25000, g_cv_badn = 3, g_cv_farn = 60, g_cv_scenen = 30;
+std::atomic<int> g_cv_force{0};   // bridge camview.netforce: draws that count as BAD (test hook)
+struct CvNet {
+    int bad_run = 0, far_run = 0, scene_run = 0, ok_run = 0;   // consecutive draws
+    bool on = false, slot0 = false; int reason = 0;   // reason: 1 BAD, 2 FAR, 3 SCENE
+    unsigned char* shown = nullptr;               // drawn instead of slot 1's camera (nullptr: slot 1's own, or P1's view with slot0)
+    unsigned char good[0x110] = {}; unsigned char* good_cam = nullptr;   // slot 1's last good view and its camera
+    uint64_t fires = 0, frames = 0, subs = 0, goods = 0, slot0s = 0;
+    int logs = 0; ULONGLONG last_log = 0; uint64_t last_pick = ~0ull;
+} g_cvn;
+const char* cv_reason_name(int r) { return r == 1 ? "BAD" : r == 2 ? "FAR" : r == 3 ? "SCENE" : "OK"; }
+bool cv_log_ok(bool edge = false) {   // 100 lines per epoch; a change of the drawn camera while on at most 1 per second (edge: start / end)
+    ULONGLONG now = GetTickCount64();
+    if (g_cvn.logs >= 100 || (!edge && g_cvn.last_log && now - g_cvn.last_log < 1000)) return false;
+    ++g_cvn.logs; g_cvn.last_log = now; return true;
+}
+void cv_net_reset() {   // epoch start: the stage's cameras are new
+    bool was = g_cvn.on;
+    g_cvn.bad_run = g_cvn.far_run = g_cvn.scene_run = g_cvn.ok_run = 0; g_cvn.on = g_cvn.slot0 = false; g_cvn.reason = 0;
+    g_cvn.shown = nullptr; g_cvn.good_cam = nullptr; g_cvn.logs = 0; g_cvn.last_pick = ~0ull;
+    if (was) logf("camview: net off (epoch start)");
+}
+struct CvPick { unsigned char* cam; const unsigned char* view; bool slot0; };
+// FAR: a zone / P2 twin (the class whose views are P2's) whose eye is far from P2 on x/z.
+bool cv_far(const unsigned char* view, const unsigned char* cam) {
+    if (g_cv_far <= 0 || !g_p2 || scene_active()) return false;
+    auto* src = twin_source(cam);
+    if (!src || !zone_cam(*reinterpret_cast<const uint32_t*>(src + 0x9C))) return false;
+    float ex = *reinterpret_cast<const float*>(view), ez = *reinterpret_cast<const float*>(view + 8);
+    float dx = ex - *reinterpret_cast<float*>(g_p2 + 0x60), dz = ez - *reinterpret_cast<float*>(g_p2 + 0x68);
+    float lim = static_cast<float>(g_cv_far);
+    return dx * dx + dz * dz > lim * lim;
+}
+CvPick cv_net_idle() {   // render_inner does not draw P2's camera: the net has nothing to watch
+    if (g_cvn.on && cv_log_ok(true)) logf("camview: net off (P2's camera not drawn)");
+    g_cvn.bad_run = g_cvn.far_run = g_cvn.scene_run = g_cvn.ok_run = 0; g_cvn.on = g_cvn.slot0 = false; g_cvn.reason = 0; g_cvn.shown = nullptr; g_cvn.last_pick = ~0ull;
+    return CvPick{nullptr, nullptr, true};
+}
+CvPick cv_net_pick(unsigned char* b1, unsigned char* c1) {
+    CvPick keep{c1, nullptr, false};
+    const unsigned char* view = b1 + 0x990;
+    int force = g_cv_force.load();
+    if (force > 0) g_cv_force.compare_exchange_strong(force, force - 1);
+    if (!g_cv_net) { if (g_cvn.on) cv_net_idle(); return keep; }
+    uint32_t rooms = *reinterpret_cast<uint32_t*>(g_p2 + 0x120), vis0 = at<uint32_t>(0x17B4930);
+    const bool outside = rooms && !(rooms & vis0);
+    const bool bad = force > 0 || !cam_view_ok(view);
+    const bool is_far = !bad && cv_far(view, c1);
+    const bool scene = outside && twin_is_scene(twin_source(c1));
+    g_cvn.bad_run = bad ? g_cvn.bad_run + 1 : 0; g_cvn.far_run = is_far ? g_cvn.far_run + 1 : 0; g_cvn.scene_run = scene ? g_cvn.scene_run + 1 : 0;
+    const bool trouble = bad || is_far || scene;
+    bool starting = false;
+    auto id_of = [](const unsigned char* c) { return c ? *reinterpret_cast<const uint32_t*>(c + 0x9C) : 0u; };
+    if (!g_cvn.on) {
+        if (!trouble) { std::memcpy(g_cvn.good, view, sizeof g_cvn.good); g_cvn.good_cam = c1; }
+        int reason = g_cvn.bad_run > g_cv_badn ? 1 : g_cvn.far_run > g_cv_farn ? 2 : g_cvn.scene_run > g_cv_scenen ? 3 : 0;
+        if (!reason) return keep;
+        g_cvn.on = true; g_cvn.reason = reason; g_cvn.ok_run = 0; ++g_cvn.fires; g_cvn.last_pick = ~0ull;
+        starting = true;
+    } else {
+        g_cvn.ok_run = trouble ? 0 : g_cvn.ok_run + 1;
+        if (trouble) g_cvn.reason = bad ? 1 : is_far ? 2 : 3;
+        if (g_cvn.ok_run >= 10) {
+            if (cv_log_ok(true)) logf("camview: back to slot 1's camera %06X", id_of(c1));
+            g_cvn.on = g_cvn.slot0 = false; g_cvn.shown = nullptr; g_cvn.reason = 0;
+            std::memcpy(g_cvn.good, view, sizeof g_cvn.good); g_cvn.good_cam = c1;
+            return keep;
+        }
+    }
+    ++g_cvn.frames;
+    unsigned char* alt = nullptr;
+    for (int layer = 0; layer < 9 && !alt; ++layer) {
+        int hops = 0;
+        for (auto* c = *reinterpret_cast<unsigned char**>(b1 + layer * 0x110 + 0x30); c && hops < 64; c = *reinterpret_cast<unsigned char**>(c + 0x30), ++hops) {
+            if (c == c1 || !*reinterpret_cast<int*>(c + 0x2C) || !cam_registered(c) || !cam_view_ok(c)) continue;
+            if (outside && twin_is_scene(twin_source(c))) continue;
+            if (cv_far(c, c)) continue;
+            alt = c; break;
+        }
+    }
+    CvPick pk{nullptr, nullptr, true};
+    const char* what = "P1's view";
+    if (alt) { pk = CvPick{alt, alt, false}; what = "slot 1's camera"; ++g_cvn.subs; }
+    else if (g_cvn.good_cam && cam_registered(g_cvn.good_cam) && !(outside && twin_is_scene(twin_source(g_cvn.good_cam)))) { pk = CvPick{g_cvn.good_cam, g_cvn.good, false}; what = "the last good view of"; ++g_cvn.goods; }
+    else ++g_cvn.slot0s;
+    uint64_t key = (static_cast<uint64_t>(pk.slot0 ? 2 : alt ? 0 : 1) << 32) | id_of(pk.cam);
+    if (key != g_cvn.last_pick) {
+        g_cvn.last_pick = key;
+        if (cv_log_ok(starting)) {
+            float v[9]; std::memcpy(v, view, sizeof v);
+            logf("camview: slot 1 view %06X (layer %d) %s (eye %.0f %.0f %.0f target %.0f %.0f %.0f zoom %.2f, P2 at %.0f %.0f, P2's rooms %08X / P1's view %08X) for %d draws: drawing %s %06X",
+                 id_of(c1), *reinterpret_cast<int*>(c1 + 0xA8), cv_reason_name(g_cvn.reason), v[0], v[1], v[2], v[4], v[5], v[6], v[8],
+                 *reinterpret_cast<float*>(g_p2 + 0x60), *reinterpret_cast<float*>(g_p2 + 0x68), rooms, vis0,
+                 std::max(g_cvn.bad_run, std::max(g_cvn.far_run, g_cvn.scene_run)), what, id_of(pk.cam));
+        }
+    }
+    g_cvn.shown = pk.cam; g_cvn.slot0 = pk.slot0;
+    return pk;
+}
 bool camview_p2_live() {   // render_inner's test for drawing P2's camera (its camview branch)
     if (!(g_cam_twin && g_cam_view_p2 && g_p2)) return false;
+    if (g_cvn.on && g_cvn.slot0) return false;   // the safety net draws P1's view
     auto* dir = at<unsigned char*>(0x1540C40);
     if (!dir) return false;
     auto* c1 = *reinterpret_cast<unsigned char**>(dir + 0x40 + 0xBD0 + 0xBB0);
@@ -7841,7 +8051,9 @@ uint64_t render_inner(void* a) {
     auto* dir = at<unsigned char*>(0x1540C40);
     unsigned char* b1 = dir ? dir + 0x40 + 0xBD0 : nullptr;
     unsigned char* c1 = b1 ? *reinterpret_cast<unsigned char**>(b1 + 0xBB0) : nullptr;
-    if (!(g_cam_twin && g_cam_view_p2 && g_p2 && c1 && cam_registered(c1) && *reinterpret_cast<int*>(c1 + 0xA4) == 1)) {
+    const bool live = g_cam_twin && g_cam_view_p2 && g_p2 && c1 && cam_registered(c1) && *reinterpret_cast<int*>(c1 + 0xA4) == 1;
+    const CvPick pk = live ? cv_net_pick(b1, c1) : cv_net_idle();   // camview safety net (display only)
+    if (!live || pk.slot0) {
         uint32_t* hf = nullptr; uint32_t hold = 0;   // P2's held camera stays visible in P1's view
         if (auto* m = p2_held_item_model()) { hf = reinterpret_cast<uint32_t*>(m + 0x58); hold = *hf; *hf &= ~0x1000u; }
         auto vfh = vf_hide_other();
@@ -7857,6 +8069,17 @@ uint64_t render_inner(void* a) {
     }
     unsigned char dsave[0x40 + 2 * 0xBD0]; std::memcpy(dsave, dir, sizeof dsave);
     unsigned char csave[0x150]; std::memcpy(csave, c1 - 0x40, sizeof csave);
+    // camview safety net: the drawn camera instead of slot 1's (its object saved too), cut in as the
+    // chooser's cut (0x75221..0x7529C: 0x110 bytes into +0x990; +0xBB0 the camera; no blend 0x100);
+    // the slot block is put back from dsave after the draw.
+    unsigned char* const shown = pk.cam;
+    const bool sother = shown != c1;
+    unsigned char ssave[0x150]; if (sother) std::memcpy(ssave, shown - 0x40, sizeof ssave);
+    if (pk.view) {
+        std::memcpy(b1 + 0x990, pk.view, 0x110);
+        *reinterpret_cast<unsigned char**>(b1 + 0xBB0) = shown;
+        *reinterpret_cast<uint32_t*>(b1 + 0xBC4) &= ~0x100u;
+    }
     auto* data = g_base + kDataRva;
     rv_default_ranges();
     bool full = g_rv_learn > 0 || (g_rv_frames % 64) == 0;
@@ -7873,7 +8096,7 @@ uint64_t render_inner(void* a) {
     unsigned char* sblk = state_block();
     unsigned char camblk[0x20];
     if (sblk) std::memcpy(camblk, sblk + 0x4A4, sizeof camblk);
-    g_slotview_hook.call<uint64_t>(0, b1 + 0x990, c1, b1 + 0xAA0, *reinterpret_cast<uint64_t*>(b1 + 0xBC8));
+    g_slotview_hook.call<uint64_t>(0, b1 + 0x990, shown, b1 + 0xAA0, *reinterpret_cast<uint64_t*>(b1 + 0xBC8));
     pickup_capture();   // pickup text per screen: block 0 now shows P2's camera
     // changed granules: (offset in .data, saved bytes)
     std::vector<std::pair<uint32_t, const unsigned char*>> changed;
@@ -7986,6 +8209,7 @@ uint64_t render_inner(void* a) {
     if (g_rv_learn > 0) --g_rv_learn;
     std::memcpy(dir, dsave, sizeof dsave);
     std::memcpy(c1 - 0x40, csave, sizeof csave);
+    if (sother) std::memcpy(shown - 0x40, ssave, sizeof ssave);
     if (sblk && sblk == state_block()) std::memcpy(sblk + 0x4A4, camblk, sizeof camblk);
     ++g_rv_frames;
     return r;
@@ -8028,12 +8252,17 @@ SafetyHookInline g_director_hook;
 // Event cameras (layers 0..3: cutscene / scripted cameras, driven every tick by the script or the
 // cutscene, not by a zone) show P2 what P1 sees: the twin takes the source's whole view state each
 // tick (the twin was copied once at creation, often before the cutscene filled it in: P2's screen
-// went white, eye and target at the origin). Not copied: +0x2C (on flag, mirrored separately),
-// +0x30 (list link), +0xA4 (slot), +0xD0..+0xE0 (blend buffer owned by the source).
+// went white, eye and target at the origin). Not copied: +0x2C (on flag: cam_twin_tick's mirror or
+// scene_twins_apply), +0x30 (list link), +0xA4 (slot), +0xD0..+0xE0 (blend buffer owned by the source).
+// Layer 0..3 is not the same as "event camera": twins P2's zone checks or P2's own camera command
+// set up (g_zone_cam_ids; w15a has zone and exit cameras on layer 3) are P2's and are never copied
+// over (the copy zeroed the exit camera E7CB66 every tick: its source was never set up).
+uint64_t g_follow_skips = 0;   // twins on layer 0..3 left alone because P2 drives them (cumulative, per tick)
 void cam_twin_follow_events() {
     for (auto& [t, src] : g_twin_pairs) {
         int layer = *reinterpret_cast<int*>(src + 0xA8);
         if (layer < 0 || layer > 3) continue;
+        if (zone_cam(*reinterpret_cast<uint32_t*>(src + 0x9C))) { ++g_follow_skips; continue; }
         std::memcpy(t, src, 0x2C);
         std::memcpy(t + 0x38, src + 0x38, 0xA4 - 0x38);
         std::memcpy(t + 0xA8, src + 0xA8, 0xD0 - 0xA8);
@@ -8041,23 +8270,166 @@ void cam_twin_follow_events() {
     }
 }
 
+// ---- scene cameras on P2's slot (sim settings "scenecam 0|1", "scenenear N", the host's values) ----
+// A scene twin (twin_is_scene: a twin of a camera P1's script switches, layer 0..5, so it outranks
+// P2's zone cameras) follows its source's on flag only while P2 shares P1's scene:
+//  - no exit wait for P2 (p1_at_exit: an enter held in g_exit_pend, or a stay held this tick or the
+//    last). The w14a elevator camera C740FC (layer 0, switched on by P1's departure timer, never
+//    switched off; only the area load ends it) reached slot 1 through the old on-flag mirror while the
+//    exit gate held P1, and P2's screen showed P1's elevator view with P2's room mask: blank;
+//  - P2 inside P1's visible rooms (render_inner's test: P2's rooms work+0x120 against [0x17B4930],
+//    written only by 0x06D4B0 at 0x6D50A / 0x6D574 from the GCL room / connector code, and zeroed at
+//    the room system's creation 0x6E1BD: simulation state);
+//  - P2 within scenenear of P1 on x/z (work+0x60 / +0x68; 0 turns this test off), switching back
+//    at 1.25 x scenenear (hysteresis).
+// When the rule changes a scene twin's on flag, slot 1 is asked to pick again (+0xBC4 |= 1), as the
+// game's camera command does for the camera's own slot (0x6C91C -> 0x080BB0: [[0x1540C40] + slot *
+// 0xBD0 + 0xC04] |= 1). So P2 beside P1 gets P1's scene camera at once, and loses it on the tick P2
+// stops sharing the scene. With scenecam 0 cam_twin_tick mirrors them as before.
+// Lockstep: runs in the director (level 7, after both players' updates) on both copies; reads the
+// players' work, [0x17B4930], the exit gate state (set by hooked_traprun / exit_gate_after_p1 at
+// the same tick on both copies), camera flags and g_zone_cam_ids; writes twin +0x2C and slot 1's
+// +0xBC4 bit 0x01. g_p2_in_scene resets with the exit gate state (ls_epoch_begin, session end).
+int g_scene_near = 6000;
+bool g_p2_in_scene = true;
+uint64_t g_scene_offs = 0, g_scene_ons = 0, g_scene_repicks = 0, g_scene_changes = 0; int g_scene_logs = 0;
+void scene_share_update() {
+    bool share = true;
+    auto* p1w = p1_work();
+    uint32_t rooms = 0, vis0 = 0; float d2 = 0; bool exitw = false;
+    if (g_p2 && p1w) {
+        rooms = *reinterpret_cast<uint32_t*>(g_p2 + 0x120); vis0 = at<uint32_t>(0x17B4930);
+        float dx = *reinterpret_cast<float*>(p1w + 0x60) - *reinterpret_cast<float*>(g_p2 + 0x60);
+        float dz = *reinterpret_cast<float*>(p1w + 0x68) - *reinterpret_cast<float*>(g_p2 + 0x68);
+        d2 = dx * dx + dz * dz;
+        float lim = static_cast<float>(g_scene_near) * (g_p2_in_scene ? 1.25f : 1.0f);
+        bool close = g_scene_near <= 0 || d2 <= lim * lim;
+        exitw = p1_at_exit();
+        share = !exitw && (!rooms || (rooms & vis0)) && close;
+    }
+    if (share != g_p2_in_scene) {
+        ++g_scene_changes;
+        if (g_scene_logs < 200) {   // display only (the log): each change, at most 200 per epoch
+            ++g_scene_logs;
+            logf("scenecam: P2 %s at tick %u (P2's rooms %08X, P1's view %08X, %.0f apart, exit wait %d)",
+                 share ? "shares P1's scene cameras" : "keeps its own camera, not P1's scene cameras", g_ls_T, rooms, vis0, std::sqrt(d2), exitw ? 1 : 0);
+        }
+    }
+    g_p2_in_scene = share;
+}
+void scene_twins_apply(unsigned char* slot1) {   // slot1: the director's slot-1 block (director + 0x40 + 0xBD0)
+    bool changed = false;
+    for (auto& [t, src] : g_twin_pairs) {
+        if (!twin_is_scene(src)) continue;
+        int want = *reinterpret_cast<int*>(src + 0x2C);
+        if (want && !g_p2_in_scene) want = 0;
+        int& on = *reinterpret_cast<int*>(t + 0x2C);
+        if (on == want) continue;
+        if (want) twin_seed(t, src);   // layer 4..5: not followed; never set up -> the source's setup
+        on = want; changed = true; ++(want ? g_scene_ons : g_scene_offs);
+    }
+    if (changed) { *reinterpret_cast<uint32_t*>(slot1 + 0xBC4) |= 0x01u; ++g_scene_repicks; }
+}
+
+// ---- slot 1 never picks a twin that was never set up (sim setting "camguard 0|1", the host's) ----
+// A twin that is on but degenerate (cam_view_ok false: mode 0, zero eye / target / zoom, as created)
+// is hidden (+0x2C = 0) for the director's call only, so the chooser 0x075170 (first camera that is
+// on, layers 0..8: head at slot + layer * 0x110 + 0x30, next at cam + 0x30, 0x751D0..0x752BC) passes
+// over it; the flag is put back after the call, so the camera's own update (0x06B5F0) and the script
+// (0x06C7C0's on / off logic) see the real flag. A hidden chosen camera asks for a new pick (the
+// "chosen camera off" rule). Outrank rule: a zone / P2 twin that is on, set up, in slot 1's list, and
+// on a strictly lower layer than the chosen camera asks for a new pick: the pick the game asks for
+// itself when a camera goes on (0x6C8E2..0x6C91C), which a hidden twin missed (strictly lower: the
+// same camera picked again restarts its blend, 0x75203). Both copies alike: twin floats and flags are
+// simulation state, cam_view_ok is a pure function of them.
+bool g_cam_guard = true;
+uint64_t g_guard_hides = 0, g_guard_outranks = 0;
+int g_guard_logs = 0, g_outrank_logs = 0;   // per epoch (display only)
+std::vector<const unsigned char*> g_guard_logged;   // twins logged this epoch
+bool in_slot_list(unsigned char* slot, const unsigned char* cam, int layer) {
+    if (layer < 0 || layer > 8) return false;
+    int hops = 0;
+    for (auto* c = *reinterpret_cast<unsigned char**>(slot + layer * 0x110 + 0x30); c && hops < 64; c = *reinterpret_cast<unsigned char**>(c + 0x30), ++hops)
+        if (c == cam) return true;
+    return false;
+}
+
 void hooked_director(unsigned char* actor) {
     if (!g_cam_twin || !g_p2) { g_director_hook.call<void>(actor); return; }
     cam_twin_follow_events();
+    unsigned char* slot1 = actor + 0x40 + 0xBD0;
+    if (g_scene_cam) { scene_share_update(); scene_twins_apply(slot1); }
     uint32_t old = at<uint32_t>(0x1552AD4);
-    auto& fl = *reinterpret_cast<uint32_t*>(actor + 0x40 + 0xBD0 + 0xBC4);
+    auto& fl = *reinterpret_cast<uint32_t*>(slot1 + 0xBC4);
     if (fl & 0x10) fl = (fl & ~0x10u) | 0x01u;
+    int* hid[64]; int hidv[64]; int nh = 0;
+    if (g_cam_guard) {
+        for (auto& [t, src] : g_twin_pairs) {
+            int& on = *reinterpret_cast<int*>(t + 0x2C);
+            if (!on || cam_view_ok(t)) continue;
+            if (nh == 64) break;
+            hid[nh] = &on; hidv[nh] = on; ++nh; on = 0; ++g_guard_hides;
+            if (g_guard_logs < 20 && std::find(g_guard_logged.begin(), g_guard_logged.end(), t) == g_guard_logged.end()) {
+                ++g_guard_logs; g_guard_logged.push_back(t);
+                float v[9]; std::memcpy(v, t, sizeof v);
+                logf("camtwin: slot 1 skips twin %06X (layer %d mode %d flags %X eye %.0f %.0f %.0f target %.0f %.0f %.0f zoom %.2f) at tick %u",
+                     *reinterpret_cast<uint32_t*>(t + 0x9C), *reinterpret_cast<int*>(t + 0xA8), *reinterpret_cast<int*>(t + 0x24), *reinterpret_cast<uint32_t*>(t + 0xA0),
+                     v[0], v[1], v[2], v[4], v[5], v[6], v[8], g_ls_T);
+            }
+        }
+    }
     // Slot 1 is not told to pick again when its camera is released (e.g. P2's first-person camera
-    // after R1): ask for a new pick whenever the chosen camera is no longer requested.
-    auto* c1 = *reinterpret_cast<unsigned char**>(actor + 0x40 + 0xBD0 + 0xBB0);
+    // after R1): ask for a new pick whenever the chosen camera is no longer requested (or was just
+    // hidden above).
+    auto* c1 = *reinterpret_cast<unsigned char**>(slot1 + 0xBB0);
     if (!c1 || !cam_registered(c1) || *reinterpret_cast<int*>(c1 + 0x2C) == 0) fl |= 0x01u;
+    else if (g_cam_guard && !(fl & 0x01u)) {
+        int l1 = *reinterpret_cast<int*>(c1 + 0xA8);
+        for (auto& [t, src] : g_twin_pairs) {
+            if (t == c1 || !*reinterpret_cast<int*>(t + 0x2C)) continue;
+            int lt = *reinterpret_cast<int*>(t + 0xA8);
+            if (lt >= l1 || !zone_cam(*reinterpret_cast<uint32_t*>(t + 0x9C)) || !in_slot_list(slot1, t, lt)) continue;
+            fl |= 0x01u; ++g_guard_outranks;
+            if (g_outrank_logs < 20) { ++g_outrank_logs; logf("camtwin: slot 1 picks again: twin %06X (layer %d) is on below the chosen %06X (layer %d) at tick %u",
+                *reinterpret_cast<uint32_t*>(t + 0x9C), lt, *reinterpret_cast<uint32_t*>(c1 + 0x9C), l1, g_ls_T); }
+            break;
+        }
+    }
     at<uint32_t>(0x1552AD4) = 1;
     g_director_hook.call<void>(actor);
     at<uint32_t>(0x1552AD4) = old;
+    for (int i = nh - 1; i >= 0; --i) *hid[i] = hidv[i];
 }
 
+// scenecam / camguard (both copies, sim) and the camview safety net (this copy, display): for ls.state
+// and cam.slots. Read from the bridge thread: plain counters and flags; P2's rooms only while readable.
+Value cv_net_value() {
+    Value v = Value::object();
+    v.set("enabled", g_cv_net); v.set("on", g_cvn.on); v.set("reason", std::string(cv_reason_name(g_cvn.on ? g_cvn.reason : 0)));
+    v.set("slot0", g_cvn.slot0); v.set("fires", static_cast<double>(g_cvn.fires)); v.set("frames", static_cast<double>(g_cvn.frames));
+    v.set("subs", static_cast<double>(g_cvn.subs)); v.set("goods", static_cast<double>(g_cvn.goods)); v.set("slot0s", static_cast<double>(g_cvn.slot0s));
+    v.set("badRun", static_cast<double>(g_cvn.bad_run)); v.set("farRun", static_cast<double>(g_cvn.far_run)); v.set("sceneRun", static_cast<double>(g_cvn.scene_run));
+    v.set("force", static_cast<double>(g_cv_force.load()));
+    unsigned char* sh = g_cvn.shown;
+    char b[16]; std::snprintf(b, sizeof b, "%06X", sh && readable(reinterpret_cast<uint64_t>(sh), 0xA0) ? *reinterpret_cast<uint32_t*>(sh + 0x9C) : 0u); v.set("shown", std::string(b));
+    v.set("far", static_cast<double>(g_cv_far)); v.set("badN", static_cast<double>(g_cv_badn)); v.set("farN", static_cast<double>(g_cv_farn)); v.set("sceneN", static_cast<double>(g_cv_scenen));
+    return v;
+}
+void scene_cam_fields(Value& v) {
+    v.set("sceneCam", g_scene_cam); v.set("sceneNear", static_cast<double>(g_scene_near)); v.set("p2InScene", g_p2_in_scene);
+    v.set("sceneOffs", static_cast<double>(g_scene_offs)); v.set("sceneOns", static_cast<double>(g_scene_ons));
+    v.set("sceneRepicks", static_cast<double>(g_scene_repicks)); v.set("sceneChanges", static_cast<double>(g_scene_changes));
+    v.set("camGuard", g_cam_guard); v.set("camGuardHides", static_cast<double>(g_guard_hides)); v.set("camGuardOutranks", static_cast<double>(g_guard_outranks));
+    v.set("twinSeeds", static_cast<double>(g_twin_seeds)); v.set("followSkips", static_cast<double>(g_follow_skips)); v.set("zoneCams", static_cast<double>(g_zone_cam_ids.size()));
+    char b[16];
+    auto* p2 = g_p2;
+    std::snprintf(b, sizeof b, "%08X", p2 && readable(reinterpret_cast<uint64_t>(p2 + 0x120), 4) ? *reinterpret_cast<uint32_t*>(p2 + 0x120) : 0u); v.set("p2Rooms", std::string(b));
+    std::snprintf(b, sizeof b, "%08X", at<uint32_t>(0x17B4930)); v.set("p1View", std::string(b));
+    v.set("camNet", cv_net_value());
+}
 Value cam_slots_value() {
     Value v = Value::object();
+    scene_cam_fields(v);
     auto* st = at<unsigned char*>(0x1540C40);
     if (!st) return v;
     for (int slot = 0; slot < 2; ++slot) {
@@ -8459,6 +8831,9 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "followhost %d", &v) == 1) g_follow_host = v != 0;
         else if (std::sscanf(line, "trapsandbox %d", &v) == 1) g_trap_sandbox = v != 0;
         else if (std::sscanf(line, "exitgate %d", &v) == 1) g_exit_gate = v != 0;
+        else if (std::sscanf(line, "scenecam %d", &v) == 1) g_scene_cam = v != 0;   // shared (sim setting): scene twins follow P1 only while P2 shares the scene
+        else if (std::sscanf(line, "scenenear %d", &v) == 1) g_scene_near = std::max(v, 0);   // shared (sim setting): 0 = no distance test
+        else if (std::sscanf(line, "camguard %d", &v) == 1) g_cam_guard = v != 0;   // shared (sim setting): slot 1 passes over twins never set up
         else if (std::sscanf(line, "doorbrake %d", &v) == 1) g_door_brake = v != 0;   // shared (sim setting)
         else if (std::sscanf(line, "spawnwait %d", &v) == 1) g_spawn_wait = v != 0;
         else if (std::sscanf(line, "traprelay %d", &v) == 1) g_trap_relay_on = v != 0;
@@ -8469,6 +8844,11 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
         else if (std::sscanf(line, "itemscreens %d", &v) == 1) g_item_screens = v != 0;   // render only: each copy its own
         else if (std::sscanf(line, "pickupscreens %d", &v) == 1) g_pickup_screens = v != 0;   // display only: each copy its own
+        else if (std::sscanf(line, "camviewnet %d", &v) == 1 || std::sscanf(line, "cvnet %d", &v) == 1) g_cv_net = v != 0;   // display only (guest with camview): the camview safety net
+        else if (std::sscanf(line, "cvfar %d", &v) == 1) g_cv_far = std::max(v, 0);       // display only: FAR distance (0: no FAR test)
+        else if (std::sscanf(line, "cvbadn %d", &v) == 1) g_cv_badn = std::max(v, 0);     // display only: BAD draws before the net acts
+        else if (std::sscanf(line, "cvfarn %d", &v) == 1) g_cv_farn = std::max(v, 0);     // display only: FAR draws before the net acts
+        else if (std::sscanf(line, "cvscenen %d", &v) == 1) g_cv_scenen = std::max(v, 0); // display only: SCENE draws before the net acts
         else if (std::sscanf(line, "irbeamscreens %d", &v) == 1) g_irbeam_screens = v != 0;   // display only: each copy its own (IR beams as this screen's player sees them)
         else if (std::sscanf(line, "fxscreens %d", &v) == 1) g_fx_screens = std::clamp(v, 0, 2);   // display only, guest: view-0-only effects on P2's screen (2: camera volumes too)
         else if (std::sscanf(line, "radarscreens %d", &v) == 1) g_radar_screens = v != 0;   // shared (sim setting)
@@ -9948,6 +10328,10 @@ int g_p2_rot_keep = 0;
 int p2_cam_rotation(int fallback) {
     auto* dir = at<unsigned char*>(0x1540C40);
     auto* c1 = dir ? *reinterpret_cast<unsigned char**>(dir + 0x40 + 0xBD0 + 0xBB0) : nullptr;
+    if (g_cvn.on) {   // the camview safety net draws another camera (or P1's view): steer by what is shown
+        if (g_cvn.slot0) return fallback;
+        if (g_cvn.shown && cam_registered(g_cvn.shown)) c1 = g_cvn.shown;
+    }
     if (!c1 || !cam_registered(c1)) return fallback;
     uint32_t fl = *reinterpret_cast<uint32_t*>(c1 + 0xA0);
     int ang = *reinterpret_cast<int16_t*>(c1 + 0x92) + 0x800;
@@ -10582,7 +10966,7 @@ struct SimSetting { const char* name; char kind; void* p; bool guest_owned; };
 const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
         {"delay", 'i', &g_ls_delay, false}, {"hostdelay", 'i', &g_ls_delay_host, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
-        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false},
+        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"modelguard", 'b', &g_model_guard, false}, {"lookbudget", 'i', &g_look_budget, false}, {"cachereserve", 'i', &g_cache_reserve, false},
@@ -12820,6 +13204,8 @@ void ls_epoch_begin() {
             ++g_ls_epoch; g_ls_gd0 = guest_delay(); g_dl_carry_have = false; dl_ctl_reset(); g_ls_T = 0; g_ls_active = true; g_ls_dead = false; g_ls_desync = -1; g_ls_match_run = 0; g_ls_relogs = 0; g_ls_stretch_logs = 0; g_ls_remote_max = 0; g_ls_remote_any = false; lat_epoch_reset();
             g_scene_held = false; g_scene_quiet = 1 << 20; g_switch_wait = 0; g_look_req = -1; g_look_inflight = false;
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
+            g_p2_in_scene = true;   // scenecam: with the exit gate state, on both copies
+            g_scene_logs = 0; g_guard_logs = 0; g_outrank_logs = 0; g_guard_logged.clear(); cv_net_reset();   // logs and the display net (this copy)
             door_reset();
             irb_reset();   // IR beam line test: epoch numbers repeat across lobby sessions
             g_p2_door_net.clear();   // doorledger: the doors of the last load are gone (an area reload keeps its name)
@@ -13973,6 +14359,7 @@ void session_end(int why, bool send_bye) {
     g_ft_restore = g_fixed_time != g_fixed_time_cfg;
     g_switch_wait = 0; g_scene_held = false; g_look_req = -1; g_look_inflight = false;
     g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_entry_held = false;
+    g_p2_in_scene = true;   // scenecam: with the exit gate state
     door_reset();
     irb_reset();
     g_p2_remove_pending = g_p2 != nullptr;
@@ -14659,6 +15046,11 @@ void register_ls_methods(coopbridge::Server& s) {
         if (!p.get("on").isNull()) g_fx_screens = std::clamp(static_cast<int>(p.get("on").asNumber(1)), 0, 2);
         return fx_value();
     });
+    s.Register("camview.netforce", [](const Value& p) {   // test hook (guest, display only): the drawn view counts as BAD for N draws
+        int n = static_cast<int>(p.get("frames").asNumber(120));
+        g_cv_force.store(std::max(n, 0));
+        return cv_net_value();
+    });
     s.Register("camview.ranges", [](const Value&) {   // the .data ranges the guest's view setup is known to write
         Value arr = Value::array();
         for (auto& r : g_rv_ranges) { char b[40]; std::snprintf(b, sizeof b, "%06X+%X", kDataRva + r.first, r.second); arr.push(Value(std::string(b))); }
@@ -14725,6 +15117,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("selfHelpers", static_cast<double>(g_p2_self_helpers.size())); v.set("selfVars", static_cast<double>(g_p2_vars.size())); v.set("selfDropped", static_cast<double>(g_self_dropped));
         v.set("selfCandidates", static_cast<double>(g_self_cands)); v.set("selfCamBlocks", static_cast<double>(g_cam_blocks)); v.set("selfSparksP2", static_cast<double>(g_sparks_p2));
         v.set("selfCbPending", g_p2_self_cb.sc != nullptr);
+        scene_cam_fields(v);   // scenecam / camguard counters (sim), camNet: the camview safety net (this copy)
         v.set("cam6Shown", static_cast<double>(g_c6_shown)); v.set("cam6Changed", static_cast<double>(g_c6_changed.size()));
         v.set("guards", guards_value());   // guardnear / guardsquad counters per guard update type, sensornear per sensor type
         v.set("claymore", claymore_value());   // claymorep2: the other player's claymore contacts
@@ -15093,6 +15486,7 @@ void hooked_frame() {
     banner_release();   // not held (or the session just ended): the game's own frame back in the back buffer before the pass presents it
     cw_pre_tick();
     if (g_p2_prim_purge > 0) { p2_prims_purge(); if (--g_p2_prim_purge == 0) g_p2_prims.clear(); }
+    zone_cams_area(at<unsigned char*>(kPlayerWorkRva));   // frame start, P1's globals live (null between areas)
     cam_twin_tick();
     fixed_time_pre_tick();
     autostart_pre_tick();
