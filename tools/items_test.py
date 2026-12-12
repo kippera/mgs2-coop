@@ -26,9 +26,9 @@ Then (also alone: nikmouse) the mouse throttle through lockstep (nikmouse): P1 f
 its mouse action (ls.mousepoke, a test aid on that copy only), then the guest; each poke must count
 20 moved ticks for its own player on both copies (diag.nikita mouseTicks), the missile's
 throttle word must react alike on both copies, and there must be no mismatching tick (the fingerprint
-now hashes the missiles); then P2 fires and the guest pokes. --table pokes the PC action slot itself
-(the game's own readers see it): a mismatch there points to the player's own first-person mouse
-look (not covered; reported, not failed). Then (nikguard) a missile-reacting guard (types 456FC0 /
+now hashes the missiles); then P2 fires and the guest pokes. --table also pokes the PC action slot
+itself: under lockstep every simulation read of the mouse is served from the shared mouse block
+(mouselook), so the table poke must give 0 mismatching ticks as well. Then (nikguard) a missile-reacting guard (types 456FC0 /
 45A700) notices P2's missile: P2 is placed about 1000 units from it (angles 180 / 135 / 225, the next
 one when the guard spots P2), fires, and both copies must show the guard watching it (W+0x3F4 7 /
 W+0x3F8 0x56) and ls.state guards missileXchgs / missileWatchP2 > 0; SKIP when the area has no such
@@ -58,7 +58,7 @@ Usage: python3 -I items_test.py [--force] [--menu] [--table] TEST [TEST ...]
 --force: give and equip gear even when its model is not loaded (ls.give / ls.equip force:1; the model
 guard then skips the build: check the log for 'modelguard:').
 --menu: equip through the player's menu (bot pad) instead of ls.equip.
---table: nikmouse also pokes the PC action slot (ls.mousepoke table:1)."""
+--table: nikmouse also pokes the PC action slot (ls.mousepoke table:1; must give 0 mismatches too)."""
 import math, os, re, struct, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bot
@@ -471,9 +471,7 @@ def nik_mouse_step(tag, who_missile, poker, k):
     ch = [x is not None and y is not None and x != y for x, y in zip(s0, s1)]
     check(f"{tag}: P{who_missile}'s throttle word reacted alike on both copies", ch[0] == ch[1], f"(changed host {ch[0]}, guest {ch[1]})")
     if not any(ch): print(f"WARNING: {tag}: the throttle word (missile +0x6A, INFERRED) did not change on either copy", flush=True)
-    mm = mismatches() - m0
-    if TABLE: print(f"{tag} (table poke): {mm} new mismatching ticks (a mismatch here points to the player's own mouse look, not covered)", flush=True)
-    else: check_mm(f"{tag}: no mismatching ticks", m0, True)
+    check_mm(f"{tag}{' (table poke)' if TABLE else ''}: no mismatching ticks", m0, True)
     return ch
 
 def nik_p2_press(tag):

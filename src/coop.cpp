@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -202,6 +203,11 @@ constexpr Global kPlayerGlobals[] = {
     // stage setup 0x549A70). Shared, P2's ladder trap would have overwritten the ladder P1 climbs. The
     // handler node 0x16E9370..0x16E938F (list [0x17DF778], registered by 0x549A70) stays shared.
     {0x16E9390, 0x6C},
+    // The "no mouse motion this tick" flag [0x167D700] (see "PC mouse look through lockstep"): written
+    // by each player's first-person look (0x53E68A, 0x53F5BC, 0x53F5D7, 0x574AA8 through 0xAB910), read
+    // by each player's facing 0x537D62 and the slot follow 0x7581A (slot 1 gets P2's: hooked_slotfollow).
+    // Shared, one player's look held the other's facing on its look yaw.
+    {0x167D700, 4},
 };
 
 HMODULE g_self = nullptr;
@@ -2239,6 +2245,7 @@ void hooked_player_update(unsigned char* actor) {
         g_p1w_cache = at<unsigned char*>(kPlayerWorkRva);
         swap_in();
         at<uint32_t>(0x16E9944) = 0;   // P2's item-change flag (the item menu clears only P1's)
+        at<uint32_t>(0x167D700) = 1;   // P2's "no mouse motion" flag, as the pad read 0xAB977 sets P1's each frame (see the mouse look section)
         if (sh) sh_snap();             // diag
         g_p2_updating = true;
         g_update_hook.call<void>(actor);
@@ -2588,14 +2595,14 @@ void p2_index_mid(SafetyHookContext& ctx) {
 // act3 - act2 scaled by this PC's sensitivity (0xAB750: x *= [0x167D704] * tbl 0x730A18[min(setting 4,
 // 2)] * [0x730A6C], local configuration) is the term at [rsp+0x50] (0x4EBFAA) that replaces the pad
 // speed when not 0. Read from each PC's own mouse, P1's missile changed speed on one copy only (a
-// desync the fingerprint missed: it hashed no missile). Now (nikmouse 1, under lockstep) each copy
-// captures its own player's moved flag and scaled term into its input entry (nik_mouse_capture, bytes
-// 0xA and 0xC..0xF, after the memcpy in ls_pads; ls_apply never reads them), both copies take host ->
-// [0], guest -> [1] for the tick (nik_mouse_take) and the throttle of each missile reads its owner's
-// (nik_owner: P2 while P2's update or an adopted P2 helper runs, the same on both copies). The float
-// is copied byte for byte. With nikmouse 0 (or outside lockstep) P1's missile reads this PC's mouse
-// as before and P2's reads 0. The player's own first-person mouse look reads the same table
-// (0x53E180 at 0x53E5AD.., 0x5327DA..) and is not covered here.
+// desync the fingerprint missed: it hashed no missile). Now (nikmouse 1, under lockstep) the moved
+// flag and the term come from the shared mouse block of the input entry (see "PC mouse look through
+// lockstep" below: ml_capture / ml_take derive them exactly as 0x4EBF6E..0x4EBFA5 do, with the
+// capturing player's sensitivity) and the throttle of each missile reads its owner's (nik_owner: P2
+// while P2's update or an adopted P2 helper runs, the same on both copies). With nikmouse 0 under
+// lockstep P1's missile reads the served (shared) host mouse when mouselook is on, 0 when it is off,
+// and P2's reads 0; outside lockstep P1's reads this PC's mouse and P2's 0. The player's own
+// first-person mouse look reads the same table and is covered by the mouse look section.
 // P2's missile is adopted (p2_adopt_singletons) and every hook below acts only while P2's update or
 // an adopted P2 helper runs, the same on both copies. For P2 the missile is built with index 0.
 bool nik_p2() { return g_p2_updating || g_p2h_active; }
@@ -2614,9 +2621,11 @@ void nik_stickx_mid(SafetyHookContext& c) { if (nik_p2()) c.r8 = g_base[kPad1Rva
 void nik_sticky_mid(SafetyHookContext& c) { if (nik_p2()) c.r8 = g_base[kPad1Rva + 0x15]; }   // 0x4EAF37
 extern bool g_ls_active;
 bool g_nik_mouse_on = true;                 // sim setting "nikmouse" (host's)
-float g_nik_mouse[2]; uint8_t g_nik_moved[2]; uint64_t g_nik_mouse_ticks[2];   // tick T's: [0] host's (P1), [1] guest's (P2)
-// test aid ls.mousepoke (this copy only, deliberately not agreed): act 2 / 3 reads as value for the next
-// frames captures; table 1 writes the PC action slot itself, so the game's own readers see it too
+float g_nik_mouse[2]; uint8_t g_nik_moved[2]; uint64_t g_nik_mouse_ticks[2];   // tick T's (ml_take): [0] host's (P1), [1] guest's (P2)
+// test aid ls.mousepoke (this copy only, deliberately not agreed): mouse action act (0..3 motion, 8 / 9
+// wheel up / down) reads as value (0..255) in the next frames captures; table 1 also writes the PC
+// action slot itself (outside lockstep the game's own readers see it; under lockstep every sim read is
+// served from the agreed block, so table 0 and 1 act alike there)
 int g_mpoke_act = 0, g_mpoke_frames = 0; uint32_t g_mpoke_val = 0; bool g_mpoke_table = false, g_mpoke_clear = false;
 bool nik_mouse() { return g_ls_active && g_nik_mouse_on; }
 int nik_owner() { return nik_p2() ? 1 : 0; }
@@ -2627,28 +2636,255 @@ uint32_t* pc_action_held(uint32_t id) {     // the +0xC slot of action id, found
     }
     return nullptr;
 }
-// ls_pads step 1, this copy's entry for T + delay: byte 0xA bit 0 = moved, 0xC..0xF = the scaled term
-// (as 0x4EBF6E..0x4EBFA5 make it, with this PC's sensitivity, the owner's). Byte 0xB is cleared.
-void nik_mouse_capture(unsigned char* e) {
-    auto act = reinterpret_cast<uint32_t (*)(uint32_t)>(g_base + 0xAB850);
+int pc_action_type(uint32_t id) {           // the descriptor type of action id (the entry 0xAB850 finds), -1 if none
+    for (auto* e = g_base + 0x167D448; e < g_base + 0x167D700; e += 0x18) {
+        auto* d = *reinterpret_cast<uint32_t**>(e);
+        if (d && *d == id) return static_cast<int>(d[1]);
+    }
+    return -1;
+}
+
+// ---- PC mouse look through lockstep (sim setting "mouselook", the host's; hook bit SH_MOUSELOOK) ----
+// The PC mouse reaches the simulation only through the action table 0x167D448 (29 entries of 0x18:
+// +0 descriptor {id, type} (0x949400 + id * 8, set once by 0xAB880), +8 press edge, +0xC held 0..255,
+// +0x10 release; rebuilt by the pad read 0xAB960 -> 0xAB660 while the mouse handler [0x167D440] is in
+// state 3) and its accessors: 0xAB850(id) held, 0xAB800(id) press edge (item / weapon menu wheel),
+// 0xAD1C0 a gate bit ([0x167D8B8] & 4, an option: set = no mouse look), the scalers 0xAB750 / 0xAB7C0 /
+// 0xAB6D0 (x, y *= [0x167D704] (* 0x730A18[min(option byte 0, 2)] / * 0x730A28[option byte 1 - 1])
+// * [0x730A6C]; the option word is [0x98F404] = 0x2400(4)) and the zoom step 0xAB9C0(n) (0x730A50 /
+// 0x730A60 [min(option byte 2, 2)]). Value by type (0xAFD20): 7 / 8 = mouse +0x64 positive / negated
+// negative, 10 / 9 = +0x60 likewise, 11 / 12 = 0xFF on wheel up / down, 1 / 2 / 4 buttons, others 0.
+// Each copy's table holds its own PC's mouse, so the first-person look (0x53E180) turned P1 on one copy
+// only (Issue B). Now each copy captures its own player's block into bytes 0xA..0xF of its input entry
+// (ml_capture, ls_pads step 1; it reads the slots and globals, never the hooked accessors), both copies
+// decode tick T's host -> [0] (P1), guest -> [1] (P2) (ml_take) and, under lockstep, hooks at the seven
+// accessors serve the owner's values (ml_owner: P2 while P2's update or an adopted P2 helper runs, else
+// P1; the zoom camera 0x57A800 by its pad pointer +0x68, latched for its two 0xAB9C0 calls). Layout:
+//   0xA bit 0 wheel up (id 8 held), 1 wheel down (id 9), 2 gate, 3..4 min(option byte 0, 2),
+//       5..6 min(option byte 2, 2), 7 reserved (0)
+//   0xB bits 0..3 index of [0x167D704] in 0x7309F0 (none: 2 and sensMiss), 4..7 0xAB6D0's index
+//   0xC..0xF held of ids 0..3 (types 7, 8, 10, 9)
+// The scale factors are products of compiled-in table constants (the image's are checked at install;
+// a difference leaves SH_MOUSELOOK clear) in the game's order, single precision: bit-identical on both
+// copies. The flag [0x167D700] ("no mouse motion", 0xAB830(0); written by the look through 0xAB910 and
+// set to 1 by the pad read 0xAB977; read by the player 0x537D62 (0: facing := look yaw) and the slot
+// follow 0x7581A (0: snap)) is per player (kPlayerGlobals): P1's is reset to 1 at each tick start
+// (ls_pre_tick), P2's at the start of each of its updates, and slot 1's follow reads P2's
+// (hooked_slotfollow). With mouselook 0 every served read is 0 (the Nikita keeps its own mid hooks,
+// nikmouse, fed from the same block). Outside lockstep P2's 0xAB850 / 0xAB800 reads return 0 and
+// everything else runs as the game's own.
+bool g_ml_on = true;          // sim setting "mouselook" (host's; off for a lobby session when a hook is missing on either copy; config mode: set it alike)
+bool g_ml_tables_ok = false;  // install: the image's scale tables and action descriptors are the constants below
+struct MlIn { uint8_t v[4]; bool up, dn, gate; uint8_t b0, b2, i7, i6; float m750, m7c0, m6d0, z0, z1; };
+MlIn g_ml[2], g_ml_prev[2];   // tick T's and T-1's (edges): [0] host = P1, [1] guest = P2; zeroed at each epoch start
+uint8_t g_ml_raw[2][6];       // tick T's entry bytes 0xA..0xF (ls.mouse)
+int g_ml_zoom_owner = 0;
+bool g_ml_had_focus = true;
+uint64_t g_ml_caps = 0, g_ml_caps_moved = 0, g_ml_stale = 0, g_ml_sens_miss = 0, g_ml_sens_bad = 0, g_ml_focus_drops = 0;
+uint64_t g_ml_calls = 0, g_ml_served[2] = {}, g_ml_edges = 0, g_ml_gate[2] = {}, g_ml_zoom[2] = {}, g_ml_btn_reads = 0, g_ml_slot1 = 0;
+struct MlRet { uint32_t ret; uint64_t calls, nz[2]; };
+MlRet g_ml_rets[64]; int g_ml_nrets = 0;   // 0xAB850 serves per return address (ls.mouse)
+SafetyHookMid g_ml_held_mid, g_ml_edge_mid, g_ml_gate_mid;
+SafetyHookInline g_ml_750_hook, g_ml_7c0_hook, g_ml_6d0_hook, g_ml_9c0_hook;
+// the tables as raw single floats (0x7309F0, 0x730A18, 0x730A28, 0x730A50, 0x730A60, 0x730A6C)
+constexpr uint32_t kMlT9F0[10] = {0x3E99999A, 0x3F19999A, 0x3F800000, 0x40000000, 0x40800000, 0x40B00000, 0x40E00000, 0x41080000, 0x41300000, 0x41580000};
+constexpr uint32_t kMlT18[3] = {0x3E4CCCCD, 0x3F000000, 0x3F800000};
+constexpr uint32_t kMlT28[10] = {0x41000000, 0x41080000, 0x41100000, 0x41180000, 0x41280000, 0x41480000, 0x41700000, 0x418C0000, 0x41A80000, 0x41C80000};
+constexpr uint32_t kMlT50[3] = {0x3FE66666, 0x40000000, 0x41700000};
+constexpr uint32_t kMlT60[3] = {0x40400000, 0x40B00000, 0x41700000};
+constexpr uint32_t kMlK = 0x3BF5C28F;
+// 0xAD1C0's simulation callers (return addresses); its other callers (options screens) keep the local bit
+constexpr uint32_t kMlGateRets[] = {0x53E5A3, 0x53F4E4, 0x5749A6, 0x518D1C, 0x51A178, 0x51A21D, 0x1F39BD};
+float ml_f(uint32_t bits) { return std::bit_cast<float>(bits); }
+int ml_owner() { return nik_p2() ? 1 : 0; }
+MlIn ml_decode(const unsigned char* e) {
+    MlIn o{};
+    std::memcpy(o.v, e + 0xC, 4);
+    o.up = e[0xA] & 1; o.dn = (e[0xA] >> 1) & 1; o.gate = (e[0xA] >> 2) & 1;
+    // the clamps only guard against a corrupt peer: a real capture is always in range
+    o.b0 = static_cast<uint8_t>(std::min((e[0xA] >> 3) & 3, 2)); o.b2 = static_cast<uint8_t>(std::min((e[0xA] >> 5) & 3, 2));
+    o.i7 = static_cast<uint8_t>(std::min(e[0xB] & 15, 9)); o.i6 = static_cast<uint8_t>(std::min(e[0xB] >> 4, 9));
+    const float s = ml_f(kMlT9F0[o.i7]), K = ml_f(kMlK);
+    float m = s; m *= ml_f(kMlT18[o.b0]); m *= K; o.m750 = m;   // the order of 0xAB76A..0xAB78F
+    m = s; m *= K; o.m7c0 = m;                                   // 0xAB7C0..0xAB7C8
+    m = s; m *= ml_f(kMlT28[o.i6]); m *= K; o.m6d0 = m;          // 0xAB70B..0xAB722
+    o.z0 = ml_f(kMlT60[o.b2]); o.z1 = ml_f(kMlT50[o.b2]);        // 0xAB9C0: n == 0 / n != 0
+    return o;
+}
+// A copy that gets the focus back can read the cursor parked at the other window's centre for one
+// frame (INFERRED): that capture sends no motion (pokes still apply).
+bool ml_focus_gained() {
+    HWND fg = GetForegroundWindow(); DWORD pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &pid);
+    bool now = pid == GetCurrentProcessId();
+    bool gained = now && !g_ml_had_focus;
+    g_ml_had_focus = now;
+    return gained;
+}
+// Owner side check: the decoded factors equal the game's own scalers on (1, 1) (the originals,
+// through the trampolines once hooked); a difference means this PC's sensitivity is not a table entry.
+void ml_selfcheck(const unsigned char* e) {
+    MlIn d = ml_decode(e);
+    auto run = [](SafetyHookInline& h, uint32_t rva) {
+        float x = 1.0f, y = 1.0f;
+        if (h) h.call<void>(&x, &y); else reinterpret_cast<void (*)(float*, float*)>(g_base + rva)(&x, &y);
+        return x;
+    };
+    auto zoom = [](int n) { return g_ml_9c0_hook ? g_ml_9c0_hook.call<float>(n) : reinterpret_cast<float (*)(int)>(g_base + 0xAB9C0)(n); };
+    float g[5] = {run(g_ml_750_hook, 0xAB750), run(g_ml_7c0_hook, 0xAB7C0), run(g_ml_6d0_hook, 0xAB6D0), zoom(0), zoom(1)};
+    float m[5] = {d.m750, d.m7c0, d.m6d0, d.z0, d.z1};
+    for (int i = 0; i < 5; ++i)
+        if (std::bit_cast<uint32_t>(g[i]) != std::bit_cast<uint32_t>(m[i])) {
+            if (g_ml_sens_bad++ < 5)
+                logf("mouse look: the decoded scale %d (%g) differs from the game's own (%g) (entry %02X %02X, option word %08X, [0x167D704] %08X)",
+                     i, static_cast<double>(m[i]), static_cast<double>(g[i]), e[0xA], e[0xB], at<uint32_t>(0x98F404), at<uint32_t>(0x167D704));
+            break;
+        }
+}
+// ls_pads step 1, this copy's entry for T + delay: its own player's mouse block (layout above). Runs
+// every capture, also with mouselook 0 (the Nikita uses the same block).
+void ml_capture(unsigned char* e) {
+    ++g_ml_caps;
     if (g_mpoke_table && (g_mpoke_frames > 0 || g_mpoke_clear))
         if (uint32_t* s = pc_action_held(static_cast<uint32_t>(g_mpoke_act))) *s = g_mpoke_frames > 0 ? g_mpoke_val : 0;
     g_mpoke_clear = g_mpoke_table && g_mpoke_frames > 0;   // the frame after the last poke puts the slot back to 0
-    uint32_t a2 = act(2), a3 = act(3);
-    if (g_mpoke_frames > 0) { if (!g_mpoke_table) (g_mpoke_act == 2 ? a2 : a3) = g_mpoke_val; --g_mpoke_frames; }
-    float x = static_cast<float>(static_cast<int32_t>(a3 - a2)), y = 0.0f;   // sub eax,ebx; cvtdq2ps (0x4EBF84..0x4EBF9C)
-    reinterpret_cast<void (*)(float*, float*)>(g_base + 0xAB750)(&x, &y);
-    e[0xA] = (a2 | a3) ? 1 : 0; e[0xB] = 0;
-    std::memcpy(e + 0xC, &x, 4);
+    // the table was rebuilt this frame: the pad read ran (0xACAE3..0xACAEA) and the handler is in state 3
+    uint32_t m850 = at<uint32_t>(0x167D850);
+    bool fresh = at<int32_t>(0x167D440) == 3 && m850 - 1u > 1u;
+    auto held = [](uint32_t id) { uint32_t* s = pc_action_held(id); return s ? std::min<uint32_t>(*s, 255) : 0u; };
+    uint8_t v[4] = {}; bool up = false, dn = false;
+    if (fresh) {
+        for (uint32_t i = 0; i < 4; ++i) v[i] = static_cast<uint8_t>(held(i));
+        up = held(8) != 0; dn = held(9) != 0;
+    } else ++g_ml_stale;
+    if (ml_focus_gained() && (v[0] | v[1] | v[2] | v[3] | up | dn)) { std::memset(v, 0, 4); up = dn = false; ++g_ml_focus_drops; }
+    if (g_mpoke_frames > 0) {   // after the table read: a poke also works while the mouse is not acquired
+        uint32_t pv = std::min<uint32_t>(g_mpoke_val, 255);
+        if (g_mpoke_act >= 0 && g_mpoke_act < 4) v[g_mpoke_act] = static_cast<uint8_t>(pv);
+        else if (g_mpoke_act == 8) up = pv != 0;
+        else if (g_mpoke_act == 9) dn = pv != 0;
+        --g_mpoke_frames;
+    }
+    uint32_t cfg4 = at<uint32_t>(0x98F404);   // 0x2400(4): [0x98F3F4 + 4 * 4]
+    uint32_t b0 = std::min<uint32_t>(cfg4 & 0xFF, 2), b2 = std::min<uint32_t>((cfg4 >> 16) & 0xFF, 2);
+    int i6 = static_cast<int>((cfg4 >> 8) & 0xFF) - 1;   // 0xAB6EA..0xAB707
+    if (i6 < 0) i6 = 2; else if (i6 > 9) i6 = 9;
+    int i7 = -1; uint32_t sb = at<uint32_t>(0x167D704);
+    for (int k = 0; k < 10; ++k) if (kMlT9F0[k] == sb) { i7 = k; break; }
+    if (i7 < 0) {
+        i7 = 2;
+        if (g_ml_sens_miss++ < 5) logf("mouse look: the sensitivity [0x167D704] %08X is not a table entry; sending 1.0", sb);
+    }
+    uint32_t gate = (at<uint32_t>(0x167D8B8) >> 2) & 1;
+    e[0xA] = static_cast<unsigned char>((up ? 1u : 0u) | (dn ? 2u : 0u) | gate << 2 | b0 << 3 | b2 << 5);
+    e[0xB] = static_cast<unsigned char>(static_cast<uint32_t>(i7) | static_cast<uint32_t>(i6) << 4);
+    std::memcpy(e + 0xC, v, 4);
+    if (v[0] | v[1] | v[2] | v[3] | up | dn) ++g_ml_caps_moved;
+    ml_selfcheck(e);
+}
+// ls_pads step 1, after ml_capture (which needs the real slots), under lockstep on a copy without the
+// 0xAB850 or 0xAB800 hook: the unhooked accessor would hand the simulation this PC's own mouse (the
+// other copy serves the owner's block, or 0 with mouselook off). Its slots +8 / +0xC / +0x10 of all 29
+// entries are cleared instead, so every reader later in the tick gets 0, as a hooked copy serves with
+// mouselook off. Only 0xAB660 writes them (the pad read, state 3), and it runs in the pad actor at
+// 0xAAA2A, before ls_pads (0xAAA2F): the zeros last the whole tick. Cost: this copy's local edges
+// (0xAB660 then sees held 0 as the old value). With mouselook on this still differs from the hooked
+// copy: a lobby session turns mouselook off (SH_MOUSELOOK), config mode needs "mouselook 0" on both.
+uint64_t g_ml_blanked = 0;
+void ml_blank_table() {
+    if (!g_ls_active || (g_ml_held_mid && g_ml_edge_mid)) return;
+    for (auto* s = g_base + 0x167D450; s < g_base + 0x167D708; s += 0x18) std::memset(s, 0, 12);
+    ++g_ml_blanked;
 }
 // ls_pads step 3, both copies: tick T's entries (host -> P1, guest -> P2)
-void nik_mouse_take(const unsigned char* host, const unsigned char* guest) {
+void ml_take(const unsigned char* host, const unsigned char* guest) {
     const unsigned char* in[2] = {host, guest};
     for (int k = 0; k < 2; ++k) {
-        g_nik_moved[k] = in[k][0xA] & 1;
-        std::memcpy(&g_nik_mouse[k], in[k] + 0xC, 4);
+        g_ml_prev[k] = g_ml[k];
+        g_ml[k] = ml_decode(in[k]);
+        std::memcpy(g_ml_raw[k], in[k] + 0xA, 6);
+        const MlIn& o = g_ml[k];
+        // the Nikita throttle, exactly as 0x4EBF6E..0x4EBFA5 make it: moved = a2 | a3, term = 0xAB750 on float(a3 - a2)
+        g_nik_moved[k] = (o.v[2] | o.v[3]) ? 1 : 0;
+        g_nik_mouse[k] = o.m750 * static_cast<float>(static_cast<int32_t>(o.v[3]) - static_cast<int32_t>(o.v[2]));
         if (g_nik_moved[k]) ++g_nik_mouse_ticks[k];
     }
+}
+uint32_t ml_val(const MlIn& m, int type) {
+    switch (type) {
+    case 7: return m.v[0];
+    case 8: return m.v[1];
+    case 10: return m.v[2];
+    case 9: return m.v[3];
+    case 11: return m.up ? 0xFFu : 0u;
+    case 12: return m.dn ? 0xFFu : 0u;
+    default: return 0;   // buttons (1, 2, 4: none read by the simulation, btnReads) and the always-0 types
+    }
+}
+uint32_t ml_ret_rva(const SafetyHookContext& c) { return static_cast<uint32_t>(*reinterpret_cast<const uint64_t*>(c.rsp) - reinterpret_cast<uint64_t>(g_base)); }
+void ml_note_ret(uint32_t ret, int k, bool nz) {
+    for (int i = 0; i < g_ml_nrets; ++i)
+        if (g_ml_rets[i].ret == ret) { ++g_ml_rets[i].calls; if (nz) ++g_ml_rets[i].nz[k]; return; }
+    if (g_ml_nrets < 64) { MlRet& r = g_ml_rets[g_ml_nrets++]; r.ret = ret; r.calls = 1; r.nz[0] = r.nz[1] = 0; if (nz) r.nz[k] = 1; }
+}
+// 0xAB850 (held), at its entry: the served value, then its ret (0xAB872, after "xor eax,eax")
+void ml_held_mid(SafetyHookContext& c) {
+    const uintptr_t ret_ins = reinterpret_cast<uintptr_t>(g_base) + 0xAB872;
+    if (!g_ls_active) { if (nik_p2()) { c.rax = 0; c.rip = ret_ins; } return; }
+    uint32_t ret = ml_ret_rva(c);
+    int k = ml_owner();
+    bool zoom = ret == 0x57A913 || ret == 0x57A91D;   // the zoom camera's ids 8 / 9 (0x57A90E / 0x57A918): its pad's player
+    if (zoom) { k = *reinterpret_cast<const uint64_t*>(c.rsi + 0x68) == reinterpret_cast<uint64_t>(g_base + kPad1Rva) ? 1 : 0; g_ml_zoom_owner = k; }
+    int t = pc_action_type(static_cast<uint32_t>(c.rcx));
+    if (t == 1 || t == 2 || t == 4) ++g_ml_btn_reads;
+    uint32_t val = g_ml_on && t >= 0 ? ml_val(g_ml[k], t) : 0;
+    c.rax = val; c.rip = ret_ins;
+    ++g_ml_calls;
+    if (val) { ++g_ml_served[k]; if (zoom) ++g_ml_zoom[k]; }
+    ml_note_ret(ret, k, val != 0);
+}
+// 0xAB800 (press edge): held now and not in the tick before, as 0xAB660 makes +8; ret 0xAB822
+void ml_edge_mid(SafetyHookContext& c) {
+    const uintptr_t ret_ins = reinterpret_cast<uintptr_t>(g_base) + 0xAB822;
+    if (!g_ls_active) { if (nik_p2()) { c.rax = 0; c.rip = ret_ins; } return; }
+    int k = ml_owner(), t = pc_action_type(static_cast<uint32_t>(c.rcx));
+    uint32_t cur = 0, prev = 0;
+    if (g_ml_on && t >= 0) { cur = ml_val(g_ml[k], t); prev = ml_val(g_ml_prev[k], t); }
+    uint32_t val = cur && !prev ? cur : 0;
+    c.rax = val; c.rip = ret_ins;
+    if (val) ++g_ml_edges;
+}
+// 0xAD1C0 (gate bit), for its simulation callers only: the owner's; ret 0xAD1CC
+void ml_gate_mid(SafetyHookContext& c) {
+    if (!g_ls_active) return;
+    uint32_t ret = ml_ret_rva(c);
+    bool sim = false;
+    for (uint32_t r : kMlGateRets) if (r == ret) { sim = true; break; }
+    if (!sim) return;
+    int k = ml_owner();
+    c.rax = g_ml_on && g_ml[k].gate ? 1 : 0;
+    c.rip = reinterpret_cast<uintptr_t>(g_base) + 0xAD1CC;
+    ++g_ml_gate[k];
+}
+// the scalers (replacements): the owner's factor, m * x as the game multiplies
+void ml_ab750(float* x, float* y) {
+    if (!g_ls_active) { g_ml_750_hook.call<void>(x, y); return; }
+    float m = g_ml[ml_owner()].m750; *x = m * *x; *y = m * *y;
+}
+void ml_ab7c0(float* x, float* y) {
+    if (!g_ls_active) { g_ml_7c0_hook.call<void>(x, y); return; }
+    float m = g_ml[ml_owner()].m7c0; *x = m * *x; *y = m * *y;
+}
+void ml_ab6d0(float* x, float* y) {
+    if (!g_ls_active) { g_ml_6d0_hook.call<void>(x, y); return; }
+    float m = g_ml[ml_owner()].m6d0; *x = m * *x; *y = m * *y;
+}
+// the zoom step factor: its only callers (0x57A93A / 0x57A95B) follow the zoom camera's 0xAB850 reads in the same call
+float ml_ab9c0(int n) {
+    if (!g_ls_active) return g_ml_9c0_hook.call<float>(n);
+    uint32_t ra = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(g_base));
+    int k = ra == 0x57A93F || ra == 0x57A960 ? g_ml_zoom_owner : ml_owner();
+    return n ? g_ml[k].z1 : g_ml[k].z0;
 }
 // after 0xAB850(2) / (3) (0x4EBEB2 / 0x4EBEC8; ecx is dead after 0x4EBED4): the owner's moved flag
 void nik_action_mid(SafetyHookContext& c) { if (nik_mouse()) c.rax = g_nik_moved[nik_owner()]; else if (nik_p2()) c.rax = 0; }
@@ -8269,6 +8505,17 @@ void hooked_slotfollow(unsigned char* slot) {
                  static_cast<void*>(src), a[0], a[1], a[2], a[4], a[5], a[6], a[8], b[0], b[1], b[2], b[4], b[5], b[6], b[8], sa[0], sa[1], sa[2], fl);
         }
     }
+    // The follow snaps (0) or blends on the "no mouse motion" flag [0x167D700] (0x7581A: 0xAB830(0)),
+    // per player now (kPlayerGlobals): the director runs with P1's live, so slot 1 reads P2's copy.
+    unsigned char* p2flag = g_p2 && dir && slot == dir + 0x40 + 0xBD0 ? p2_saved_global(0x167D700) : nullptr;   // unaligned in the saved copy
+    if (p2flag) {
+        uint32_t live = at<uint32_t>(0x167D700);
+        std::memcpy(g_base + 0x167D700, p2flag, 4);
+        g_slotfollow_hook.call<void>(slot);
+        at<uint32_t>(0x167D700) = live;
+        ++g_ml_slot1;
+        return;
+    }
     g_slotfollow_hook.call<void>(slot);
 }
 
@@ -8922,6 +9169,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "irbeamp2 %d", &v) == 1) g_irbeam_p2 = std::clamp(v, 0, 2);   // shared (sim setting): P2 trips the IR beams (2: count and log only)
         else if (std::sscanf(line, "readwait %d", &v) == 1) g_read_wait = std::clamp(v, 0, 2);   // shared (sim setting): the codec's file-read waits finish on the same tick on both copies (2: log only)
         else if (std::sscanf(line, "nikmouse %d", &v) == 1) g_nik_mouse_on = v != 0;        // shared (sim setting): the Nikita mouse throttle goes through lockstep
+        else if (std::sscanf(line, "mouselook %d", &v) == 1) g_ml_on = v != 0;              // shared (sim setting): each player's PC mouse look goes through lockstep (0: no mouse look in a session)
         else if (std::sscanf(line, "p2helpers %d", &v) == 1) g_p2_helpers = v != 0;
         else if (std::sscanf(line, "p1drawables %d", &v) == 1) g_p1_prims_mode = v != 0;   // each copy its own (drawing only)
         else if (std::sscanf(line, "p2bit37 %d", &v) == 1) g_p2_bit37 = v != 0;
@@ -9327,7 +9575,7 @@ void autostart_pre_tick() {
 // own pad flags at +0x24 are kept). If the peer's input for T has not arrived, the game thread
 // waits for it. P2 is spawned on the same tick in both copies. After each tick both copies hash
 // all actors (minus the two clock actors) and compare hashes: the first mismatch is a desync.
-constexpr uint32_t kLsMagic = 0x344C324D;   // 'M2L4' (2: need fields; 3: need_in as tick + 1, delay1; 4: gd0_1, dl_*)
+constexpr uint32_t kLsMagic = 0x354C324D;   // 'M2L5' (2: need fields; 3: need_in as tick + 1, delay1; 4: gd0_1, dl_*; 5: entry bytes 0xA..0xF = mouse block)
 constexpr int kRing = 512;
 constexpr size_t kIn = 0x24;                // pad entry input fields
 #pragma pack(push, 1)
@@ -10200,6 +10448,14 @@ void ls_receive() {
         if (idle_take(buf, n)) continue;
         if (n != static_cast<int>(sizeof pk)) continue;
         std::memcpy(&pk, buf, sizeof pk);
+        if (pk.magic != kLsMagic && (pk.magic & 0xFFFFFFu) == (kLsMagic & 0xFFFFFFu)) {   // 'M2L' + another version: say so once per epoch (config-mode lockstep has no HELLO)
+            static uint32_t warned_epoch = ~0u;
+            if (warned_epoch != g_ls_epoch) {
+                warned_epoch = g_ls_epoch;
+                logf("lockstep: the peer runs another mod version (magic %08X, this copy %08X); its packets are ignored", pk.magic, kLsMagic);
+                toast("CO-OP: THE OTHER PC RUNS ANOTHER MOD VERSION");
+            }
+        }
         if (pk.magic != kLsMagic || pk.count > 8) continue;
         ++g_ls_rx;
         peer_alive();
@@ -10491,15 +10747,17 @@ void chat_filter_input(unsigned char* e);
 void look_stamp_input(unsigned char* e); void look_take_request(const unsigned char* guest);
 // Adaptive guest delay (see there): the one-shot fields of an input entry, which a repeated entry must
 // not deliver twice: bytes 2..3 (a sound request, 0x8000 = set), 8..9 (a look pick, 0x8000 = set),
-// 0xA (Nikita moved) and the float at 0xC (the Nikita mouse term of one capture).
+// and the mouse block's motion (0xA bits 0..1 wheel, 0xC..0xF the held motion of one capture). The
+// block's gate and sensitivity (0xA bits 2..6, 0xB) are state and stay.
 void dl_clear_oneshots(unsigned char* e) {
-    std::memset(e + 2, 0, 2); std::memset(e + 8, 0, 2); e[0xA] = 0;
-    float z = 0.0f; std::memcpy(e + 0xC, &z, 4);
+    std::memset(e + 2, 0, 2); std::memset(e + 8, 0, 2);
+    e[0xA] &= static_cast<unsigned char>(~3u); std::memset(e + 0xC, 0, 4);
 }
 // Two captures for one slot (lowering): the newer one's input, plus a press seen only in the older one
 // (against prevb, the buttons of the slot before: held for this tick, released in the next), its
-// pressure the larger of the two; a one-shot request of either (the newer's when both); both Nikita
-// mouse terms. Computed on the guest only and sent, so both copies run the same bytes.
+// pressure the larger of the two; a one-shot request of either (the newer's when both); the mouse motion
+// of both (held bytes summed, capped at 255; wheel bits OR-ed; the newer's gate and sensitivity).
+// Computed on the guest only and sent, so both copies run the same bytes.
 void dl_merge(unsigned char* out, const unsigned char* older, const unsigned char* newer, uint32_t prevb) {
     std::memcpy(out, newer, kIn);
     uint32_t bo, bn; std::memcpy(&bo, older + 4, 4); std::memcpy(&bn, newer + 4, 4);
@@ -10510,9 +10768,9 @@ void dl_merge(unsigned char* out, const unsigned char* older, const unsigned cha
         uint16_t vn; std::memcpy(&vn, newer + o, 2);
         if (!(vn & 0x8000u)) std::memcpy(out + o, older + o, 2);
     }
-    out[0xA] = static_cast<unsigned char>(older[0xA] | newer[0xA]);
-    float fo, fn; std::memcpy(&fo, older + 0xC, 4); std::memcpy(&fn, newer + 0xC, 4);
-    fo += fn; std::memcpy(out + 0xC, &fo, 4);
+    out[0xA] = static_cast<unsigned char>(newer[0xA] | (older[0xA] & 3u));
+    out[0xB] = newer[0xB];
+    for (size_t i = 0xC; i < 0x10; ++i) out[i] = static_cast<unsigned char>(std::min(255, older[i] + newer[i]));
 }
 // ls_pads step 1: this copy's capture goes to slot 'sched' (T + its delay now). Slots are written in
 // order, each once: when the delay went up, the slots between the newest written one and sched repeat
@@ -10557,7 +10815,8 @@ void ls_pads() {
     // The input is the unfiltered direct pad (pad 0 is already filtered by the game's pad flags,
     // e.g. zeroed during the VR briefing, which reads the direct pad).
     unsigned char cap[kIn]; std::memcpy(cap, g_base + 0x167D7B0, kIn);
-    nik_mouse_capture(cap);   // bytes 0xA..0xF: this player's Nikita mouse throttle (before the filter: its neutral input clears them)
+    ml_capture(cap);          // bytes 0xA..0xF: this player's mouse block (before the filter: its neutral input clears the motion)
+    ml_blank_table();         // a copy missing the 0xAB850 / 0xAB800 hook: its own mouse slots read 0 for the rest of the tick
     chat_filter_input(cap);   // chat box open: neutral; quick-chat buttons removed (both copies get the result)
     look_stamp_input(cap);    // bytes 8..9: this copy's look pick or none (after the filter: its neutral input clears them)
     if (g_ls_role == 2 && g_cam_twin && g_cam_view_p2 && g_p2) p2_stick_rotate(cap);
@@ -10635,7 +10894,7 @@ void ls_pads() {
         if (g_snd_played <= 40) logf("sound: effect %03X from %s's input at tick %u", g_snd_last, in == host ? "P1" : "P2", T);
     }
     if (g_session) look_take_request(guest);   // the guest's look pick in this tick's input (applied at the next tick on both copies)
-    nik_mouse_take(host, guest);   // both players' Nikita mouse throttle for this tick (see the Nikita section)
+    ml_take(host, guest);   // both players' mouse blocks for this tick (served by the mouse look hooks; the Nikita throttle)
     ls_apply(g_base + 0x167D7B0, host, false, 0);
     if (g_pad0_injected) std::memcpy(&g_ls_prev_buttons[1], pad0 + 4, 4);
     else ls_apply(pad0, host, true, 1);
@@ -10712,7 +10971,8 @@ constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
 // 2: session flag, automatic delay in pad_[0]; 3: session nonce, STATUS, BYE in game; 4: CHAT / CHATACK;
 // 5: rejoin RJPROBE / RJSTATE / RJGO, a resync's LOADGO carries the epoch base (blk6) and the delay (pad_[0])
 // 6: player names (p1name in WELCOME / RJGO, p2name in HELLO / RJPROBE settings text)
-constexpr uint32_t kLobbyProto = 6;
+// 7: lockstep 'M2L5' (input entry bytes 0xA..0xF are the mouse block; the "mouselook" setting)
+constexpr uint32_t kLobbyProto = 7;
 enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK,
                  LP_RJPROBE, LP_RJSTATE, LP_RJGO };   // 18..20: rejoin after a drop (rejoin_handle)
 #pragma pack(push, 1)
@@ -10931,9 +11191,28 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // p2ladder (it widens p2hang's rule). p2lift needs all three lift mid hooks (0x55608C, 0x5568E4, 0x1FFF09).
 // irbeamp2 (0 / 1 / 2, an int: turned off means 0) needs the IR beam trip test detour (0x4F7F00).
 // readwait (0 / 1 / 2, an int) needs the read poll hook (0x0A4080): a codec open that waits on one copy only
-// opens on different ticks.
+// opens on different ticks. mouselook needs all seven mouse accessor hooks (0xAB850, 0xAB800, 0xAD1C0,
+// 0xAB750, 0xAB7C0, 0xAB6D0, 0xAB9C0), the slot follow hook (0x075750) and the table check at install;
+// turned off, a copy with the hooks serves 0 to every simulation read (a copy without the 0xAB850 hook
+// still reads its own mouse: logged loudly at install).
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
-             SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384 };
+             SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768 };
+// the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
+int ml_hooks() {
+    return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
+           (g_ml_6d0_hook ? 0x20 : 0) | (g_ml_9c0_hook ? 0x40 : 0) | (g_slotfollow_hook ? 0x80 : 0);
+}
+Value ml_state_value() {   // ls.state "mouse" (counters; [P1, P2] pairs)
+    Value v = Value::object();
+    auto pair = [](const uint64_t (&a)[2]) { Value x = Value::array(); x.push(Value(static_cast<double>(a[0]))); x.push(Value(static_cast<double>(a[1]))); return x; };
+    v.set("on", g_ml_on); v.set("active", g_ls_active && g_ml_on); v.set("hooks", static_cast<double>(ml_hooks())); v.set("tablesOk", g_ml_tables_ok);
+    v.set("caps", static_cast<double>(g_ml_caps)); v.set("capsMoved", static_cast<double>(g_ml_caps_moved)); v.set("stale", static_cast<double>(g_ml_stale));
+    v.set("focusDrops", static_cast<double>(g_ml_focus_drops)); v.set("sensMiss", static_cast<double>(g_ml_sens_miss)); v.set("sensBad", static_cast<double>(g_ml_sens_bad));
+    v.set("calls", static_cast<double>(g_ml_calls)); v.set("served", pair(g_ml_served)); v.set("edges", static_cast<double>(g_ml_edges));
+    v.set("gate", pair(g_ml_gate)); v.set("zoom", pair(g_ml_zoom)); v.set("btnReads", static_cast<double>(g_ml_btn_reads)); v.set("slot1", static_cast<double>(g_ml_slot1));
+    v.set("blanked", static_cast<double>(g_ml_blanked));
+    return v;
+}
 int g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: not sent)
 int sim_hook_mask() {
     int m = 0;
@@ -10954,6 +11233,7 @@ int sim_hook_mask() {
     if (lift_hooked()) m |= SH_P2LIFT;
     if (g_irbeam_hook) m |= SH_IRBEAMP2;
     if (g_readwait_hook) m |= SH_READWAIT;
+    if (ml_hooks() == 0xFF && g_ml_tables_ok) m |= SH_MOUSELOOK;
     return m;
 }
 void sim_hooks_agree() {
@@ -10965,7 +11245,7 @@ void sim_hooks_agree() {
                            {SH_BOXP2, "boxp2", &g_box_p2, false}, {SH_P2CKPT, "p2ckpt", &g_p2_ckpt_on, false},
                            {SH_P2SPLASH, "p2splash", &g_p2_splash, false}, {SH_DOORLEDGER, "doorledger", &g_door_ledger, false},
                            {SH_P2LIFT, "p2lift", &g_p2_lift, false}, {SH_IRBEAMP2, "irbeamp2", nullptr, false, &g_irbeam_p2},
-                           {SH_READWAIT, "readwait", nullptr, false, &g_read_wait}};
+                           {SH_READWAIT, "readwait", nullptr, false, &g_read_wait}, {SH_MOUSELOOK, "mouselook", &g_ml_on, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -10981,9 +11261,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -11002,7 +11282,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"p2bit37", 'b', &g_p2_bit37, false}, {"p2hair", 'b', &g_p2_hair, false}, {"p2shadow", 'b', &g_p2_shadow, false},
         {"modelswitch", 'i', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
         {"radarscreens", 'b', &g_radar_screens, false},
-        {"nikmouse", 'b', &g_nik_mouse_on, false}, {"guardmissile", 'b', &g_guard_missile, false}, {"cammissile", 'b', &g_cam_missile, false},
+        {"nikmouse", 'b', &g_nik_mouse_on, false}, {"mouselook", 'b', &g_ml_on, false}, {"guardmissile", 'b', &g_guard_missile, false}, {"cammissile", 'b', &g_cam_missile, false},
         {"sensornear", 'b', &g_sensor_near, false}, {"claymorep2", 'b', &g_clay_p2, false},
         {"boxp2", 'b', &g_box_p2, false}, {"p2unlink", 'b', &g_p2_unlink, false},
         {"pickupbox", 'b', &g_pickup_box, false}, {"p2ckpt", 'b', &g_p2_ckpt_on, false},
@@ -12521,7 +12801,8 @@ void chat_filter_input(unsigned char* e) {
     if (g_chat_open || g_chat_release || look_blocks_input()) {   // typing (or the look list): stand still, no new button
         g_chat_hold &= raw;                              // held at open: kept until let go (the release edge then comes as it would have)
         std::memcpy(e + 4, &g_chat_hold, 4);
-        std::memset(e + 8, 0, 8);                        // edges (ls_apply recomputes them)
+        std::memset(e + 8, 0, 2);                        // look pick (bytes 8..9; edges: ls_apply recomputes them)
+        e[0xA] &= static_cast<unsigned char>(~3u); std::memset(e + 0xC, 0, 4);   // mouse: no motion, no wheel (gate and sensitivity kept)
         uint16_t dir = 0xFFFF, fl = 0; std::memcpy(e + 0x10, &dir, 2); std::memcpy(e + 0x12, &fl, 2);
         std::memset(e + 0x14, 0x80, 4);                  // sticks centred
         if (!g_chat_hold) std::memset(e + 0x18, 0, kIn - 0x18);   // pressure bytes (kept while a held button needs its pressure)
@@ -13326,6 +13607,7 @@ void ls_epoch_begin() {
             g_p2_door_net.clear();   // doorledger: the doors of the last load are gone (an area reload keeps its name)
             squad_reset();
             std::memset(g_nik_mouse, 0, sizeof g_nik_mouse); std::memset(g_nik_moved, 0, sizeof g_nik_moved);
+            std::memset(g_ml, 0, sizeof g_ml); std::memset(g_ml_prev, 0, sizeof g_ml_prev); std::memset(g_ml_raw, 0, sizeof g_ml_raw); g_ml_zoom_owner = 0;
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
@@ -13470,6 +13752,9 @@ Value p2place_value() {
 void ls_pre_tick() {
     ls_guest_apply();
     r2_view(false);
+    // P1's "no mouse motion" flag starts each tick at 1 on both copies (the pad read 0xAB977 sets it
+    // only on a copy whose pad read ran; P2's is set at the start of its update: mouse look section)
+    if (g_ls_active) at<uint32_t>(0x167D700) = 1;
     if (g_ls_active && g_kill_who && g_ls_epoch == g_kill_epoch && g_ls_T == g_kill_tick) {
         if (g_kill_who == 1) at<int32_t>(0x16E9950) = -1000;
         else if (auto* q = p2_saved_global(0x16E9950)) { int32_t v = -1000; std::memcpy(q, &v, 4); }
@@ -14737,9 +15022,9 @@ void ls_post_tick() {
     snd_write_through();
     // Desync fingerprint: simulation state only (raw actor memory also holds rendered text and
     // glyph buffers that legitimately differ between copies): which actors exist per level, both
-    // RNG seeds, the state block's first 0x200 bytes, and the positions of both players and of
-    // every actor running one of the nine guard updates (kGuardTypes, position at +0x60), plus P2's
-    // squad record (guardsquad) while it exists. The guards also make the logged part "guard", as do
+    // RNG seeds, the state block's first 0x200 bytes, the positions, facings and look yaws of both
+    // players and the positions of every actor running one of the nine guard updates (kGuardTypes,
+    // position at +0x60), plus P2's squad record (guardsquad) while it exists. The guards also make the logged part "guard", as do
     // the sensors' seen bits (sensornear). The Nikita and Stinger missiles' positions too (a throttle
     // desync showed nowhere else).
     uint32_t h = 2166136261u;
@@ -14818,16 +15103,24 @@ void ls_post_tick() {
     parts.rng0 = at<uint32_t>(0x85278C); parts.rng1 = at<uint32_t>(0x16CB9C4); parts.rng2 = at<uint32_t>(0x98AE08);
     parts.block = state_block() ? fnv(state_block(), 0x200) : 0;
     if (state_block()) std::memcpy(parts.head, state_block(), 0x200); else std::memset(parts.head, 0, 0x200);
-    parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(at<unsigned char*>(kPlayerWorkRva) + 0x60, 12) : 0;
-    parts.p2 = g_p2 ? fnv(g_p2 + 0x60, 12) : 0;
+    // a player's part: position work+0x60, facing +0x82 and look yaw +0xD22 (a facing split from a
+    // per-copy mouse showed nowhere else: Issue B)
+    auto player_fp = [](const unsigned char* w, unsigned char (&b)[16]) {
+        std::memcpy(b, w + 0x60, 12); std::memcpy(b + 12, w + 0x82, 2); std::memcpy(b + 14, w + 0xD22, 2);
+    };
+    unsigned char p1b[16] = {}, p2b[16] = {};
+    if (auto* w = at<unsigned char*>(kPlayerWorkRva)) player_fp(w, p1b);
+    if (g_p2) player_fp(g_p2, p2b);
+    parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(p1b, 16) : 0;
+    parts.p2 = g_p2 ? fnv(p2b, 16) : 0;
     if (g_squad.on) mixg(g_squad.f, sizeof g_squad.f);   // P2's squad record: sim state, made the same way on both copies
     parts.guard = gh;
     mix(g_base + 0x85278C, 4); mix(g_base + 0x16CB9C4, 4);   // the effect RNG [0x98AE08] is a logged part only (see sync_restart)
     mix(g_base + 0x1540048, 8);   // game-status word (the camera director writes bit 0x40)
     std::memcpy(parts.status, g_base + 0x1540048, 8);   // logged with the parts (it is hashed, so a difference there shows)
     if (auto* blk = state_block()) mix(blk, 0x200);
-    if (auto* w = at<unsigned char*>(kPlayerWorkRva)) mix(w + 0x60, 12);
-    if (g_p2) mix(g_p2 + 0x60, 12);
+    if (at<unsigned char*>(kPlayerWorkRva)) mix(p1b, 16);
+    if (g_p2) mix(p2b, 16);
     if (g_fp_sound) mix(&parts.snd, 4);   // config "fpsound 1" (diagnostic): flag real-time sound state differences too
     FpSlot& f = g_fp_local[g_ls_T % kRing];
     f.epoch = g_ls_epoch; f.tick = g_ls_T; f.have = true; f.fp = h;
@@ -15135,17 +15428,73 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("termHooked", static_cast<bool>(g_nik_term_mid));
         return v;
     });
-    // test aid, this copy only (deliberately not agreed between the copies): {act 2|3, value, frames,
-    // table 0|1}: for the next 'frames' lockstep captures this copy reads mouse action 'act' as 'value'.
-    // table 0: only the captured Nikita throttle (the lockstep path); table 1: the PC action slot itself,
-    // so the game's own readers (first-person mouse look, the throttle with nikmouse 0) see it too.
+    // test aid, this copy only (deliberately not agreed between the copies): {act 0..3|8|9, value 0..255,
+    // frames, table 0|1}: for the next 'frames' lockstep captures this copy's mouse block reads action
+    // 'act' as 'value' (0..3: the motion ids, types 7 / 8 / 10 / 9: 0 / 1 the mouse +0x64 axis (the
+    // first-person look's y = a1 - a0), 2 / 3 the +0x60 axis (its x = a3 - a2, the Nikita's term);
+    // 8 / 9: wheel up / down, any value but 0). The block goes through
+    // lockstep, so both copies serve it to this copy's player (mouselook) and its Nikita (nikmouse).
+    // table 1 also writes the PC action slot itself (outside lockstep the game's own readers see it).
     s.Register("ls.mousepoke", [](const Value& p) {
         int act = static_cast<int>(p.get("act").asNumber(3));
-        if (act != 2 && act != 3) throw coopbridge::Error(-32602, "act must be 2 or 3");
-        g_mpoke_act = act; g_mpoke_val = static_cast<uint32_t>(static_cast<int32_t>(p.get("value").asNumber(40)));
+        if (!(act >= 0 && act <= 3) && act != 8 && act != 9) throw coopbridge::Error(-32602, "act must be 0..3, 8 or 9");
+        g_mpoke_act = act; g_mpoke_val = static_cast<uint32_t>(std::clamp(static_cast<int>(p.get("value").asNumber(40)), 0, 255));
         g_mpoke_table = p.get("table").asNumber(0) != 0; g_mpoke_frames = std::max(0, static_cast<int>(p.get("frames").asNumber(20)));
         Value v = Value::object(); v.set("queued", true); v.set("tick", static_cast<double>(g_ls_T)); v.set("delay", static_cast<double>(my_delay()));   // this copy's captures run 'delay' ticks later
         v.set("slot", pc_action_held(static_cast<uint32_t>(act)) != nullptr); v.set("active", nik_mouse());
+        v.set("mouselook", g_ls_active && g_ml_on);
+        return v;
+    });
+    // diagnostic (read-only): the shared mouse look (see "PC mouse look through lockstep"): tick T's
+    // decoded blocks per player, both players' facing / look state and the 0xAB850 serves per return
+    // address. Compare the two copies: everything but 'ownSens' must match.
+    s.Register("ls.mouse", [](const Value&) {
+        Value v = ml_state_value();
+        v.set("tick", static_cast<double>(g_ls_T)); v.set("epoch", static_cast<double>(g_ls_epoch));
+        char b[64];
+        Value blocks = Value::array();
+        for (int k = 0; k < 2; ++k) {
+            const MlIn& m = g_ml[k];
+            Value o = Value::object();
+            std::snprintf(b, sizeof b, "%02X %02X %02X %02X %02X %02X", g_ml_raw[k][0], g_ml_raw[k][1], g_ml_raw[k][2], g_ml_raw[k][3], g_ml_raw[k][4], g_ml_raw[k][5]);
+            o.set("raw", std::string(b));
+            Value vv = Value::array(); for (int i = 0; i < 4; ++i) vv.push(Value(static_cast<double>(m.v[i]))); o.set("v", vv);
+            o.set("up", m.up); o.set("dn", m.dn); o.set("gate", m.gate);
+            o.set("b0", static_cast<double>(m.b0)); o.set("b2", static_cast<double>(m.b2)); o.set("i7", static_cast<double>(m.i7)); o.set("i6", static_cast<double>(m.i6));
+            o.set("m750", static_cast<double>(m.m750)); o.set("m7c0", static_cast<double>(m.m7c0)); o.set("m6d0", static_cast<double>(m.m6d0));
+            o.set("z0", static_cast<double>(m.z0)); o.set("z1", static_cast<double>(m.z1));
+            blocks.push(o);
+        }
+        v.set("blocks", blocks);
+        auto g16 = [](int who, uint32_t rva) { int16_t x = 0; if (who == 1) std::memcpy(&x, g_base + rva, 2); else if (auto* q = p2_saved_global(rva)) std::memcpy(&x, q, 2); return static_cast<double>(x); };
+        auto g32 = [](int who, uint32_t rva) { uint32_t x = 0; if (who == 1) std::memcpy(&x, g_base + rva, 4); else if (auto* q = p2_saved_global(rva)) std::memcpy(&x, q, 4); return static_cast<double>(x); };
+        for (int who = 1; who <= 2; ++who) {   // P1: live globals, P2: its saved copy
+            Value o = Value::object();
+            if (const unsigned char* w = who == 1 ? at<unsigned char*>(kPlayerWorkRva) : g_p2) {
+                o.set("facing", static_cast<double>(*reinterpret_cast<const int16_t*>(w + 0x82)));
+                o.set("lookYaw", static_cast<double>(*reinterpret_cast<const int16_t*>(w + 0xD22)));
+            }
+            o.set("lookRot0", g16(who, 0x17B4950)); o.set("lookRot2", g16(who, 0x17B4952));
+            o.set("noMotion", g32(who, 0x167D700));
+            v.set(who == 1 ? "p1" : "p2", o);
+        }
+        Value rets = Value::array();
+        for (int i = 0; i < g_ml_nrets; ++i) {
+            const MlRet& r = g_ml_rets[i];
+            Value o = Value::object();
+            std::snprintf(b, sizeof b, "%06X", r.ret); o.set("ret", std::string(b));
+            o.set("calls", static_cast<double>(r.calls)); o.set("nzP1", static_cast<double>(r.nz[0])); o.set("nzP2", static_cast<double>(r.nz[1]));
+            rets.push(o);
+        }
+        v.set("rets", rets);
+        {   // this copy's own settings (local; not agreed): option word, sensitivity, gate
+            Value o = Value::object();
+            std::snprintf(b, sizeof b, "%08X", at<uint32_t>(0x98F404)); o.set("option", std::string(b));
+            std::snprintf(b, sizeof b, "%08X", at<uint32_t>(0x167D704)); o.set("sens", std::string(b));
+            o.set("gate", static_cast<double>((at<uint32_t>(0x167D8B8) >> 2) & 1));
+            o.set("handler", static_cast<double>(at<int32_t>(0x167D440)));
+            v.set("ownSens", o);
+        }
         return v;
     });
     // diagnostic (read-only): the Stinger per player (see "Stinger per player"): lock [0x17DF6D0], the
@@ -15293,6 +15642,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("readWaits", static_cast<double>(g_rw_waits)); v.set("readWaitMaxMs", g_rw_max_ms); v.set("readWaitMs", g_rw_total_ms);
         v.set("readGiveUps", static_cast<double>(g_rw_give_ups)); v.set("readWaitEnds", static_cast<double>(g_rw_ends));
         v.set("stretchLogs", static_cast<double>(g_ls_stretch_logs));
+        v.set("mouse", ml_state_value());   // the shared mouse look (see ls.mouse)
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva))); v.set("p2", pos_value(g_p2));
         v.set("dualPasses", static_cast<double>(g_dual_passes)); v.set("dualKilled", static_cast<double>(g_dual_killed));
         v.set("dualDataQwords", static_cast<double>(g_dual_p2data.size()));
@@ -15962,6 +16312,70 @@ DWORD WINAPI worker(LPVOID) {
         logf("nikita: mouse throttle through lockstep (nikmouse) %s", g_nik_mouse_on ? "on" : "off");
     }
     {
+        // Mouse look through lockstep (see "PC mouse look through lockstep"): each site is checked
+        // first; a hook whose check fails is left out (and with it mouselook, through SH_MOUSELOOK).
+        // MGSHDFix patterns: none overlap any hooked span (0xAB850:7, 0xAB800:7, 0xAD1C0:6, 0xAB750:5,
+        // 0xAB7C0:8, 0xAB6D0:5, 0xAB9C0:6).
+        auto rel_ok = [](uint32_t rva, std::initializer_list<unsigned char> pre, uint32_t target) {
+            if (std::memcmp(g_base + rva, pre.begin(), pre.size()) != 0) return false;
+            int32_t rel; std::memcpy(&rel, g_base + rva + pre.size(), 4);
+            return rva + static_cast<uint32_t>(pre.size()) + 4 + static_cast<uint32_t>(rel) == target;
+        };
+        auto call_ok = [&](uint32_t rva, uint32_t target) { return rel_ok(rva, {0xE8}, target); };
+        auto bytes_ok = [](uint32_t rva, std::initializer_list<unsigned char> b) { return std::memcmp(g_base + rva, b.begin(), b.size()) == 0; };
+        // the scale tables and the action descriptors {id, type} (0x949400, 29 entries) are the constants the decode uses
+        auto tbl = [](uint32_t rva, const uint32_t* v, size_t n) { return std::memcmp(g_base + rva, v, n * 4) == 0; };
+        static constexpr uint32_t desc_types[29] = {7, 8, 10, 9, 2, 0, 1, 1, 11, 12, 8, 10, 9, 1, 4, 2, 4, 7, 8, 10, 9, 1, 2, 12, 11, 1, 2, 11, 12};
+        bool desc = true;
+        for (uint32_t i = 0; i < 29; ++i) { uint32_t d[2]; std::memcpy(d, g_base + 0x949400 + i * 8, 8); if (d[0] != i || d[1] != desc_types[i]) desc = false; }
+        bool tables = tbl(0x7309F0, kMlT9F0, 10) && tbl(0x730A18, kMlT18, 3) && tbl(0x730A28, kMlT28, 10) && tbl(0x730A50, kMlT50, 3) &&
+                      tbl(0x730A60, kMlT60, 3) && tbl(0x730A6C, &kMlK, 1) && desc &&
+                      rel_ok(0x2403, {0x48, 0x8D, 0x0D}, 0x98F3F4) &&        // 0x2400(n): the option word [0x98F3F4 + n * 4]
+                      rel_ok(0xABA3D, {0x48, 0x8D, 0x0D}, 0x7309F0);         // the only table writer of [0x167D704] (0xABA49)
+        g_ml_tables_ok = tables;
+        bool ok850 = rel_ok(0xAB850, {0x48, 0x8D, 0x05}, 0x167D448) && rel_ok(0xAB857, {0x4C, 0x8D, 0x05}, 0x167D700) &&
+                     bytes_ok(0xAB870, {0x33, 0xC0, 0xC3, 0x8B, 0x40, 0x0C, 0xC3}) &&
+                     bytes_ok(0x57A8E0, {0x48, 0x8B, 0x4E, 0x68}) && call_ok(0x57A90E, 0xAB850) && call_ok(0x57A918, 0xAB850);   // the zoom camera's reads (pad pointer rsi+0x68)
+        bool ok800 = rel_ok(0xAB800, {0x48, 0x8D, 0x05}, 0x167D448) && rel_ok(0xAB807, {0x4C, 0x8D, 0x05}, 0x167D700) &&
+                     bytes_ok(0xAB820, {0x33, 0xC0, 0xC3, 0x8B, 0x40, 0x08, 0xC3});
+        bool okgate = rel_ok(0xAD1C0, {0x8B, 0x05}, 0x167D8B8) && bytes_ok(0xAD1C6, {0xC1, 0xE8, 0x02, 0x83, 0xE0, 0x01, 0xC3});
+        for (uint32_t r : kMlGateRets) okgate = okgate && call_ok(r - 5, 0xAD1C0);
+        bool ok750 = bytes_ok(0xAB750, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0xFA, 0xB9, 0x04, 0x00, 0x00, 0x00}) &&
+                     call_ok(0xAB765, 0x2400) && rel_ok(0xAB76A, {0xF3, 0x0F, 0x10, 0x0D}, 0x167D704) &&
+                     rel_ok(0xAB772, {0x48, 0x8D, 0x0D}, 0x730A18) && rel_ok(0xAB78F, {0xF3, 0x0F, 0x59, 0x0D}, 0x730A6C);
+        bool ok7c0 = rel_ok(0xAB7C0, {0xF3, 0x0F, 0x10, 0x0D}, 0x167D704) && rel_ok(0xAB7C8, {0xF3, 0x0F, 0x59, 0x0D}, 0x730A6C) &&
+                     bytes_ok(0xAB7D0, {0x0F, 0x28, 0xC1, 0xF3, 0x0F, 0x59, 0x01, 0xF3, 0x0F, 0x11, 0x01, 0xF3, 0x0F, 0x59, 0x0A, 0xF3, 0x0F, 0x11, 0x0A, 0xC3});
+        bool ok6d0 = bytes_ok(0xAB6D0, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x48, 0x8B, 0xDA, 0xB9, 0x04, 0x00, 0x00, 0x00}) &&
+                     call_ok(0xAB6E5, 0x2400) && rel_ok(0xAB70B, {0xF3, 0x0F, 0x10, 0x0D}, 0x167D704) &&
+                     rel_ok(0xAB713, {0x48, 0x8D, 0x0D}, 0x730A28) && rel_ok(0xAB722, {0xF3, 0x0F, 0x59, 0x0D}, 0x730A6C);
+        bool ok9c0 = bytes_ok(0xAB9C0, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xD9, 0xB9, 0x04, 0x00, 0x00, 0x00}) && call_ok(0xAB9CD, 0x2400) &&
+                     rel_ok(0xAB9E2, {0x48, 0x8D, 0x05}, 0) &&
+                     bytes_ok(0xAB9ED, {0xF3, 0x0F, 0x10, 0x84, 0x90, 0x50, 0x0A, 0x73, 0x00}) && bytes_ok(0xAB9FC, {0xF3, 0x0F, 0x10, 0x84, 0x90, 0x60, 0x0A, 0x73, 0x00}) &&
+                     call_ok(0x57A93A, 0xAB9C0) && call_ok(0x57A95B, 0xAB9C0);
+        // a mid hook resumes at the function's own ret: it must still be there after the patch
+        auto mid = [](SafetyHookMid& h, uint32_t rva, safetyhook::MidHookFn fn, uint32_t ret) {
+            h = safetyhook::create_mid(g_base + rva, fn);
+            if (h && g_base[ret] != 0xC3) h = {};
+        };
+        if (ok850) mid(g_ml_held_mid, 0xAB850, ml_held_mid, 0xAB872);
+        if (ok800) mid(g_ml_edge_mid, 0xAB800, ml_edge_mid, 0xAB822);
+        if (okgate) mid(g_ml_gate_mid, 0xAD1C0, ml_gate_mid, 0xAD1CC);
+        if (ok750) g_ml_750_hook = safetyhook::create_inline(g_base + 0xAB750, reinterpret_cast<void*>(&ml_ab750));
+        if (ok7c0) g_ml_7c0_hook = safetyhook::create_inline(g_base + 0xAB7C0, reinterpret_cast<void*>(&ml_ab7c0));
+        if (ok6d0) g_ml_6d0_hook = safetyhook::create_inline(g_base + 0xAB6D0, reinterpret_cast<void*>(&ml_ab6d0));
+        if (ok9c0) g_ml_9c0_hook = safetyhook::create_inline(g_base + 0xAB9C0, reinterpret_cast<void*>(&ml_ab9c0));
+        int m = ml_hooks() & 0x7F, n = std::popcount(static_cast<unsigned>(m));
+        logf("mouse look: accessor hooks %d/7 (mask %X; checks 850 %d, 800 %d, gate %d, 750 %d, 7C0 %d, 6D0 %d, 9C0 %d), tables %s; mouselook %s",
+             n, m, ok850, ok800, okgate, ok750, ok7c0, ok6d0, ok9c0, tables ? "ok" : "DIFFER (mouselook off in lobby sessions)", g_ml_on ? "on" : "off");
+        // config-mode lockstep exchanges no settings and no hook mask (sim_hooks_agree runs on HELLO / rejoin only)
+        if (!g_ml_held_mid || !g_ml_edge_mid)
+            logf("mouse look: WARNING: the 0xAB850 / 0xAB800 hook is missing; under lockstep this copy clears its own mouse slots each tick "
+                 "(reads 0). A lobby session turns mouselook off; config-mode lockstep needs \"mouselook 0\" in both configs");
+        else if (n != 7 || !tables)   // the slot follow hook (0x80) is installed later, with the camera hooks
+            logf("mouse look: WARNING: hooks or tables missing; a lobby session turns mouselook off (every simulation read serves 0); "
+                 "config-mode lockstep does not: set \"mouselook 0\" in both configs");
+    }
+    {
         // Stinger per player (see "Stinger per player"): P2's missile adopted at its init call, and the
         // boss hit callback's lock test (MGSHDFix patterns: none overlap either site)
         int32_t rel; std::memcpy(&rel, g_base + 0x4AB3D3, 4);
@@ -16295,7 +16709,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look; a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
