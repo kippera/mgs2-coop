@@ -7697,6 +7697,135 @@ Value irbeam_value() {
     return v;
 }
 
+// ---- world effects per screen (display only, guest only: config "fxscreens 0|1|2", default 1) ----
+// Prims (0x96E00 -> 0x96290) live in one list shared by all view blocks: [0x15525B0] (block 0 +0x310,
+// stored at 0x89741; 0x89AB0, called only from 0x96E27, is its only writer): +0x30 capacity, +0x34
+// count, +0x38 prim**. The prim pass 0x96690 skips a prim when [prim+0xA8] & (0x1000 << [block+0x524])
+// (0x967D9..0x96813) and, for a drawn prim, each packet ([prim+0x268+8*[prim+0xB8]], int16 count
+// +0xB4, stride 0x40) when word[pkt+0x1A] has that bit (0x969B0). Views 1..3 were picture-in-picture
+// boxes, so many world effects get 0x1000 << 1..3 (e.g. |0xE000) to show in view 0 only, and the
+// guest's main screen draws as view 1 (viewfold): dog tag glints, head marks, blood, sparks, smoke,
+// sky, boss effects... showed on the host only. For the guest's P2 draw, each prim shown in view 0 but
+// hidden in the draw view gets that bit cleared (flags and packet words), all put back right after the
+// draw (the command builder copies +0xA8 at 0x96CEC while the draw builds, as for irbeam). Left alone:
+// - 0x400 prims: camera space (0x96887 draws them with the projection only), built around P1's camera.
+// - c4_eff.c (by name): its water variant (+0x9C bit 0, 0x4EED20) ORs 0x6A9FC0's per-slot mask into
+//   its flags each frame (0x4EF014..0x4EF02D): 0x1000 << slot for each enabled director slot whose
+//   eye (0x80E60) is on the hidden side of its height plane. With camtwin slot 1 is P2's camera, so a
+//   lone 0x2000 there is the game hiding it from P2's camera, not a view-0-only effect.
+// Packet-level hides of a folded prim are kept: a usp.c laser line (0x4AF580's prims +0x258 and its
+// thermal copy +0x268, 0x4B04C1..0x4B054E) hard-codes 0x1000 on its packets, so the guest's view-1
+// draw sets the draw view's bit on those too: packet 1 (the ray test 0x4B0A00 / 0x4B1293: world
+// geometry, so for every gun) and packet 0 (0x4B0437..0x4B046C: the owner's first person, tested
+// with the gun's +0x338 = 0x1000 << its player's view on its owner's body) for P2's own gun only;
+// P1's first-person hide stays off P2's screen, as P2 sees P1's line from outside.
+// - by the prim's own name (0x96E20 stores the creator's r9, a source path in .rdata, at +0x280):
+//   Senser.c (irbeam_screen_fix owns the beam), cb_hole_light.c (P1's box peephole light), and the
+//   trails built from view block 0's camera each frame (stg_blur.c, smk_blur.c, spot_blur_line.c,
+//   via 0x16756B0); the camera-following volumes rain.c, rain_slow.c, set_t_dr.c, dust_cm.c (world
+//   space around P1's eye) only with fxscreens 2.
+// Lockstep: only prim +0xA8 and packet +0x1A words change, between the setup and the put-back around
+// the draw call; no game function is called. The extra draw writes for the folded prims (prim +0x40
+// matrix, packet +0 sort key and +8 bucket link, renderer scratch and stats) are the ones the host's
+// view-0 draw makes for the same prims every frame (and the guest already makes for every prim it
+// draws, with P2's view).
+int g_fx_screens = 1;
+struct FxStats { uint64_t calls = 0, frames = 0, folded = 0, words = 0, hides = 0, camspace = 0, denied = 0; uint32_t last_seen = 0, last_folded = 0, last_words = 0; };
+FxStats g_fx;
+std::vector<std::pair<uint32_t*, uint32_t>> g_fx_flags;   // reused every frame: (prim +0xA8, old)
+std::vector<std::pair<uint16_t*, uint16_t>> g_fx_words;   // (packet +0x1A, old)
+std::vector<uint32_t> g_fx_names;                          // name RVAs folded so far (logged once; cap 128)
+constexpr uint32_t kFxDeny[] = {0x75BD50, 0x770320, 0x75B8B0, 0x75F4B0, 0x74F490,    // Senser, cb_hole_light, stg_blur, smk_blur, spot_blur_line,
+                                 0x75B790};                                            // c4_eff (per-slot camera test 0x6A9FC0 at 0x4EF014)
+constexpr uint32_t kFxUsp = 0x759DD0;                                                  // usp.c: the gun laser's prims (0x4B0B30, 0x4B12E0)
+constexpr uint32_t kFxCamVol[] = {0x74AA30, 0x74BED0, 0x74B580, 0x74CCF0};          // rain, rain_slow, set_t_dr, dust_cm
+uint32_t prim_name_rva(const unsigned char* p) {
+    uint64_t n; std::memcpy(&n, p + 0x280, 8);
+    const uint64_t b = reinterpret_cast<uint64_t>(g_base);
+    return (n >= b + 0x722000 && n < b + kDataRva) ? static_cast<uint32_t>(n - b) : 0;
+}
+std::string fx_name(uint32_t rva) {   // the text after the path's last '\' (or '/')
+    if (!rva) return "?";
+    const char* s = reinterpret_cast<const char*>(g_base + rva);
+    size_t len = strnlen(s, 260);
+    const char* t = s;
+    for (size_t i = 0; i < len; ++i) if (s[i] == '\\' || s[i] == '/') t = s + i + 1;
+    return std::string(t, s + len);
+}
+void fx_put_back() {
+    for (auto it = g_fx_words.rbegin(); it != g_fx_words.rend(); ++it) *it->first = it->second;
+    for (auto it = g_fx_flags.rbegin(); it != g_fx_flags.rend(); ++it) *it->first = it->second;
+    g_fx_words.clear(); g_fx_flags.clear();
+}
+void fx_screen_fix(int dv) {   // fills g_fx_flags / g_fx_words; fx_put_back() after the draw
+    g_fx_flags.clear(); g_fx_words.clear();
+    ++g_fx.calls;
+    if (!g_fx_screens || dv < 1 || dv > 3 || !g_p2 || g_ls_role != 2) return;
+    auto* grp = at<unsigned char*>(0x15525B0);
+    if (!grp) return;
+    const int n = *reinterpret_cast<int32_t*>(grp + 0x34), cap = *reinterpret_cast<int32_t*>(grp + 0x30);
+    auto** arr = *reinterpret_cast<unsigned char***>(grp + 0x38);
+    if (!arr || n <= 0 || n > cap || n > 0x4000) return;
+    const uint32_t vb = 0x1000u << dv;
+    ++g_fx.frames; g_fx.last_seen = static_cast<uint32_t>(n);
+    unsigned char* own_line[2] = {};   // P2's gun laser line and its thermal copy: packet 0 is P2's first-person hide
+    if (auto* wp = *reinterpret_cast<unsigned char**>(g_p2 + 0xB98); is_upd(wp, 0x4AF580)) {
+        own_line[0] = *reinterpret_cast<unsigned char**>(wp + 0x258);
+        own_line[1] = *reinterpret_cast<unsigned char**>(wp + 0x268);
+    }
+    uint32_t folded = 0, words = 0;
+    for (int i = 0; i < n; ++i) {
+        auto* p = arr[i];
+        if (!p) continue;
+        auto* fl = reinterpret_cast<uint32_t*>(p + 0xA8);
+        const uint32_t f = *fl;
+        if (f & 0x1000u) continue;                                  // hidden on the host's screen too
+        if (f & 0x400u) { if (f & vb) ++g_fx.camspace; continue; }   // camera space: P1's camera
+        const int idx = *reinterpret_cast<int32_t*>(p + 0xB8), cnt = *reinterpret_cast<int16_t*>(p + 0xB4);
+        unsigned char* pk = nullptr;
+        if ((idx == 0 || idx == 1) && cnt > 0 && cnt <= 0x1000) std::memcpy(&pk, p + 0x268 + idx * 8, 8);
+        bool need_w = false;
+        if (pk) { const uint16_t w0 = *reinterpret_cast<uint16_t*>(pk + 0x1A); need_w = (w0 & vb) && !(w0 & 0x1000u); }
+        if (!(f & vb) && !need_w) continue;
+        const uint32_t nm = prim_name_rva(p);
+        bool deny = std::find(std::begin(kFxDeny), std::end(kFxDeny), nm) != std::end(kFxDeny);
+        if (!deny && g_fx_screens < 2) deny = std::find(std::begin(kFxCamVol), std::end(kFxCamVol), nm) != std::end(kFxCamVol);
+        if (deny) { ++g_fx.denied; continue; }
+        if (f & vb) {
+            g_fx_flags.emplace_back(fl, f); *fl = f & ~vb; ++folded;
+            if (nm == kFxUsp && pk) {   // the line's hard-coded 0x1000 packet hides, in the draw view too
+                const bool own = p == own_line[0] || p == own_line[1];
+                for (int k = own ? 0 : 1; k < cnt; ++k) {
+                    auto* w = reinterpret_cast<uint16_t*>(pk + k * 0x40 + 0x1A);
+                    if ((*w & 0x1000u) && !(*w & vb)) { g_fx_words.emplace_back(w, *w); *w = static_cast<uint16_t>(*w | vb); ++g_fx.hides; }
+                }
+            }
+        }
+        if (need_w)
+            for (int k = 0; k < cnt; ++k) {
+                auto* w = reinterpret_cast<uint16_t*>(pk + k * 0x40 + 0x1A);
+                if ((*w & vb) && !(*w & 0x1000u)) { g_fx_words.emplace_back(w, *w); *w = static_cast<uint16_t>(*w & ~vb); ++words; }
+            }
+        if (nm && g_fx_names.size() < 128 && std::find(g_fx_names.begin(), g_fx_names.end(), nm) == g_fx_names.end()) {
+            g_fx_names.push_back(nm);
+            logf("fxscreens: P2's screen now shows %s (name %06X, prim flags %08X%s)", fx_name(nm).c_str(), nm, f, need_w ? ", packets" : "");
+        }
+    }
+    g_fx.folded += folded; g_fx.words += words; g_fx.last_folded = folded; g_fx.last_words = words;
+}
+Value fx_value() {
+    Value v = Value::object();   // display only (this copy): fxscreens
+    v.set("on", static_cast<double>(g_fx_screens));
+    v.set("calls", static_cast<double>(g_fx.calls)); v.set("frames", static_cast<double>(g_fx.frames));
+    v.set("lastSeen", static_cast<double>(g_fx.last_seen)); v.set("lastFolded", static_cast<double>(g_fx.last_folded)); v.set("lastWords", static_cast<double>(g_fx.last_words));
+    v.set("folded", static_cast<double>(g_fx.folded)); v.set("words", static_cast<double>(g_fx.words)); v.set("hides", static_cast<double>(g_fx.hides));
+    v.set("camspace", static_cast<double>(g_fx.camspace)); v.set("denied", static_cast<double>(g_fx.denied));
+    Value names = Value::array();
+    for (uint32_t nm : g_fx_names) names.push(Value(fx_name(nm)));
+    v.set("names", names);
+    return v;
+}
+
 uint64_t render_inner(void* a);
 uint64_t hooked_render(void* a) {
     uint32_t r2 = at<uint32_t>(0x98AE08);
@@ -7829,10 +7958,12 @@ uint64_t render_inner(void* a) {
     auto vfh = vf_hide_other();
     auto ish = item_screen_fix(g_view_fold ? 1 : 0, 2);   // the guest's screen shows P2's slot-1 camera
     auto irb = irbeam_screen_fix(g_view_fold ? 1 : 0);    // IR beams as P2's goggles / cigarette show them
+    fx_screen_fix(g_view_fold ? 1 : 0);                   // view-0-only world effects on P2's screen too (never Senser.c)
     RadarHold rh = radar_enter(true, true);   // the radar's draw centred on P2, P1 and P2 listed
     if (rh.linked) ++g_radar.draw_links;
     uint64_t r = g_render_hook.call<uint64_t>(a);
     radar_leave(rh);
+    fx_put_back();
     for (auto it = irb.rbegin(); it != irb.rend(); ++it) *it->first = it->second;
     for (auto it = ish.rbegin(); it != ish.rend(); ++it) *it->first = it->second;
     for (auto& [f, old] : vfh) *f = old;
@@ -8339,6 +8470,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "itemscreens %d", &v) == 1) g_item_screens = v != 0;   // render only: each copy its own
         else if (std::sscanf(line, "pickupscreens %d", &v) == 1) g_pickup_screens = v != 0;   // display only: each copy its own
         else if (std::sscanf(line, "irbeamscreens %d", &v) == 1) g_irbeam_screens = v != 0;   // display only: each copy its own (IR beams as this screen's player sees them)
+        else if (std::sscanf(line, "fxscreens %d", &v) == 1) g_fx_screens = std::clamp(v, 0, 2);   // display only, guest: view-0-only effects on P2's screen (2: camera volumes too)
         else if (std::sscanf(line, "radarscreens %d", &v) == 1) g_radar_screens = v != 0;   // shared (sim setting)
         else if (std::sscanf(line, "radarfollow %d", &v) == 1) g_radar_follow = v != 0;     // display only: each copy its own
         else if (std::sscanf(line, "invswap %d", &v) == 1) g_inv_per_player = v != 0;
@@ -14523,6 +14655,10 @@ void register_ls_methods(coopbridge::Server& s) {
         if (!p.get("screens").isNull()) g_irbeam_screens = p.get("screens").asBool(true);
         return irbeam_value();
     });
+    s.Register("diag.fxscreens", [](const Value& p) {   // view-0-only world effects on the guest's P2 screen; {on: 0|1|2} switches it (display only, this copy)
+        if (!p.get("on").isNull()) g_fx_screens = std::clamp(static_cast<int>(p.get("on").asNumber(1)), 0, 2);
+        return fx_value();
+    });
     s.Register("camview.ranges", [](const Value&) {   // the .data ranges the guest's view setup is known to write
         Value arr = Value::array();
         for (auto& r : g_rv_ranges) { char b[40]; std::snprintf(b, sizeof b, "%06X+%X", kDataRva + r.first, r.second); arr.push(Value(std::string(b))); }
@@ -14593,6 +14729,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("guards", guards_value());   // guardnear / guardsquad counters per guard update type, sensornear per sensor type
         v.set("claymore", claymore_value());   // claymorep2: the other player's claymore contacts
         v.set("irbeam", irbeam_value());       // irbeamp2: P2's IR beam trips; screens: irbeamscreens (this copy)
+        v.set("fx", fx_value());               // fxscreens: view-0-only effects folded into the guest's P2 draw (this copy)
         v.set("box", box_value());             // boxp2: guards' box lifts (P2's run as P2)
         v.set("bodies", bodies_value());       // p2unlink: guards let go when P2 is removed mid-hold
         v.set("pickups", pickups_value());     // pickupbox / p2ckpt: who takes pickups, P2's checkpoint commits
