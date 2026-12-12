@@ -2175,6 +2175,7 @@ void sh_report() {
 
 bool g_snd_sync = true;          // config "soundsync 0": no agreed sound state in lockstep
 bool g_fp_sound = false;         // config "fpsound 1": include real-time sound state in the desync hash (diagnostic)
+int g_desync_show = 10;          // config "desyncshow N": OUT OF SYNC shows once a mismatch stretch lasts N ticks (0/1: from its first tick, as before); display only, the log keeps every stretch
 int g_read_wait = 1;             // sim setting "readwait": 0 off, 1 the codec's read waits and a stream's first fill block until the read is done, 2 log only (see hooked_readwait)
 bool g_cam_twin = false;         // config "camtwin 1": slot-1 copies of the zone cameras, switched by P2's zone checks
 bool g_p2_updating = false;     // true while P2's update runs (globals swapped to P2)
@@ -3131,6 +3132,75 @@ uint64_t hit_call(int i, uint64_t a, uint64_t b, uint64_t ctx) {
 uint64_t hit_cb0(uint64_t a, uint64_t b, uint64_t c) { return hit_call(0, a, b, c); }
 uint64_t hit_cb1(uint64_t a, uint64_t b, uint64_t c) { return hit_call(1, a, b, c); }
 
+// ---- recent events for the desync lines (diagnostic; read only for the game) ----------------------
+// Real session 1: the owner saw OUT OF SYNC right after item pickups. Only the host's log was left,
+// and its desync lines were capped, so it took counter arithmetic to show that no pickup started a
+// mismatch (a stream voice line and P2's camera switching off were next to them). Each copy now notes
+// the ticks of the events below (the last kLsEvRing of each kind), and ls_check_fp names the nearby
+// ones at the start of every mismatch stretch ("stretch starts ... near:"), gives a stretch near one
+// its parts and the peer's parts past the usual caps (kLsEvLogs per epoch), and logs a verdict per
+// pickup once the 60 ticks after it were compared (ls_pickup_verdicts). Kinds: a pickup taken
+// (hooked_pickup), a file read / stream first fill done (hooked_readwait), P2's own camera command
+// (hooked_gclcam), P2's locker hide / action message (p2lockers). Ticks are g_ls_T while the actor
+// pass runs, so an event at tick T shows in the fingerprint of tick T.
+enum LsEvKind { EV_PICKUP, EV_READ, EV_P2CAM, EV_LOCKER, EV_N };
+constexpr int kLsEvRing = 4;
+struct LsEv { uint32_t epoch = 0, tick = 0; bool have = false; char text[64] = {}; };
+LsEv g_ls_ev[EV_N][kLsEvRing]; int g_ls_ev_next[EV_N] = {};
+extern uint32_t g_ls_T, g_ls_epoch; extern bool g_ls_active;
+void ls_event(int k, const char* fmt, ...) {
+    if (!g_ls_active) return;
+    char text[sizeof LsEv::text];
+    va_list ap; va_start(ap, fmt); std::vsnprintf(text, sizeof text, fmt, ap); va_end(ap);
+    if (k == EV_P2CAM) {   // a camera command repeated with the same result keeps its first tick (the ring holds changes)
+        const LsEv& last = g_ls_ev[k][(g_ls_ev_next[k] + kLsEvRing - 1) % kLsEvRing];
+        if (last.have && last.epoch == g_ls_epoch && std::strcmp(last.text, text) == 0) return;
+    }
+    LsEv& e = g_ls_ev[k][g_ls_ev_next[k]]; g_ls_ev_next[k] = (g_ls_ev_next[k] + 1) % kLsEvRing;
+    e.have = true; e.epoch = g_ls_epoch; e.tick = g_ls_T;
+    std::memcpy(e.text, text, sizeof e.text);
+}
+// The events of this epoch from `before` ticks before `tick` to any tick after it, oldest first, as
+// "; <text> N ticks before|after|on the tick". `close_by` (if given): one of them is at most kLsEvNear ticks
+// before the tick or on it.
+constexpr uint32_t kLsEvNear = 60;
+std::string ls_events_near(uint32_t tick, uint32_t before, bool* close_by = nullptr) {
+    std::vector<const LsEv*> v;
+    for (auto& ring : g_ls_ev)
+        for (auto& e : ring)
+            if (e.have && e.epoch == g_ls_epoch && (e.tick >= tick || tick - e.tick <= before)) v.push_back(&e);
+    std::sort(v.begin(), v.end(), [](const LsEv* a, const LsEv* b) { return a->tick < b->tick; });
+    std::string s; char b[112];
+    if (close_by) *close_by = false;
+    for (auto* e : v) {
+        if (e->tick == tick) std::snprintf(b, sizeof b, "; %s on the tick", e->text);
+        else if (e->tick < tick) std::snprintf(b, sizeof b, "; %s %u ticks before", e->text, tick - e->tick);
+        else std::snprintf(b, sizeof b, "; %s %u ticks after", e->text, e->tick - tick);
+        s += b;
+        if (close_by && e->tick <= tick && tick - e->tick <= kLsEvNear) *close_by = true;
+    }
+    return s;
+}
+// A pickup waits here for its verdict: the first mismatch at or after its tick (already differing:
+// the stretch began before it; or a new stretch k ticks after it), or kLsEvNear matching ticks.
+struct LsPickupWait { uint32_t epoch, tick; char text[64]; };
+std::vector<LsPickupWait> g_ls_pickup_wait;
+int g_ls_pickup_verdicts = 0;   // lines per process (at most 200)
+void ls_pickup_verdicts(uint32_t tick, bool mismatch, uint32_t stretch_t0) {
+    for (size_t i = 0; i < g_ls_pickup_wait.size();) {
+        LsPickupWait& p = g_ls_pickup_wait[i];
+        const char* verdict = nullptr; char b[96];
+        if (p.epoch != g_ls_epoch) verdict = "not judged (the epoch ended first)";
+        else if (tick < p.tick) { ++i; continue; }
+        else if (mismatch && stretch_t0 < p.tick) { std::snprintf(b, sizeof b, "the copies already differed (stretch since tick %u, %u ticks before it)", stretch_t0, p.tick - stretch_t0); verdict = b; }
+        else if (mismatch) { std::snprintf(b, sizeof b, "a mismatch stretch starts at tick %u, %u ticks after it", tick, tick - p.tick); verdict = b; }
+        else if (tick - p.tick >= kLsEvNear) { std::snprintf(b, sizeof b, "the copies matched from it to tick %u", tick); verdict = b; }
+        if (!verdict) { ++i; continue; }
+        if (g_ls_pickup_verdicts < 200) { ++g_ls_pickup_verdicts; logf("pickups: verdict for %s at epoch %u tick %u: %s", p.text, p.epoch, p.tick, verdict); }
+        g_ls_pickup_wait.erase(g_ls_pickup_wait.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+}
+
 // Pickups (update 0x2B7190; box test of the pickup at +0x260 against the player position 0x16E9AE0,
 // then grant 0x074930 into the current inventory): run with P2's globals when P2 is nearer, so the
 // item goes to whoever picks it up.
@@ -3182,6 +3252,13 @@ void hooked_pickup(unsigned char* a) {
     }
     if (!was_taken && *reinterpret_cast<int32_t*>(a + 0x88) != 0) {
         ++g_pickup_taken[as_p2 ? 1 : 0];
+        ls_event(EV_PICKUP, "%s pickup (grant %d %d %d)", as_p2 ? "P2" : "P1", *reinterpret_cast<int32_t*>(a + 0x58), *reinterpret_cast<int32_t*>(a + 0x5C), *reinterpret_cast<int32_t*>(a + 0x60));
+        if (g_ls_active) {   // its verdict comes once the ticks after it were compared (ls_check_fp)
+            LsPickupWait w{g_ls_epoch, g_ls_T, {}};
+            std::snprintf(w.text, sizeof w.text, "%s's pickup (grant %d %d %d)", as_p2 ? "P2" : "P1", *reinterpret_cast<int32_t*>(a + 0x58), *reinterpret_cast<int32_t*>(a + 0x5C), *reinterpret_cast<int32_t*>(a + 0x60));
+            if (g_ls_pickup_wait.size() >= 8) g_ls_pickup_wait.erase(g_ls_pickup_wait.begin());
+            g_ls_pickup_wait.push_back(w);
+        }
         if (g_pickup_logs < 100) {
             ++g_pickup_logs;
             logf("pickups: %s takes the pickup %p (grant %d %d %d) at (%d %d %d); in the box P1 %d P2 %d, tick %u", as_p2 ? "P2" : "P1", static_cast<void*>(a),
@@ -3215,6 +3292,12 @@ Value pickups_value() {
 SafetyHookInline g_menu_hooks[4];
 int g_menu_owner[2];   // [0] weapon, [1] item: 0 = P1, 1 = P2
 bool g_menu_lend = true;
+bool g_menu_tap = true;          // shared (sim setting "menutap"): P2's quick toggle tap keeps the menu P2's for its release update (see menu_update)
+bool g_menu_tapkeep[2] = {};     // this update: menu k is kept P2's for the release of P2's tap
+int g_menu_hold[2] = {}, g_menu_tapkeep_n[2] = {};   // menu_update: updates the menu stays P2's after P2 used it; updates in a row kept for a tap
+void menu_epoch_reset() {   // ls_epoch_begin, on both copies: the owners start from P1 (they were never reset before)
+    g_menu_owner[0] = g_menu_owner[1] = 0; g_menu_hold[0] = g_menu_hold[1] = 0; g_menu_tapkeep_n[0] = g_menu_tapkeep_n[1] = 0; g_menu_tapkeep[0] = g_menu_tapkeep[1] = false;
+}
 // Per-screen menus and HUD icons (render-only, each copy for its own player). The menus and the
 // idle weapon / item icons draw by appending commands to three command streams owned by the menu
 // manager ([0x16CBB80]: cursors +0x68 / +0xA0 / +0xD8, each left on an end byte 0x1E) and to the
@@ -3262,7 +3345,13 @@ void draw_local_icon(int k, int L, uint32_t f) {
 // many updates in a row, whose it is, and the frame it last ran (read only, after the update).
 int g_menu_open_n[2] = {}, g_menu_open_owner[2] = {};
 uint64_t g_menu_seen_frame[2] = {};
+// For the desync input ring (FpParts.in): the menu's held count +0x40 and open state +0x44 after its
+// last update, and the lockstep tick + 1 it ran in (0: not in a lockstep tick). Read only.
+int32_t g_menu_seen40[2] = {}, g_menu_seen44[2] = {}; uint32_t g_menu_seen_T1[2] = {};
+extern bool g_ls_active; extern uint32_t g_ls_T;
 void menu_note(int k, unsigned char* m) {
+    g_menu_seen40[k] = *reinterpret_cast<int32_t*>(m + 0x40); g_menu_seen44[k] = *reinterpret_cast<int32_t*>(m + 0x44);
+    g_menu_seen_T1[k] = g_ls_active ? g_ls_T + 1 : 0;
     g_menu_open_n[k] = *reinterpret_cast<int*>(m + 0x44) != 0 ? g_menu_open_n[k] + 1 : 0;
     g_menu_open_owner[k] = g_menu_owner[k];
     g_menu_seen_frame[k] = g_frames;
@@ -3276,15 +3365,40 @@ void menu_update(int hk, int k, unsigned char* m) {
         // The choice is applied after the menu has gone idle again (no button held any more): the
         // menu stays P2's for a while after P2 used it, or that apply ran with P1's state block and
         // equipped P1 (owner: P2 chose the camera, P1 got it). P1 pressing its button takes it back.
-        static int hold[2] = {0, 0};
+        // Quick toggle (menutap): a short tap never opens the menu. The menu counts the held updates
+        // in +0x40 (0x1F0C30: 1 on the press, with a snapshot of the pad in the menu and of the
+        // owner's weapon in +0x7C / +0x80; +1 per update; it opens at 12) and runs the toggle in the
+        // first update after the release while +0x44 == 0 and +0x40 is 1..11 (weapon 0x1E52F0:
+        // +0x104 <-> +0x116 and 0x16E9940; item 0x1E51C0: +0x106 <-> +0x118 and 0x16E9944; the same
+        // test in all four menus: 0x1EFD2F, 0x1ED432, 0x1EE22B, 0x1EC4B4), then clears +0x40. So that
+        // release update must still be P2's, or the toggle reads pad 0 and swaps P1's weapon (real
+        // session 1: "UR INPUT IS TOGGLING MINE"). It is kept for at most 2 updates (one path,
+        // 0x1EFAA6, returns without clearing +0x40). On a change of owner while idle a running count
+        // is cleared, so the new owner starts its own count (and snapshots its own weapon) and never
+        // runs the other player's tap. Both copies decide on the synced pads and game memory.
+        // The same for P1: P1's tap released on the update P2 presses keeps the menu P1's for that
+        // update (P2's count then starts one update later: it starts on the held button, 0x1F0C62).
+        // hold / tapkeep: g_menu_hold / g_menu_tapkeep_n, reset with the owner at the epoch start.
+        int* hold = g_menu_hold; int* tapkeep = g_menu_tapkeep_n;
         if (*reinterpret_cast<int*>(m + 0x44) == 0) {
             int was = g_menu_owner[k];
+            int& tap = *reinterpret_cast<int*>(m + 0x40);
+            bool counting = tap >= 1 && tap <= 11;
+            bool keep = false, keep1 = false;
             if (b0 & btn) { g_menu_owner[k] = 0; hold[k] = 0; }
+            else if (g_menu_tap && was == 0 && counting && (b1 & btn) && tapkeep[k] < 2) keep1 = true;   // P1's tap released as P2 presses: P1's toggle runs now, as P1
             else if (b1 & btn) g_menu_owner[k] = 1;
+            else if (g_menu_tap && was == 1 && counting && tapkeep[k] < 2) keep = true;   // P2's tap released: its toggle runs now, as P2
             else if (hold[k] > 0) --hold[k];
             else g_menu_owner[k] = 0;
-            if (g_menu_owner[k] != was) logf("menu: %s menu now %s (frame %llu)", k == 0 ? "weapon" : "item", g_menu_owner[k] ? "P2's" : "P1's", static_cast<unsigned long long>(g_frames));
-        } else if (g_menu_owner[k] == 1) hold[k] = 30;
+            tapkeep[k] = keep || keep1 ? tapkeep[k] + 1 : 0;
+            g_menu_tapkeep[k] = keep;
+            if (g_menu_owner[k] != was) {
+                if (g_menu_tap && counting) tap = 0;
+                logf("menu: %s menu now %s (frame %llu)%s", k == 0 ? "weapon" : "item", g_menu_owner[k] ? "P2's" : "P1's", static_cast<unsigned long long>(g_frames),
+                     g_menu_tap && counting ? ", the other player's held count cleared" : "");
+            }
+        } else { g_menu_tapkeep[k] = false; tapkeep[k] = 0; if (g_menu_owner[k] == 1) hold[k] = 30; }
     } else g_menu_owner[k] = 0;
     bool screens = g_menu_screens && g_ls_role && at<unsigned char*>(0x16CBB80);
     DrawCursors d;
@@ -3294,7 +3408,16 @@ void menu_update(int hk, int k, unsigned char* m) {
         uint64_t pad; std::memcpy(&pad, m + 0x38, 8);
         uint64_t p1 = reinterpret_cast<uint64_t>(g_base + kPad1Rva); std::memcpy(m + 0x38, &p1, 8);
         swap_in(); g_p2h_active = true;
+        const uint32_t eq = k ? 0x106 : 0x104, last = k ? 0x118 : 0x116;
+        int16_t e0 = 0, l0 = 0;
+        if (g_menu_tapkeep[k] && state_block()) { e0 = *reinterpret_cast<int16_t*>(state_block() + eq); l0 = *reinterpret_cast<int16_t*>(state_block() + last); }
         h.call<void>(m);
+        if (g_menu_tapkeep[k] && state_block()) {   // diagnostics: what P2's quick toggle did (P2's state block)
+            static int n = 0;
+            int16_t e1 = *reinterpret_cast<int16_t*>(state_block() + eq), l1 = *reinterpret_cast<int16_t*>(state_block() + last);
+            if (n < 200 && ++n) logf("menu: P2's quick %s tap released (frame %llu): P2 %d/%d -> %d/%d (equipped/last), count now %d", k == 0 ? "weapon" : "item",
+                                     static_cast<unsigned long long>(g_frames), e0, l0, e1, l1, *reinterpret_cast<int*>(m + 0x40));
+        }
         g_p2h_active = false; swap_out();
         std::memcpy(m + 0x38, &pad, 8);
     }
@@ -4306,13 +4429,27 @@ bool cam_view_ok(const unsigned char* c) {
 // up gets its source's setup once (the follow ranges of cam_twin_follow_events); its own update
 // (0x06B5F0) then keeps it from its mode. The blend flag 0x2000000 is cleared: the blend buffer
 // +0xD0 belongs to the source (the twin's stays null).
+// twinretire (sim setting "twinretire 0|1", the host's): a twin whose source the game removed mid-area
+// is retired at the next frame start (cam_twin_retire), and a twin keeps its own life-cycle bits
+// (+0xA0 & 0x40001000: 0x40000000 "removed from the camera table" set by 0x075480, 0x1000 "delete
+// request" read by the camera update 0x06B5F0) when the source's state is copied over it.
+// twinretire 0: the old behaviour exactly.
+bool g_twin_retire = true;
+constexpr uint32_t kCamLifeBits = 0x40001000u;
+void twin_keep_life(unsigned char* t, uint32_t before) {
+    if (!g_twin_retire) return;
+    auto& f = *reinterpret_cast<uint32_t*>(t + 0xA0);
+    f = (f & ~kCamLifeBits) | (before & kCamLifeBits);
+}
 uint64_t g_twin_seeds = 0;
 void twin_seed(unsigned char* t, const unsigned char* src) {
     if (cam_view_ok(t) || !cam_view_ok(src)) return;
+    const uint32_t life = *reinterpret_cast<uint32_t*>(t + 0xA0);
     std::memcpy(t, src, 0x2C);
     std::memcpy(t + 0x38, src + 0x38, 0xA4 - 0x38);
     std::memcpy(t + 0xA8, src + 0xA8, 0xD0 - 0xA8);
     std::memcpy(t + 0xE0, src + 0xE0, 0x110 - 0xE0);
+    twin_keep_life(t, life);
     *reinterpret_cast<uint32_t*>(t + 0xA0) &= ~0x2000000u;
     ++g_twin_seeds;
     static int logs = 0;
@@ -4381,6 +4518,7 @@ uint64_t hooked_gclcam(uint32_t id) {
     unsigned char* tw = g_p2_updating ? reinterpret_cast<unsigned char* (*)(uint32_t, int)>(g_base + 0x075560)(id, 1) : nullptr;
     float before[3] = {0, 0, 0}; if (tw) std::memcpy(before, tw + 0x50, 12);
     uint64_t r = g_gclcam_hook.call<uint64_t>(id);
+    if (tw) ls_event(EV_P2CAM, "P2 camera %06X on %d", id, *reinterpret_cast<int*>(tw + 0x2C));   // for the desync lines (ls_events_near)
     if (tw) {   // the first 3 per id (at most 64 ids): what P2's command set up
         auto it = std::find_if(g_gclcam_p2_logs.begin(), g_gclcam_p2_logs.end(), [id](auto& e) { return e.first == id; });
         if (it == g_gclcam_p2_logs.end() && g_gclcam_p2_logs.size() < 64) { g_gclcam_p2_logs.emplace_back(id, 0); it = g_gclcam_p2_logs.end() - 1; }
@@ -4425,7 +4563,7 @@ int g_twin_drift_logs = 0;
 bool g_twin_fix_once = false;
 void cam_twin_watch() {
     for (auto& [t, src] : g_twin_pairs) {
-        if (std::memcmp(t + 0x50, src + 0x50, 0x40) != 0 && g_twin_drift_logs < 12) {
+        if (std::memcmp(t + 0x50, src + 0x50, 0x40) != 0 && g_twin_drift_logs < 12) {   // 12 per epoch (reset in ls_epoch_begin)
             ++g_twin_drift_logs;
             float a[4], b[4]; std::memcpy(a, t + 0x50, 16); std::memcpy(b, src + 0x50, 16);
             logf("camtwin: drift %06X frame %llu twin +50 %.0f %.0f %.0f src %.0f %.0f %.0f (twin on %d, P2 slot pos %.0f %.0f)",
@@ -4442,7 +4580,83 @@ bool cam_registered(unsigned char* cam) {
         if (reinterpret_cast<unsigned char**>(g_base + 0x1540CE0)[i] == cam) return true;
     return false;
 }
+// Every twin cam_twin_tick made (camera, id) while it stays registered: bookkeeping for the camview
+// net's STALE test (cv_stale, display only). Pruned at each frame start.
+std::vector<std::pair<unsigned char*, uint32_t>> g_twin_cams;
+// A camera the stage creates and removes mid-area (the w01b "shadow" event camera 727B73: the event
+// actor's die 0x1F3EE0 sets +0x2C = 0, asks slot 0 to pick again 0x080BB0(0) and unregisters it
+// 0x080C80) left its twin registered in slot 1 and on: the pair was dropped below and nothing
+// switched the twin off again (the mirror, scene_twins_apply, the follow and the camguard all walk
+// g_twin_pairs), and the chooser 0x075170 takes the first camera that is on, layers 0..8, so P2's
+// view stayed on the frozen layer-1 twin until the area changed (real session 1, 20:14:16..20:16:21).
+// The twin is retired the game's way: off, unregistered through 0x080C80 (the hooked_camunreg hook
+// keeps other cameras with its id in the table; 0x080C80 frees the twin's own blend buffer +0xD0 if it
+// has one, sets the slot's pick-again bit +0xBC4 bit 0 when the twin is its chosen camera +0xBB0
+// (0x80CEC..0x80D02), unregisters it 0x075480 (+0xA0 bit 0x40000000) and unlinks it from its layer
+// list). The game then kills the actor: the camera update 0x06B5F0 jumps to the actor kill 0xA8B30 on
+// bit 0x40000000 (0x6B636), and the next pass frees it, as it does with the source. Its pointer must
+// not stay the slot's chosen camera: the chooser returns null and keeps +0xBB0 when no camera of
+// layers 0..8 is on (0x752B1..0x752C2), and render_inner / the camview net read +0xBB0. So a twin that
+// is its slot's chosen camera is unregistered only while another camera of that slot is on (the
+// chooser then takes one before the freed twin could be read); otherwise it is switched off, the
+// pick-again bit is set, and it waits in g_twin_retire_wait for the next frame start. A later camera
+// with the same id gets a new twin (find(id, 1) no longer finds this one). Lockstep: at the frame
+// start on both copies (hooked_frame, P2's spawn), on g_twin_pairs, the camera table and the slot's
+// camera lists / chosen camera (the same state 0x080C80 reads), which both copies share.
+uint64_t g_twins_retired = 0, g_twins_retire_waits = 0;
+int g_twin_retire_logs = 0;   // per epoch (reset in ls_epoch_begin)
+std::vector<unsigned char*> g_twin_retire_wait;   // orphaned twins switched off, waiting for their slot to have another camera on
+bool cam_slot_other_on(unsigned char* dir, int slot, const unsigned char* t) {   // the chooser's walk (0x751C4..0x752BC): any other camera on
+    unsigned char* b = dir + 0x40 + slot * 0xBD0;
+    for (int layer = 0; layer < 9; ++layer) {
+        int hops = 0;
+        for (auto* c = *reinterpret_cast<unsigned char**>(b + layer * 0x110 + 0x30); c && hops < 64; c = *reinterpret_cast<unsigned char**>(c + 0x30), ++hops)
+            if (c != t && *reinterpret_cast<int*>(c + 0x2C)) return true;
+    }
+    return false;
+}
+void cam_twin_retire() {
+    if (!g_twin_retire) return;
+    std::vector<unsigned char*> orphans;
+    for (auto* t : g_twin_retire_wait) if (cam_registered(t)) orphans.push_back(t);   // the stage may have removed a waiting one
+    g_twin_retire_wait.clear();
+    for (auto& [t, src] : g_twin_pairs)
+        if (!cam_registered(src) && cam_registered(t) && std::find(orphans.begin(), orphans.end(), t) == orphans.end()) orphans.push_back(t);
+    auto* dir = at<unsigned char*>(0x1540C40);
+    for (unsigned char* t : orphans) {
+        auto& fl = *reinterpret_cast<uint32_t*>(t + 0xA0);
+        const uint32_t id = *reinterpret_cast<uint32_t*>(t + 0x9C);
+        const int was_on = *reinterpret_cast<int*>(t + 0x2C), slot = *reinterpret_cast<int*>(t + 0xA4), layer = *reinterpret_cast<int*>(t + 0xA8);
+        const bool slot_ok = dir && slot >= 0 && slot < 2;
+        const bool chosen = slot_ok && *reinterpret_cast<unsigned char**>(dir + 0x40 + slot * 0xBD0 + 0xBB0) == t;
+        *reinterpret_cast<int*>(t + 0x2C) = 0;
+        if (!slot_ok || (chosen && !cam_slot_other_on(dir, slot, t))) {   // wait: off, the slot picks again once a camera is on
+            if (slot_ok && chosen) *reinterpret_cast<uint32_t*>(dir + 0x40 + slot * 0xBD0 + 0xBC4) |= 1u;
+            g_twin_retire_wait.push_back(t);
+            ++g_twins_retire_waits;   // frames a twin waited
+            if (g_twin_retire_logs < 60 && was_on) {
+                ++g_twin_retire_logs;
+                logf("camtwin: twin %06X %p switched off (layer %d, slot %d): its source left the camera table, but it is the slot's chosen camera and no other camera of the slot is on; retired once one is (tick %u, frame %llu)",
+                     id & 0xFFFFFF, static_cast<void*>(t), layer, slot, g_ls_T, static_cast<unsigned long long>(g_frames));
+            }
+            continue;
+        }
+        fl &= ~0x40000000u;   // 0x080C80 returns at once on this bit (a twin seeded or followed before twinretire could carry it)
+        reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x080C80)(t);   // through hooked_camunreg
+        ++g_twins_retired;
+        if (g_twin_retire_logs < 60) {
+            ++g_twin_retire_logs;
+            logf("camtwin: twin %06X %p retired (layer %d, slot %d, was on %d%s): its source left the camera table at tick %u (frame %llu)%s",
+                 id & 0xFFFFFF, static_cast<void*>(t), layer, slot, was_on, chosen ? ", slot's chosen camera: picks again" : "", g_ls_T,
+                 static_cast<unsigned long long>(g_frames), cam_registered(t) ? " - STILL REGISTERED" : "");
+        }
+    }
+}
 void cam_twin_tick() {
+    cam_twin_retire();   // before the pairs are forgotten: a twin whose source the game removed
+    g_twin_cams.erase(std::remove_if(g_twin_cams.begin(), g_twin_cams.end(),
+        [](auto& e) { return !cam_registered(e.first); }), g_twin_cams.end());
+    for (auto& e : g_twin_cams) e.second = *reinterpret_cast<uint32_t*>(e.first + 0x9C);   // the follow copies the source's id over the twin's (cv_stale's reuse test)
     // twins die with their stage: forget the ones no longer registered
     g_twin_pairs.erase(std::remove_if(g_twin_pairs.begin(), g_twin_pairs.end(),
         [](auto& pr) { return !cam_registered(pr.first) || !cam_registered(pr.second); }), g_twin_pairs.end());
@@ -4494,6 +4708,7 @@ void cam_twin_tick() {
         reinterpret_cast<void (*)(unsigned char*, uint32_t, int, int, int)>(g_base + 0x080D70)(cam, id, 1, layer, prio);
         ++g_twins_made;
         g_twin_pairs.emplace_back(cam, src);
+        g_twin_cams.emplace_back(cam, id);
         logf("camtwin: %06X layer %d prio %d mode %d -> twin %p (source %p, +90 %llX +98 %llX)", id, layer, prio,
              *reinterpret_cast<int*>(src + 0x24), static_cast<void*>(cam), static_cast<void*>(src),
              static_cast<unsigned long long>(*reinterpret_cast<uint64_t*>(src + 0x90)), static_cast<unsigned long long>(*reinterpret_cast<uint64_t*>(src + 0x98)));
@@ -6356,6 +6571,7 @@ int64_t locker_msg_filter(unsigned char* m) {
     if (!ok) { ++g_lk_msg_drops; note_blocked(0x3000000 | to, 0); return 0; }
     *reinterpret_cast<uint32_t*>(m) = (*reinterpret_cast<uint32_t*>(m) & 0xFF000000u) | (g_p2_ctrl_name & 0xFFFFFF);
     ++g_lk_msgs;
+    ls_event(EV_LOCKER, "locker %X message to P2 (state %X)", w[1], n > 2 ? w[2] : -1);
     if (g_lk_logs < 40) { ++g_lk_logs; logf("p2lockers: locker %X action message -> P2's %06X (state %X, tick %u)", w[1], g_p2_ctrl_name & 0xFFFFFF, n > 2 ? w[2] : -1, g_ls_T); }
     return -2;
 }
@@ -6384,6 +6600,7 @@ int hooked_lockin(unsigned char* lk) {
     if (r) {
         g_lk_p2_close = lk;
         ++g_lk_hides;
+        ls_event(EV_LOCKER, "P2 hides in locker %X", *reinterpret_cast<int32_t*>(lk + 0x310));
         if (g_lk_logs < 40) { ++g_lk_logs; logf("p2lockers: P2 hides in locker %X (tick %u)", *reinterpret_cast<int32_t*>(lk + 0x310), g_ls_T); }
     }
     return r;
@@ -9342,14 +9559,27 @@ bool g_cv_net = true;
 int g_cv_far = 25000, g_cv_badn = 3, g_cv_farn = 60, g_cv_scenen = 30;
 std::atomic<int> g_cv_force{0};   // bridge camview.netforce: draws that count as BAD (test hook)
 struct CvNet {
-    int bad_run = 0, far_run = 0, scene_run = 0, ok_run = 0;   // consecutive draws
-    bool on = false, slot0 = false; int reason = 0;   // reason: 1 BAD, 2 FAR, 3 SCENE
+    int bad_run = 0, far_run = 0, scene_run = 0, stale_run = 0, ok_run = 0;   // consecutive draws
+    bool on = false, slot0 = false; int reason = 0;   // reason: 1 BAD, 2 FAR, 3 SCENE, 4 STALE
     unsigned char* shown = nullptr;               // drawn instead of slot 1's camera (nullptr: slot 1's own, or P1's view with slot0)
     unsigned char good[0x110] = {}; unsigned char* good_cam = nullptr;   // slot 1's last good view and its camera
     uint64_t fires = 0, frames = 0, subs = 0, goods = 0, slot0s = 0;
     int logs = 0; ULONGLONG last_log = 0; uint64_t last_pick = ~0ull;
 } g_cvn;
-const char* cv_reason_name(int r) { return r == 1 ? "BAD" : r == 2 ? "FAR" : r == 3 ? "SCENE" : "OK"; }
+const char* cv_reason_name(int r) { return r == 1 ? "BAD" : r == 2 ? "FAR" : r == 3 ? "SCENE" : r == 4 ? "STALE" : "OK"; }
+// STALE: a twin cam_twin_tick made that is still registered but has lost its source (no pair: the
+// source left the camera table and the twin was not retired, e.g. twinretire 0 or a twin the retire
+// missed), or a scene twin that is on while its source is off. Nothing switches such a twin any
+// more: it stays the chosen camera of slot 1, frozen (the w01b "shadow" scene, real session 1).
+bool cv_stale(const unsigned char* cam) {
+    if (!cam) return false;
+    auto it = std::find_if(g_twin_cams.begin(), g_twin_cams.end(), [cam](auto& e) { return e.first == cam; });
+    if (it == g_twin_cams.end() || !cam_registered(const_cast<unsigned char*>(cam))) return false;
+    if (*reinterpret_cast<const uint32_t*>(cam + 0x9C) != it->second) return false;   // the address reused by another camera this frame (the id is refreshed at each frame start: the follow copies the source's id)
+    const unsigned char* src = twin_source(cam);
+    if (!src) return true;
+    return twin_is_scene(src) && *reinterpret_cast<const int*>(cam + 0x2C) && !*reinterpret_cast<const int*>(src + 0x2C);
+}
 bool cv_log_ok(bool edge = false) {   // 100 lines per epoch; a change of the drawn camera while on at most 1 per second (edge: start / end)
     ULONGLONG now = GetTickCount64();
     if (g_cvn.logs >= 100 || (!edge && g_cvn.last_log && now - g_cvn.last_log < 1000)) return false;
@@ -9357,7 +9587,7 @@ bool cv_log_ok(bool edge = false) {   // 100 lines per epoch; a change of the dr
 }
 void cv_net_reset() {   // epoch start: the stage's cameras are new
     bool was = g_cvn.on;
-    g_cvn.bad_run = g_cvn.far_run = g_cvn.scene_run = g_cvn.ok_run = 0; g_cvn.on = g_cvn.slot0 = false; g_cvn.reason = 0;
+    g_cvn.bad_run = g_cvn.far_run = g_cvn.scene_run = g_cvn.stale_run = g_cvn.ok_run = 0; g_cvn.on = g_cvn.slot0 = false; g_cvn.reason = 0;
     g_cvn.shown = nullptr; g_cvn.good_cam = nullptr; g_cvn.logs = 0; g_cvn.last_pick = ~0ull;
     if (was) logf("camview: net off (epoch start)");
 }
@@ -9374,7 +9604,7 @@ bool cv_far(const unsigned char* view, const unsigned char* cam) {
 }
 CvPick cv_net_idle() {   // render_inner does not draw P2's camera: the net has nothing to watch
     if (g_cvn.on && cv_log_ok(true)) logf("camview: net off (P2's camera not drawn)");
-    g_cvn.bad_run = g_cvn.far_run = g_cvn.scene_run = g_cvn.ok_run = 0; g_cvn.on = g_cvn.slot0 = false; g_cvn.reason = 0; g_cvn.shown = nullptr; g_cvn.last_pick = ~0ull;
+    g_cvn.bad_run = g_cvn.far_run = g_cvn.scene_run = g_cvn.stale_run = g_cvn.ok_run = 0; g_cvn.on = g_cvn.slot0 = false; g_cvn.reason = 0; g_cvn.shown = nullptr; g_cvn.last_pick = ~0ull;
     return CvPick{nullptr, nullptr, true};
 }
 CvPick cv_net_pick(unsigned char* b1, unsigned char* c1) {
@@ -9388,19 +9618,21 @@ CvPick cv_net_pick(unsigned char* b1, unsigned char* c1) {
     const bool bad = force > 0 || !cam_view_ok(view);
     const bool is_far = !bad && cv_far(view, c1);
     const bool scene = outside && twin_is_scene(twin_source(c1));
+    const bool stale = !bad && cv_stale(c1);
     g_cvn.bad_run = bad ? g_cvn.bad_run + 1 : 0; g_cvn.far_run = is_far ? g_cvn.far_run + 1 : 0; g_cvn.scene_run = scene ? g_cvn.scene_run + 1 : 0;
-    const bool trouble = bad || is_far || scene;
+    g_cvn.stale_run = stale ? g_cvn.stale_run + 1 : 0;
+    const bool trouble = bad || is_far || scene || stale;
     bool starting = false;
     auto id_of = [](const unsigned char* c) { return c ? *reinterpret_cast<const uint32_t*>(c + 0x9C) : 0u; };
     if (!g_cvn.on) {
         if (!trouble) { std::memcpy(g_cvn.good, view, sizeof g_cvn.good); g_cvn.good_cam = c1; }
-        int reason = g_cvn.bad_run > g_cv_badn ? 1 : g_cvn.far_run > g_cv_farn ? 2 : g_cvn.scene_run > g_cv_scenen ? 3 : 0;
+        int reason = g_cvn.bad_run > g_cv_badn ? 1 : g_cvn.far_run > g_cv_farn ? 2 : g_cvn.scene_run > g_cv_scenen ? 3 : g_cvn.stale_run > g_cv_scenen ? 4 : 0;
         if (!reason) return keep;
         g_cvn.on = true; g_cvn.reason = reason; g_cvn.ok_run = 0; ++g_cvn.fires; g_cvn.last_pick = ~0ull;
         starting = true;
     } else {
         g_cvn.ok_run = trouble ? 0 : g_cvn.ok_run + 1;
-        if (trouble) g_cvn.reason = bad ? 1 : is_far ? 2 : 3;
+        if (trouble) g_cvn.reason = bad ? 1 : is_far ? 2 : scene ? 3 : 4;
         if (g_cvn.ok_run >= 10) {
             if (cv_log_ok(true)) logf("camview: back to slot 1's camera %06X", id_of(c1));
             g_cvn.on = g_cvn.slot0 = false; g_cvn.shown = nullptr; g_cvn.reason = 0;
@@ -9415,14 +9647,14 @@ CvPick cv_net_pick(unsigned char* b1, unsigned char* c1) {
         for (auto* c = *reinterpret_cast<unsigned char**>(b1 + layer * 0x110 + 0x30); c && hops < 64; c = *reinterpret_cast<unsigned char**>(c + 0x30), ++hops) {
             if (c == c1 || !*reinterpret_cast<int*>(c + 0x2C) || !cam_registered(c) || !cam_view_ok(c)) continue;
             if (outside && twin_is_scene(twin_source(c))) continue;
-            if (cv_far(c, c)) continue;
+            if (cv_far(c, c) || cv_stale(c)) continue;
             alt = c; break;
         }
     }
     CvPick pk{nullptr, nullptr, true};
     const char* what = "P1's view";
     if (alt) { pk = CvPick{alt, alt, false}; what = "slot 1's camera"; ++g_cvn.subs; }
-    else if (g_cvn.good_cam && cam_registered(g_cvn.good_cam) && !(outside && twin_is_scene(twin_source(g_cvn.good_cam)))) { pk = CvPick{g_cvn.good_cam, g_cvn.good, false}; what = "the last good view of"; ++g_cvn.goods; }
+    else if (g_cvn.good_cam && cam_registered(g_cvn.good_cam) && !(outside && twin_is_scene(twin_source(g_cvn.good_cam))) && !cv_stale(g_cvn.good_cam)) { pk = CvPick{g_cvn.good_cam, g_cvn.good, false}; what = "the last good view of"; ++g_cvn.goods; }
     else ++g_cvn.slot0s;
     uint64_t key = (static_cast<uint64_t>(pk.slot0 ? 2 : alt ? 0 : 1) << 32) | id_of(pk.cam);
     if (key != g_cvn.last_pick) {
@@ -9432,7 +9664,7 @@ CvPick cv_net_pick(unsigned char* b1, unsigned char* c1) {
             logf("camview: slot 1 view %06X (layer %d) %s (eye %.0f %.0f %.0f target %.0f %.0f %.0f zoom %.2f, P2 at %.0f %.0f, P2's rooms %08X / P1's view %08X) for %d draws: drawing %s %06X",
                  id_of(c1), *reinterpret_cast<int*>(c1 + 0xA8), cv_reason_name(g_cvn.reason), v[0], v[1], v[2], v[4], v[5], v[6], v[8],
                  *reinterpret_cast<float*>(g_p2 + 0x60), *reinterpret_cast<float*>(g_p2 + 0x68), rooms, vis0,
-                 std::max(g_cvn.bad_run, std::max(g_cvn.far_run, g_cvn.scene_run)), what, id_of(pk.cam));
+                 std::max(std::max(g_cvn.bad_run, g_cvn.stale_run), std::max(g_cvn.far_run, g_cvn.scene_run)), what, id_of(pk.cam));
         }
     }
     g_cvn.shown = pk.cam; g_cvn.slot0 = pk.slot0;
@@ -10008,13 +10240,16 @@ SafetyHookInline g_director_hook;
 uint64_t g_follow_skips = 0;   // twins on layer 0..3 left alone because P2 drives them (cumulative, per tick)
 void cam_twin_follow_events() {
     for (auto& [t, src] : g_twin_pairs) {
+        if (g_twin_retire && !cam_registered(src)) continue;   // removed this frame (its update kills it): not read; cam_twin_retire at the next frame start
         int layer = *reinterpret_cast<int*>(src + 0xA8);
         if (layer < 0 || layer > 3) continue;
         if (zone_cam(*reinterpret_cast<uint32_t*>(src + 0x9C))) { ++g_follow_skips; continue; }
+        const uint32_t life = *reinterpret_cast<uint32_t*>(t + 0xA0);
         std::memcpy(t, src, 0x2C);
         std::memcpy(t + 0x38, src + 0x38, 0xA4 - 0x38);
         std::memcpy(t + 0xA8, src + 0xA8, 0xD0 - 0xA8);
         std::memcpy(t + 0xE0, src + 0xE0, 0x110 - 0xE0);
+        twin_keep_life(t, life);   // the twin's own removed / delete-request bits, not the source's
     }
 }
 
@@ -10068,6 +10303,7 @@ void scene_share_update() {
 void scene_twins_apply(unsigned char* slot1) {   // slot1: the director's slot-1 block (director + 0x40 + 0xBD0)
     bool changed = false;
     for (auto& [t, src] : g_twin_pairs) {
+        if (g_twin_retire && !cam_registered(src)) continue;   // removed this frame: cam_twin_retire at the next frame start
         if (!twin_is_scene(src)) continue;
         int want = *reinterpret_cast<int*>(src + 0x2C);
         if (want && !g_p2_in_scene) want = 0;
@@ -10156,7 +10392,7 @@ Value cv_net_value() {
     v.set("enabled", g_cv_net); v.set("on", g_cvn.on); v.set("reason", std::string(cv_reason_name(g_cvn.on ? g_cvn.reason : 0)));
     v.set("slot0", g_cvn.slot0); v.set("fires", static_cast<double>(g_cvn.fires)); v.set("frames", static_cast<double>(g_cvn.frames));
     v.set("subs", static_cast<double>(g_cvn.subs)); v.set("goods", static_cast<double>(g_cvn.goods)); v.set("slot0s", static_cast<double>(g_cvn.slot0s));
-    v.set("badRun", static_cast<double>(g_cvn.bad_run)); v.set("farRun", static_cast<double>(g_cvn.far_run)); v.set("sceneRun", static_cast<double>(g_cvn.scene_run));
+    v.set("badRun", static_cast<double>(g_cvn.bad_run)); v.set("farRun", static_cast<double>(g_cvn.far_run)); v.set("sceneRun", static_cast<double>(g_cvn.scene_run)); v.set("staleRun", static_cast<double>(g_cvn.stale_run));
     v.set("force", static_cast<double>(g_cv_force.load()));
     unsigned char* sh = g_cvn.shown;
     char b[16]; std::snprintf(b, sizeof b, "%06X", sh && readable(reinterpret_cast<uint64_t>(sh), 0xA0) ? *reinterpret_cast<uint32_t*>(sh + 0x9C) : 0u); v.set("shown", std::string(b));
@@ -10168,6 +10404,7 @@ void scene_cam_fields(Value& v) {
     v.set("sceneOffs", static_cast<double>(g_scene_offs)); v.set("sceneOns", static_cast<double>(g_scene_ons));
     v.set("sceneRepicks", static_cast<double>(g_scene_repicks)); v.set("sceneChanges", static_cast<double>(g_scene_changes));
     v.set("camGuard", g_cam_guard); v.set("camGuardHides", static_cast<double>(g_guard_hides)); v.set("camGuardOutranks", static_cast<double>(g_guard_outranks));
+    v.set("twinRetire", g_twin_retire); v.set("twinsRetired", static_cast<double>(g_twins_retired)); v.set("twinRetireWaits", static_cast<double>(g_twins_retire_waits)); v.set("twinsWaiting", static_cast<double>(g_twin_retire_wait.size()));
     v.set("twinSeeds", static_cast<double>(g_twin_seeds)); v.set("followSkips", static_cast<double>(g_follow_skips)); v.set("zoneCams", static_cast<double>(g_zone_cam_ids.size()));
     char b[16];
     auto* p2 = g_p2;
@@ -10582,6 +10819,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "scenecam %d", &v) == 1) g_scene_cam = v != 0;   // shared (sim setting): scene twins follow P1 only while P2 shares the scene
         else if (std::sscanf(line, "scenenear %d", &v) == 1) g_scene_near = std::max(v, 0);   // shared (sim setting): 0 = no distance test
         else if (std::sscanf(line, "camguard %d", &v) == 1) g_cam_guard = v != 0;   // shared (sim setting): slot 1 passes over twins never set up
+        else if (std::sscanf(line, "twinretire %d", &v) == 1) g_twin_retire = v != 0;   // shared (sim setting): retire a twin whose source the game removed mid-area
         else if (std::sscanf(line, "doorbrake %d", &v) == 1) g_door_brake = v != 0;   // shared (sim setting)
         else if (std::sscanf(line, "spawnwait %d", &v) == 1) g_spawn_wait = v != 0;
         else if (std::sscanf(line, "traprelay %d", &v) == 1) g_trap_relay_on = v != 0;
@@ -10589,6 +10827,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "relaymove %63s", a) == 1) { if (!std::strcmp(a, "place") || !std::strcmp(a, "wait")) g_relay_move = a; else logf("config: relaymove %s: expected place or wait", a); }
         else if (std::sscanf(line, "viewfold %d", &v) == 1) g_view_fold = v != 0;
         else if (std::sscanf(line, "menulend %d", &v) == 1) g_menu_lend = v != 0;
+        else if (std::sscanf(line, "menutap %d", &v) == 1) g_menu_tap = v != 0;   // shared (sim setting): P2's R2 / L2 tap toggles P2's weapon / item
         else if (std::sscanf(line, "menuscreens %d", &v) == 1) g_menu_screens = v != 0;
         else if (std::sscanf(line, "itemscreens %d", &v) == 1) g_item_screens = v != 0;   // render only: each copy its own
         else if (std::sscanf(line, "pickupscreens %d", &v) == 1) g_pickup_screens = v != 0;   // display only: each copy its own
@@ -10618,6 +10857,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "rng2reseed %d", &v) == 1) { extern bool g_r2_reseed; g_r2_reseed = v != 0; }
         else if (std::sscanf(line, "rng2level %d", &v) == 1) { extern bool g_r2_level; g_r2_level = v != 0; }   // shared (sim setting): reseed the effect RNG at the start of every actor level too (see r2_mid)
         else if (std::sscanf(line, "rng2actor %d", &v) == 1) { extern bool g_r2_actor; g_r2_actor = v != 0; }   // shared (sim setting): reseed the effect RNG before every actor's update (see r2_mid); supersedes rng2level
+        else if (std::sscanf(line, "flashalign %d", &v) == 1) { extern bool g_flash_align; g_flash_align = v != 0; }   // shared (sim setting): line up the lightning-flash emitters at tick 21 (see flash_align)
         else if (std::sscanf(line, "p2guard %d", &v) == 1) g_p2_guard = v != 0;         // shared (sim setting): P2's out-of-world guard
         else if (std::sscanf(line, "spawnplace %d", &v) == 1) g_spawn_place = v != 0;   // shared (sim setting): place_player on every P2 spawn
         else if (std::sscanf(line, "lookbudget %d", &v) == 1) g_look_budget = std::max(v, 0);   // shared (sim setting): bytes of heap 2 the mod's loads may hold per area
@@ -10628,6 +10868,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
         else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
         else if (std::sscanf(line, "fpsound %d", &v) == 1) g_fp_sound = v != 0;
+        else if (std::sscanf(line, "desyncshow %d", &v) == 1) g_desync_show = std::clamp(v, 0, 600);   // this copy's overlay only (not shared)
         else if (std::sscanf(line, "guardnear %d", &v) == 1) g_guard_near = v != 0;
         else if (std::sscanf(line, "guardsquad %d", &v) == 1) g_guard_squad = v != 0;
         else if (std::sscanf(line, "guardview %d", &v) == 1) g_guard_view = v != 0;
@@ -11213,6 +11454,21 @@ uint64_t g_ls_mismatches = 0, g_ls_match_run = 0; int g_ls_relogs = 0;
 // times per epoch, so a later stretch shows which part differs.
 constexpr int kStretchLogs = 20;
 int g_ls_stretch_logs = 0;
+// Per stretch (ls_check_fp): its first tick and its mismatching ticks so far; the one-line "stretch
+// starts" lines (kStretchLines per epoch) and the extra part logs for a stretch near a noted event
+// (kLsEvLogs per epoch, see ls_event). g_ls_show*: the overlay's OUT OF SYNC, set once a stretch has
+// lasted g_desync_show ticks ("desyncshow"), cleared after 120 matching ticks; display only.
+// g_ls_run_mis is the stretch's length in ticks (tick - first tick + 1), not a count of checks: a
+// resent packet carries the same fingerprint tick again. g_ls_last_checked: the newest tick compared
+// this epoch (a resend or a late packet for an older tick is not compared again). g_ls_starts: the
+// first ticks of the last kShowStarts stretches: kShowStarts of them within kShowWindow ticks also
+// show OUT OF SYNC (short stretches that keep coming back are a lasting split in unhashed state).
+// All of it is reset in ls_diag_epoch_reset (epoch numbers repeat across lobby games).
+constexpr int kStretchLines = 400, kLsEvLogs = 8, kShowStarts = 3; constexpr uint32_t kShowWindow = 600;
+uint32_t g_ls_stretch_t0 = 0, g_ls_ev_epoch = ~0u, g_ls_show_epoch = 0, g_ls_show_t0 = 0; uint64_t g_ls_run_mis = 0;
+int g_ls_stretch_lines = 0, g_ls_ev_logs = 0; bool g_ls_show = false;
+uint32_t g_ls_last_checked = 0; bool g_ls_checked_any = false;
+uint32_t g_ls_starts[kShowStarts] = {}; int g_ls_starts_n = 0; bool g_ls_recur_told = false;
 uint32_t g_ls_clock0 = 0; bool g_ls_have_clock0 = false;
 // The engine's frame counter [0x17DBC78] (incremented once per tick by the pad actor 0x0AAA20; 325
 // readers: timers, alternations, hit timestamps such as work+0x14B0 in the hit callback 0x53FC76)
@@ -11234,6 +11490,7 @@ uint32_t g_ls_rng2k = 0; bool g_ls_rng2k_have = false;
 bool g_r2_reseed = true;   // reseed the effect RNG every tick after tick 20 (see ls_pre_tick; shared setting "rng2reseed")
 bool g_r2_level = true;    // with rng2reseed: also reseed it at the start of actor levels 1..11 (see r2_mid; shared setting "rng2level")
 bool g_r2_actor = true;    // with rng2reseed: reseed it before every actor of levels 0..11 instead (see r2_mid; shared setting "rng2actor"; supersedes rng2level)
+bool g_flash_align = true; // re-roll the lightning-flash emitters' slot countdowns from shared values at tick kRng2Tick + 1 (see flash_align; shared setting "flashalign")
 // Saving in a session: the host's game writes its save as usual, the guest's never does. The card
 // manager's write handlers (op 8 save 0xFB450, op 4 0xFBA80, op 6 0xF88A0, op 10 0xF8590; rcx =
 // manager) return 0 while busy, then 1 / -1 / -2, and 0xF55A0 runs the game's own epilogue (on a
@@ -11706,7 +11963,15 @@ void snd_log(uint32_t t0, uint32_t t1) {
 // Fingerprint parts per tick, logged by each copy at the first desync so the two logs can be compared.
 // head: the state block's first 0x200 bytes (the hashed part "block"), logged as hex for the desync
 // tick and the one before, so the two logs name the differing offset (256 KB for the ring).
-struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, boss, snd, status[2]; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; std::vector<unsigned char*> node[12]; unsigned char head[0x200]; };   // node: list's nodes (life ledger lookups)
+// in: what reached the menus and the pause this tick (diagnostic, not hashed; epoch 1 tick 211 of real
+// session 1 split one tick after the host's weapon menu opened and paused its world): pad 0 / pad 1
+// buttons (+4), the pause word [0x17DBC7C], [0x1552098], [0x1540050] | [0x1540054] (menu / item
+// disable bits), the weapon (0) and item (1) menu's +0x40 / +0x44 after their update and whether they
+// ran this tick (bit k of ran).
+#pragma pack(push, 1)
+struct FpIn { uint32_t tick, pad0, pad1, pause, f50; uint64_t f2098; int32_t m40[2], m44[2]; uint8_t ran, pad_[3]; };
+#pragma pack(pop)
+struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, boss, snd, status[2]; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; std::vector<unsigned char*> node[12]; unsigned char head[0x200]; FpIn in; };   // node: list's nodes (life ledger lookups)
 void inert_update(unsigned char*);
 FpParts g_fp_parts[kRing];
 void r2_log_tick(uint32_t t);
@@ -11742,7 +12007,21 @@ void ls_log_level_change(uint32_t t, int i, bool quiet) {
     for (auto& [p, u] : nrem) { if (++lines > 12) break; logf("lockstep:   life L%d tick %u: -%06X %s", i, t, u, life_text(p, t - 1).c_str()); }
     if (lines > 12) logf("lockstep:   life L%d tick %u: (%zu added, %zu removed nodes; more not logged)", i, t, nadd.size(), nrem.size());
 }
+// One tick of the input ring (FpIn) as text, for this copy's and the peer's (fpparts_handle) lines.
+std::string fpin_text(const FpIn& q) {
+    char b[200];
+    std::snprintf(b, sizeof b, "pad0 %08X pad1 %08X pause %08X f50 %08X f2098 %llX weapon menu %d/%d%s item menu %d/%d%s",
+                  q.pad0, q.pad1, q.pause, q.f50, static_cast<unsigned long long>(q.f2098), q.m40[0], q.m44[0], (q.ran & 1) ? "" : " (not run)",
+                  q.m40[1], q.m44[1], (q.ran & 2) ? "" : " (not run)");
+    return b;
+}
+void fp_peer_send(uint32_t tick);
 void ls_log_parts(uint32_t tick) {
+    // the input ring: the last 8 ticks of what reached the menus and the pause (see FpIn)
+    for (uint32_t t = tick >= 7 ? tick - 7 : 0; t <= tick; ++t) {
+        const FpParts& f = g_fp_parts[t % kRing];
+        if (f.tick == t && f.in.tick == t) logf("lockstep:   input tick %u: %s", t, fpin_text(f.in).c_str());
+    }
     for (uint32_t t = tick >= 2 ? tick - 2 : 0; t <= tick; ++t) {
         const FpParts& f = g_fp_parts[t % kRing];
         if (f.tick != t) continue;
@@ -11777,25 +12056,74 @@ uint32_t fnv(const void* p, size_t n) { uint32_t h = 2166136261u; auto* b = stat
 void ls_check_fp(uint32_t tick) {
     FpSlot& a = g_fp_local[tick % kRing]; FpSlot& b = g_fp_remote[tick % kRing];
     if (!a.have || !b.have || a.epoch != g_ls_epoch || b.epoch != g_ls_epoch || a.tick != tick || b.tick != tick) return;
+    if (g_ls_checked_any && tick <= g_ls_last_checked) return;   // compared already (a resent packet), or older than the last compared (a late one)
+    g_ls_checked_any = true; g_ls_last_checked = tick;
     ++g_ls_fp_checked;
+    if (g_ls_ev_epoch != g_ls_epoch) { g_ls_ev_epoch = g_ls_epoch; g_ls_ev_logs = 0; g_ls_stretch_lines = 0; }
     if (a.fp != b.fp) {
         ++g_ls_mismatches;
+        const bool start = g_ls_desync < 0 || g_ls_match_run > 0;   // the first mismatching tick of a stretch
+        bool logged = false;   // its parts were logged and sent to the peer below
+        if (start) {
+            g_ls_stretch_t0 = tick; g_ls_run_mis = 0;
+            // recurring short stretches: kShowStarts starts within kShowWindow ticks show too (display only)
+            std::memmove(g_ls_starts + 1, g_ls_starts, sizeof g_ls_starts - sizeof g_ls_starts[0]); g_ls_starts[0] = tick;
+            if (g_ls_starts_n < kShowStarts) ++g_ls_starts_n;
+            if (g_desync_show > 1 && g_ls_starts_n == kShowStarts && tick - g_ls_starts[kShowStarts - 1] <= kShowWindow) {
+                if (!g_ls_show || g_ls_show_epoch != g_ls_epoch) g_ls_show_t0 = g_ls_starts[kShowStarts - 1];
+                g_ls_show = true; g_ls_show_epoch = g_ls_epoch;
+                if (!g_ls_recur_told) { g_ls_recur_told = true; logf("lockstep: OUT OF SYNC shown at tick %u: %d mismatch stretches started within %u ticks (since tick %u), each shorter than desyncshow %d", tick, kShowStarts, kShowWindow, g_ls_starts[kShowStarts - 1], g_desync_show); }
+            }
+            // one line per stretch (not the DESYNC / stretch-log caps): the events near it, so a log
+            // shows what a stretch started next to even after those caps ran out (real session 1)
+            static bool told = false;
+            if (!told) { told = true; logf("lockstep: the overlay shows OUT OF SYNC once a stretch lasts %d ticks (desyncshow; every stretch is logged)", std::max(1, g_desync_show)); }
+            if (g_ls_stretch_lines < kStretchLines) {
+                ++g_ls_stretch_lines;
+                logf("lockstep: stretch starts at epoch %u tick %u after %llu matching ticks (stretch line %d of %d), near:%s", g_ls_epoch, tick,
+                     static_cast<unsigned long long>(g_ls_match_run), g_ls_stretch_lines, kStretchLines, [&] { std::string s = ls_events_near(tick, 300); return s.empty() ? std::string(" nothing noted") : s.substr(1); }().c_str());
+            }
+        }
+        g_ls_run_mis = tick - g_ls_stretch_t0 + 1;   // ticks, not checks (see g_ls_last_checked)
+        if (g_ls_run_mis >= static_cast<uint64_t>(std::max(1, g_desync_show))) {   // the overlay shows it (display only)
+            if (!g_ls_show || g_ls_show_epoch != g_ls_epoch) g_ls_show_t0 = g_ls_stretch_t0;
+            g_ls_show = true; g_ls_show_epoch = g_ls_epoch;
+        }
+        ls_pickup_verdicts(tick, true, g_ls_stretch_t0);
         if (g_ls_desync < 0 || (g_ls_match_run >= 60 && g_ls_relogs < 10)) {
+            logged = true;
             if (g_ls_desync >= 0) ++g_ls_relogs;
             logf("lockstep: DESYNC at epoch %u tick %u (local %08X, remote %08X)%s", g_ls_epoch, tick, a.fp, b.fp,
                  g_ls_desync >= 0 ? " after a matching stretch" : "");
             if (g_ls_desync < 0) g_ls_desync = tick;
             ls_log_parts(tick);
+            fp_peer_send(tick);   // the peer logs these parts next to its own (fpparts_handle)
         } else if (g_ls_match_run > 0 && g_ls_stretch_logs < kStretchLogs) {   // a new stretch inside the 60-tick quiet
+            logged = true;
             ++g_ls_stretch_logs;
             logf("lockstep: mismatch again at epoch %u tick %u (local %08X, remote %08X) after %llu matching ticks (stretch log %d of %d)", g_ls_epoch, tick, a.fp, b.fp,
                  static_cast<unsigned long long>(g_ls_match_run), g_ls_stretch_logs, kStretchLogs);
             ls_log_parts(tick);
+            fp_peer_send(tick);
+        }
+        if (start && !logged && g_ls_ev_logs < kLsEvLogs) {   // past the caps: a stretch that starts near a noted event still gets its parts
+            bool close_by = false; ls_events_near(tick, kLsEvNear, &close_by);
+            if (close_by) {
+                ++g_ls_ev_logs;
+                logf("lockstep: mismatch again at epoch %u tick %u (local %08X, remote %08X) after %llu matching ticks (near an event: event log %d of %d)", g_ls_epoch, tick, a.fp, b.fp,
+                     static_cast<unsigned long long>(g_ls_match_run), g_ls_ev_logs, kLsEvLogs);
+                ls_log_parts(tick);
+                fp_peer_send(tick);
+            }
         }
         g_ls_match_run = 0;
     } else {
-        if (g_ls_desync >= 0 && g_ls_match_run == 0) logf("lockstep: in step again at tick %u (%llu mismatching ticks so far)", tick, static_cast<unsigned long long>(g_ls_mismatches));
+        if (g_ls_desync >= 0 && g_ls_match_run == 0)
+            logf("lockstep: in step again at tick %u (%llu mismatching ticks so far; this stretch %u..%u, %llu ticks)", tick, static_cast<unsigned long long>(g_ls_mismatches),
+                 g_ls_stretch_t0, tick - 1, static_cast<unsigned long long>(g_ls_run_mis));
         ++g_ls_match_run;
+        if (g_ls_match_run >= 120) g_ls_show = false;   // the overlay's "back in sync" point
+        ls_pickup_verdicts(tick, false, g_ls_stretch_t0);
     }
 }
 
@@ -12488,6 +12816,12 @@ int hooked_readwait(void* a1) {   // a1: rcx at entry (0xA4080 does not read it:
         ++s->polls;
     } else if (fresh || s->last > 0 || waited >= 0 || ff) {   // ff: [s] leaves -1 after this poll, so each first fill ends here once
         ++g_rw_ends;
+        {   // for the desync lines (ls_events_near): the site's name up to its first " ("
+            const char* w = s->what ? s->what : "";
+            int wn = static_cast<int>(std::strcspn(w, "("));
+            while (wn > 0 && w[wn - 1] == ' ') --wn;
+            ls_event(EV_READ, "read %06X (%.*s) done", static_cast<unsigned>(s->ret), wn, w);
+        }
         if (rw_log_ok()) {
             char how[96];
             if (fresh || s->last <= 0) std::snprintf(how, sizeof how, "on its first poll");
@@ -12737,7 +13071,8 @@ constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
 constexpr uint32_t kLobbyProto = 10;
 constexpr uint8_t kNgStory = 0, kNgBoss = 1;   // LP_NEWGAME pad_[1]
 enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK,
-                 LP_RJPROBE, LP_RJSTATE, LP_RJGO };   // 18..20: rejoin after a drop (rejoin_handle)
+                 LP_RJPROBE, LP_RJSTATE, LP_RJGO,   // 18..20: rejoin after a drop (rejoin_handle)
+                 LP_FPPARTS };                      // 21: a copy's fingerprint parts at its logged desync (fp_peer_send / fpparts_handle; diagnostic)
 #pragma pack(push, 1)
 struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
 #pragma pack(pop)
@@ -12974,10 +13309,11 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // 24 hooks for six bosses (the w03b / w44a squad controllers are deliberately not wrapped), all or none
 // (bossnear_hooked; a boss whose set fails loses all its hooks, then every boss hook is removed and the bit goes); a peer without SH_BOSSNEAR (an
 // older build, or a copy whose hook bytes differ, or one whose camera experiment wraps camera objects:
-// cam_wraps_objects) turns bossnear off on both.
+// cam_wraps_objects) turns bossnear off on both. flashalign needs no hook (flash_align runs from ls_pre_tick):
+// every build that has it sets SH_FLASHALIGN, so a peer without the bit (an older build) turns it off on both.
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
-             SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000 };
+             SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_FLASHALIGN = 0x80000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -13021,6 +13357,7 @@ int sim_hook_mask() {
     if (g_readwait_hook) m |= SH_READWAIT;
     if (ml_hooks() == 0xFF && g_ml_tables_ok) m |= SH_MOUSELOOK;
     if (g_r2_mid) m |= SH_RNG2LEVEL | SH_RNG2ACTOR;
+    m |= SH_FLASHALIGN;   // no hook: this build has flash_align
     if (bossnear_hooked() && !cam_wraps_objects()) m |= SH_BOSSNEAR;   // all or nothing: one bit cannot describe a partial set; no per-copy camera wrap (see "bosses target either player")
     return m;
 }
@@ -13035,7 +13372,7 @@ void sim_hooks_agree() {
                            {SH_P2LIFT, "p2lift", &g_p2_lift, false}, {SH_IRBEAMP2, "irbeamp2", nullptr, false, &g_irbeam_p2},
                            {SH_READWAIT, "readwait", nullptr, false, &g_read_wait}, {SH_MOUSELOOK, "mouselook", &g_ml_on, false},
                            {SH_RNG2LEVEL, "rng2level", &g_r2_level, false}, {SH_RNG2ACTOR, "rng2actor", &g_r2_actor, false},
-                           {SH_BOSSNEAR, "bossnear", &g_boss_near, false}};
+                           {SH_BOSSNEAR, "bossnear", &g_boss_near, false}, {SH_FLASHALIGN, "flashalign", &g_flash_align, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -13051,9 +13388,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -13062,8 +13399,8 @@ struct SimSetting { const char* name; char kind; void* p; bool guest_owned; };
 const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
         {"delay", 'i', &g_ls_delay, false}, {"hostdelay", 'i', &g_ls_delay_host, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
-        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false},
-        {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menuscreens", 'b', &g_menu_screens, false},
+        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"twinretire", 'b', &g_twin_retire, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false}, {"flashalign", 'b', &g_flash_align, false},
+        {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"modelguard", 'b', &g_model_guard, false}, {"lookbudget", 'i', &g_look_budget, false}, {"cachereserve", 'i', &g_cache_reserve, false},
         {"friendlyfire", 'b', &g_friendly_fire, false}, {"ffpunch", 'i', &g_ff_punch, false}, {"collider", 'f', &g_collide_r, false},
@@ -13261,6 +13598,7 @@ void lobby_connected(int role) {
 bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n);
 bool session_handle(const LobbyPacket& p, bool from_peer);
 bool chat_handle(const LobbyPacket& p, bool from_peer);
+bool fpparts_handle(const LobbyPacket& p, const char* extra, size_t extra_n, bool from_peer);
 uint32_t session_new_nonce();
 bool rejoin_handle(const LobbyPacket& p, const char* extra, size_t extra_n, const sockaddr_in* from);
 bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
@@ -13276,6 +13614,7 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     if (sync_handle(p, extra, extra_n)) return true;
     if (session_handle(p, from_peer)) return true;   // STATUS, BYE (in game too), PING in game
     if (chat_handle(p, from_peer)) return true;      // CHAT, CHATACK (sessions only)
+    if (fpparts_handle(p, extra, extra_n, from_peer)) return true;   // FPPARTS (sessions only; diagnostic)
     if (g_lobby_state == 0 && !(g_session && (p.type == LP_PING || p.type == LP_PONG))) return true;
     if (p.arg[3] == 0x5359 && (p.type == LP_BLOB || p.type == LP_BLOBACK || p.type == LP_LOADGO || p.type == LP_ACK)) return true;   // a resync's, not ours
     if (g_lobby_state == 1 && p.type == LP_HELLO && from) {
@@ -14312,9 +14651,12 @@ void lobby_draw() {
     bool rjmsg = ingame && !g_lobby_open && !g_session && rejoin_text(now, &rj1, &rj2);
     bool lookmsg = ingame && !g_lobby_open && g_lp_game.open;   // the guest's look list (sessions)
     // Desync status (both screens): the fingerprints differ since g_ls_desync; "back in sync" once
-    // 120 ticks in a row match again (shown 4 s). Display only.
+    // 120 ticks in a row match again (shown 4 s). Display only. "desyncshow N" (default 10): only a
+    // stretch that lasts N ticks turns it on (g_ls_show, set in ls_check_fp), and it then names that
+    // stretch's first tick; shorter stretches that heal (1-3 tick ones after a voice line's stream
+    // fill in real session 1) are logged ("stretch starts", "in step again") but not shown.
     static bool desync_was = false; static uint64_t insync_until = 0;
-    bool desync_on = g_session && g_ls_active && g_ls_desync >= 0 && g_ls_match_run < 120;
+    bool desync_on = g_session && g_ls_active && g_ls_desync >= 0 && g_ls_match_run < 120 && g_ls_show && g_ls_show_epoch == g_ls_epoch;
     if (desync_was && !desync_on && g_session && g_ls_active && g_ls_desync >= 0) insync_until = now + 4000;
     desync_was = desync_on;
     bool desyncmsg = ingame && !g_lobby_open && (desync_on || now < insync_until);
@@ -14331,7 +14673,7 @@ void lobby_draw() {
     if (lookmsg) look_draw();
     if (desyncmsg) {   // y 186: the rejoin lines use it only outside a session
         char b[64];
-        if (desync_on) std::snprintf(b, sizeof b, "OUT OF SYNC SINCE TICK %lld (%llu TICKS DIFFER)", static_cast<long long>(g_ls_desync), static_cast<unsigned long long>(g_ls_mismatches));
+        if (desync_on) std::snprintf(b, sizeof b, "OUT OF SYNC SINCE TICK %lld (%llu TICKS DIFFER)", g_desync_show > 1 ? static_cast<long long>(g_ls_show_t0) : static_cast<long long>(g_ls_desync), static_cast<unsigned long long>(g_ls_mismatches));
         else std::snprintf(b, sizeof b, "BACK IN SYNC");
         lobby_text(20, 186, desync_on ? 0x80 : 0x60, desync_on ? 0x50 : 0x80, desync_on ? 0x40 : 0x60, b);
     }
@@ -14639,6 +14981,156 @@ bool chat_handle(const LobbyPacket& p, bool from_peer) {
     chat_log_add(static_cast<int>(p.blk6), t, p.arg[0], p.arg[1], p.blk158a);
     ++g_chat_rx;
     logf("chat: P%u said \"%s\" (%s, message %d)", p.blk6, t.c_str(), p.arg[0] ? "quick chat" : "typed", p.seq);
+    return true;
+}
+// ---- desync parts to the peer (diagnostic) --------------------------------------------------------
+// Each copy logs its own fingerprint parts at a DESYNC or a new mismatch stretch (ls_log_parts), but
+// a real session usually leaves only the host's log (real session 1, epoch 1 tick 211: the host's
+// parts alone could not name the differing part). So at each of those (ls_check_fp; at most 39 per
+// epoch, its caps, 8 of them for stretches near a noted event: ls_event) a copy also sends its parts to the peer, which logs them next to its own with a
+// "differs" line: LP_FPPARTS, header seq = tick, blk6 = epoch, arg[0] = kind, arg[1] = sender's role,
+// proc = session nonce; extra = kind 0: the parts of tick-2..tick (one packet each, with the level
+// lists of 40 entries or fewer while they fit), kind 1: the state block head (0x200) of tick-1 and
+// tick, kind 2: the input ring (FpIn) of tick-7..tick. Each packet stays under 1400 bytes (one
+// datagram). Sent once (no resend): a lost packet only loses a log line. Read only for the game.
+#pragma pack(push, 1)
+struct FpWire { uint32_t ver, epoch, tick, actors, rng0, rng1, rng2, block, p1, p2, guard, boss, snd, status[2], lv[12]; uint16_t cnt[12]; uint8_t ln[12]; };   // ln: entries sent per list (0xFF: not sent)
+#pragma pack(pop)
+constexpr uint32_t kFpWireVer = 1;
+constexpr size_t kFpWireMax = 1100;   // extra bytes per packet: with the 96-byte header and UDP/IP, under a 1280-byte (VPN) MTU
+uint64_t g_fpw_tx = 0, g_fpw_rx = 0;
+std::vector<uint64_t> g_fpw_seen;   // (epoch, tick, kind) received: a duplicate datagram is logged once; cleared at each epoch start (the numbers repeat)
+void fp_peer_tx(int kind, uint32_t tick, const std::string& extra) {
+    LobbyPacket p{}; p.magic = kLobbyMagic; p.type = LP_FPPARTS; p.proto = kLobbyProto; p.build = lobby_build();
+    p.seq = static_cast<int32_t>(tick); p.blk6 = g_ls_epoch; p.arg[0] = static_cast<int16_t>(kind); p.arg[1] = static_cast<int16_t>(g_ls_role);
+    p.proc = static_cast<int32_t>(g_session_nonce);
+    std::string out(reinterpret_cast<const char*>(&p), sizeof p);
+    out += extra;
+    net_tx(out.data(), static_cast<int>(out.size()));
+    ++g_fpw_tx;
+}
+void fp_peer_send(uint32_t tick) {
+    if (!g_session || g_sock == INVALID_SOCKET || (g_ls_role != 1 && g_ls_role != 2)) return;
+    auto put32 = [](std::string& s, uint32_t v) { s.append(reinterpret_cast<const char*>(&v), 4); };
+    for (uint32_t t = tick >= 2 ? tick - 2 : 0; t <= tick; ++t) {   // kind 0: the parts
+        const FpParts& f = g_fp_parts[t % kRing];
+        if (f.tick != t) continue;
+        FpWire w{}; w.ver = kFpWireVer; w.epoch = g_ls_epoch; w.tick = t; w.actors = f.actors; w.rng0 = f.rng0; w.rng1 = f.rng1; w.rng2 = f.rng2;
+        w.block = f.block; w.p1 = f.p1; w.p2 = f.p2; w.guard = f.guard; w.boss = f.boss; w.snd = f.snd; w.status[0] = f.status[0]; w.status[1] = f.status[1];
+        std::memcpy(w.lv, f.lv, sizeof w.lv); std::memcpy(w.cnt, f.cnt, sizeof w.cnt);
+        std::string lists; size_t room = kFpWireMax - sizeof w;
+        for (int i = 0; i < 12; ++i) {
+            size_t n = f.list[i].size();
+            if (n > 40 || n * 4 > room) { w.ln[i] = 0xFF; continue; }
+            w.ln[i] = static_cast<uint8_t>(n);
+            for (auto u : f.list[i]) put32(lists, u);
+            room -= n * 4;
+        }
+        fp_peer_tx(0, t, std::string(reinterpret_cast<const char*>(&w), sizeof w) + lists);
+    }
+    for (uint32_t t = tick >= 1 ? tick - 1 : 0; t <= tick; ++t) {   // kind 1: the state block head
+        const FpParts& f = g_fp_parts[t % kRing];
+        if (f.tick != t) continue;
+        std::string e; put32(e, kFpWireVer); put32(e, g_ls_epoch); put32(e, t);
+        e.append(reinterpret_cast<const char*>(f.head), sizeof f.head);
+        fp_peer_tx(1, t, e);
+    }
+    {   // kind 2: the input ring
+        std::string e; put32(e, kFpWireVer); put32(e, g_ls_epoch); put32(e, tick);
+        for (uint32_t t = tick >= 7 ? tick - 7 : 0; t <= tick; ++t) {
+            const FpParts& f = g_fp_parts[t % kRing];
+            if (f.tick == t && f.in.tick == t) e.append(reinterpret_cast<const char*>(&f.in), sizeof f.in);
+        }
+        fp_peer_tx(2, tick, e);
+    }
+}
+bool fpparts_handle(const LobbyPacket& p, const char* extra, size_t extra_n, bool from_peer) {
+    if (p.type != LP_FPPARTS) return false;
+    if (!g_session || !from_peer || static_cast<uint32_t>(p.proc) != g_session_nonce || p.build != lobby_build() || extra_n < 12) return true;
+    uint32_t ver, ep, tick; std::memcpy(&ver, extra, 4); std::memcpy(&ep, extra + 4, 4); std::memcpy(&tick, extra + 8, 4);
+    if (ver != kFpWireVer) return true;
+    int kind = p.arg[0];
+    auto& seen = g_fpw_seen;
+    uint64_t key = (static_cast<uint64_t>(ep) << 32) ^ (static_cast<uint64_t>(tick) << 2) ^ static_cast<uint64_t>(kind & 3);
+    for (auto s : seen) if (s == key) return true;
+    seen.push_back(key); if (seen.size() > 64) seen.erase(seen.begin());
+    static int logged = 0;
+    ++g_fpw_rx;
+    if (logged >= 600) return true;   // per process: the sender's caps keep it far below this
+    ++logged;
+    const char* who = p.arg[1] == 1 ? "P1 (host)" : "P2 (guest)";
+    // this copy's ring entry for the tick: same epoch, already run this epoch, still in the ring
+    const bool mine_ok = ep == g_ls_epoch && tick < g_ls_T && g_ls_T - tick < static_cast<uint32_t>(kRing) && g_fp_parts[tick % kRing].tick == tick;
+    const FpParts& f = g_fp_parts[tick % kRing];
+    const char* none = ep != g_ls_epoch ? "this copy is in another epoch" : "this copy has not run it or it left the ring";
+    if (kind == 0 && extra_n >= sizeof(FpWire)) {
+        FpWire w; std::memcpy(&w, extra, sizeof w);
+        logf("lockstep: peer %s parts epoch %u tick %u: actors %08X rng %08X %08X %08X block %08X p1 %08X p2 %08X guard %08X status %08X %08X boss %08X",
+             who, ep, tick, w.actors, w.rng0, w.rng1, w.rng2, w.block, w.p1, w.p2, w.guard, w.status[0], w.status[1], w.boss);
+        char lv[400] = {}; size_t n = 0;
+        for (int i = 0; i < 12 && n < sizeof lv - 24; ++i) n += std::snprintf(lv + n, sizeof lv - n, " L%d:%u/%08X", i, w.cnt[i], w.lv[i]);
+        logf("lockstep:   peer levels tick %u:%s", tick, lv);
+        // the peer's lists, parsed (ln entries each)
+        std::vector<uint32_t> pl[12]; bool have[12] = {};
+        size_t off = sizeof w;
+        for (int i = 0; i < 12; ++i) {
+            if (w.ln[i] == 0xFF) continue;
+            size_t want = static_cast<size_t>(w.ln[i]) * 4;
+            if (off + want > extra_n) break;
+            pl[i].resize(w.ln[i]); if (want) std::memcpy(pl[i].data(), extra + off, want);
+            off += want; have[i] = true;
+        }
+        if (!mine_ok) { logf("lockstep:   parts tick %u: not compared (%s)", tick, none); return true; }
+        std::string d;
+        auto cmp = [&d](const char* name, uint32_t a, uint32_t b) { if (a != b) { d += ' '; d += name; } };
+        cmp("actors", f.actors, w.actors); cmp("rng0", f.rng0, w.rng0); cmp("rng1", f.rng1, w.rng1); cmp("rng2", f.rng2, w.rng2);
+        cmp("block", f.block, w.block); cmp("p1", f.p1, w.p1); cmp("p2", f.p2, w.p2); cmp("guard", f.guard, w.guard); cmp("boss", f.boss, w.boss);
+        cmp("status", f.status[0], w.status[0]); cmp("status+4", f.status[1], w.status[1]); cmp("sound", f.snd, w.snd);
+        for (int i = 0; i < 12; ++i)
+            if (f.cnt[i] != w.cnt[i] || f.lv[i] != w.lv[i]) { char b[40]; std::snprintf(b, sizeof b, " L%d(%u vs %u)", i, f.cnt[i], w.cnt[i]); d += b; }
+        logf("lockstep:   parts tick %u, this copy vs the peer: %s", tick, d.empty() ? "all equal (the difference is outside the logged parts)" : ("differ:" + d).c_str());
+        for (int i = 0; i < 12; ++i) {
+            if (!have[i] || f.list[i].size() > 40 || (f.cnt[i] == w.cnt[i] && f.lv[i] == w.lv[i])) continue;
+            std::vector<uint32_t> a = f.list[i], b = pl[i], add, rem;
+            std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+            std::set_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(add));
+            std::set_difference(b.begin(), b.end(), a.begin(), a.end(), std::back_inserter(rem));
+            std::string l; char x[16];
+            for (auto u : add) { std::snprintf(x, sizeof x, " +%06X", u); l += x; }
+            for (auto u : rem) { std::snprintf(x, sizeof x, " -%06X", u); l += x; }
+            logf("lockstep:   L%d tick %u, this copy vs the peer:%s", i, tick, l.empty() ? " the same actors in another order" : l.c_str());
+        }
+    } else if (kind == 1 && extra_n >= 12 + 0x200) {
+        const unsigned char* h = reinterpret_cast<const unsigned char*>(extra + 12);
+        if (!mine_ok) { logf("lockstep: peer %s block tick %u: not compared (%s)", who, tick, none); return true; }
+        std::string l; int nd = 0;
+        for (int o = 0; o < 0x200; ++o) {
+            if (f.head[o] == h[o]) continue;
+            if (++nd <= 32) { char b[24]; std::snprintf(b, sizeof b, " +%03X %02X/%02X", o, f.head[o], h[o]); l += b; }
+        }
+        logf("lockstep: peer %s block tick %u, this copy / the peer: %s%s", who, tick, nd ? "differs at" : "equal", l.c_str());
+        if (nd > 32) logf("lockstep:   (%d differing bytes, 32 logged)", nd);
+    } else if (kind == 2) {
+        size_t n = (extra_n - 12) / sizeof(FpIn);
+        logf("lockstep: peer %s input ring at tick %u (%zu ticks):", who, tick, n);
+        for (size_t k = 0; k < n; ++k) {
+            FpIn q; std::memcpy(&q, extra + 12 + k * sizeof q, sizeof q);
+            std::string d;
+            const FpParts& g = g_fp_parts[q.tick % kRing];
+            bool ok = ep == g_ls_epoch && q.tick < g_ls_T && g_ls_T - q.tick < static_cast<uint32_t>(kRing) && g.tick == q.tick && g.in.tick == q.tick;
+            if (ok) {
+                const FpIn& m = g.in;
+                if (m.pad0 != q.pad0) d += " pad0";
+                if (m.pad1 != q.pad1) d += " pad1";
+                if (m.pause != q.pause) d += " pause";
+                if (m.f50 != q.f50) d += " f50";
+                if (m.f2098 != q.f2098) d += " f2098";
+                if (m.m40[0] != q.m40[0] || m.m44[0] != q.m44[0] || ((m.ran ^ q.ran) & 1)) d += " weapon-menu";
+                if (m.m40[1] != q.m40[1] || m.m44[1] != q.m44[1] || ((m.ran ^ q.ran) & 2)) d += " item-menu";
+            }
+            logf("lockstep:   peer input tick %u: %s%s%s", q.tick, fpin_text(q).c_str(), !ok ? " (not compared)" : d.empty() ? " (same here)" : " (differs here:", !ok || d.empty() ? "" : (d + ")").c_str());
+        }
+    }
     return true;
 }
 void chat_close(bool keep_draft, const char* why) {
@@ -15628,6 +16120,18 @@ void boss_fight_epoch() {
     g_boss_fresh = true; g_p2_persist_ok = false; g_p2_conf = InvConf{};
     p2_ckpt_take();
 }
+// The desync diagnostics and the overlay's OUT OF SYNC state start over with each epoch: the epoch
+// numbers repeat across lobby games (every lobby start sets g_ls_epoch = 0), so state keyed by the
+// number alone would carry a game's stretch, events and pickups into the next. Display / logs only.
+void ls_diag_epoch_reset() {
+    for (auto& p : g_ls_pickup_wait)
+        if (g_ls_pickup_verdicts < 200) { ++g_ls_pickup_verdicts; logf("pickups: verdict for %s at epoch %u tick %u: not judged (the epoch ended first)", p.text, p.epoch, p.tick); }
+    g_ls_pickup_wait.clear();
+    for (auto& ring : g_ls_ev) for (auto& e : ring) e.have = false;
+    g_ls_show = false; g_ls_show_t0 = 0; g_ls_ev_epoch = ~0u; g_ls_stretch_t0 = 0; g_ls_run_mis = 0;
+    g_ls_checked_any = false; g_ls_last_checked = 0; g_ls_starts_n = 0; g_ls_recur_told = false;
+    g_fpw_seen.clear();
+}
 void ls_epoch_begin() {
     if (g_ls_delay < 1) g_ls_delay = 1;   // also when it arrived through the shared settings (the guest's delay; the host's may be 0)
     g_ls_delay_host = host_delay();
@@ -15650,7 +16154,9 @@ void ls_epoch_begin() {
             p2_guard_reset(nullptr); g_p2ps.logs = 0; g_p1_out_seen = false;   // P2's out-of-world guard: a new epoch has no last good spot
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             g_p2_in_scene = true;   // scenecam: with the exit gate state, on both copies
-            g_scene_logs = 0; g_guard_logs = 0; g_outrank_logs = 0; g_guard_logged.clear(); cv_net_reset();   // logs and the display net (this copy)
+            g_scene_logs = 0; g_guard_logs = 0; g_outrank_logs = 0; g_guard_logged.clear(); cv_net_reset(); g_twin_drift_logs = 0; g_twin_retire_logs = 0;   // logs and the display net (this copy)
+            ls_diag_epoch_reset();   // the desync lines' stretch, events, pickups and the overlay's OUT OF SYNC (display / logs)
+            menu_epoch_reset();      // the weapon / item menus start P1's, on both copies
             door_reset();
             irb_reset();   // IR beam line test: epoch numbers repeat across lobby sessions
             g_p2_door_net.clear();   // doorledger: the doors of the last load are gone (an area reload keeps its name)
@@ -15820,6 +16326,84 @@ Value p2place_value() {
     return v;
 }
 
+// flashalign (shared setting "flashalign", default on; sim hook bit SH_FLASHALIGN, no hook): the Tanker
+// deck's lightning-flash emitter (L6, 0x230 bytes, update 0x1F6F80 = view gate 0x21C450 then 0x21C0E0)
+// keeps n slots (int16 +0x86): busy word +0x8E + i*8, countdown dword +0x204 + i*4. While a slot is
+// idle its countdown drops by one per update; at 0 it draws the effect RNG (0x21C3BD), re-arms to
+// (r & 0xFF) + [+0x80]*4, sets busy and spawns a flash (L9 0x213030, display only; its die 0x213090
+// clears busy again). The ctor 0x21C4B0 rolls the first countdowns at 0x21C7E0 while the area is
+// built: (i*0x400)/n + (r & 0xFF) + 0x400 (no 0x400 when ([0x1540048] | [0x154004C]) bit 28 is set),
+// from each copy's own effect RNG, before the tick-0 / tick-20 hand-overs and the per-tick reseeds.
+// So the copies flashed on different ticks for the whole epoch (real session 12c, epoch 1001: 53
+// mismatch stretches of about 164 ticks, the flash's lifetime, all healed; the sim parts equal).
+// At tick kRng2Tick + 1 both copies re-roll every idle slot with the ctor's formula from shared
+// values (the host's tick-20 effect RNG, the epoch, the emitter's and slot's order); from then on the
+// expiries, re-arm draws (rng2actor) and flash lifetimes are the same on both. A slot busy on one copy
+// only is left as it is: with status bit 28 clear the first countdown is >= 1024, so no slot can have
+// fired by tick 21; with bit 28 set (0x21C7FA..0x21C826: no 0x400) slot 0's first countdown is 0..255
+// and can fire before tick 21 on one copy only, which stays out of phase (never seen: bit 28 was clear
+// throughout real session 1). The summary line names bit 28, the lowest countdown before the re-roll
+// and the busy slots, so both logs show whether that happened. The view gate 0x21C450 reads the main
+// view [0x1552344]; flash_watch logs the countdowns' hash at tick 21 + 1024 and every 4096 ticks after
+// it: equal hashes in the two logs show the gate agreed. Needs rng2reseed and rng2actor (the re-arm
+// draws are equal only with the per-actor reseed); without them it does nothing.
+// The "before" values are this copy's ctor rolls: the two logs show different ones (diagnostic).
+uint32_t r2_mix(uint32_t x);
+uint64_t g_flash_aligned = 0;   // slots re-rolled (this process)
+// The emitters' countdowns and busy words as one hash (diagnostic): equal in both logs = in phase.
+uint32_t flash_hash(int* emitters_out = nullptr) {
+    uint32_t h = 2166136261u; int emitters = 0;
+    auto* p = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + 6 * 0x78);
+    for (int k = 0; p && k < 2000; ++k, p = *reinterpret_cast<unsigned char**>(p)) {
+        uint64_t u = node_update(p);
+        if (!u || u - reinterpret_cast<uint64_t>(g_base) != 0x1F6F80) continue;
+        int n = *reinterpret_cast<int16_t*>(p + 0x86);
+        for (int i = 0; i < n && i < 5; ++i) {
+            uint32_t v[2] = {*reinterpret_cast<uint32_t*>(p + 0x204 + i * 4), *reinterpret_cast<uint16_t*>(p + 0x8E + i * 8)};
+            for (auto x : v) for (int b = 0; b < 4; ++b) { h ^= (x >> (8 * b)) & 0xFF; h *= 16777619u; }
+        }
+        ++emitters;
+    }
+    if (emitters_out) *emitters_out = emitters;
+    return h;
+}
+void flash_watch() {   // ls_pre_tick: tick 21 + 1024, then every 4096 ticks (diagnostic, read only)
+    constexpr uint32_t t0 = kRng2Tick + 1 + 1024;
+    if (g_ls_T < t0 || (g_ls_T - t0) % 4096 != 0) return;
+    int emitters = 0; uint32_t h = flash_hash(&emitters);
+    if (emitters) logf("flashalign: epoch %u tick %u: %d emitter(s), countdowns and busy words %08X (the same in both logs: the flashes are in phase)", g_ls_epoch, g_ls_T, emitters, h);
+}
+void flash_align() {
+    const bool b28 = ((at<uint32_t>(0x1540048) | at<uint32_t>(0x154004C)) >> 28) & 1;
+    int emitters = 0, rolled = 0, busy = 0, low = 0x7FFFFFFF; uint32_t before = 2166136261u;
+    auto* p = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + 6 * 0x78);
+    for (int k = 0; p && k < 2000; ++k, p = *reinterpret_cast<unsigned char**>(p)) {
+        uint64_t u = node_update(p);
+        if (!u || u - reinterpret_cast<uint64_t>(g_base) != 0x1F6F80) continue;
+        int n = *reinterpret_cast<int16_t*>(p + 0x86);
+        char cb[160] = ""; size_t cn = 0;
+        for (int i = 0; i < n && i < 5; ++i) {   // 5 slots fit the 0x230-byte actor (+0xB0 + i*0x40 .. +0x1F0; countdowns +0x204..+0x217)
+            int32_t& cd = *reinterpret_cast<int32_t*>(p + 0x204 + i * 4);
+            uint16_t bz = *reinterpret_cast<uint16_t*>(p + 0x8E + i * 8);
+            for (int b = 0; b < 4; ++b) { before ^= (static_cast<uint32_t>(cd) >> (8 * b)) & 0xFF; before *= 16777619u; }
+            int was = cd;
+            low = std::min(low, was);
+            if (bz != 0) ++busy;   // a flash in flight: leave it
+            else {
+                uint32_t r = r2_mix(g_ls_rng2k ^ (g_ls_epoch * 0x85EBCA6Bu) ^ 0x464C5348u ^ (static_cast<uint32_t>(emitters + 1) * 0x27D4EB2Fu) ^ (static_cast<uint32_t>(i + 1) * 0x165667B1u));
+                cd = (i * 0x400) / n + static_cast<int>(r & 0xFF) + (b28 ? 0 : 0x400);
+                ++rolled; ++g_flash_aligned;
+            }
+            if (cn < sizeof cb - 32) cn += static_cast<size_t>(std::snprintf(cb + cn, sizeof cb - cn, " %d%s->%d", was, bz ? "(busy)" : "", cd));
+        }
+        if (emitters < 8) logf("flashalign: tick %u: emitter %d (%d slot%s):%s", g_ls_T, emitters + 1, n, n == 1 ? "" : "s", cb);
+        ++emitters;
+    }
+    if (emitters) logf("flashalign: epoch %u tick %u: %d emitter(s), %d slot(s) re-rolled, %d busy%s, status bit 28 %d, lowest countdown before %d, countdowns before %08X (differs between the copies' logs: the area-build rolls), after %08X",
+                       g_ls_epoch, g_ls_T, emitters, rolled, busy, busy ? " (a flash already in flight: if the other log has a different busy count, that slot stays out of phase)" : "",
+                       b28 ? 1 : 0, low == 0x7FFFFFFF ? -1 : low, before, flash_hash());
+}
+
 void ls_pre_tick() {
     ls_guest_apply();
     r2_view(false);
@@ -15879,6 +16463,12 @@ void ls_pre_tick() {
         uint32_t x = g_ls_rng2k ^ (g_ls_epoch * 0x85EBCA6Bu) ^ (g_ls_T * 0x9E3779B9u);
         x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16;
         at<uint32_t>(0x98AE08) = x;
+    }
+    // flashalign: the emitters' area-build countdowns re-rolled from shared values (see flash_align);
+    // after the reseed, before this tick's actors run, on both copies on the same tick
+    if (g_flash_align && g_r2_reseed && g_r2_actor && g_ls_active && g_ls_rng2k_have) {
+        if (g_ls_T == kRng2Tick + 1) flash_align();
+        else flash_watch();
     }
     if (g_ls_active && g_p2cv2_hash && g_ls_T == static_cast<uint32_t>(g_p2cv2_tick)) {
         std::string r = p2_cv2_load();
@@ -17337,6 +17927,13 @@ void ls_post_tick() {
     mix(g_base + 0x85278C, 4); mix(g_base + 0x16CB9C4, 4);   // the effect RNG [0x98AE08] is a logged part only (see sync_restart)
     mix(g_base + 0x1540048, 8);   // game-status word (the camera director writes bit 0x40)
     std::memcpy(parts.status, g_base + 0x1540048, 8);   // logged with the parts (it is hashed, so a difference there shows)
+    {   // the input ring (diagnostic only, not hashed): see FpIn
+        extern int32_t g_menu_seen40[2], g_menu_seen44[2]; extern uint32_t g_menu_seen_T1[2];
+        FpIn& q = parts.in; q = FpIn{};
+        q.tick = g_ls_T; q.pad0 = at<uint32_t>(0x167D710 + 4); q.pad1 = at<uint32_t>(kPad1Rva + 4); q.pause = at<uint32_t>(0x17DBC7C);
+        q.f50 = at<uint32_t>(0x1540050) | at<uint32_t>(0x1540054); q.f2098 = at<uint64_t>(0x1552098);
+        for (int k = 0; k < 2; ++k) { q.m40[k] = g_menu_seen40[k]; q.m44[k] = g_menu_seen44[k]; if (g_menu_seen_T1[k] == g_ls_T + 1) q.ran |= static_cast<uint8_t>(1 << k); }
+    }
     if (auto* blk = state_block()) mix(blk, 0x200);
     if (at<unsigned char*>(kPlayerWorkRva)) mix(p1b, 16);
     if (g_p2) mix(p2b, 16);
@@ -19246,7 +19843,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
