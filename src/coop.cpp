@@ -16802,7 +16802,7 @@ void chat_text(int x, int y, int r, int g, int b, int a, const char* s) {
 }
 void chat_draw(uint64_t now) {
     size_t n = g_chat_log.size(), first = n > static_cast<size_t>(kChatLines) ? n - kChatLines : 0;
-    char line[64];
+    char line[96];
     int row = 0;
     for (size_t i = first; i < n; ++i, ++row) {   // oldest at the top; a line keeps its row while it fades
         const ChatLine& l = g_chat_log[i];
@@ -16812,7 +16812,9 @@ void chat_draw(uint64_t now) {
         if (!g_chat_open && age > kChatShowMs - kChatFadeMs) a = static_cast<int>(0x80 * (kChatShowMs - age) / kChatFadeMs);
         if (a <= 0) continue;   // the glyph writer (0x77C2A) treats alpha 0 as 0x80 (opaque)
         int r = l.who == 1 ? 0x60 : 0x80, g = 0x80, b = l.who == 1 ? 0x80 : 0x50;   // P1 cyan, P2 yellow
-        std::snprintf(line, sizeof line, "P%d: %s", l.who, l.text.c_str());
+        const std::string& nm = g_name[l.who == 1 ? 0 : 1];   // the player's own name (lobby NAME row), else P1 / P2 (owner, 2026-12-13)
+        if (!nm.empty()) std::snprintf(line, sizeof line, "%s: %s", nm.c_str(), l.text.c_str());
+        else std::snprintf(line, sizeof line, "P%d: %s", l.who, l.text.c_str());
         chat_text(kChatX, kChatY + row * 16, r * a / 0x80, g * a / 0x80, b * a / 0x80, a, line);
     }
     if (g_chat_open) {
