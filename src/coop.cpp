@@ -17998,10 +17998,18 @@ const char* rv_name(int k) {
     return b[k];
 }
 int rv_bleed_sec(int k) { return (std::max(g_rv.bleed[k], 0) + kRvTicksPerSec - 1) / kRvTicksPerSec; }
+// The bleed-out left as seconds and hundredths, "42.89" (owner, 2026-12-13): from the tick count (60 per
+// second), so the hundredths step by 1.67 per tick; display only.
+const char* rv_bleed_text(int k) {
+    static char t[2][16];
+    int ticks = std::max(g_rv.bleed[k], 0), cs = ticks * 100 / kRvTicksPerSec;
+    std::snprintf(t[k & 1], sizeof t[0], "%d.%02d", cs / 100, cs % 100);
+    return t[k & 1];
+}
 bool revive_label(int k, const unsigned char* actor, std::string& out) {
     if (k < 0 || k > 1 || !g_rv.downed[k] || !actor || actor != g_rv.w[k]) return false;
     char b[16];
-    if (rv_bleed_ticks() > 0) std::snprintf(b, sizeof b, "DOWN %d", rv_bleed_sec(k)); else std::snprintf(b, sizeof b, "DOWN");
+    if (rv_bleed_ticks() > 0) std::snprintf(b, sizeof b, "DOWN %s", rv_bleed_text(k)); else std::snprintf(b, sizeof b, "DOWN");
     out = b;
     return true;
 }
@@ -18013,8 +18021,9 @@ bool revive_notice(const char** l1, const char** l2, bool* urgent) {
     int r = d ^ 1, L = rv_local();
     if (!g_p2_swapped && !g_p2_updating && p_out(r)) return false;   // the partner dying too: the game over follows (P1's globals live only outside P2's update)
     static char a[96], b[96];
-    if (L == d) std::snprintf(a, sizeof a, "YOU ARE DOWN - %s CAN REVIVE YOU", rv_name(r));
-    else std::snprintf(a, sizeof a, "%s IS DOWN - HOLD TRIANGLE NEAR HIM TO REVIVE", rv_name(d));
+    const char* left = rv_bleed_ticks() > 0 ? rv_bleed_text(d) : nullptr;
+    if (L == d) std::snprintf(a, sizeof a, left ? "YOU ARE DOWN (%s) - %s CAN REVIVE YOU" : "YOU ARE DOWN%s - %s CAN REVIVE YOU", left ? left : "", rv_name(r));
+    else std::snprintf(a, sizeof a, left ? "%s IS DOWN (%s) - HOLD TRIANGLE NEAR HIM TO REVIVE" : "%s IS DOWN%s - HOLD TRIANGLE NEAR HIM TO REVIVE", rv_name(d), left ? left : "");
     *l1 = a;
     *urgent = rv_bleed_ticks() > 0 && g_rv.bleed[d] <= kRvHitCost;
     if (g_rv.reviver == r && g_rv.prog > 0) {
