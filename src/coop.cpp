@@ -12121,6 +12121,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "simjitter %d", &v) == 1) { g_netsim.jitter_ms = std::max(0, v); sim_init(); }
         else if (std::sscanf(line, "camfollow %d", &v) == 1) { g_cam_follow_p2 = v != 0; g_cam_follow_mode = v; }
         else if (chat_config_line(line)) {}   // chatkey / chatmod / chatpreset (see "chat")
+        else if (std::sscanf(line, "filecheck %d", &v) == 1) { extern int g_fc_mode; g_fc_mode = std::clamp(v, 0, 2); }   // game file check: 0 off, 1 warn (default), 2 refuse (the host refuses; see "game file check")
         else if (float fc = 0; std::sscanf(line, "fpscap %f", &fc) == 1) { extern double g_fps_cap; g_fps_cap = fc > 1.0f ? fc : 0.0; }   // test knob (this copy): frames no faster than this per second (see fps_cap_wait)
         else if (std::sscanf(line, "bginput %d", &v) == 1 && v) {
             g_bginput = true;   // also: keep the window-active flag set every frame (see hooked_frame)
@@ -14948,11 +14949,14 @@ constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
 //    (boss_fight_override; arg[2] / arg[3] keep their meaning)
 // 11: lockstep 'M2L7' (the sound sample carries the voice positions, voicesync; its channel states travel
 //    as bytes); LP_FPPARTS (21, diagnostic desync parts to the peer)
-constexpr uint32_t kLobbyProto = 11;
+// 12: game file check (see "game file check"): HELLO's settings text may be followed by a NUL and the
+//    guest's fingerprint text; LP_FILES (22) carries each copy's; REJECT may carry the host's after the header
+constexpr uint32_t kLobbyProto = 12;
 constexpr uint8_t kNgStory = 0, kNgBoss = 1;   // LP_NEWGAME pad_[1]
 enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK,
                  LP_RJPROBE, LP_RJSTATE, LP_RJGO,   // 18..20: rejoin after a drop (rejoin_handle)
-                 LP_FPPARTS };                      // 21: a copy's fingerprint parts at its logged desync (fp_peer_send / fpparts_handle; diagnostic)
+                 LP_FPPARTS,                        // 21: a copy's fingerprint parts at its logged desync (fp_peer_send / fpparts_handle; diagnostic)
+                 LP_FILES };                        // 22: a copy's game file fingerprint (fc_send / files_handle; see "game file check")
 #pragma pack(push, 1)
 struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
 #pragma pack(pop)
@@ -15381,6 +15385,468 @@ void sim_settings_apply(const char* text, size_t n, bool guest_owned) {
     g_name[0] = name_clean(g_name[0]); g_name[1] = name_clean(g_name[1]);
     logf("lobby: adopted the %s's settings%s", guest_owned ? "guest" : "host", changed.empty() ? " (all the same)" : (", changed:" + changed).c_str());
 }
+// ---- game file check (filecheck): a fingerprint of each PC's sim-relevant game files --------------
+// Real sessions with an install that had leftover mod files (a bugfix compilation and a texture pack:
+// scripts, stage manifests, models, voice and cutscene streams replaced) on one PC and a stock install
+// on the other went out of step for hours with no visible cause. So each copy fingerprints the game
+// files that change what the simulation does or how long a voice line or stream runs, and the two
+// copies compare them at the lobby handshake.
+// - Groups (kFcDefs, in order of their weight on the simulation; R = region_dir(), the folder set this
+//   copy loads: "us" plus R when R is not us; a different region is refused at HELLO before this):
+//   scripts   assets/gcx/{us,R} (the EU stage manifests name only gcx/eu and gcx/us; jp is not loaded)
+//   voice     {us,R}/{vox,vox2,codec} (voice streams and their stream lists)
+//   cutscenes {us,R}/{demo,demo2}
+//   stages    {us,R}/stage (manifests, sdx packs, cached kms / cv2 a mod adds; not bp_assets.txt, a texture list)
+//   models    assets/{kms,cv2}/{us,R} (not the HD render meshes *.cmdl under _win)
+//   motion    assets/{mar,anm,evm,zms,hzx,row,sar,var,far}/{us,R} (motion, collision, other sim data)
+//   movies    {us,R}/{movie,movievr}
+//   Not hashed (display only, so cosmetic mods stay allowed): textures/, *.tri (texture pages:
+//   2d_tex*, cameratex, w00_sky ...), *.ctxr / *.cmdl / *.dds / *.png anywhere, hqmovie/, o2d / lt2,
+//   eu/face; nor a mod's leftovers the game does not load (*.bak / *.orig / *.old / *.md, readme*,
+//   desktop.ini, thumbs.db, .ds_store). The game has one voice language in this release (us/vox; no
+//   Japanese voice files are installed), so region_dir() is the only input.
+// - Per file: (lowercase relative path, size, a content hash). Scripts and stage manifests (*.txt) are
+//   hashed whole (a bugfix often patches gcx bytecode in place: same size, other bytes; ~40 MB on EU);
+//   everything else by a 64 KB sample (the whole file up to 64 KB, else its first and last 32 KB).
+//   Sorted by path and folded into one 64-bit value per group, with the file count, total bytes and
+//   unreadable count. About 12k files and ~0.5 GB read on the test copy. Once per game launch on a
+//   background thread (fc_thread: background CPU and I/O priority; one file per 20 ms while lockstep
+//   runs), started at init, which waits for the game's frames (region set) and never touches game
+//   state; nothing is cached on disk, the times and counts go to the log. "files.check {recompute}"
+//   runs it again (not during a game). Folder links (a junction to another drive) are followed; a
+//   file's size comes from the opened file (a file link's directory entry says 0). A file that cannot
+//   be read (twice, 100 ms apart) folds in by path and size only and is counted: a group that differs
+//   only that way (same counts and bytes) shows "files not readable", and filecheck 2 does not refuse it.
+// - Exchange (lobby sessions; kLobbyProto 12): the guest's HELLO carries its fingerprint text after a
+//   NUL behind its settings (sim_settings_apply stops at the NUL; a HELLO sent before the hash is done
+//   carries none). After WELCOME, and in the session once a game runs, both copies send LP_FILES (22)
+//   (seq = generation; arg[0] / blk6 = "I hold your generation blk6"; arg[1] = "I do not know yet that
+//   you hold mine"), resent every 300 ms until the peer holds it; a copy answers a new fingerprint or
+//   an arg[1] at once and stays quiet otherwise. Each copy compares once it has both, so both screens
+//   show the same verdict: the CO-OP panel lists each differing group with its file counts on both PCs
+//   when they differ, the log has each group's counts, bytes and hashes on both PCs plus, for each
+//   differing group, one line per folder and (on the menu) per file of this PC (diff the two logs), and once
+//   lockstep runs the host puts a chat line on both screens. A peer that never sends one stays
+//   "waiting" (an older build cannot get this far: the build check rejects it first).
+// - Config "filecheck N": 1 warn (default; the players can still play, knowing), 2 refuse (the host's
+//   setting): a HELLO whose files differ, or from a PC that did not check them (filecheck 0 or a
+//   failed run), is answered with REJECT "GAME FILES ..." (the host's text after it, so the guest's
+//   panel lists the groups); when the verdict comes only after WELCOME (a hash not finished yet), the
+//   host ends the lobby connection the same way while still on the menu, and only warns once a game
+//   is starting. 0 off: this PC does not hash; the other PC shows "not compared", in the warning colour.
+// Nothing here is simulation state: the file reads are this copy's own, the verdict is display only.
+constexpr int kFcGroups = 7;
+enum { FC_SCRIPTS, FC_VOICE, FC_CUTSCENES, FC_STAGES, FC_MODELS, FC_MOTION, FC_MOVIES };
+struct FcDef { const char* key; const char* word; };   // word: the panel, chat and reject text
+const FcDef kFcDefs[kFcGroups] = {
+    {"scripts", "SCRIPTS"}, {"voice", "VOICE"}, {"cutscenes", "CUTSCENES"}, {"stages", "STAGES"},
+    {"models", "MODELS"}, {"motion", "MOTION"}, {"movies", "MOVIES"}};
+struct FcGroup { uint64_t hash = 0, bytes = 0, sampled = 0; uint32_t files = 0, unreadable = 0, ms = 0; };
+// status: 0 not computed, 1 ok, 2 off (filecheck 0), 3 failed (no game folder / no region / an incomplete text)
+struct FcPrint { int status = 0; uint32_t gen = 0, ms = 0; std::string region; FcGroup g[kFcGroups]; };
+struct FcFile { std::string rel; uint64_t size = 0, sample = 0; bool unreadable = false; };
+int g_fc_mode = 1;                     // config "filecheck 0|1|2" (off / warn / refuse: the host's refuses)
+SRWLOCK g_fc_lock = SRWLOCK_INIT;      // guards g_fc_mine, g_fc_files and g_fc_logq (written by fc_thread)
+FcPrint g_fc_mine;
+std::vector<FcFile> g_fc_files[kFcGroups];   // the last run's entries (files.dump, the folder lines)
+std::atomic<int> g_fc_running{0};
+std::atomic<uint32_t> g_fc_gen{0};     // bumped by each finished run and by a fake change
+uint32_t g_fc_fake = 0;                // test (files.check fake): these groups' hashes are sent flipped
+inline uint64_t fc_rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+inline uint64_t fc_fmix(uint64_t h) { h ^= h >> 33; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 33; h *= 0xC4CEB9FE1A85EC53ull; h ^= h >> 33; return h; }
+uint64_t fc_hash(const void* data, size_t n, uint64_t seed) {
+    const unsigned char* p = static_cast<const unsigned char*>(data);
+    uint64_t h = seed ^ (n * 0x9E3779B97F4A7C15ull);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, p + i, 8); h ^= w * 0x87C37B91114253D5ull; h = fc_rotl(h, 31) * 0x4CF5AD432745937Full; }
+    uint64_t t = 0;
+    for (size_t k = 0; i < n; ++i, ++k) t |= static_cast<uint64_t>(p[i]) << (8 * k);
+    return fc_fmix(h ^ t);
+}
+// Display-only files and a mod's leftovers the game never loads (Steam's verify does not delete them).
+bool fc_skip_name(const std::string& lower) {
+    if (lower == "bp_assets.txt" || lower == "desktop.ini" || lower == "thumbs.db" || lower == ".ds_store" || lower.compare(0, 6, "readme") == 0) return true;
+    size_t dot = lower.rfind('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = lower.substr(dot);
+    return ext == ".ctxr" || ext == ".cmdl" || ext == ".dds" || ext == ".png" || ext == ".bmp" || ext == ".tga" || ext == ".tri"
+        || ext == ".bak" || ext == ".orig" || ext == ".old" || ext == ".md";
+}
+std::string fc_narrow_lower(const wchar_t* w) {
+    char b[MAX_PATH * 3];
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, b, sizeof b, nullptr, nullptr);
+    std::string s(b, n > 0 ? static_cast<size_t>(n - 1) : 0);
+    for (auto& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+// Sorted by the lowercase path; case-variant twins (Foo.sdt next to foo.sdt on a case-sensitive Linux
+// folder under Wine) by size, then by their own name, so the order never follows the listing's.
+struct FcEnt {
+    std::string rel; std::wstring path; uint64_t size;
+    bool operator<(const FcEnt& o) const { return rel != o.rel ? rel < o.rel : size != o.size ? size < o.size : path < o.path; }
+};
+// false: the folder is not there. Folder links are followed (depth 12 at most: a link loop ends there).
+bool fc_walk(const std::wstring& abs, const std::string& rel, std::vector<FcEnt>& out, int depth = 0) {
+    if (depth > 12) return true;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW((abs + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (!std::wcscmp(fd.cFileName, L".") || !std::wcscmp(fd.cFileName, L"..")) continue;
+        std::string name = fc_narrow_lower(fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { fc_walk(abs + L"\\" + fd.cFileName, rel + "/" + name, out, depth + 1); continue; }
+        if (fc_skip_name(name)) continue;
+        out.push_back({rel + "/" + name, abs + L"\\" + fd.cFileName, (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow});
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return true;
+}
+// One file's content hash: the whole file when full (scripts, stage manifests) or when it is 64 KB at
+// most, else its first and last 32 KB. size: the opened file's (a file link's directory entry says 0).
+// false: unreadable.
+bool fc_sample(const std::wstring& path, bool full, uint64_t& size, uint64_t& out, uint64_t& read_bytes, std::vector<unsigned char>& buf) {
+    constexpr uint64_t kHalf = 32 * 1024, kChunk = 1024 * 1024;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) { CloseHandle(h); return false; }
+    size = static_cast<uint64_t>(sz.QuadPart);
+    bool ok = true; uint64_t got_all = 0;
+    if (full || size <= 2 * kHalf) {
+        buf.resize(kChunk);
+        uint64_t hh = size;
+        while (ok && got_all < size) {
+            DWORD want = static_cast<DWORD>(std::min(kChunk, size - got_all)), got = 0;
+            ok = ReadFile(h, buf.data(), want, &got, nullptr) && got == want;
+            if (ok) { hh = fc_hash(buf.data(), got, hh); got_all += got; }
+        }
+        out = hh;
+    } else {
+        buf.resize(2 * kHalf);
+        DWORD got = 0, got2 = 0;
+        LARGE_INTEGER at; at.QuadPart = static_cast<LONGLONG>(size - kHalf);
+        ok = ReadFile(h, buf.data(), static_cast<DWORD>(kHalf), &got, nullptr) && got == kHalf && SetFilePointerEx(h, at, nullptr, FILE_BEGIN)
+          && ReadFile(h, buf.data() + kHalf, static_cast<DWORD>(kHalf), &got2, nullptr) && got2 == kHalf;
+        got_all = static_cast<uint64_t>(got) + got2;
+        if (ok) out = fc_hash(buf.data(), got_all, size);
+    }
+    CloseHandle(h);
+    if (!ok) return false;
+    read_bytes += got_all;
+    return true;
+}
+std::wstring fc_game_dir() {
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir(exe); return dir.substr(0, dir.find_last_of(L"\\/"));
+}
+int lobby_region();
+// The run's log lines wait here for the game thread (fc_flush_log, hooked_frame): one writer for the log.
+std::vector<std::string> g_fc_logq;
+std::atomic<int> g_fc_logn{0};
+void fc_logq(const char* fmt, ...) {
+    char b[768];
+    va_list ap; va_start(ap, fmt); std::vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    AcquireSRWLockExclusive(&g_fc_lock); g_fc_logq.emplace_back(b); g_fc_logn = static_cast<int>(g_fc_logq.size()); ReleaseSRWLockExclusive(&g_fc_lock);
+}
+void fc_flush_log() {   // 400 lines a frame at most: a long file list (fc_log_folders) goes out over a few frames
+    if (g_fc_logn.load(std::memory_order_relaxed) == 0) return;
+    std::vector<std::string> q;
+    AcquireSRWLockExclusive(&g_fc_lock);
+    size_t n = std::min<size_t>(g_fc_logq.size(), 400);
+    q.assign(std::make_move_iterator(g_fc_logq.begin()), std::make_move_iterator(g_fc_logq.begin() + static_cast<long>(n)));
+    g_fc_logq.erase(g_fc_logq.begin(), g_fc_logq.begin() + static_cast<long>(n));
+    g_fc_logn = static_cast<int>(g_fc_logq.size());
+    ReleaseSRWLockExclusive(&g_fc_lock);
+    for (auto& l : q) logf("%s", l.c_str());
+}
+void fc_compute() {
+    FcPrint P; std::vector<FcFile> files[kFcGroups]; std::string found[kFcGroups];
+    uint64_t t0 = GetTickCount64();
+    int reg = lobby_region();
+    const char* rd = reg >= 0 && reg <= 2 ? region_dir() : nullptr;
+    std::wstring root = fc_game_dir();
+    if (!rd || !*rd || GetFileAttributesW((root + L"\\assets").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        P.status = 3; P.region = rd && *rd ? rd : "?";
+        fc_logq("filecheck: cannot fingerprint the game files (region %d, folder %s)", reg, GetFileAttributesW((root + L"\\assets").c_str()) == INVALID_FILE_ATTRIBUTES ? "no assets folder" : "ok");
+    } else {
+        P.status = 1; P.region = rd;
+        std::vector<std::string> regs = {"us"};
+        if (P.region != "us") regs.push_back(P.region);
+        std::vector<std::string> dirs[kFcGroups];
+        for (auto& r : regs) {
+            dirs[FC_SCRIPTS].push_back("assets/gcx/" + r);
+            for (const char* t : {"vox", "vox2", "codec"}) dirs[FC_VOICE].push_back(r + "/" + t);
+            for (const char* t : {"demo", "demo2"}) dirs[FC_CUTSCENES].push_back(r + "/" + t);
+            dirs[FC_STAGES].push_back(r + "/stage");
+            for (const char* t : {"kms", "cv2"}) dirs[FC_MODELS].push_back(std::string("assets/") + t + "/" + r);
+            for (const char* t : {"mar", "anm", "evm", "zms", "hzx", "row", "sar", "var", "far"}) dirs[FC_MOTION].push_back(std::string("assets/") + t + "/" + r);
+            for (const char* t : {"movie", "movievr"}) dirs[FC_MOVIES].push_back(r + "/" + t);
+        }
+        std::vector<unsigned char> buf;
+        for (int gi = 0; gi < kFcGroups; ++gi) {
+            uint64_t g0 = GetTickCount64();
+            std::vector<FcEnt> list;
+            for (auto& d : dirs[gi]) {
+                std::wstring w = root + L"\\";
+                for (char c : d) w += static_cast<wchar_t>(c == '/' ? '\\' : c);
+                if (fc_walk(w, d, list)) found[gi] += (found[gi].empty() ? "" : " ") + d;
+            }
+            std::sort(list.begin(), list.end());
+            FcGroup& G = P.g[gi];
+            uint64_t h = 0x6A09E667F3BCC908ull ^ static_cast<uint64_t>(gi);
+            for (auto& [rel, w, size] : list) {
+                if (g_ls_active) Sleep(20);   // a game is running (a late run): one file per 20 ms, its stream reads come first
+                bool full = gi == FC_SCRIPTS || (gi == FC_STAGES && rel.size() > 4 && !rel.compare(rel.size() - 4, 4, ".txt"));
+                uint64_t s = 0, sz = size;
+                bool ok = fc_sample(w, full, sz, s, G.sampled, buf);
+                if (!ok) { Sleep(100); sz = size; ok = fc_sample(w, full, sz, s, G.sampled, buf); }   // once more (an antivirus or sync tool holding it)
+                if (!ok) { ++G.unreadable; s = 0; }   // path and size only
+                uint64_t e = fc_fmix(fc_hash(rel.data(), rel.size(), sz) ^ fc_rotl(s, 17));
+                h = fc_fmix(h * 0x100000001B3ull + e);
+                G.bytes += sz; ++G.files;
+                files[gi].push_back({rel, sz, s, !ok});
+            }
+            G.hash = h; G.ms = static_cast<uint32_t>(GetTickCount64() - g0);
+        }
+    }
+    P.ms = static_cast<uint32_t>(GetTickCount64() - t0);
+    P.gen = ++g_fc_gen;
+    AcquireSRWLockExclusive(&g_fc_lock);
+    g_fc_mine = P;
+    for (int gi = 0; gi < kFcGroups; ++gi) g_fc_files[gi].swap(files[gi]);
+    ReleaseSRWLockExclusive(&g_fc_lock);
+    if (P.status == 1) {
+        uint32_t nf = 0; uint64_t nb = 0, ns = 0, nu = 0;
+        for (auto& G : P.g) { nf += G.files; nb += G.bytes; ns += G.sampled; nu += G.unreadable; }
+        fc_logq("filecheck: fingerprint %u of the game files (region %s) in %u ms: %u files, %.1f MB, %.1f MB read%s", P.gen, P.region.c_str(), P.ms, nf, nb / 1048576.0, ns / 1048576.0,
+             nu ? (", " + std::to_string(nu) + " unreadable").c_str() : "");
+        for (int gi = 0; gi < kFcGroups; ++gi)
+            fc_logq("filecheck:   %-9s %5u files %9.1f MB (%.1f MB read, %u ms%s) %016llX [%s]", kFcDefs[gi].key, P.g[gi].files, P.g[gi].bytes / 1048576.0, P.g[gi].sampled / 1048576.0, P.g[gi].ms,
+                 P.g[gi].unreadable ? (", " + std::to_string(P.g[gi].unreadable) + " unreadable").c_str() : "", static_cast<unsigned long long>(P.g[gi].hash),
+                 found[gi].empty() ? "no folders" : found[gi].c_str());
+    }
+}
+DWORD WINAPI fc_thread(LPVOID) {
+    // background mode: lowest CPU and I/O priority on Windows (the game's voice and stream reads first);
+    // where it is refused (some Wine versions), below normal CPU priority
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (int i = 0; i < 1800 && g_frames < 30; ++i) Sleep(100);   // the region is set by then (gpOsContext, read at boot)
+    fc_compute();
+    g_fc_running = 0;
+    return 0;
+}
+// Starts a run unless one is running (init, files.check recompute); false when busy or off.
+bool fc_start() {
+    if (g_fc_mode == 0) {
+        AcquireSRWLockExclusive(&g_fc_lock);
+        if (g_fc_mine.status != 2) { g_fc_mine = FcPrint{}; g_fc_mine.status = 2; g_fc_mine.gen = ++g_fc_gen; }
+        ReleaseSRWLockExclusive(&g_fc_lock);
+        return false;
+    }
+    int idle = 0;
+    if (!g_fc_running.compare_exchange_strong(idle, 1)) return false;
+    HANDLE t = CreateThread(nullptr, 0, fc_thread, nullptr, 0, nullptr);
+    if (!t) { g_fc_running = 0; return false; }
+    CloseHandle(t);
+    return true;
+}
+FcPrint fc_mine() {   // a copy, with the test fake applied
+    AcquireSRWLockShared(&g_fc_lock);
+    FcPrint P = g_fc_mine;
+    ReleaseSRWLockShared(&g_fc_lock);
+    for (int gi = 0; gi < kFcGroups; ++gi) if (g_fc_fake & (1u << gi)) P.g[gi].hash ^= 0xFA4EFA4EFA4EFA4Eull;
+    return P;
+}
+// Text form: "fc1 GEN REGION STATUS MS\n" and one "KEY FILES BYTES HASH UNREADABLE" line per group.
+// "" before the first run.
+std::string fc_text(const FcPrint& P) {
+    if (P.status == 0) return std::string();
+    char b[128];
+    std::snprintf(b, sizeof b, "fc1 %u %s %s %u\n", P.gen, P.region.empty() ? "-" : P.region.c_str(), P.status == 1 ? "ok" : P.status == 2 ? "off" : "failed", P.ms);
+    std::string out = b;
+    if (P.status == 1)
+        for (int gi = 0; gi < kFcGroups; ++gi) {
+            std::snprintf(b, sizeof b, "%s %u %llu %016llX %u\n", kFcDefs[gi].key, P.g[gi].files, static_cast<unsigned long long>(P.g[gi].bytes), static_cast<unsigned long long>(P.g[gi].hash), P.g[gi].unreadable);
+            out += b;
+        }
+    return out;
+}
+// An "ok" text must name every group (a damaged or other-format text is "failed", never a false "differ").
+bool fc_parse(const char* text, size_t n, FcPrint& P) {
+    std::string all(text, strnlen(text, n));
+    if (all.compare(0, 4, "fc1 ") != 0) return false;
+    P = FcPrint{};
+    size_t pos = 0; bool head = true; uint32_t seen = 0;
+    while (pos < all.size()) {
+        size_t e = all.find('\n', pos); if (e == std::string::npos) e = all.size();
+        std::string line = all.substr(pos, e - pos); pos = e + 1;
+        char a[32] = {}, st[16] = {}; unsigned g = 0, ms = 0, files = 0, unread = 0; unsigned long long bytes = 0, hash = 0;
+        if (head) {
+            if (std::sscanf(line.c_str(), "fc1 %u %31s %15s %u", &g, a, st, &ms) < 3) return false;
+            P.gen = g; P.region = a; P.ms = ms; P.status = !std::strcmp(st, "ok") ? 1 : !std::strcmp(st, "off") ? 2 : 3;
+            head = false; continue;
+        }
+        if (std::sscanf(line.c_str(), "%31s %u %llu %llx %u", a, &files, &bytes, &hash, &unread) < 4) continue;
+        for (int gi = 0; gi < kFcGroups; ++gi)
+            if (!std::strcmp(a, kFcDefs[gi].key)) { P.g[gi].files = files; P.g[gi].bytes = bytes; P.g[gi].hash = hash; P.g[gi].unreadable = unread; seen |= 1u << gi; }
+    }
+    if (head) return false;
+    if (P.status == 1 && seen != (1u << kFcGroups) - 1) P.status = 3;
+    return true;
+}
+// The session's exchange and verdict (game thread). Reset when the lobby starts hosting / joining and
+// at each HELLO while hosting.
+struct FcSession {
+    bool peer_have = false; FcPrint peer;
+    uint32_t acked_gen = 0;     // the peer holds this generation of ours
+    bool ack_due = false;       // a new fingerprint (or a sender still waiting for our word): answer with ours
+    uint64_t last_tx = 0;
+    int verdict = 0;            // 0 waiting, 1 same, 2 differ, 3 not compared (off / failed on a PC)
+    uint32_t diff = 0;          // the groups that differ (bit per kFcDefs)
+    uint32_t unsure = 0;        // of those, the ones that differ only where a PC could not read files (same counts, bytes)
+    uint32_t eval_mine = 0, eval_peer = 0;
+    bool chat_told = false, refused = false, late_logged = false, start_logged = false;
+};
+FcSession g_fcs;
+uint32_t g_fc_listed_gen = 0, g_fc_listed = 0;   // the groups of this PC's fingerprint generation whose folder / file lines are in the log (not per session: they are this PC's)
+void fc_session_reset() { g_fcs = FcSession{}; }
+// "GAME FILES DIFFER: SCRIPTS, VOICE +4 MORE" (whole words, in kFcDefs order) for the reject text, the
+// chat and the closed panel's line.
+std::string fc_diff_words(uint32_t diff, size_t max) {
+    std::vector<const char*> w;
+    for (int gi = 0; gi < kFcGroups; ++gi) if (diff & (1u << gi)) w.push_back(kFcDefs[gi].word);
+    std::string s = "GAME FILES DIFFER:";
+    for (size_t i = 0; i < w.size(); ++i) {
+        std::string add = (i ? ", " : " ") + std::string(w[i]);
+        size_t left = w.size() - i - 1;
+        std::string more = left ? " +" + std::to_string(left) + " MORE" : "";
+        if (s.size() + add.size() + more.size() <= max) { s += add; continue; }
+        s += " +" + std::to_string(w.size() - i) + " MORE";   // fits: the previous word kept room for it
+        break;
+    }
+    if (s.size() > max) s.resize(max);
+    return s;
+}
+// The host's refusal (filecheck 2): "" when the verdict lets the player in. Files that differ only by
+// unreadable files, or this PC's own failed run, only warn.
+std::string fc_refuse_why(size_t max) {
+    if (g_fc_mode != 2) return std::string();
+    if (g_fcs.verdict == 2 && (g_fcs.diff & ~g_fcs.unsure)) return fc_diff_words(g_fcs.diff & ~g_fcs.unsure, max);
+    if (g_fcs.verdict == 3 && g_fcs.peer.status != 1) return g_fcs.peer.status == 2 ? "GAME FILES NOT CHECKED (FILECHECK 0)" : "GAME FILES NOT CHECKED (CHECK FAILED)";
+    return std::string();
+}
+// For each differing group, one log line per folder of this PC (count, bytes, a hash of its entries)
+// and, on the menu (not while lockstep runs), one per file (path, size, content hash; 15000 at most,
+// written 400 a frame): two PCs' logs diffed name the folder and the files that are extra, missing or
+// changed, without the bridge. Once per generation of this PC's fingerprint.
+void fc_log_folders(uint32_t diff) {
+    AcquireSRWLockShared(&g_fc_lock);
+    std::vector<FcFile> fl[kFcGroups];
+    for (int gi = 0; gi < kFcGroups; ++gi) if (diff & (1u << gi)) fl[gi] = g_fc_files[gi];
+    ReleaseSRWLockShared(&g_fc_lock);
+    int lines = 0;
+    for (int gi = 0; gi < kFcGroups; ++gi) {
+        if (!(diff & (1u << gi))) continue;
+        struct Dir { uint32_t files = 0, unreadable = 0; uint64_t bytes = 0, hash = 0; };
+        std::map<std::string, Dir> dirs;   // fl is sorted by path: each folder's entries fold in order
+        for (auto& f : fl[gi]) {
+            size_t sl = f.rel.rfind('/');
+            Dir& d = dirs[f.rel.substr(0, sl == std::string::npos ? 0 : sl)];
+            ++d.files; d.bytes += f.size; d.unreadable += f.unreadable ? 1 : 0;
+            d.hash = fc_fmix(d.hash * 0x100000001B3ull + (fc_hash(f.rel.data(), f.rel.size(), f.size) ^ fc_rotl(f.sample, 17)));
+        }
+        logf("filecheck: %s on this PC, by folder (diff with the other PC's log):", kFcDefs[gi].key);
+        for (auto& [name, d] : dirs) {
+            if (++lines > 3000) { logf("filecheck:   ... (more folders: see files.dump)"); break; }
+            logf("filecheck:   folder %s: %u files %llu bytes %016llX%s", name.c_str(), d.files, static_cast<unsigned long long>(d.bytes), static_cast<unsigned long long>(d.hash),
+                 d.unreadable ? (" (" + std::to_string(d.unreadable) + " unreadable)").c_str() : "");
+        }
+    }
+    if (g_ls_active) { logf("filecheck: (a game is running: no file list; files.dump writes one)"); return; }
+    size_t nfiles = 0;
+    for (int gi = 0; gi < kFcGroups; ++gi) {
+        if (!(diff & (1u << gi))) continue;
+        for (auto& f : fl[gi]) {
+            if (++nfiles > 15000) { fc_logq("filecheck file: ... (more: files.dump)"); return; }
+            fc_logq("filecheck file: %s %llu %016llX%s", f.rel.c_str(), static_cast<unsigned long long>(f.size), static_cast<unsigned long long>(f.sample), f.unreadable ? " unreadable" : "");
+        }
+    }
+}
+// Compares when both are in (from fc_pump, the LP_FILES handler, HELLO / REJECT); logs a new verdict.
+void fc_evaluate() {
+    FcPrint M = fc_mine();
+    if (M.status == 0 || !g_fcs.peer_have) { g_fcs.verdict = 0; g_fcs.diff = g_fcs.unsure = 0; return; }
+    if (g_fcs.eval_mine == M.gen && g_fcs.eval_peer == g_fcs.peer.gen && g_fcs.verdict) return;
+    g_fcs.eval_mine = M.gen; g_fcs.eval_peer = g_fcs.peer.gen;
+    const FcPrint& R = g_fcs.peer;
+    int old = g_fcs.verdict; uint32_t old_diff = g_fcs.diff;
+    g_fcs.diff = g_fcs.unsure = 0;
+    if (M.status != 1 || R.status != 1) g_fcs.verdict = 3;
+    else {
+        for (int gi = 0; gi < kFcGroups; ++gi) {
+            if (M.g[gi].hash == R.g[gi].hash) continue;
+            g_fcs.diff |= 1u << gi;
+            if ((M.g[gi].unreadable || R.g[gi].unreadable) && M.g[gi].files == R.g[gi].files && M.g[gi].bytes == R.g[gi].bytes) g_fcs.unsure |= 1u << gi;
+        }
+        g_fcs.verdict = g_fcs.diff ? 2 : 1;
+    }
+    if (old == g_fcs.verdict && old_diff == g_fcs.diff) return;
+    const char* me = g_ls_role == 1 || g_lobby_state == 1 ? "host" : "guest";
+    auto stw = [](int s) { return s == 1 ? "ok" : s == 2 ? "off (filecheck 0)" : "failed"; };
+    if (g_fcs.verdict == 3) { logf("filecheck: not compared: this PC's fingerprint is %s, the other PC's is %s", stw(M.status), stw(R.status)); return; }
+    logf("filecheck: %s (this PC is the %s, region %s / other PC %s; fingerprints %u / %u)", g_fcs.verdict == 1 ? "the game files are the same on both PCs" : "THE GAME FILES DIFFER",
+         me, M.region.c_str(), R.region.c_str(), M.gen, R.gen);
+    for (int gi = 0; gi < kFcGroups; ++gi)
+        logf("filecheck:   %-9s %s: this PC %5u files %10llu bytes %016llX%s, other PC %5u files %10llu bytes %016llX%s", kFcDefs[gi].key,
+             (g_fcs.unsure >> gi) & 1 ? "UNSURE" : (g_fcs.diff >> gi) & 1 ? "DIFFER" : "same  ",
+             M.g[gi].files, static_cast<unsigned long long>(M.g[gi].bytes), static_cast<unsigned long long>(M.g[gi].hash), M.g[gi].unreadable ? (" (" + std::to_string(M.g[gi].unreadable) + " unreadable)").c_str() : "",
+             R.g[gi].files, static_cast<unsigned long long>(R.g[gi].bytes), static_cast<unsigned long long>(R.g[gi].hash), R.g[gi].unreadable ? (" (" + std::to_string(R.g[gi].unreadable) + " unreadable)").c_str() : "");
+    if (g_fcs.verdict == 2) {
+        logf("filecheck: %s - verify the game files (Steam), then delete files a mod left behind (verify keeps extra files), or install the same mods on both PCs; the simulation can go out of step",
+             fc_diff_words(g_fcs.diff, 200).c_str());
+        if (g_fc_listed_gen != M.gen) { g_fc_listed_gen = M.gen; g_fc_listed = 0; }
+        if (g_fcs.diff & ~g_fc_listed) { fc_log_folders(g_fcs.diff & ~g_fc_listed); g_fc_listed |= g_fcs.diff; }
+    }
+}
+// The panel's lines (text, colour kind 0 grey / 1 green / 2 red-orange), 40 characters at most, 6 lines
+// at most. Empty when there is nothing to say.
+void fc_panel_lines(std::vector<std::pair<std::string, int>>& out) {
+    out.clear();
+    FcPrint M = fc_mine();
+    const FcPrint& R = g_fcs.peer;
+    bool running = g_fc_running.load() != 0;
+    char b[64];
+    if (g_fcs.verdict == 1) { out.push_back({"GAME FILES: SAME ON BOTH PCS", 1}); return; }
+    if (g_fcs.verdict == 3) {
+        out.push_back({"GAME FILES NOT COMPARED:", 2});
+        out.push_back({M.status == 2 ? "FILECHECK 0 ON THIS PC" : R.status == 2 ? "FILECHECK 0 ON THE OTHER PC" : M.status != 1 ? "THE CHECK FAILED ON THIS PC" : "THE CHECK FAILED ON THE OTHER PC", 2});
+        return;
+    }
+    if (g_fcs.verdict == 2) {
+        out.push_back({"GAME FILES DIFFER:", 2});
+        std::vector<int> gs;
+        for (int gi = 0; gi < kFcGroups; ++gi) if (g_fcs.diff & (1u << gi)) gs.push_back(gi);
+        size_t shown = gs.size() <= 4 ? gs.size() : 3;
+        for (size_t i = 0; i < shown; ++i) {
+            int gi = gs[i];
+            if ((g_fcs.unsure >> gi) & 1)
+                std::snprintf(b, sizeof b, "%s: FILES NOT READABLE (%s)", kFcDefs[gi].word, M.g[gi].unreadable && R.g[gi].unreadable ? "BOTH" : M.g[gi].unreadable ? "HERE" : "THERE");
+            else if (M.g[gi].files != R.g[gi].files)
+                std::snprintf(b, sizeof b, "%s: %u FILES HERE, %u THERE", kFcDefs[gi].word, M.g[gi].files, R.g[gi].files);
+            else std::snprintf(b, sizeof b, "%s: CHANGED FILES", kFcDefs[gi].word);
+            out.push_back({b, 2});
+        }
+        if (shown < gs.size()) {
+            std::string more = "+" + std::to_string(gs.size() - shown) + " MORE:";
+            for (size_t i = shown; i < gs.size(); ++i) more += (i == shown ? " " : ", ") + std::string(kFcDefs[gs[i]].word);
+            out.push_back({more, 2});
+        }
+        out.push_back({g_fcs.diff == g_fcs.unsure ? "SEE THE LOG (FILECHECK LINES)" : "VERIFY GAME FILES, DELETE MOD LEFTOVERS", 0});
+        return;
+    }
+    if (M.status == 0 || running) out.push_back({"GAME FILES: CHECKING THIS PC...", 0});
+    else if (g_lobby_state == 3 || g_lobby_state == 4) out.push_back({"GAME FILES: WAITING FOR THE OTHER PC", 0});
+}
 // Handshake trace: NEWGAME / LOADGO / ACK / BYE sent and received, the first of each (type, seq) and
 // every 10th repeat (a lost LOADGO once left the guest on the menu while the host started alone).
 void lobby_trace(const char* dir, uint8_t type, int seq) {
@@ -15404,6 +15870,8 @@ void lobby_send(uint8_t type, const char* text = "") {
     if (type == LP_HELLO) g_guest_hooks = sim_hook_mask();   // the guest's own mask rides with its settings
     if (type == LP_WELCOME) g_analog_src = static_cast<int>(at<uint32_t>(0x85293C));   // analogmode: the host's own value, sent and used by both
     if (type == LP_HELLO || type == LP_WELCOME) out += sim_settings_text(type == LP_HELLO);   // extra payload: settings
+    if (type == LP_HELLO) { std::string fc = fc_text(fc_mine()); if (!fc.empty()) { out += '\0'; out += fc; } }   // filecheck: the guest's fingerprint (once done)
+    if (type == LP_REJECT) out += fc_text(fc_mine());   // filecheck: the host's, so a guest refused for its files sees which differ
     net_tx(out.data(), static_cast<int>(out.size()));
     lobby_trace("tx", type, p.seq);
     g_lobby_last_tx = GetTickCount64();
@@ -15475,6 +15943,7 @@ void lobby_start(bool host) {
     session_disconnect();   // an earlier session's peer must not filter this one's HELLO
     g_refused_since = 0; g_bye_left = 0;   // nor may its last BYEs reach the new peer
     g_name[host ? 0 : 1] = g_my_name; g_name[host ? 1 : 0].clear();   // this player's name goes out in HELLO / WELCOME
+    fc_session_reset();   // filecheck: an earlier peer's fingerprint and verdict are not this one's
     if (!host) { extern void p2_random_pick(); p2_random_pick(); }
     int port = std::atoi(g_lobby_port.c_str());
     if (port <= 0 || port > 65535) { g_lobby_msg = "BAD PORT"; return; }
@@ -15513,6 +15982,122 @@ void lobby_connected(int role) {
     g_lobby_msg = role == 1 ? "PLAYER 2 JOINED" : "WAITING FOR THE HOST";
     logf("lobby: connected as %s", role == 1 ? "host (P1)" : "guest (P2)");
 }
+// ---- filecheck: the exchange (see "game file check") ----------------------------------------------
+// LP_FILES: seq = the sender's fingerprint generation (0: not done yet), proc = session nonce,
+// arg[0] 1 / blk6 = the generation of the receiver's fingerprint the sender holds, arg[1] 1 = the
+// sender does not know yet that the receiver holds its fingerprint (answer me); extra = fc_text.
+void fc_send() {
+    if (g_sock == INVALID_SOCKET) return;
+    FcPrint M = fc_mine();
+    LobbyPacket p{}; p.magic = kLobbyMagic; p.type = LP_FILES; p.proto = kLobbyProto; p.build = lobby_build();
+    p.seq = static_cast<int32_t>(M.status ? M.gen : 0); p.proc = static_cast<int32_t>(g_session_nonce);
+    p.arg[0] = g_fcs.peer_have ? 1 : 0; p.blk6 = g_fcs.peer_have ? g_fcs.peer.gen : 0;
+    p.arg[1] = M.status && g_fcs.acked_gen != M.gen ? 1 : 0;
+    std::string out(reinterpret_cast<const char*>(&p), sizeof p);
+    out += fc_text(M);
+    net_tx(out.data(), static_cast<int>(out.size()));
+    g_fcs.last_tx = GetTickCount64(); g_fcs.ack_due = false;
+}
+// A fingerprint text from the peer (LP_FILES, HELLO's tail after the NUL, REJECT): 0 none, 1 the one
+// already held, 2 a new one.
+int fc_take_peer(const char* text, size_t n) {
+    FcPrint P;
+    if (!text || !n || !fc_parse(text, n, P)) return 0;
+    bool same = g_fcs.peer_have && fc_text(P) == fc_text(g_fcs.peer);
+    if (!same) { g_fcs.peer = P; g_fcs.peer_have = true; g_fcs.eval_peer = 0xFFFFFFFFu; }
+    fc_evaluate();
+    return same ? 1 : 2;
+}
+// HELLO's tail: the guest's fingerprint after the NUL that ends its settings text.
+int fc_take_hello(const char* extra, size_t extra_n) {
+    const char* nul = extra_n ? static_cast<const char*>(std::memchr(extra, 0, extra_n)) : nullptr;
+    if (!nul) return 0;
+    return fc_take_peer(nul + 1, extra_n - static_cast<size_t>(nul + 1 - extra));
+}
+bool files_handle(const LobbyPacket& p, const char* extra, size_t extra_n, bool from_peer) {
+    if (p.type != LP_FILES) return false;
+    if (!from_peer || (g_lobby_state < 2 && !g_session)) return true;
+    if (g_session_nonce && p.proc && static_cast<uint32_t>(p.proc) != g_session_nonce) return true;   // an earlier session's
+    int took = fc_take_peer(extra, extra_n);
+    if (took == 2 || (took && p.arg[1])) g_fcs.ack_due = true;   // answer a new one, or a sender still waiting for our word; else quiet
+    FcPrint M = fc_mine();
+    if (p.arg[0] && M.status && p.blk6 == M.gen) g_fcs.acked_gen = M.gen;
+    return true;
+}
+// The exchange: lobby_pump (title, connected) and chat_pump (every frame in a session, also once a
+// game runs: a game started before both fingerprints were in still gets the verdict and the chat line).
+void fc_pump(uint64_t now) {
+    fc_evaluate();
+    if (g_lobby_state != 3 && !g_session) return;
+    FcPrint M = fc_mine();
+    bool need = (M.status && g_fcs.acked_gen != M.gen) || g_fcs.ack_due;
+    if (need && now - g_fcs.last_tx >= (g_fcs.ack_due ? 50u : 300u)) fc_send();
+    // refuse (the host's filecheck 2) when the verdict came after WELCOME: end the connection while on the menu
+    if (g_lobby_state == 3 && g_ls_role == 1 && !g_fcs.refused) {
+        std::string why = fc_refuse_why(sizeof(LobbyPacket::text) - 1);
+        if (!why.empty()) {
+            g_fcs.refused = true;
+            logf("filecheck: refusing the player (filecheck 2): %s", why.c_str());
+            for (int i = 0; i < 3; ++i) lobby_send(LP_REJECT, why.c_str());
+            lobby_leave(g_fcs.verdict == 2 ? "REFUSED: GAME FILES DIFFER" : "REFUSED: GAME FILES NOT CHECKED");
+        }
+    }
+}
+// A game starting (lobby state 4): the files not compared yet (the result comes during the game: log,
+// chat line), or, on the host, a late "differ" filecheck 2 cannot refuse any more. Logged once each.
+void fc_late_note() {
+    if (g_lobby_state != 4) return;
+    if (g_fcs.verdict == 0 && !g_fcs.start_logged) {
+        g_fcs.start_logged = true;
+        FcPrint M = fc_mine();
+        logf("filecheck: a game is starting before the game files were compared (this PC %s, other PC's %s); the result comes during the game (log, chat line)",
+             M.status == 0 ? "still hashing" : "done", g_fcs.peer_have ? "in" : "not in yet");
+    }
+    if (g_ls_role == 1 && !g_fcs.refused && !g_fcs.late_logged) {
+        std::string why = fc_refuse_why(200);
+        if (!why.empty()) { g_fcs.late_logged = true; logf("filecheck: %s, but a game is already starting: filecheck 2 only warns now", why.c_str()); }
+    }
+}
+// The host's chat line on both screens once lockstep runs (chat_pump), once per lobby session.
+bool chat_send(const std::string& text, int kind, int preset, uint32_t sound);
+void fc_chat_pump(uint64_t now) {
+    fc_pump(now);
+    if (g_ls_role != 1 || !g_ls_active || g_fcs.verdict != 2 || g_fcs.chat_told) return;
+    g_fcs.chat_told = chat_send(fc_diff_words(g_fcs.diff, 40), 0, -1, 0xFFFFFFFFu);   // kNoSound; not sent (no socket this frame): next frame
+}
+void fc_state(Value& v) {
+    FcPrint M = fc_mine();
+    Value f = Value::object();
+    static const char* st[] = {"none", "ok", "off", "failed"};
+    static const char* vd[] = {"waiting", "same", "differ", "unchecked"};
+    f.set("mode", g_fc_mode); f.set("modeName", g_fc_mode == 0 ? "off" : g_fc_mode == 1 ? "warn" : "refuse");
+    f.set("running", g_fc_running.load() != 0); f.set("status", st[M.status & 3]); f.set("gen", M.gen); f.set("region", M.region); f.set("ms", M.ms);
+    f.set("fake", g_fc_fake);
+    f.set("peerHave", g_fcs.peer_have); f.set("peerStatus", g_fcs.peer_have ? st[g_fcs.peer.status & 3] : "none"); f.set("peerGen", g_fcs.peer.gen); f.set("peerRegion", g_fcs.peer.region); f.set("peerMs", g_fcs.peer.ms);
+    f.set("ackedGen", g_fcs.acked_gen); f.set("verdict", vd[g_fcs.verdict & 3]); f.set("refused", g_fcs.refused); f.set("chatTold", g_fcs.chat_told);
+    f.set("refuseWhy", fc_refuse_why(sizeof(LobbyPacket::text) - 1));
+    Value diff = Value::array(), unsure = Value::array(), groups = Value::array();
+    char b[24];
+    for (int gi = 0; gi < kFcGroups; ++gi) {
+        if (g_fcs.diff & (1u << gi)) diff.push(kFcDefs[gi].key);
+        if (g_fcs.unsure & (1u << gi)) unsure.push(kFcDefs[gi].key);
+        Value g = Value::object();
+        g.set("key", kFcDefs[gi].key); g.set("files", M.g[gi].files); g.set("bytes", static_cast<double>(M.g[gi].bytes));
+        std::snprintf(b, sizeof b, "%016llX", static_cast<unsigned long long>(M.g[gi].hash)); g.set("hash", std::string(b));
+        g.set("sampled", static_cast<double>(M.g[gi].sampled)); g.set("unreadable", M.g[gi].unreadable); g.set("ms", M.g[gi].ms);
+        if (g_fcs.peer_have) {
+            g.set("peerFiles", g_fcs.peer.g[gi].files); g.set("peerBytes", static_cast<double>(g_fcs.peer.g[gi].bytes)); g.set("peerUnreadable", g_fcs.peer.g[gi].unreadable);
+            std::snprintf(b, sizeof b, "%016llX", static_cast<unsigned long long>(g_fcs.peer.g[gi].hash)); g.set("peerHash", std::string(b));
+            g.set("same", g_fcs.peer.g[gi].hash == M.g[gi].hash);
+        }
+        groups.push(g);
+    }
+    f.set("differ", diff); f.set("unsure", unsure); f.set("groups", groups);
+    std::vector<std::pair<std::string, int>> lines; fc_panel_lines(lines);
+    Value pl = Value::array(); for (auto& l : lines) pl.push(l.first);
+    f.set("panel", pl);
+    v.set("filecheck", f);
+}
 // One received datagram: true when it was a lobby packet (handled here). The lockstep and idle
 // receive loops pass theirs through this too (from = nullptr: the peer), so a lobby packet that
 // arrives while they own the socket (NEWGAME resends, ACKs) is not lost, and the lobby's own drain
@@ -15537,6 +16122,7 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     if (session_handle(p, from_peer)) return true;   // STATUS, BYE (in game too), PING in game
     if (chat_handle(p, from_peer)) return true;      // CHAT, CHATACK (sessions only)
     if (fpparts_handle(p, extra, extra_n, from_peer)) return true;   // FPPARTS (sessions only; diagnostic)
+    if (files_handle(p, extra, extra_n, from_peer)) return true;     // FILES (filecheck)
     if (g_lobby_state == 0 && !(g_session && (p.type == LP_PING || p.type == LP_PONG))) return true;
     if (p.arg[3] == 0x5359 && (p.type == LP_BLOB || p.type == LP_BLOBACK || p.type == LP_LOADGO || p.type == LP_ACK)) return true;   // a resync's, not ours
     if (g_lobby_state == 1 && p.type == LP_HELLO && from) {
@@ -15546,6 +16132,12 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
         else if (p.build != lobby_build()) std::snprintf(why, sizeof why, "DIFFERENT MOD BUILD");
         else if (p.region != lobby_region()) std::snprintf(why, sizeof why, "DIFFERENT GAME REGION");
         else if (p.swap != lobby_swap()) std::snprintf(why, sizeof why, "DIFFERENT CONFIRM BUTTON SETTING");
+        fc_session_reset();   // filecheck: a player refused for another reason leaves no fingerprint behind
+        if (!why[0]) {   // the guest's fingerprint, when its HELLO has one; filecheck 2 refuses files that differ or were not checked
+            fc_take_hello(extra, extra_n);
+            std::string fw = fc_refuse_why(sizeof why - 1);
+            if (!fw.empty()) { std::snprintf(why, sizeof why, "%s", fw.c_str()); g_lobby_msg = g_fcs.verdict == 2 ? "REFUSED A PLAYER: GAME FILES DIFFER" : "REFUSED A PLAYER: FILES NOT CHECKED"; }
+        }
         if (why[0]) { lobby_send(LP_REJECT, why); logf("lobby: rejected a player: %s", why); return true; }
         g_guest_hooks = -1;
         sim_settings_apply(extra, extra_n, true);
@@ -15557,9 +16149,16 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     if (from && !(from->sin_addr.s_addr == g_peer.sin_addr.s_addr && from->sin_port == g_peer.sin_port)) return true;
     g_lobby_last_rx = GetTickCount64();
     switch (p.type) {
-    case LP_HELLO: if (g_lobby_state == 3 && g_ls_role == 1) lobby_send(LP_WELCOME); break;   // our WELCOME was lost
+    case LP_HELLO: if (g_lobby_state == 3 && g_ls_role == 1) { if (!g_fcs.peer_have) fc_take_hello(extra, extra_n); lobby_send(LP_WELCOME); } break;   // our WELCOME was lost
     case LP_WELCOME: if (g_lobby_state == 2) { sim_settings_apply(extra, extra_n, false); g_session_nonce = static_cast<uint32_t>(p.proc); lobby_connected(2); } break;
-    case LP_REJECT: if (g_lobby_state == 2) { g_lobby_state = 0; g_lobby_msg = std::string("REJECTED: ") + p.text; logf("lobby: rejected: %s", p.text); } break;
+    case LP_REJECT:
+        if (g_lobby_state == 2) { if (!std::strncmp(p.text, "GAME FILES", 10)) fc_take_peer(extra, extra_n); g_lobby_state = 0; g_lobby_msg = std::string("REJECTED: ") + p.text; logf("lobby: rejected: %s", p.text); }
+        else if (g_lobby_state == 3 && g_ls_role == 2) {   // filecheck 2: the host refused after WELCOME (a late fingerprint)
+            if (!std::strncmp(p.text, "GAME FILES", 10)) fc_take_peer(extra, extra_n);
+            logf("lobby: rejected after joining: %s", p.text);
+            lobby_leave((std::string("REJECTED: ") + p.text).c_str());
+        }
+        break;
     case LP_PING: g_pong_echo = p.seq; lobby_send(LP_PONG); break;
     case LP_PONG: rtt_take_pong(p.seq); break;
     case LP_BYE: if (g_lobby_state >= 1 && g_lobby_state <= 3) lobby_leave(g_ls_role == 1 ? "PLAYER 2 LEFT" : "THE HOST LEFT"); break;
@@ -15616,6 +16215,7 @@ void lobby_pump() {
         fl = sizeof from;
     }
     uint64_t now = GetTickCount64();
+    fc_pump(now); fc_late_note();   // filecheck: the exchange, a refusal after WELCOME
     if (g_lobby_state == 2 && now - g_lobby_last_tx > 500) lobby_send(LP_HELLO);
     // On the title: 10 s without a packet, or 3 s of "connection refused" with nothing valid since
     // (the peer's port is closed: no game there, or it was closed; reported on the connected socket).
@@ -16674,11 +17274,16 @@ void lobby_draw() {
             std::snprintf(line, sizeof line, "PING %d MS  INPUT DELAY P1 %d P2 %d%s", rtt_pct(50), host_delay(), g_ls_role == 1 ? std::max(1, auto_delay()) : guest_delay(), g_delay_explicit ? " (SET)" : g_ls_role == 1 ? " (AUTO)" : "");
             lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
         }
+        if (g_lobby_state != 0 || g_fcs.verdict) {   // filecheck: the game files on both PCs
+            std::vector<std::pair<std::string, int>> fl; fc_panel_lines(fl);
+            for (auto& [t, k] : fl) { lobby_text(x, y, k == 2 ? 0x80 : 0x60, k == 2 ? 0x60 : k == 1 ? 0x80 : 0x70, k == 2 ? 0x40 : k == 1 ? 0x60 : 0x70, t.c_str()); y += 16; }
+        }
         lobby_text(x, y + 8, 0x50, 0x50, 0x50, g_lobby_row == ROW_LOOK && g_lobby_state == 0 ? "UP/DOWN: ROW   CONFIRM: LIST" : "UP/DOWN: ROW   LEFT/RIGHT: CHANGE");
         lobby_text(x, y + 24, 0x50, 0x50, 0x50, g_name_edit ? "TYPE THE NAME   ENTER: OK   ESC: UNDO" : "KEYBOARD: DIGITS . BACKSPACE");
         lobby_text(x, y + 40, 0x50, 0x50, 0x50, "F8 / SELECT: CLOSE");
     } else if (status) {
         lobby_text(300, 330, 0x60, 0x80, 0x60, (std::string("CO-OP: ") + g_lobby_msg).c_str());
+        if (g_fcs.verdict == 2) lobby_text(300, 346, 0x80, 0x60, 0x40, fc_diff_words(g_fcs.diff, 44).c_str());   // filecheck (details on the panel)
     } else if (hint) {   // (chat alone reaches here too)
         lobby_text(300, 330, 0x50, 0x50, 0x50, "F8 / SELECT: CO-OP");
     }
@@ -16892,6 +17497,7 @@ bool chat_send(const std::string& text, int kind, int preset, uint32_t sound) {
     return true;
 }
 void chat_pump(uint64_t now) {   // session_tick, every frame in a session
+    fc_chat_pump(now);   // filecheck: the exchange in a session; the host says on both screens that the game files differ (once lockstep runs)
     { extern bool g_vfmt_chat; if (g_vfmt_chat) { g_vfmt_chat = false; chat_send("VOICE FILES DIFFER: AUDIO MOD/LANGUAGE?", 0, -1, kNoSound); } }   // voicefmt: on both screens (the guest detects it)
     for (size_t i = 0; i < g_chat_out.size();) {
         ChatOut& o = g_chat_out[i];
@@ -22207,6 +22813,41 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("writes", static_cast<double>(g_name_writes));
         return v;
     });
+    // Game file check (see "game file check"): {recompute?, fake?: "voice,scripts" | "" (test: send those
+    // groups' hashes flipped, to see a mismatch with identical files), mode?: 0..2}; returns the filecheck state.
+    s.Register("files.check", [](const Value& p) {
+        Value r = Value::object();
+        if (!p.get("mode").isNull()) { g_fc_mode = std::clamp(static_cast<int>(p.get("mode").asNumber(g_fc_mode)), 0, 2); logf("test: filecheck mode %d", g_fc_mode); }
+        if (p.get("fake").isString()) {
+            std::string f = p.get("fake").asString(); uint32_t m = 0;
+            for (int gi = 0; gi < kFcGroups; ++gi) if (f.find(kFcDefs[gi].key) != std::string::npos) m |= 1u << gi;
+            if (m != g_fc_fake) {
+                g_fc_fake = m;
+                AcquireSRWLockExclusive(&g_fc_lock); if (g_fc_mine.status) g_fc_mine.gen = ++g_fc_gen; ReleaseSRWLockExclusive(&g_fc_lock);   // a new generation: the peer takes it again
+                logf("test: filecheck fake %X (%s)", m, f.c_str());
+            }
+        }
+        if (p.get("recompute").asBool(false)) {   // not while a game runs (its stream reads come first)
+            bool st = !g_ls_active && fc_start(); r.set("started", st);
+            logf("test: filecheck recompute %s", st ? "started" : g_ls_active ? "skipped (a game is running)" : g_fc_mode == 0 ? "skipped (filecheck 0)" : "skipped (a run is going)");
+        }
+        fc_state(r);
+        return r.get("filecheck");
+    });
+    s.Register("files.dump", [](const Value& p) {   // {group, max?}: the last run's entries of a group to the log (to diff two PCs' logs)
+        std::string key = p.get("group").asString("");
+        int gi = -1;
+        for (int i = 0; i < kFcGroups; ++i) if (key == kFcDefs[i].key) gi = i;
+        if (gi < 0) throw coopbridge::Error(-32602, "group: scripts, stages, models, motion, voice, cutscenes or movies");
+        size_t mx = static_cast<size_t>(std::max(0.0, p.get("max").asNumber(100000)));
+        AcquireSRWLockShared(&g_fc_lock);
+        std::vector<FcFile> fl = g_fc_files[gi];
+        ReleaseSRWLockShared(&g_fc_lock);
+        logf("filecheck dump: %s, %zu files", kFcDefs[gi].key, fl.size());
+        size_t n = 0;
+        for (auto& f : fl) { if (n++ >= mx) break; logf("filecheck dump: %s %llu %016llX%s", f.rel.c_str(), static_cast<unsigned long long>(f.size), static_cast<unsigned long long>(f.sample), f.unreadable ? " unreadable" : ""); }
+        Value v = Value::object(); v.set("group", kFcDefs[gi].key); v.set("files", static_cast<double>(fl.size())); v.set("logged", static_cast<double>(std::min(n, fl.size()))); return v;
+    });
     s.Register("lobby.state", [](const Value&) {
         Value v = Value::object();
         char b[32];
@@ -22222,6 +22863,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("role", static_cast<double>(g_ls_role)); v.set("active", g_ls_active); v.set("draws", static_cast<double>(g_lobby_draws));
         v.set("nonce", static_cast<double>(g_session_nonce)); v.set("sockConnected", g_sock_connected); v.set("sockOpen", g_sock != INVALID_SOCKET);
         { extern std::string g_end_reason; v.set("endReason", g_end_reason); }
+        fc_state(v);   // filecheck
         std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(at<uint64_t>(0x1541068) - reinterpret_cast<uint64_t>(g_base))); v.set("fontUpd", std::string(b));
         std::snprintf(b, sizeof b, "%llX/%llX", static_cast<unsigned long long>(at<uint64_t>(0x15410C8)), static_cast<unsigned long long>(at<uint64_t>(0x15410D8))); v.set("fontBuf", std::string(b));
         v.set("keyF8", static_cast<double>(reinterpret_cast<int*>(g_base + 0x167D8D0)[0x77]));
@@ -22909,6 +23551,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("lockers", lockers_value()); // p2lockers: counters, each player's locker, the stage's lockers
         v.set("p2place", p2place_value());   // P2's placement on spawns (model switch, spawnplace) and the out-of-world guard (p2guard)
         session_state(v);
+        fc_state(v);   // filecheck: this PC's and the peer's game file fingerprints, the verdict
         return v;
     });
     // diagnostic (read-only for the game): latency instrumentation (see "latency instrumentation").
@@ -23254,6 +23897,7 @@ void fps_cap_wait() {
 }
 void hooked_frame() {
     g_tick_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    fc_flush_log();   // filecheck: the background run's log lines
     fps_cap_wait();   // test knob fpscap (off by default)   // the actor pass runs on this thread (readwait: only its polls are looked at)
     if (g_cam_follow_mode == 7) { cam6_wrap_p2(); if (g_p2) c7_wrap(); }
     cam6_restore();
@@ -23383,6 +24027,8 @@ DWORD WINAPI worker(LPVOID) {
     upnp_register(server);
     net_load_config(dir);
     { void lobby_prefs_load(const std::wstring&); lobby_prefs_load(dir); }
+    { bool started = fc_start(); logf("filecheck: mode %d (%s)%s", g_fc_mode, g_fc_mode == 0 ? "off" : g_fc_mode == 1 ? "warn" : "refuse",
+                                                                   started ? "; fingerprinting the game files in the background once the game runs" : ""); }
     if (g_ls_role) g_fixed_time = true;   // lockstep needs one clock step per tick
     logf("net: %s; lockstep %s, delay %d, host delay %d, P2 spawn tick %d", g_net_info.c_str(), g_ls_role == 1 ? "host" : g_ls_role == 2 ? "guest" : "off", g_ls_delay, host_delay(), g_ls_spawn_tick);
     static const unsigned char padpost_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x45, 0x33, 0xDB};
