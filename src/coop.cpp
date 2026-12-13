@@ -642,6 +642,203 @@ int hooked_confreturn() {   // 0x74280
     return r;
 }
 
+// ---- The cold (p2cold: shared setting, default on; sim hook bit SH_P2COLD) ---------------------
+// The game's cold (VERIFIED in text_1000.bin): the state block's +0x108 (int16, 1 = has a cold),
+// +0x10A (int16, the sneeze interval in resting player updates), +0x10C (int32, cleared by the cure)
+// and +0x110 (int32, +0x138 taken when the cold starts; +0x138 is a world field) are per player
+// (kBlockPlayerRanges {0xFA, 0x20}); status [0x1552098] bit 59 is the live "cold" bit. The GCL
+// commands: catch cold 0x515E30 (hash 0x5BFE1D: -t sets +0x10A = (300 / (5 or 6)) * t, the only
+// store to +0x10A in .text; sets bit 59, +0x110 if +0x108 was 0, +0x108 = 1), cure 0x515DF0 (hash
+// 0x3D3B06: clears bit 59, +0x108, +0x10C; also called by the item menus' Cold Medicine use at
+// 0x1ED16D / 0x1EF977, which test bit 59 first), register the sneeze plugin 0x515EC0 (0x08BFFC),
+// sneeze soon 0x515EF0 (0x27E580: count = interval). The plugin 0x515BF0 runs in each player's update
+// (list [0x17DF748]): +0x108 == 1 with bit 59 clear sets bit 59; with bit 59 set it counts resting
+// updates in [0x16E8BB0] (actions 0x42D644 / 0x1E7764 / 0xA5D059, no alert, no demo) and starts the
+// sneeze action 0x515F10 when ++count >= +0x10A. The sneeze sets status bits 25 / 26 every update,
+// which zero the weapon / item menus' held count (menu+0x40; a menu opens at 12).
+// The bug (real session 1, w01a): P2's constructor runs on P1's globals, so P2's status took P1's
+// bit 59 (P1 had just caught a cold), while p2_persist_restore gave P2 its own +0x108 = 0 and
+// +0x10A = 0 (no catch-cold ever ran with P2's block live). With bit 59 set and an interval of 0
+// P2's plugin started a new sneeze on the first resting update after each one, and the sneeze kept
+// the item menu (and the medicine in it) shut until a knock-down (not a resting action) broke it.
+// p2cold: (1) at P2's spawn, bit 59 stays only when P2's own +0x108 is 1, and P2's sneeze flag and
+// count ([0x16E8BAC], [0x16E8BB0]) start at 0; (2) a team cold: when the game's catch-cold runs on
+// P1 (outside P2's swap), P2 catches it too: P2's +0x108 = 1, P1's interval, +0x110 as the game sets
+// it, bit 59 in P2's saved status (P2's block: g_p2_saved.block, or the persisted copy while P2 is
+// torn down; with neither, P2's next spawn copies P1's block, the cold included); (3) a script's cure
+// (any caller of 0x515DF0 but the item menus, outside P2's swap) cures P2 too, while a player's
+// Cold Medicine cures only that player (P2's runs in its swapped item menu, on its own state).
+// Both hooks run at the same point of the tick on both copies (the command's script, the menu's
+// update); a copy without them (an older build) turns p2cold off on both (sim_hooks_agree).
+bool g_p2_cold = true;
+SafetyHookInline g_catchcold_hook, g_curecold_hook;
+constexpr uint64_t kColdBit = 0x0800000000000000ull;   // status [0x1552098] bit 59
+bool cold_hooked() { return g_catchcold_hook && g_curecold_hook; }
+struct ColdCounters { uint64_t catches = 0, catches_p2 = 0, cures = 0, cures_p2 = 0, medicine[2] = {0, 0}, sneezes[2] = {0, 0}, spawn_cleared = 0; };
+ColdCounters g_cold;
+uint32_t g_cold_prev_flag[2] = {0, 0};   // diag: each player's [0x16E8BAC] after its last update
+int g_cold_logs = 0;
+// P2's block for the cold fields: its swapped-out copy while P2 exists, else the persisted copy.
+unsigned char* p2_cold_block() {
+    if (g_p2) return g_p2_saved.block;
+    return g_p2_persist_on && g_p2_persist_ok && !g_block_swap_full ? g_p2_persist : nullptr;
+}
+int16_t blk16(const unsigned char* b, uint32_t o) { int16_t v; std::memcpy(&v, b + o, 2); return v; }
+void p2_status_cold(bool on) {
+    if (!g_p2) return;
+    if (auto* st = p2_saved_global(0x1552098)) { uint64_t v; std::memcpy(&v, st, 8); v = on ? v | kColdBit : v & ~kColdBit; std::memcpy(st, &v, 8); }
+}
+// P2 catches a cold as the game's command does, with interval iv (> 0) and the start stamp +0x138.
+// An interval <= 0 (P1 caught it without -t and never had one) would make P2 sneeze on every resting
+// update, the reported loop: P2 then keeps its own interval if it has one, else does not catch it.
+void cold_catch_p2(int16_t iv, const char* why) {
+    unsigned char* live = state_block();
+    unsigned char* b = p2_cold_block();
+    if (!live || !b) { logf("cold: %s: no P2 state (P2's next spawn takes P1's block, the cold included)", why); return; }
+    int16_t was = blk16(b, 0x108);
+    if (iv <= 0) iv = blk16(b, 0x10A);
+    if (iv <= 0) { logf("cold: %s: no sneeze interval (P1's and P2's <= 0); P2 does not catch the cold (had %d)", why, was); return; }
+    if (was == 0) std::memcpy(b + 0x110, live + 0x138, 4);
+    std::memcpy(b + 0x10A, &iv, 2);
+    int16_t one = 1; std::memcpy(b + 0x108, &one, 2);
+    p2_status_cold(true);
+    ++g_cold.catches_p2;
+    if (was != 1 || g_cold.catches_p2 <= 60) logf("cold: %s: P2 catches the cold too (had %d), interval %d, %s, at epoch %u tick %u", why, was, iv, g_p2 ? "P2 block" : "persisted copy", g_ls_epoch, g_ls_T);
+}
+void cold_cure_p2(const char* why) {
+    unsigned char* b = p2_cold_block();
+    if (!b) { logf("cold: %s: no P2 state to cure", why); return; }
+    int16_t was = blk16(b, 0x108), z16 = 0; int32_t z32 = 0;
+    std::memcpy(b + 0x108, &z16, 2); std::memcpy(b + 0x10C, &z32, 4);
+    p2_status_cold(false);
+    ++g_cold.cures_p2;
+    logf("cold: %s: P2 cured too (had %d), %s, at epoch %u tick %u", why, was, g_p2 ? "P2 block" : "persisted copy", g_ls_epoch, g_ls_T);
+}
+int64_t hooked_catchcold(void* a, void* b) {   // 0x515E30, the GCL catch-cold command
+    int64_t r = g_catchcold_hook.call<int64_t>(a, b);
+    ++g_cold.catches;
+    unsigned char* live = state_block();
+    if (!g_p2_cold || !live) return r;
+    if (g_p2_swapped) { if (g_cold.catches <= 60) logf("cold: catch-cold ran with P2's state live (P2 caught it, P1 did not), tick %u", g_ls_T); return r; }
+    int16_t iv = blk16(live, 0x10A);
+    if (g_cold.catches <= 60) logf("cold: P1 catches a cold (catch-cold command), interval %d, at epoch %u tick %u", iv, g_ls_epoch, g_ls_T);
+    cold_catch_p2(iv, "catch-cold command");
+    return r;
+}
+int64_t hooked_curecold(void* a, void* b) {   // 0x515DF0 (leaf): the cure, from the GCL or the item menus
+    uint32_t ra = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(g_base));
+    int64_t r = g_curecold_hook.call<int64_t>(a, b);
+    ++g_cold.cures;
+    bool menu = ra == 0x1ED172 || ra == 0x1EF97C;   // after the calls at 0x1ED16D / 0x1EF977: Cold Medicine used
+    if (menu) ++g_cold.medicine[g_p2_swapped ? 1 : 0];
+    if (menu || g_p2_swapped) {
+        logf("cold: P%d cured (%s, caller %X) at epoch %u tick %u; the other player keeps its own cold", g_p2_swapped ? 2 : 1,
+             menu ? "Cold Medicine" : "cure command", ra, g_ls_epoch, g_ls_T);
+        return r;
+    }
+    logf("cold: P1 cured by the cure command (caller %X) at epoch %u tick %u", ra, g_ls_epoch, g_ls_T);
+    if (g_p2_cold) cold_cure_p2("cure command");
+    return r;
+}
+// At P2's spawn (after p2_persist_restore): P2's bit 59 only with its own cold; no sneeze running.
+uint64_t cold_spawn_status(uint64_t s2) {
+    if (!g_p2_cold) return s2;
+    unsigned char* live = state_block();
+    int16_t c2 = blk16(g_p2_saved.block, 0x108), i2 = blk16(g_p2_saved.block, 0x10A);
+    int16_t c1 = live ? blk16(live, 0x108) : -1, i1 = live ? blk16(live, 0x10A) : -1;
+    uint64_t out = s2;
+    if ((s2 & kColdBit) && c2 != 1) { out &= ~kColdBit; ++g_cold.spawn_cleared; }
+    if (auto* q = p2_saved_global(0x16E8BAC)) std::memset(q, 0, 8);   // sneeze flag and count (0x16E8BAC, 0x16E8BB0)
+    g_cold_prev_flag[1] = 0;   // diag
+    logf("P2 spawn: cold P1 +108 %d interval %d, P2 +108 %d interval %d; P2 status bit 59 %d -> %d%s", c1, i1, c2, i2,
+         (s2 & kColdBit) ? 1 : 0, (out & kColdBit) ? 1 : 0, (s2 & kColdBit) && !(out & kColdBit) ? " (P1's, not P2's cold: cleared)" : "");
+    if ((out & kColdBit) && c2 == 1 && i2 <= 0) logf("cold: P2 has a cold with interval %d: it will sneeze on every resting update", i2);
+    return out;
+}
+// diag (logs only): a sneeze start ([0x16E8BAC] 0 -> 1) of the player whose globals are live (k: 0 P1, 1 P2).
+void cold_watch(int k) {
+    uint32_t f = at<uint32_t>(0x16E8BAC);
+    if (f == 1 && g_cold_prev_flag[k] != 1) {
+        ++g_cold.sneezes[k];
+        if (g_cold_logs < 300) {
+            ++g_cold_logs;
+            unsigned char* b = state_block();
+            logf("cold: P%d sneezes (%llu so far) at epoch %u tick %u: +108 %d, interval %d, count %d, status bit 59 %d", k + 1,
+                 static_cast<unsigned long long>(g_cold.sneezes[k]), g_ls_epoch, g_ls_T, b ? blk16(b, 0x108) : -1, b ? blk16(b, 0x10A) : -1,
+                 at<int32_t>(0x16E8BB0), (at<uint64_t>(0x1552098) & kColdBit) ? 1 : 0);
+        }
+    }
+    g_cold_prev_flag[k] = f;
+}
+// Test: a cold (bridge ls.cold {who 1|2, op "catch"|"cure", interval, team, tick}) at that lockstep tick
+// of this epoch, on both copies. catch: as the catch-cold command (interval > 0 sets +0x10A; 0 keeps
+// the player's own, or P1's / 300 when that is not > 0); who 1 with team 1 (default) then runs the
+// team rule as the hooked command does (p2cold on). cure: as the cure command for that player only.
+struct ColdReq { int who; bool catch_, team; int interval; uint32_t epoch, tick; };
+std::vector<ColdReq> g_cold_reqs;
+void ls_apply_colds() {
+    for (size_t i = 0; i < g_cold_reqs.size();) {
+        ColdReq q = g_cold_reqs[i];
+        if (q.epoch != g_ls_epoch) { g_cold_reqs.erase(g_cold_reqs.begin() + static_cast<long>(i)); continue; }
+        if (q.tick != g_ls_T) { ++i; continue; }
+        g_cold_reqs.erase(g_cold_reqs.begin() + static_cast<long>(i));
+        unsigned char* live = state_block();
+        if (!live) continue;
+        if (q.who == 2 && !g_p2) { logf("test: cold %s for P2 refused at tick %u: no P2", q.catch_ ? "catch" : "cure", g_ls_T); continue; }
+        if (q.catch_) {
+            int16_t iv = static_cast<int16_t>(q.interval);
+            if (iv <= 0) iv = blk16(q.who == 1 ? live : g_p2_saved.block, 0x10A);
+            if (iv <= 0) iv = blk16(live, 0x10A);
+            if (iv <= 0) iv = 300;
+            if (q.who == 1) {
+                if (blk16(live, 0x108) == 0) std::memcpy(live + 0x110, live + 0x138, 4);
+                std::memcpy(live + 0x10A, &iv, 2);
+                int16_t one = 1; std::memcpy(live + 0x108, &one, 2);
+                at<uint64_t>(0x1552098) |= kColdBit;
+                logf("test: P1 catches a cold, interval %d, at epoch %u tick %u", iv, g_ls_epoch, g_ls_T);
+                if (q.team && g_p2_cold) cold_catch_p2(iv, "test catch (team)");
+            } else cold_catch_p2(iv, "test catch");
+        } else if (q.who == 1) {
+            at<uint64_t>(0x1552098) &= ~kColdBit;
+            int16_t z16 = 0; int32_t z32 = 0; std::memcpy(live + 0x108, &z16, 2); std::memcpy(live + 0x10C, &z32, 4);
+            logf("test: P1 cured at epoch %u tick %u", g_ls_epoch, g_ls_T);
+        } else cold_cure_p2("test cure");
+    }
+}
+bool readable(uint64_t addr, size_t n);
+bool cold_plugin_registered() {   // the sneeze plugin's node 0x16E8B98 in the list [0x17DF748] (read-only walk)
+    auto* node = at<unsigned char*>(0x17DF748);
+    for (int n = 0; node && n < 256 && readable(reinterpret_cast<uint64_t>(node), 0x10); ++n, node = *reinterpret_cast<unsigned char**>(node + 8))
+        if (node == g_base + 0x16E8B98) return true;
+    return false;
+}
+Value cold_value() {   // ls.state "cold"
+    Value v = Value::object();
+    v.set("on", g_p2_cold); v.set("hooked", cold_hooked()); v.set("plugin", cold_plugin_registered());
+    v.set("catches", static_cast<double>(g_cold.catches)); v.set("catchesP2", static_cast<double>(g_cold.catches_p2));
+    v.set("cures", static_cast<double>(g_cold.cures)); v.set("curesP2", static_cast<double>(g_cold.cures_p2));
+    v.set("spawnCleared", static_cast<double>(g_cold.spawn_cleared));
+    Value ps = Value::array();
+    for (int k = 0; k < 2; ++k) {
+        Value p = Value::object();
+        const unsigned char* b = k == 0 ? state_block() : (g_p2_swapped ? nullptr : p2_cold_block());
+        uint64_t st = 0; int32_t flag = 0, cnt = 0;
+        if (k == 0) { st = at<uint64_t>(0x1552098); flag = at<int32_t>(0x16E8BAC); cnt = at<int32_t>(0x16E8BB0); }
+        else if (g_p2) {
+            if (auto* q = p2_saved_global(0x1552098)) std::memcpy(&st, q, 8);
+            if (auto* q = p2_saved_global(0x16E8BAC)) { std::memcpy(&flag, q, 4); std::memcpy(&cnt, q + 4, 4); }
+        }
+        p.set("present", k == 0 || g_p2 != nullptr);
+        p.set("cold", b ? static_cast<double>(blk16(b, 0x108)) : -1.0); p.set("interval", b ? static_cast<double>(blk16(b, 0x10A)) : -1.0);
+        p.set("bit59", (st & kColdBit) != 0); p.set("bits2526", static_cast<double>((st >> 25) & 3));
+        p.set("sneezing", static_cast<double>(flag)); p.set("count", static_cast<double>(cnt));
+        p.set("sneezes", static_cast<double>(g_cold.sneezes[k])); p.set("medicine", static_cast<double>(g_cold.medicine[k]));
+        ps.push(p);
+    }
+    v.set("players", ps);
+    return v;
+}
+
 // Runtime cv2 registration (step 1 of P2 models, config "p2cv2 <hash> <path>"): some models are in
 // an area's cache without the cv2 the player init needs (w14a has Pliskin's kms iro_def_mt under
 // 0x1A1AB0 but no 'c' entry). At tick p2cv2tick of each epoch, on both copies, the file is read from
@@ -2362,6 +2559,7 @@ void hooked_player_update(unsigned char* actor) {
         g_p2_updating = true;
         g_update_hook.call<void>(actor);
         g_p2_updating = false;
+        cold_watch(1);                 // diag (logs only): P2's sneeze starts
         if (sh) sh_collect(g_sh_p2);   // diag
         p2_adopt_equipment(actor);
         { size_t n0 = g_p2_prims.size(); p2_prims_note(pb); if (g_p2_prim_watch > 0) --g_p2_prim_watch; if (g_p2_prims.size() != n0) logf("P2 drawables: %zu so far", g_p2_prims.size()); }
@@ -2395,7 +2593,7 @@ void hooked_player_update(unsigned char* actor) {
     } else g_update_hook.call<void>(actor);
     if (sh) sh_collect(g_sh_p1);   // diag
     if (p1diag) { --g_p1_diag_updates; logf("P1 update diff:"); log_data_diff("p1upd", 120); }
-    if (actor && actor == at<unsigned char*>(kPlayerWorkRva)) hatch_after_p1_update(actor);   // p2hatch (sim state only)
+    if (actor && actor == at<unsigned char*>(kPlayerWorkRva)) { hatch_after_p1_update(actor); cold_watch(0); }   // p2hatch (sim state only); cold: diag (logs only)
     if (g_ls_role && actor && actor == at<unsigned char*>(kPlayerWorkRva)) exit_gate_after_p1(actor);
 }
 
@@ -4404,9 +4602,10 @@ Value p2_spawn(const Value& p) {
         uint64_t s1, s2, s1b, s2b;
         std::memcpy(&s1, g_p1_saved.globals + o98, 8); std::memcpy(&s2, g_p2_saved.globals + o98, 8);
         std::memcpy(&s1b, g_p1_saved.globals + o98 + 8, 8); std::memcpy(&s2b, g_p2_saved.globals + o98 + 8, 8);
-        if (!(s1 & 0x2000000000ull) && (s2 & 0x2000000000ull)) {   // P2 keeps P1's value of bit 37
-            uint64_t fixed = s2 & ~0x2000000000ull; std::memcpy(g_p2_saved.globals + o98, &fixed, 8);
-        }
+        uint64_t fixed = s2;
+        if (!(s1 & 0x2000000000ull) && (s2 & 0x2000000000ull)) fixed &= ~0x2000000000ull;   // P2 keeps P1's value of bit 37
+        fixed = cold_spawn_status(fixed);   // p2cold: bit 59 only with P2's own cold (see "The cold")
+        if (fixed != s2) std::memcpy(g_p2_saved.globals + o98, &fixed, 8);
         logf("P2 spawn: status [0x1552098] P1 %016llX P2 %016llX, [0x15520A0] P1 %016llX P2 %016llX",
              static_cast<unsigned long long>(s1), static_cast<unsigned long long>(s2), static_cast<unsigned long long>(s1b), static_cast<unsigned long long>(s2b));
     }
@@ -11784,6 +11983,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "fcstamp %d", &v) == 1) { extern bool g_fc_stamp; g_fc_stamp = v != 0; }   // shared (sim setting): Solidus' load-time frame-counter stamps set to the epoch's base (see fcstamp)
         else if (std::sscanf(line, "olgafc %d", &v) == 1) { extern bool g_olga_fc; g_olga_fc = v != 0; }   // shared (sim setting): Olga's frame-counter-gated counters set back to their no-boundary values at the epoch start (see olgafc)
         else if (std::sscanf(line, "revivedown %d", &v) == 1) { extern int g_revive_down; g_revive_down = v == 1 ? 1 : 0; }   // shared (sim setting): the forced down action, 0 thrown flat 0x524150, 1 lying flat 0x5206D0 (see revive)
+        else if (std::sscanf(line, "p2cold %d", &v) == 1) { extern bool g_p2_cold; g_p2_cold = v != 0; }   // shared (sim setting, default 1): P2's cold bit only with its own cold, team catch-cold / script cure (see "The cold")
         else if (std::sscanf(line, "revive %d", &v) == 1) { extern bool g_revive; g_revive = v != 0; }   // shared (sim setting, prototype, default 0): a player at life 0 goes down instead of dying (see revive)
         else if (std::sscanf(line, "fatsoft %d", &v) == 1) { extern bool g_fat_soft; g_fat_soft = v != 0; }   // shared (sim setting): Fatman's fixed firing hold and mid-behaviour decision points (see fatsoft)
         else if (std::sscanf(line, "olgadiag %d", &v) == 1) { extern int g_olga_diag; g_olga_diag = v; }   // diagnostic (this copy's log only): Olga's decision state (see olga_diag_tick)
@@ -14848,7 +15048,7 @@ enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, 
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
              SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_FLASHALIGN = 0x80000, SH_P2HATCH = 0x100000, SH_VOICESYNC = 0x200000,
              SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000, SH_FCSTAMP = 0x1000000, SH_FATSOFT = 0x2000000, SH_BUMP = 0x4000000,
-             SH_OLGAFC = 0x8000000, SH_REVIVE = 0x10000000 };
+             SH_OLGAFC = 0x8000000, SH_REVIVE = 0x10000000, SH_P2COLD = 0x20000000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -14898,6 +15098,7 @@ int sim_hook_mask() {
     m |= SH_FLASHALIGN;   // no hook: this build has flash_align
     m |= SH_FCSTAMP;      // no hook: this build has fc_stamp_align
     if (olga_hooked()) m |= SH_OLGAFC;   // olgafc: no hook of its own; with Olga's update hook (as olgaseed), which counts her updates outside lockstep for its log
+    if (cold_hooked()) m |= SH_P2COLD;   // p2cold: the catch-cold (0x515E30) and cure (0x515DF0) hooks, both or none
     if (revive_hooked()) m |= SH_REVIVE;   // revive: the life-decision mid hook (0x5412AF) and the action mid hook (0x522730), both or none
     if (fatman_hooked()) m |= SH_FATSOFT;   // fatsoft: Fatman's update hook (the rule runs in hooked_fatman)
     if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook) m |= SH_P2HATCH;   // see "P2 opens the hatches"
@@ -14922,7 +15123,7 @@ void sim_hooks_agree() {
                            {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false},
                            {SH_FCSTAMP, "fcstamp", &g_fc_stamp, false}, {SH_FATSOFT, "fatsoft", &g_fat_soft, false},
                            {SH_BUMP, "bump", nullptr, false, &g_bump}, {SH_OLGAFC, "olgafc", &g_olga_fc, false},
-                           {SH_REVIVE, "revive", &g_revive, false}};
+                           {SH_REVIVE, "revive", &g_revive, false}, {SH_P2COLD, "p2cold", &g_p2_cold, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -14938,9 +15139,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d, fcstamp %d, fatsoft %d, bump %d, olgafc %d, revive %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d, fcstamp %d, fatsoft %d, bump %d, olgafc %d, revive %d, p2cold %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0, g_fc_stamp ? 1 : 0, g_fat_soft ? 1 : 0, g_bump, g_olga_fc ? 1 : 0, g_revive ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0, g_fc_stamp ? 1 : 0, g_fat_soft ? 1 : 0, g_bump, g_olga_fc ? 1 : 0, g_revive ? 1 : 0, g_p2_cold ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -14952,6 +15153,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"twinretire", 'b', &g_twin_retire, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false}, {"flashalign", 'b', &g_flash_align, false},
         {"rng2early", 'b', &g_r2_early, false}, {"olgaseed", 'b', &g_olga_seed, false}, {"fcstamp", 'b', &g_fc_stamp, false}, {"olgafc", 'b', &g_olga_fc, false}, {"fatsoft", 'b', &g_fat_soft, false},
         {"revive", 'b', &g_revive, false}, {"revivedown", 'i', &g_revive_down, false},   // revive (prototype, see "revive")
+        {"p2cold", 'b', &g_p2_cold, false},   // p2cold (see "The cold")
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"bump", 'i', &g_bump, false}, {"bumpv", 'f', &g_bump_v, false}, {"bumpcool", 'i', &g_bump_cool, false}, {"bumpr", 'f', &g_bump_r, false},
@@ -18458,6 +18660,7 @@ void ls_pre_tick() {
     if (g_ls_active && g_bkill.have && g_ls_T >= g_bkill.tick) boss_kill_apply();   // the boss is defeated through its own damage apply (see "boss.kill")
     if (g_ls_active && !g_gear_reqs.empty()) ls_apply_gearloads();
     if (g_ls_active && !g_gives.empty()) ls_apply_gives();
+    if (g_ls_active && !g_cold_reqs.empty()) ls_apply_colds();   // test: ls.cold
     if (g_ls_active && !g_places.empty()) ls_apply_places();
     if (g_ls_active && g_wp.have && (g_wp.epoch != g_ls_epoch || g_ls_T >= g_wp.tick)) {
         if (g_wp.epoch != g_ls_epoch) logf("warp: '%s' for epoch %u dropped (now epoch %u)", g_wp.area, g_wp.epoch, g_ls_epoch);
@@ -20543,6 +20746,22 @@ void register_ls_methods(coopbridge::Server& s) {
         g_places.push_back(r);
         Value v = Value::object(); v.set("queued", true); v.set("epoch", static_cast<double>(r.epoch)); v.set("tick", static_cast<double>(r.tick)); v.set("now", static_cast<double>(g_ls_T)); return v;
     });
+    // test: {who 1|2, op "catch"|"cure", interval, team, tick}: a cold for that player at that tick of
+    // this epoch on both copies (ls_apply_colds; see "The cold"). Reply: queued, or refused.
+    s.Register("ls.cold", [](const Value& p) {
+        std::string op = p.get("op").asString("catch");
+        ColdReq q{static_cast<int>(p.get("who").asNumber(2)), op == "catch", p.get("team").asNumber(1) != 0,
+                  static_cast<int>(p.get("interval").asNumber(0)), g_ls_epoch, static_cast<uint32_t>(p.get("tick").asNumber(0))};
+        std::string why;
+        if (q.who != 1 && q.who != 2) why = "who must be 1 or 2";
+        else if (op != "catch" && op != "cure") why = "op must be catch or cure";
+        else if (q.interval < 0 || q.interval > 0x7FFF) why = "interval out of range";
+        if (!why.empty()) logf("test: ls.cold refused: %s", why.c_str());
+        else g_cold_reqs.push_back(q);
+        Value v = Value::object();
+        v.set("queued", why.empty()); v.set("refused", !why.empty()); v.set("reason", why);
+        v.set("epoch", static_cast<double>(q.epoch)); v.set("tick", static_cast<double>(q.tick)); v.set("now", static_cast<double>(g_ls_T)); return v;
+    });
     s.Register("ls.give", [](const Value& p) {
         GiveReq g{static_cast<int>(p.get("who").asNumber(1)), p.get("kind").asString("item") == "weapon" ? 0 : 1,
                   static_cast<int>(p.get("id").asNumber(0)), static_cast<int>(p.get("count").asNumber(1)), g_ls_epoch,
@@ -20987,6 +21206,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("splash", splash_value());       // p2splash: water-plane updates with P2's control appended, P2's crossings
         v.set("doorLedger", doorledger_value());   // doorledger: P2's enters the card doors counted, leaves turned off, forced updates
         v.set("hang", hang_value());           // p2hang: player-action traps run for P2 (p2ladder: the ladder traps among them)
+        v.set("cold", cold_value());           // p2cold: each player's cold fields, sneezes, medicine uses, the team catches / cures
         v.set("revive", revive_value());       // revive (prototype): each player's down state, action, life, counters, pending debug request
         v.set("hatch", hatch_value());         // p2hatch: P2's hatch push messages, opener renames, releases, the stage's door table
         v.set("lifts", lift_value());          // p2lift: elevator ticks held open for P2, departure / Strut lift ticks waiting for P2
@@ -21490,6 +21710,17 @@ DWORD WINAPI worker(LPVOID) {
         if (!g_confisc_hook || !g_confret_hook) { g_confisc_hook = {}; g_confret_hook = {}; }   // both or neither
         logf("inventory: confiscation hook (0x0747B0) %s, return hook (0x074280) %s%s", rc, rr,
              g_confisc_hook ? "" : "; P2 follows P1's confiscation through the inventory rule only");
+    }
+    {   // p2cold (see "The cold"). Byte checks (VERIFIED in text_1000.bin; MGSHDFix patterns: none overlap 0x515E30+24 / 0x515DF0+24):
+        // 0x515E30 (unwind entry at its start): sub rsp,28h; mov cl,74h; call 0xA73F0 (rel32 checked).
+        // 0x515DF0 (leaf, ret at 0x515E20): mov rax,0F7FFFFFFFFFFFFFFh; xor ecx,ecx; and [0x1552098],rax.
+        static const unsigned char catch_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0xB1, 0x74, 0xE8};
+        static const unsigned char cure_bytes[] = {0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF7, 0x33, 0xC9, 0x48, 0x21, 0x05};
+        int32_t rel; std::memcpy(&rel, g_base + 0x515E37, 4);
+        const char* rc = 0x515E3B + rel == 0x0A73F0 ? hook(g_catchcold_hook, 0x515E30, catch_bytes, sizeof catch_bytes, &hooked_catchcold) : "call target differs; not hooked";
+        const char* ru = hook_leaf(g_curecold_hook, 0x515DF0, cure_bytes, sizeof cure_bytes, 0x30, &hooked_curecold);
+        if (!cold_hooked()) { g_catchcold_hook = {}; g_curecold_hook = {}; }   // both or neither
+        logf("cold: catch-cold hook (0x515E30) %s, cure hook (0x515DF0) %s; p2cold %s", rc, ru, g_p2_cold ? "on" : "off");
     }
     static const unsigned char setcam_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9};
     logf("camera: set-current hook (0x014090) %s", hook(g_setcam_hook, 0x014090, setcam_bytes, sizeof setcam_bytes, &hooked_setcam));
