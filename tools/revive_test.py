@@ -1,13 +1,30 @@
 #!/usr/bin/env python3
-"""Revive prototype (phase 0) check on a running lockstep session: a player at life 0 goes down (thrown
-flat, then lying flat at life 1) instead of dying, stays down with its pad masked, and gets up on a debug
-revive, with 0 mismatching ticks. See coop.cpp "revive" and the scratchpad revive_design.md.
+"""Revive checks on a running lockstep session (see coop.cpp "revive" and the scratchpad revive_design.md).
+--test picks the check (default "debug", the phase-0 prototype check below):
+  debug  a player at life 0 goes down (thrown flat, then lying flat at life 1) instead of dying, stays down
+         with its pad masked, and gets up on a debug revive (ls.revive), with 0 mismatching ticks;
+  hold   the real revive, for each victim in --who: ls.kill the victim, check the HUD (life bar label
+         "DOWN nn" on both copies' gauges, the notice lines), ls.place the partner --offset units from the
+         victim (same tick on both copies), then the partner's own copy holds Triangle (pad.raw 0x10) for
+         --partial of the hold time first (the count must reset on release), then for the whole hold time
+         plus 1 s: the progress line shows, the partner's Triangle is masked (triMasked), the partner kneels
+         (kneels, only with "revivecrouch 1"; default 0; a note, not a failure), the victim gets up (get-up,
+         then stand) with life > 1, the "REVIVED" toast shows on both copies, 0 new mismatches, and the door
+         settle after the up (revive.gates.exitHold) clears within 3 s;
+  bleed  the victim (--who, first entry) goes down, ls.reviveBleed sets its bleed-out timer to --bleedticks
+         (same tick on both copies; the label counts down), and at 0 the vanilla death and GM_GameOver run on
+         both copies at the same tick (bleedouts + 1). The run stops at the game over (no CONTINUE pressed);
+  both   --who's first entry goes down, then the other player gets lethal damage while the partner is down:
+         it is not downed (refuse "partner down"), it dies the vanilla way and GM_GameOver runs on both
+         copies at the same tick for that player. The run stops at the game over.
 
 Needs: both copies in gameplay under lockstep with P2 present (host = game, guest = game2), e.g. after
-`lobby_test.py --load --up 1 --area w14a` (the w14a save has guards), and the shared setting "revive 1"
-in the host's plugins/mgs2coop_net.txt (the guest adopts the host's value; both builds must have the
-revive hooks, ls.state revive.hooked). Optional "revivedown 1" there: the down action is lying flat
-0x5206D0 instead of thrown flat 0x524150 (the fallback).
+`lobby_test.py --load --up 1 --area w14a` (the w14a save has guards). The shared setting "revive" is on
+by default (a "revive 0" line in the host's plugins/mgs2coop_net.txt turns it off; the guest adopts the
+host's value; both builds must have the revive hooks, ls.state revive.hooked). Optional "revivedown 1" there: the down action is lying flat
+0x5206D0 instead of thrown flat 0x524150 (the fallback). Since phase 1 a downed player bleeds out after
+"revivebleed" seconds (default 60): for a --hold longer than that put "revivebleed 0" (no bleed-out) in
+the host's config too, or the hold check fails with a game over.
 
 For each victim in --who (default "2,1": P2, then P1):
   1. optional --pose crouch | prone | run on the victim's copy (bot pads; never R1);
@@ -25,9 +42,12 @@ Then with --deathcheck: --deathwho (default 2) is killed again, and once down ls
 death and GM_GameOver must run on both copies (logged "gameover: GM_GameOver ... for P<who>"). The run
 stops there (the game-over screen is left to the caller; no CONTINUE is pressed).
 
-Usage: python3 -I revive_test.py [--who 2,1] [--hold 180] [--pose none|crouch|prone|run] [--lead 120]
-                                 [--life 0] [--mode press|action] [--button 10] [--deathcheck] [--deathwho 2]
-                                 [--area w14a]
+Usage: python3 -I revive_test.py [--test debug|hold|bleed|both] [--who 2,1] [--hold 180]
+                                 [--pose none|crouch|prone|run] [--lead 120] [--life 0] [--mode press|action]
+                                 [--button 10] [--deathcheck] [--deathwho 2] [--area w14a]
+                                 [--offset 150] [--partial 0.4] [--bleedticks 300]
+--hold is the debug test's time down (seconds); the hold test's time comes from the shared setting
+"revivehold" (ls.state revive.hold).
 Exit code 0 PASS, 1 FAIL, 2 setup problem."""
 import argparse
 import os
@@ -42,6 +62,7 @@ DOWN_ACTS = {"524150", "5206D0"}          # thrown flat, lying flat
 LYING = {"5206D0", "52B4C0"}              # lying flat, hit while lying (goes back to lying)
 UP_ACTS = {"538640", "51A790", "51AFE0"}  # get-up, stand base, prone base (low ceiling)
 CROSS = 0x40
+TRIANGLE = 0x10
 
 
 class Fail(Exception):
@@ -292,18 +313,276 @@ def deathcheck(cs, who, a, mm0, logpos):
     print(f"  vanilla game over for P{who} on both copies at tick {ticks_go[0]}: OK (stopped here; no CONTINUE pressed)", flush=True)
 
 
+def gauge_label(c, who):
+    """The victim's life bar label as the game draws it (hud.gauges: the gauge in the player's work)."""
+    for g in c.mod.call("hud.gauges")["gauges"]:
+        if g["owner"] == f"p{who}":
+            return g["name"]
+    return None
+
+
+def down_victim(cs, who, a, mm0, logpos):
+    """ls.kill the victim on both copies at the same tick; returns once it lies down (checked)."""
+    s0 = [st(c) for c in cs]
+    for c, s in zip(cs, s0):
+        if rv(s, who)["downed"]:
+            raise Fail(f"{c.game}: P{who} is already down")
+    T = max(ticks(cs)) + a.lead
+    for c in cs:
+        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', {'who': who, 'tick': T})}", flush=True)
+    wait_tick(cs, T)
+    poll_actions(cs, who, 10.0, LYING, "down")
+    check_down(cs, who, logpos, mm0)
+
+
+def check_hud_down(cs, who):
+    """Both copies: the victim's bar reads DOWN nn, the notice names the victim (or says YOU ARE DOWN on its own copy)."""
+    H, G = cs
+    t0 = time.time()
+    while True:
+        bad = []
+        for c in cs:
+            s = st(c)
+            hud = s["revive"]["hud"]
+            lab = gauge_label(c, who)
+            own = (c is H) == (who == 1)
+            want = "YOU ARE DOWN" if own else "IS DOWN - HOLD TRIANGLE"
+            print(f"  hud {c.game}: gauge P{who} '{lab}' label{who} '{hud[f'label{who}']}' notice '{hud['notice']}' urgent {hud['urgent']}", flush=True)
+            if not (lab or "").startswith("DOWN"):
+                bad.append(f"{c.game}: P{who}'s life bar reads '{lab}', not DOWN nn")
+            if want not in hud["notice"]:
+                bad.append(f"{c.game}: notice '{hud['notice']}' lacks '{want}'")
+        if not bad:
+            return
+        if time.time() - t0 > 3.0:
+            raise Fail("; ".join(bad))
+        time.sleep(0.5)
+
+
+def run_hold(cs, who, a, mm0, logpos):
+    """The real revive: the partner walks up (ls.place) and holds Triangle on its own copy."""
+    H, G = cs
+    r = 3 - who
+    rc = H if r == 1 else G
+    hold = int(st(H)["revive"]["hold"])
+    crouch = bool(st(H)["revive"].get("crouch", False))
+    print(f"== hold: P{who} down, P{r} revives it by holding Triangle {hold} ticks on {rc.game} (revivecrouch {int(crouch)})", flush=True)
+    down_victim(cs, who, a, mm0, logpos)
+    check_hud_down(cs, who)
+    for c in cs:
+        shot(c, f"hold_p{who}_down")
+    pos = [rv(st(c), who)["pos"] for c in cs]
+    if any(abs(pos[0][i] - pos[1][i]) > 1.0 for i in range(3)):
+        raise Fail(f"P{who}'s position differs between the copies: {pos}")
+    x, y, z = pos[0]
+    T = max(ticks(cs)) + a.lead
+    req = {"who": r, "x": x + a.offset, "y": y, "z": z, "tick": T}
+    for c in cs:
+        print(f"  {c.game} ls.place {c.mod.call('ls.place', req)}", flush=True)
+    wait_tick(cs, T + 20)
+    for c in cs:
+        s = st(c)
+        for _ in range(20):   # "freeze": a tick on which a player's update did not run (the count only waits); read again
+            if s["revive"]["progressWhy"] != "freeze":
+                break
+            time.sleep(0.1)
+            s = st(c)
+        rp, dp = rv(s, r)["pos"], rv(s, who)["pos"]
+        dist = ((rp[0] - dp[0]) ** 2 + (rp[2] - dp[2]) ** 2) ** 0.5
+        why = s["revive"]["progressWhy"]
+        print(f"  {c.game}: P{r} at {[round(v) for v in rp]}, {dist:.0f} from P{who} (reach {s['revive']['dist']:.0f}), progressWhy '{why}'", flush=True)
+        if why != "not held":
+            raise Setup(f"{c.game}: P{r} cannot revive here (progressWhy '{why}'; try another --offset or spot)")
+    g0 = {c.game: (rv(st(c), who), rv(st(c), r)) for c in cs}
+    if a.partial > 0:
+        n = max(1, int(hold * a.partial))
+        print(f"  partial hold: Triangle {n} ticks on {rc.game}, then released (the count must reset)", flush=True)
+        rc.re.call("pad.raw", {"buttons": f"{TRIANGLE:X}", "frames": n, "lx": 128, "ly": 128, "wait": True})
+        time.sleep(1.0)
+        for c in cs:
+            s = st(c)
+            pv, pr = rv(s, who), rv(s, r)
+            print(f"  {c.game}: progress {s['revive']['progress']:.0f} why '{s['revive']['progressWhy']}', P{r} progStarts {pr['progStarts']:.0f} progResets {pr['progResets']:.0f}", flush=True)
+            if not pv["downed"]:
+                raise Fail(f"{c.game}: P{who} got up after a partial hold of {n} of {hold} ticks")
+            if pr["progResets"] <= g0[c.game][1]["progResets"]:
+                raise Fail(f"{c.game}: P{r}'s count did not reset on release (progResets {pr['progResets']:.0f})")
+        g0 = {c.game: (rv(st(c), who), rv(st(c), r)) for c in cs}
+    print(f"  full hold: Triangle {hold + 60} ticks on {rc.game}", flush=True)
+    rc.re.call("pad.raw", {"buttons": f"{TRIANGLE:X}", "frames": hold + 60, "lx": 128, "ly": 128, "wait": False})
+    seen_prog = {c.game: 0 for c in cs}
+    seen_line = {c.game: "" for c in cs}
+    seen_toast = {c.game: "" for c in cs}
+    stance_r = {c.game: set() for c in cs}
+    acts = {c.game: [] for c in cs}
+    t0 = time.time()
+    while time.time() - t0 < hold / 60.0 + 14.0:
+        done = True
+        for c in cs:
+            s = st(c)
+            hud = s["revive"]["hud"]
+            seen_prog[c.game] = max(seen_prog[c.game], int(s["revive"]["progress"]))
+            if hud["progress"] and not seen_line[c.game]:
+                seen_line[c.game] = hud["progress"]
+            if "REVIVED" in hud["toast"]:
+                seen_toast[c.game] = hud["toast"]
+            stance_r[c.game].add(int(rv(s, r)["stance"]))
+            act = rv(s, who)["action"]
+            if not acts[c.game] or acts[c.game][-1] != act:
+                acts[c.game].append(act)
+            p = rv(s, who)
+            if p["downed"] or p["standSeen"] <= g0[c.game][0]["standSeen"] or not seen_toast[c.game]:
+                done = False
+        if done:
+            break
+        time.sleep(0.1)
+    for c in cs:
+        s = st(c)
+        p, pr = rv(s, who), rv(s, r)
+        print("  " + line(c, s, who), flush=True)
+        print(f"  {c.game}: max progress {seen_prog[c.game]} / {hold}, progress line '{seen_line[c.game]}', toast '{seen_toast[c.game]}', "
+              f"P{who} actions {' -> '.join(acts[c.game])}", flush=True)
+        print(f"  {c.game}: P{r} revives {g0[c.game][1]['revives']:.0f} -> {pr['revives']:.0f}, triMasked {g0[c.game][1]['triMasked']:.0f} -> {pr['triMasked']:.0f}, "
+              f"kneels {g0[c.game][1]['kneels']:.0f} -> {pr['kneels']:.0f} (kneelWhy '{pr['kneelWhy']}', stances seen {sorted(stance_r[c.game])})", flush=True)
+        if p["downed"]:
+            raise Fail(f"{c.game}: P{who} still down after the hold (progressWhy '{s['revive']['progressWhy']}')")
+        if pr["revives"] <= g0[c.game][1]["revives"]:
+            raise Fail(f"{c.game}: P{r}'s revives did not count up (upWhy '{p['upWhy']}')")
+        if p["standSeen"] <= g0[c.game][0]["standSeen"]:
+            raise Fail(f"{c.game}: P{who} no get-up then stand seen by the mod (actions {acts[c.game]})")
+        if int(p["life"]) <= 1:
+            raise Fail(f"{c.game}: P{who} life {p['life']:.0f} after the revive")
+        if pr["triMasked"] <= g0[c.game][1]["triMasked"]:
+            raise Fail(f"{c.game}: P{r}'s Triangle was never masked")
+        if not seen_line[c.game]:
+            raise Fail(f"{c.game}: no progress line seen during the hold")
+        if not seen_toast[c.game]:
+            raise Fail(f"{c.game}: no REVIVED toast seen")
+        if crouch and pr["kneels"] <= g0[c.game][1]["kneels"]:
+            print(f"  note: {c.game}: P{r} did not kneel (kneelWhy '{pr['kneelWhy']}')", flush=True)
+        if s["mismatches"] != mm0[c.game]:
+            raise Fail(f"{c.game}: mismatches {mm0[c.game]:.0f} -> {s['mismatches']:.0f}")
+        go = gameover_lines(c, logpos[c.game])
+        if go:
+            raise Fail(f"{c.game}: GM_GameOver ran: {go[0]}")
+        lab = gauge_label(c, who)
+        if (lab or "").startswith("DOWN"):
+            raise Fail(f"{c.game}: P{who}'s life bar still reads '{lab}' after the revive")
+    lifes = [int(rv(st(c), who)["life"]) for c in cs]
+    if len(set(lifes)) != 1:
+        raise Fail(f"P{who}'s life differs between the copies: {lifes}")
+    t0 = time.time()   # the exits wait a short settle after the up (review: the get-up ends first), then free
+    while time.time() - t0 < 3.0 and any(st(c)["revive"]["gates"].get("exitHold") for c in cs):
+        time.sleep(0.2)
+    held = [c.game for c in cs if st(c)["revive"]["gates"].get("exitHold")]
+    if held:
+        raise Fail(f"exits still held 3 s after the revive on {held}")
+    for c in cs:
+        shot(c, f"hold_p{who}_up")
+    print(f"  P{who} revived by P{r}'s hold: OK (life {lifes[0]})", flush=True)
+
+
+def wait_gameover(cs, who, since, secs):
+    t0 = time.time()
+    go = {}
+    while time.time() - t0 < secs:
+        go = {c.game: gameover_lines(c, since[c.game]) for c in cs}
+        if all(go.values()):
+            break
+        time.sleep(0.5)
+    for c in cs:
+        print(f"  {c.game}: {go[c.game][0].strip() if go.get(c.game) else 'no GM_GameOver logged'}", flush=True)
+        shot(c, f"p{who}_gameover")
+    if not all(go.values()):
+        raise Fail("GM_GameOver did not run on both copies")
+    if not all(f"for P{who}" in go[c.game][0] for c in cs):
+        raise Fail(f"GM_GameOver was not for P{who} on both copies")
+    tk = [go[c.game][0].split(" tick ")[-1].strip() for c in cs]
+    if len(set(tk)) != 1:
+        raise Fail(f"GM_GameOver ticks differ: {tk}")
+    return tk[0]
+
+
+def run_bleed(cs, who, a, mm0, logpos):
+    print(f"== bleed: P{who} down, bleed-out timer set to {a.bleedticks} ticks: the vanilla game over", flush=True)
+    if int(st(cs[0])["revive"]["bleedTicks"]) <= 0:
+        raise Setup("revivebleed is 0 on the host (no bleed-out): remove it or set a positive value")
+    down_victim(cs, who, a, mm0, logpos)
+    check_hud_down(cs, who)
+    g0 = {c.game: rv(st(c), who) for c in cs}
+    pos2 = {c.game: log_size(c.game) for c in cs}
+    T = max(ticks(cs)) + a.lead
+    send_both(cs, "ls.reviveBleed", {"who": who, "tick": T, "ticks": a.bleedticks})
+    wait_tick(cs, T + 5)
+    labels = {c.game: [] for c in cs}
+    t0 = time.time()
+    while time.time() - t0 < a.bleedticks / 60.0 + 3.0:
+        for c in cs:
+            s = st(c)
+            lab = s["revive"]["hud"][f"label{who}"]
+            if lab and (not labels[c.game] or labels[c.game][-1] != lab):
+                labels[c.game].append(lab)
+            if s["revive"]["hud"]["urgent"] and "urgent" not in labels[c.game]:
+                labels[c.game].append("urgent")
+        if any(gameover_lines(c, pos2[c.game]) for c in cs):
+            break
+        time.sleep(0.25)
+    for c in cs:
+        print(f"  {c.game}: labels seen {labels[c.game]}", flush=True)
+    tk = wait_gameover(cs, who, pos2, 20.0)
+    for c in cs:
+        s = st(c)
+        p = rv(s, who)
+        print("  " + line(c, s, who), flush=True)
+        if p["bleedouts"] <= g0[c.game]["bleedouts"]:
+            raise Fail(f"{c.game}: P{who} bleedouts did not count up (endWhy '{p['endWhy']}')")
+        if s["mismatches"] != mm0[c.game]:
+            raise Fail(f"{c.game}: mismatches {mm0[c.game]:.0f} -> {s['mismatches']:.0f}")
+        if len(labels[c.game]) < 2:
+            print(f"  note: {c.game}: the DOWN label did not visibly count down ({labels[c.game]})", flush=True)
+    print(f"  P{who} bled out: vanilla game over on both copies at tick {tk}: OK (stopped here; no CONTINUE pressed)", flush=True)
+
+
+def run_both(cs, who, a, mm0, logpos):
+    other = 3 - who
+    print(f"== both: P{who} down, then lethal damage to P{other}: no second down, the vanilla game over", flush=True)
+    down_victim(cs, who, a, mm0, logpos)
+    g0 = {c.game: rv(st(c), other) for c in cs}
+    pos2 = {c.game: log_size(c.game) for c in cs}
+    T = max(ticks(cs)) + a.lead
+    for c in cs:
+        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', {'who': other, 'tick': T})}", flush=True)
+    wait_tick(cs, T)
+    tk = wait_gameover(cs, other, pos2, 20.0)
+    for c in cs:
+        s = st(c)
+        p = rv(s, other)
+        print("  " + line(c, s, other), flush=True)
+        if p["downs"] != g0[c.game]["downs"]:
+            raise Fail(f"{c.game}: P{other} went down although P{who} was down")
+        if p["refuse"] != "partner down":
+            raise Fail(f"{c.game}: P{other} refuse '{p['refuse']}', not 'partner down'")
+        if s["mismatches"] != mm0[c.game]:
+            raise Fail(f"{c.game}: mismatches {mm0[c.game]:.0f} -> {s['mismatches']:.0f}")
+    print(f"  both down: vanilla game over for P{other} on both copies at tick {tk}: OK (stopped here; no CONTINUE pressed)", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--who", default="2,1", help="victims in order (comma list of 1 / 2)")
+    ap.add_argument("--test", default="debug", choices=("debug", "hold", "bleed", "both"), help="which check (see the docstring)")
+    ap.add_argument("--who", default="2,1", help="victims in order (comma list of 1 / 2; bleed / both use the first)")
     ap.add_argument("--hold", type=float, default=180.0, help="seconds to keep each victim down")
     ap.add_argument("--pose", default="none", choices=("none", "crouch", "prone", "run"))
     ap.add_argument("--lead", type=int, default=120, help="ticks between a request and its tick")
-    ap.add_argument("--life", type=int, default=0, help="life after the revive (0: the mod's default, 30 %% of max)")
+    ap.add_argument("--life", type=int, default=0, help="life after the revive (0: the mod's default, revivelife %% of max)")
     ap.add_argument("--mode", default="press", choices=("press", "action"), help="revive by one injected press (default) or the forced get-up action")
     ap.add_argument("--button", default="10", help="press mode: the button (hex PS2 bits; 10 = Triangle)")
     ap.add_argument("--deathcheck", action="store_true")
     ap.add_argument("--deathwho", type=int, default=2, choices=(1, 2))
     ap.add_argument("--area", default="w14a", help="the area both copies must be in ('' = any)")
+    ap.add_argument("--offset", type=float, default=150.0, help="hold: the partner is placed this far from the victim (x)")
+    ap.add_argument("--partial", type=float, default=0.4, help="hold: first hold this share of the hold time and release (0: skip)")
+    ap.add_argument("--bleedticks", type=int, default=300, help="bleed: the bleed-out timer set once the victim is down (ticks)")
     a = ap.parse_args()
     if a.lead < 40:
         print("--lead must be at least 40 ticks (a request is sent only 30 ticks or more before its tick)"); return 2
@@ -317,7 +596,7 @@ def main():
         if not (x["active"] and not x["dead"]):
             print(f"{c.game}: lockstep is not running"); return 2
         if not r["on"] or not r["hooked"]:
-            print(f"{c.game}: revive on {r['on']} hooked {r['hooked']} (put 'revive 1' in the host's plugins/mgs2coop_net.txt)"); return 2
+            print(f"{c.game}: revive on {r['on']} hooked {r['hooked']} (revive is on by default: remove any 'revive 0' line from the host's plugins/mgs2coop_net.txt)"); return 2
         if not x.get("p2"):
             print(f"{c.game}: no P2"); return 2
         area = c.state()["area"]
@@ -330,10 +609,19 @@ def main():
     logpos = {c.game: log_size(c.game) for c in cs}
     print(f"start: epoch {s[0]['epoch']:.0f} ticks {ticks(cs)} mismatches {mm0} down action {'lying flat' if a.down == 1 else 'thrown flat'}", flush=True)
     try:
-        for w in [int(x) for x in a.who.split(",") if x.strip()]:
-            run_victim(cs, w, a, mm0, logpos)
-        if a.deathcheck:
-            deathcheck(cs, a.deathwho, a, mm0, logpos)
+        whos = [int(x) for x in a.who.split(",") if x.strip()]
+        if a.test == "debug":
+            for w in whos:
+                run_victim(cs, w, a, mm0, logpos)
+            if a.deathcheck:
+                deathcheck(cs, a.deathwho, a, mm0, logpos)
+        elif a.test == "hold":
+            for w in whos:
+                run_hold(cs, w, a, mm0, logpos)
+        elif a.test == "bleed":
+            run_bleed(cs, whos[0], a, mm0, logpos)
+        else:
+            run_both(cs, whos[0], a, mm0, logpos)
     except Setup as e:
         print(f"SETUP: {e}", flush=True)
         return 2
