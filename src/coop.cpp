@@ -359,6 +359,11 @@ int16_t g_inv_prev1[kBlockSaveSize / 2], g_inv_prev2[kBlockSaveSize / 2];
 bool g_inv_prev_ok = false;
 int g_inv_logs = 0;
 unsigned char* p2_saved_global(uint32_t rva);
+bool revive_down(int k);   // revive: player k (0 P1, 1 P2) is down (see "revive"; sim state)
+bool revive_any_down();    // revive: either player is down
+bool revive_exit_hold();   // revive: exits wait (anyone down, or an up within kRvUpSettle ticks)
+bool p_out(int k);         // player k is out for the AI and the mod's gates: dying (0x8000) or down (see "revive: the gates")
+extern uint64_t g_rv_gate_exit, g_rv_gate_move, g_rv_gate_look;
 void squad_reset();   // guards: drops P2's alert squad record (see "Alert squad record")
 void inv_read_flags() {
     std::memcpy(g_item_flags, g_base + 0x947620, sizeof g_item_flags);
@@ -3360,6 +3365,7 @@ const char* bump_gate(unsigned char* w, int k, unsigned char* ow, int role) {
     uint64_t st = at<uint64_t>(0x1552098);
     const BumpState& O = g_bump_st[k ^ 1];
     if (!(O.have && O.epoch == g_ls_epoch && O.touch)) return "other not touchable";
+    if (revive_down(k) || revive_down(k ^ 1)) return "down";                                  // revive gates: nobody stumbles over a body, a body never reacts
     if (*reinterpret_cast<int16_t*>(w + 0x13DE) > 0) return "re-arm";                       // 0x522E9F: the touch is not submitted
     if (st & 0x3640) return "status 3640";                                                   // 0x522EBA
     if (*reinterpret_cast<int16_t*>(w + 0x13D0) == 2) return "stance 2";                    // 0x522EC9
@@ -3387,7 +3393,7 @@ void bump_check(unsigned char* w, unsigned char* p1w) {
     if (B.epoch != g_ls_epoch) { B = BumpState{}; B.epoch = g_ls_epoch; }   // a new epoch starts "in contact": no onset from the first look
     auto* cp = reinterpret_cast<float*>(w + 0x60); auto* op = reinterpret_cast<float*>(ow + 0x60);
     auto* s = reinterpret_cast<float*>(w + 0x70);   // step x +0, z +8 (control +0x10 / +0x18)
-    B.step[0] = s[0]; B.step[1] = s[2]; B.have = true; B.touch = bump_touchable(w);
+    B.step[0] = s[0]; B.step[1] = s[2]; B.have = true; B.touch = bump_touchable(w) && !revive_down(k);   // a downed body is not touchable (revive gates)
     if (B.cool > 0) --B.cool;
     const BumpState& O = g_bump_st[k ^ 1];
     float so[2] = {0.0f, 0.0f};
@@ -5449,6 +5455,7 @@ extern uint32_t g_ls_T;
 // P1 waits at an exit: an enter held (g_exit_pend) or a stay held on this or the last tick
 bool p1_at_exit() { return g_exit_pend.on || (g_exit_stay.trap && g_ls_T <= g_exit_stay.tick + 1); }
 bool g_exit_p2_waiting = false;   // P2 stands in an exit trap that P1 is not in (hint only)
+bool g_exit_down_held = false;    // the held exit was logged as held for a downed player (log only; revive gates)
 uint64_t g_exit_waits = 0, g_exit_runs = 0;
 const unsigned char* gcl_hdr(const unsigned char* p, uint32_t* len) {
     unsigned n = p[0] & 0xF;
@@ -6329,6 +6336,11 @@ bool team_move_place(unsigned char* p1w, uint32_t hash) {
         logf("trap relay: %06X moves the player: P1 is not free (busy, dying or at a door; tick %u): not relayed, P1's own entry runs it", hash, g_ls_T);
         return false;
     }
+    if (revive_any_down()) {   // revive gates: no scripted walk from a downed P2's spot, nor of a downed P1
+        ++g_rv_gate_move;
+        logf("trap relay: %06X moves the player: P%d is down (tick %u): not relayed, P1's own entry runs it", hash, revive_down(0) ? 1 : 2, g_ls_T);
+        return false;
+    }
     if (dx * dx + dy * dy + dz * dz <= 1500.0f * 1500.0f) return true;
     place_player(p1w, b);
     logf("trap relay: %06X moves the player: P1 placed on P2's spot %.0f %.0f %.0f (was %.0f %.0f %.0f, tick %u)", hash, b[0], b[1], b[2], a[0], a[1], a[2], g_ls_T);
@@ -6388,6 +6400,11 @@ void exit_gate_after_p1(unsigned char* p1w) {
     auto pend = g_exit_pend;
     if (!zone_has(p1w + 0x180, pend.trap)) { g_exit_pend.on = false; logf("exitgate: P1 left the exit %06X: not taken", pend.hash); return; }
     if (exit_gate_live() && !zone_has(g_p2 + 0x180, pend.trap)) return;
+    if (exit_gate_live() && revive_exit_hold()) {   // revive gates: the team leaves standing (see "revive: the gates")
+        if (!g_exit_down_held) { g_exit_down_held = true; ++g_rv_gate_exit; logf("exitgate: exit %06X held at tick %u: %s", pend.hash, g_ls_T, revive_down(0) ? "P1 is down" : revive_down(1) ? "P2 is down" : "a player is getting up"); }
+        return;
+    }
+    g_exit_down_held = false;
     g_exit_pend.on = false; ++g_exit_runs;
     logf("exitgate: exit %06X to %s runs at tick %u (%s)", pend.hash, pend.area[0] ? pend.area : "?", g_ls_T, exit_gate_live() ? "both players at the door" : "player 2 is gone");
     g_traprun_hook.call<void>(pend.trap, reinterpret_cast<uint64_t>(p1w + 0x180), static_cast<uint64_t>(0x670D6B), pend.arg);
@@ -6395,6 +6412,7 @@ void exit_gate_after_p1(unsigned char* p1w) {
 const char* exit_notice_text() {
     if (!g_session || !g_ls_active) return nullptr;
     bool host = g_ls_role != 2;
+    if (p1_at_exit() && revive_exit_hold()) return "THE DOOR WAITS UNTIL BOTH PLAYERS ARE UP";   // revive gates (display only)
     if (p1_at_exit()) return host ? "WAITING FOR PLAYER 2 AT THE DOOR" : "PLAYER 1 IS WAITING AT THE DOOR";
     if (g_exit_p2_waiting) return host ? "PLAYER 2 IS WAITING AT THE DOOR" : "WAITING FOR PLAYER 1 AT THE DOOR";
     return nullptr;
@@ -6689,10 +6707,11 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     if (!g_p2_updating && !g_trap_relaying && e == kEvEnter && exit_gate_live()) {
         auto* p1w = p1_work();
         char area[16] = {};
-        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && !zone_has(g_p2 + 0x180, trap) && trap_gated(trap, area, *reinterpret_cast<uint32_t*>(p1w + 0x190))) {
+        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && (!zone_has(g_p2 + 0x180, trap) || revive_exit_hold()) && trap_gated(trap, area, *reinterpret_cast<uint32_t*>(p1w + 0x190))) {
+            g_exit_down_held = false;
             g_exit_pend.trap = trap; g_exit_pend.arg = arg; g_exit_pend.hash = *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF;
             g_exit_pend.since = g_ls_T; std::memcpy(g_exit_pend.area, area, 16); g_exit_pend.on = true; ++g_exit_waits;
-            logf("exitgate: P1 at the exit %06X to %s at tick %u: waiting for P2", g_exit_pend.hash, area[0] ? area : "?", g_ls_T);
+            logf("exitgate: P1 at the exit %06X to %s at tick %u: waiting for P2%s", g_exit_pend.hash, area[0] ? area : "?", g_ls_T, revive_exit_hold() ? " (a player is down or getting up)" : "");
             return;
         }
         if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && zone_has(g_p2 + 0x180, trap) && trap_gated(trap, area, *reinterpret_cast<uint32_t*>(p1w + 0x190))) {
@@ -6711,10 +6730,12 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     if (!g_p2_updating && !g_trap_relaying && stay && exit_gate_live()) {
         auto* p1w = p1_work();
         char area[16] = {};
-        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && !zone_has(g_p2 + 0x180, trap) && trap_gated(trap, area, *reinterpret_cast<uint32_t*>(p1w + 0x190))) {
+        bool down = revive_exit_hold();   // revive gates: no stay exit while a player is down (or getting up), both inside or not
+        if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && (!zone_has(g_p2 + 0x180, trap) || down) && trap_gated(trap, area, *reinterpret_cast<uint32_t*>(p1w + 0x190))) {
             if (g_exit_stay.trap != trap || g_ls_T > g_exit_stay.tick + 1) {
                 ++g_exit_waits;
-                logf("exitgate: P1 in the stay exit %06X to %s at tick %u: waiting for P2", *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF, area[0] ? area : "?", g_ls_T);
+                if (down) ++g_rv_gate_exit;
+                logf("exitgate: P1 in the stay exit %06X to %s at tick %u: waiting for P2%s", *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF, area[0] ? area : "?", g_ls_T, down ? " (a player is down)" : "");
             }
             g_exit_stay.trap = trap; g_exit_stay.tick = g_ls_T;
             return;
@@ -7601,6 +7622,11 @@ int missile_pick(unsigned char* actor, unsigned char* w) {
     }
     uint32_t s2; std::memcpy(&s2, sp, 4);
     bool f1 = at<uint32_t>(0x17DF7E4) == 1, f2 = s2 == 1;   // == 1 as 0x4752F5
+    // revive gates: a downed (or dying) player's missile is not taken for a new watch: P2's is never
+    // exchanged in, and a downed P1's gives way to P2's when that one flies (P1's view is the default, so
+    // a lone missile of a downed P1 stays visible as in vanilla)
+    if (p_out(1)) return 1;
+    if (f2 && p_out(0)) return 2;
     if (!f2) return 1;
     if (!f1) return 2;
     float g[3], a[3], b[3];
@@ -7683,7 +7709,7 @@ bool sensor_hooked() { for (auto& h : g_sensor_hooks) if (!h) return false; retu
 int sensor_pick(unsigned char* cone) {
     auto* eye = *reinterpret_cast<float**>(cone);
     if (reinterpret_cast<uintptr_t>(eye) < 0x10000) return 1;
-    bool p1_out = (at<uint32_t>(0x1552098) & 0x8000) != 0, p2_out = p2_dying();
+    bool p1_out = p_out(0), p2_out = p_out(1);   // dying or down (revive gates)
     if (p2_out) return 1;
     if (p1_out) return 2;
     auto* pb = p2_saved_global(0x16E9B00); auto* ps = p2_saved_global(0x1552098);
@@ -7869,7 +7895,7 @@ void boss_sides(BossSide (&s)[3]) {
     }
     for (int k = 1; k <= 2; ++k) {
         s[k].bones = bones_of(s[k].body);
-        s[k].ok = s[k].ctl && s[k].body && s[k].bones && !(s[k].st & 0x8000);   // 0x8000 = out, as guard_update_inner / p2_dying
+        s[k].ok = s[k].ctl && s[k].body && s[k].bones && !(s[k].st & 0x8000) && !revive_down(k - 1);   // 0x8000 = out, as guard_update_inner / p2_dying; down (revive gates) too
     }
 }
 // The target this tick (see "bosses target either player"); free: the boss is at a decision point.
@@ -9921,7 +9947,7 @@ void guard_update_inner(int i, unsigned char* actor) {
     std::memcpy(a, g_base + 0x16E9AE0, 12);
     std::memcpy(b, p2pos, 12);
     auto d2 = [&](const float* q) { float x = q[0] - g[0], y = q[1] - g[1], z = q[2] - g[2]; return x * x + y * y + z * z; };
-    bool p1_out = (at<uint32_t>(0x1552098) & 0x8000) != 0, p2_out = p2_dying();
+    bool p1_out = p_out(0), p2_out = p_out(1);   // dying or down (revive gates)
     bool near2 = !p2_out && (p1_out || d2(b) < d2(a));
     int who = near2 ? 2 : 1;
     // hold-ups (see "Hold-ups"): the holder's view while held, the aiming player's on a type-3 noise tick
@@ -11984,7 +12010,13 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "olgafc %d", &v) == 1) { extern bool g_olga_fc; g_olga_fc = v != 0; }   // shared (sim setting): Olga's frame-counter-gated counters set back to their no-boundary values at the epoch start (see olgafc)
         else if (std::sscanf(line, "revivedown %d", &v) == 1) { extern int g_revive_down; g_revive_down = v == 1 ? 1 : 0; }   // shared (sim setting): the forced down action, 0 thrown flat 0x524150, 1 lying flat 0x5206D0 (see revive)
         else if (std::sscanf(line, "p2cold %d", &v) == 1) { extern bool g_p2_cold; g_p2_cold = v != 0; }   // shared (sim setting, default 1): P2's cold bit only with its own cold, team catch-cold / script cure (see "The cold")
-        else if (std::sscanf(line, "revive %d", &v) == 1) { extern bool g_revive; g_revive = v != 0; }   // shared (sim setting, prototype, default 0): a player at life 0 goes down instead of dying (see revive)
+        else if (std::sscanf(line, "revivebleed %d", &v) == 1) { extern int g_revive_bleed; g_revive_bleed = v; }   // shared (sim setting): seconds a downed player lasts (<= 0: no bleed-out; tests use a short one) (see revive)
+        else if (std::sscanf(line, "revivehold %d", &v) == 1) { extern int g_revive_hold; g_revive_hold = v < 1 ? 1 : v; }   // shared (sim setting): ticks the partner holds Triangle to revive (see revive)
+        else if (std::sscanf(line, "revivelife %d", &v) == 1) { extern int g_revive_life; g_revive_life = v < 1 ? 1 : v > 100 ? 100 : v; }   // shared (sim setting): life after a revive, % of max life (see revive)
+        else if (std::sscanf(line, "revivedist %d", &v) == 1) { extern int g_revive_dist; g_revive_dist = v < 100 ? 100 : v; }   // shared (sim setting): the reviver's horizontal reach (see revive)
+        else if (std::sscanf(line, "downhits %d", &v) == 1) { extern int g_revive_downhits; g_revive_downhits = v != 0 ? 1 : 0; }   // shared (sim setting): 1 a lethal hit while down kills, 0 it costs 10 s of bleed (see revive)
+        else if (std::sscanf(line, "revivecrouch %d", &v) == 1) { extern bool g_revive_crouch; g_revive_crouch = v != 0; }   // shared (sim setting, default 0): the reviver kneels once the hold has run 15 ticks (see revive_input)
+        else if (std::sscanf(line, "revive %d", &v) == 1) { extern bool g_revive; g_revive = v != 0; }   // shared (sim setting, default 1): a player at life 0 goes down instead of dying (see revive)
         else if (std::sscanf(line, "fatsoft %d", &v) == 1) { extern bool g_fat_soft; g_fat_soft = v != 0; }   // shared (sim setting): Fatman's fixed firing hold and mid-behaviour decision points (see fatsoft)
         else if (std::sscanf(line, "olgadiag %d", &v) == 1) { extern int g_olga_diag; g_olga_diag = v; }   // diagnostic (this copy's log only): Olga's decision state (see olga_diag_tick)
         else if (std::sscanf(line, "soldiag %d", &v) == 1) { extern int g_sol_diag; g_sol_diag = v; }   // diagnostic (this copy's log only): Solidus' decision words and what he reads as the player (see sol_diag_tick)
@@ -14602,6 +14634,7 @@ void ls_input_diag(uint32_t T, uint32_t own_mode) {
     d.mode = at<uint32_t>(0x17DF840); d.own = own_mode; d.raw = at<uint32_t>(0x85293C); d.fpv = at<uint32_t>(0x16E9AD0);
 }
 const unsigned char* revive_pad(int k, const unsigned char* in, unsigned char* buf);   // revive (see "revive")
+void revive_input(const unsigned char* host, const unsigned char* guest);              // revive: the revive hold (see "revive")
 void ls_pads() {
     uint32_t T = g_ls_T;
     unsigned char* pad0 = g_base + 0x167D710;
@@ -14699,7 +14732,8 @@ void ls_pads() {
         if (g_snd_played <= 40) logf("sound: effect %03X from %s's input at tick %u", g_snd_last, in == host ? "P1" : "P2", T);
     }
     if (g_session) look_take_request(guest);   // the guest's look pick in this tick's input (applied at the next tick on both copies)
-    unsigned char rv_host[kIn], rv_guest[kIn];   // revive: a downed player's entry applies as neutral (its mouse block too), both copies alike
+    unsigned char rv_host[kIn], rv_guest[kIn];   // revive: a downed player's entry applies as neutral (its mouse block too), the reviver's without Triangle, both copies alike
+    revive_input(host, guest);   // the partner's revive hold from this tick's two entries (before the mask)
     host = revive_pad(0, host, rv_host);
     guest = revive_pad(1, guest, rv_guest);
     ml_take(host, guest);   // both players' mouse blocks for this tick (served by the mouse look hooks; the Nikita throttle)
@@ -14867,10 +14901,13 @@ const std::string& look_bar_name(const std::string& label) {   // the catalogue'
     int i = look_find(label);
     return i > 0 ? bars[i] : none;
 }
+bool revive_label(int k, const unsigned char* actor, std::string& out);   // revive HUD: a downed player's bar reads "DOWN 42" (see "revive: the HUD")
 void names_apply_player(unsigned char* actor) {
     if (!actor) return;
     int i = actor == g_p2 ? 1 : 0;
     static const std::string none;
+    static std::string down[2];
+    if (revive_label(i, actor, down[i])) { name_apply(g_name_slot[i], actor + 0x390, down[i]); return; }   // display only, like the names
     // no name: P2's bar shows its look's character; P1's too while P1 wears a look (the same on both copies)
     const std::string& want = !g_session ? none : !g_name[i].empty() ? g_name[i] : i == 1 ? look_bar_name(g_p2_model_label)
                             : g_p1_look_on ? look_bar_name(g_p1_look_label) : none;
@@ -15071,7 +15108,7 @@ int g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: 
 // and cam.wrap (g_cw_level)
 bool cam_wraps_objects() { return (g_cam_follow_p2 && g_cam_follow_mode != 3) || g_cw_level >= 0; }
 extern SafetyHookMid g_r2_mid;
-bool revive_hooked(); extern bool g_revive; extern int g_revive_down;
+bool revive_hooked(); extern bool g_revive, g_revive_crouch; extern int g_revive_down, g_revive_bleed, g_revive_hold, g_revive_life, g_revive_dist, g_revive_downhits;
 int sim_hook_mask() {
     int m = 0;
     if (g_radarupd_hook && g_radarmark_hook && g_radarchild_hook && g_radarflags_hook) m |= SH_RADAR;
@@ -15152,7 +15189,9 @@ const std::vector<SimSetting>& sim_settings() {
         {"delay", 'i', &g_ls_delay, false}, {"hostdelay", 'i', &g_ls_delay_host, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
         {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"twinretire", 'b', &g_twin_retire, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false}, {"flashalign", 'b', &g_flash_align, false},
         {"rng2early", 'b', &g_r2_early, false}, {"olgaseed", 'b', &g_olga_seed, false}, {"fcstamp", 'b', &g_fc_stamp, false}, {"olgafc", 'b', &g_olga_fc, false}, {"fatsoft", 'b', &g_fat_soft, false},
-        {"revive", 'b', &g_revive, false}, {"revivedown", 'i', &g_revive_down, false},   // revive (prototype, see "revive")
+        {"revive", 'b', &g_revive, false}, {"revivedown", 'i', &g_revive_down, false},   // revive (see "revive")
+        {"revivebleed", 'i', &g_revive_bleed, false}, {"revivehold", 'i', &g_revive_hold, false}, {"revivelife", 'i', &g_revive_life, false},
+        {"revivedist", 'i', &g_revive_dist, false}, {"downhits", 'i', &g_revive_downhits, false}, {"revivecrouch", 'b', &g_revive_crouch, false},
         {"p2cold", 'b', &g_p2_cold, false},   // p2cold (see "The cold")
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
@@ -16394,6 +16433,7 @@ const char* menu_notice_text() {
 extern std::string g_end_msg, g_end_msg2; extern uint64_t g_end_until, g_session_ends;
 bool chat_draw_wanted(uint64_t now); void chat_draw(uint64_t now); void look_draw();
 bool rejoin_text(uint64_t now, const char** l1, const char** l2);
+bool revive_notice(const char** l1, const char** l2, bool* urgent);   // revive HUD (see "revive: the HUD")
 void lobby_draw() {
     uint64_t now = GetTickCount64();
     bool ingame = !main_menu_idle() && (g_ls_work || at<unsigned char*>(kPlayerWorkRva));
@@ -16408,6 +16448,8 @@ void lobby_draw() {
     const char *rj1 = nullptr, *rj2 = nullptr;   // rejoin after a drop: "host is back", the request / prompt lines (out of a session)
     bool rjmsg = ingame && !g_lobby_open && !g_session && rejoin_text(now, &rj1, &rj2);
     bool lookmsg = ingame && !g_lobby_open && g_lp_game.open;   // the guest's look list (sessions)
+    const char *rv1 = nullptr, *rv2 = nullptr; bool rv_urgent = false;   // revive: who is down / the revive progress (both screens)
+    bool rvmsg = ingame && !g_lobby_open && revive_notice(&rv1, &rv2, &rv_urgent);
     // Desync status (both screens): the fingerprints differ since g_ls_desync; "back in sync" once
     // 120 ticks in a row match again (shown 4 s). Display only. "desyncshow N" (default 10): only a
     // stretch that lasts N ticks turns it on (g_ls_show, set in ls_check_fp), and it then names that
@@ -16418,7 +16460,7 @@ void lobby_draw() {
     if (desync_was && !desync_on && g_session && g_ls_active && g_ls_desync >= 0) insync_until = now + 4000;
     desync_was = desync_on;
     bool desyncmsg = ingame && !g_lobby_open && (desync_on || now < insync_until);
-    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg && !endmsg && !menumsg && !chatmsg && !rjmsg && !lookmsg && !desyncmsg) return;
+    if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg && !endmsg && !menumsg && !chatmsg && !rjmsg && !lookmsg && !desyncmsg && !rvmsg) return;
     if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8)) return;
     // text buffer: 0x15411B0..0x15491B0 (0x8000 bytes), [0x1541140] is its end (set at 0x76FB0),
     // [0x15410D8] the write cursor ([0x15410C8] is the font-descriptor table, 0x77B77)
@@ -16434,6 +16476,11 @@ void lobby_draw() {
         if (desync_on) std::snprintf(b, sizeof b, "OUT OF SYNC SINCE TICK %lld (%llu TICKS DIFFER)", g_desync_show > 1 ? static_cast<long long>(g_ls_show_t0) : static_cast<long long>(g_ls_desync), static_cast<unsigned long long>(g_ls_mismatches));
         else std::snprintf(b, sizeof b, "BACK IN SYNC");
         lobby_text(20, 186, desync_on ? 0x80 : 0x60, desync_on ? 0x50 : 0x80, desync_on ? 0x40 : 0x60, b);
+    }
+    if (rvmsg) {   // centred, y 202 / 218 (the session-end lines there only show after a session, when nobody is down)
+        auto fits = [](const char* t) { return at<uint64_t>(0x15410D8) + (std::strlen(t) + 4) * 0x20 + 0x100 <= at<uint64_t>(0x1541140); };   // chat_text's buffer check (lobby_text has none)
+        if (rv1 && fits(rv1)) lobby_text(256, 202, 0x80, rv_urgent ? 0x48 : 0x70, rv_urgent ? 0x40 : 0x40, rv1, 2);
+        if (rv2 && fits(rv2)) lobby_text(256, 218, 0x60, 0x80, 0x60, rv2, 2);
     }
     if (endmsg || menumsg || toastmsg || syncmsg || rjmsg) {   // in game: each kind on its own line
         if (rjmsg) {   // above the end message, so both can show
@@ -17336,6 +17383,7 @@ std::string p2_look_apply(const std::string& target) {   // "" done, else why no
     if (g_switch_wait > 0) return "a change is under way";
     if (p2_age() < 120) return "P2 has just been built";
     if (gameover_running() || p2_dying()) return "game over";   // removing a dying P2 hangs the game over
+    if (revive_any_down()) { ++g_rv_gate_look; return revive_down(1) ? "P2 is down" : "P1 is down"; }   // revive gates: the rebuild would revive P2, P2 gone would revive P1
     std::string r = target.empty() ? "READY" : model_load(target);
     if (r == "READY" && tanker_now() && wig_look(target)) logf("wig for the switch: %s", wig_load().c_str());
     if (r != "READY") return r;
@@ -17404,6 +17452,7 @@ void p2_model_switch_tick() {
     g_switch_select = (held & 0x100) ? g_switch_select + 1 : 0;
     if (p2_age() < 120 || g_switch_select < 1 || !(press & 0x0C)) return;   // Select held, P2 settled
     if (gameover_running() || p2_dying()) return;   // removing a dying P2 hangs the game over
+    if (revive_any_down()) return;                   // revive gates (p2_look_apply refuses too)
     int cyc[kLookCount], n = 0, cur = 0;   // the tested looks, in the catalogue's order
     for (int i = 0; i < kLookCount; ++i) if (kLooks[i].flags & LF_TESTED) cyc[n++] = i;
     for (int k = 0; k < n; ++k) if (g_p2_model_label == kLooks[cyc[k]].label) cur = k;
@@ -17468,6 +17517,7 @@ const char* look_game_pick(int i) {
     if (g_switch_wait > 0 || g_look_req >= 0 || g_look_req_out || g_look_inflight) return "LOOK: A CHANGE IS UNDER WAY";
     if (p2_age() < 120) return "LOOK: WAIT A MOMENT";
     if (gameover_running() || p2_dying()) return "LOOK: NOT NOW";
+    if (revive_any_down()) return revive_down(1) ? "LOOK: NOT WHILE YOU ARE DOWN" : "LOOK: NOT WHILE PLAYER 1 IS DOWN";   // revive gates (a hint: the tick decides)
     if (kLooks[i].stage) {
         auto& P = model_prepare(kLooks[i].label);
         if (!P.ok) { logf("look: %s cannot be prepared: %s", kLooks[i].label, P.error.c_str()); return "LOOK: CANNOT LOAD IT (SEE THE LOG)"; }
@@ -17490,7 +17540,7 @@ void look_pending_tick() {
         if (!g_session && i < kLookCount) { g_p2_model_label = kLooks[i].label; g_p2_model.clear(); logf("look: the queued %s is P2 LOOK for the next session", model_display_name(g_p2_model_label)); }
         return;
     }
-    if (!look_menu_allowed() || !g_p2 || p2_age() < 120 || g_switch_wait > 0 || g_look_req >= 0 || g_look_req_out || g_look_inflight || gameover_running() || p2_dying()) return;
+    if (!look_menu_allowed() || !g_p2 || p2_age() < 120 || g_switch_wait > 0 || g_look_req >= 0 || g_look_req_out || g_look_inflight || gameover_running() || p2_dying() || revive_any_down()) return;
     g_look_pending = -1;
     logf("look: asking for the queued %s at epoch %u tick %u", *kLooks[i].label ? kLooks[i].label : "P1's model", g_ls_epoch, g_ls_T);
     if (const char* why = look_game_pick(i); *why) {
@@ -17533,6 +17583,7 @@ void look_input() {
     LookPicker& p = g_lp_game;
     if (!g_session) { p.open = false; g_look_release = false; }
     else if (p.open && !look_menu_allowed()) look_game_close("co-op paused");
+    else if (p.open && revive_any_down()) look_game_close("a player is down");   // revive gates
     else if (p.open) {
         uint32_t confirm = reinterpret_cast<uint32_t (*)()>(g_base + 0xCCB0)(), cancel = reinterpret_cast<uint32_t (*)()>(g_base + 0xCC90)();
         int act = picker_input(p, raw, press, keys, kedge, confirm, cancel, 0x100);   // Select pressed again closes it too
@@ -17542,7 +17593,7 @@ void look_input() {
             if (*why) toast(why);   // refused: the list stays open
             else look_game_close("picked");
         } else if (act == 2) look_game_close("cancelled");
-    } else if (!g_look_release && !g_chat_open && !g_chat_release && look_menu_allowed() && (raw & 0x100) && (press & 0x08)) look_game_open(false);
+    } else if (!g_look_release && !g_chat_open && !g_chat_release && look_menu_allowed() && !revive_any_down() && (raw & 0x100) && (press & 0x08)) look_game_open(false);
     if (g_look_release) {   // neutral until nothing pressed in the list is held (buttons held since it opened excepted)
         bool held = (raw & ~g_chat_hold) != 0;
         for (int vk = 1; vk < 0x100 && !held; ++vk) if (keys[vk]) held = true;
@@ -17567,8 +17618,7 @@ void look_take_request(const unsigned char* guest) {
     if (!(r & 0x8000u)) return;
     if (g_ls_role == 2) g_look_inflight = false;   // the guest: its own pick's tick
     int i = r & 0x7FFF;
-    extern bool g_revive; bool revive_down(int k);
-    if (i < kLookCount && g_revive && revive_down(1)) look_req_result(i, "P2 is down");   // revive: no rebuild of a downed P2 (both copies alike)
+    if (i < kLookCount && revive_any_down()) { ++g_rv_gate_look; look_req_result(i, revive_down(1) ? "P2 is down" : "P1 is down"); }   // revive gates: no rebuild while anyone is down (both copies alike)
     else if (i < kLookCount) g_look_req = i;
     else logf("look: request %04X out of range at tick %u", r, g_ls_T);
 }
@@ -17643,8 +17693,19 @@ void hooked_gameover(unsigned char* work) {
 }
 SafetyHookInline g_snapshot_hook;
 void p2_ckpt_take(); void p2_ckpt_restore();
+int16_t rv_ckpt_life(int k); extern uint64_t g_rv_ckpt_raises;
 void hooked_snapshot() {   // 0xA61C0: live -> checkpoint copy
+    // revive (review): a downed P1's live block holds life 1; the checkpoint gets the revive life instead
+    // (raised around the game's copy only, put back right after: the live state is not changed)
+    unsigned char* rb = nullptr; int16_t rv_old = 0;
+    if (revive_down(0) && !g_p2_swapped && !g_p2_updating) if ((rb = state_block())) {
+        rv_old = *reinterpret_cast<int16_t*>(rb + 0xFA);
+        int16_t n = rv_ckpt_life(0);
+        if (rv_old > 0 && rv_old < n) { *reinterpret_cast<int16_t*>(rb + 0xFA) = n; ++g_rv_ckpt_raises; logf("revive: checkpoint taken with P1 down: P1's checkpoint life %d -> %d", rv_old, n); }
+        else rb = nullptr;
+    }
     g_snapshot_hook.call<void>();
+    if (rb) *reinterpret_cast<int16_t*>(rb + 0xFA) = rv_old;
     if (boss_survival()) {   // a Boss Survival fight starts: P2's next spawn takes its loadout (g_boss_fresh)
         g_boss_fresh = true; g_p2_persist_ok = false; g_p2_conf = InvConf{};   // so the checkpoint below has no P2 state: CONTINUE builds P2 fresh too
         unsigned char* blk = state_block();
@@ -17674,12 +17735,45 @@ bool gameover_running() { return ((at<uint32_t>(0x154004C) | at<uint32_t>(0x1540
 bool p2_dying() { auto* st = p2_saved_global(0x1552098); return st && (*reinterpret_cast<uint32_t*>(st) & 0x8000); }
 // Test trigger (bridge ls.kill {who, tick}): lethal damage on the same lockstep tick on both copies.
 int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
-// ---- revive: a player at life 0 goes down instead of dying (PROTOTYPE, phase 0) ----------------------
-// Design: scratchpad revive_design.md (sections 3, 4, 6, 8); research revive_research1/2.md. Phase 0 only:
-// down, hold, get up by a debug command, and a debug real death from the down state. No bleed-out timer,
-// no revive input, no AI / feature gates (guards still shoot a downed player: it stays down at life 1),
-// no HUD. Shared setting "revive" (default 0 while a prototype; the host's value wins) with its own sim
-// hook bit SH_REVIVE (set when both hooks below are in), so a peer without it turns it off on both.
+// ---- revive: a player at life 0 goes down instead of dying (phase 1: the core state machine) -------
+// Design: scratchpad revive_design.md (sections 5, 6, 7, 9); research revive_research1/2.md. Phase 0 (the
+// prototype: down, hold, debug get-up and debug death) PASSED live for P1 and P2 (stand / crouch / prone /
+// run, 3 minutes down, get-up 0x538640 -> stand, vanilla death -> GM_GameOver, 0 mismatches). Phase 1 adds
+// the bleed-out timer, the partner's revive hold, both down = game over, hits while down, the ration
+// self-revive, the automatic revives and the wider eligibility checks. Phase 2 adds the gates (p_out and
+// "revive: the gates" below: guards, sensors, missiles, bosses and bump ignore a downed player; exits wait
+// until both are up; no look / model switch or relayed scripted walk while anyone is down). Phase 3 adds the
+// HUD ("revive: the HUD": the "DOWN 42" life bar label, the notice and progress lines, the toasts) and the
+// reviver's kneel (revivecrouch, see revive_input). Shared settings (the host's values win): "revive"
+// (default 0 until the reviews), "revivebleed" (s, 60; 0 = no bleed-out), "revivehold" (ticks, 150),
+// "revivelife" (% of max life, 25), "revivedist" (horizontal reach, 1000; vertical kRvReachY), "downhits"
+// (0: a lethal hit while down costs kRvHitCost of bleed time, or kills under it; 1: it kills), "revivedown"
+// (the forced down action), "revivecrouch" (1: the reviver kneels once the hold has run kRvKneelDelay ticks;
+// default 0). "revive" defaults to 1 since the reviews of phases 1-3 (no blocker; their fixes are noted
+// "review" below). Own sim hook bit SH_REVIVE (both hooks below), so a peer without it turns revive off on
+// both copies.
+//
+// States (per player k: 0 P1, 1 P2; every transition at a fixed point of the tick on both copies):
+//   ALIVE --life <= 0 at hook A, eligible (revive_refuse), partner up--> DOWNED (life 1, bleed = revivebleed)
+//   ALIVE --life <= 0, refused (partner down and not pending, or out, swim, ...)--> DEAD (vanilla death start, GM_GameOver)
+//   DOWNED --the partner's hold reaches revivehold (revive_input, ls_pads)--> pending (revivelife %)
+//   DOWNED --life > 1 at hook A (the game's own auto-ration fired on a hit while down)--> pending (that life)
+//            (rare in play, review: a ration equipped and in stock is used by the game before life reaches 0,
+//            so that player never goes down; this covers a ration skipped at the lethal hit, or a heal)
+//   pending --a press tick (lying flat 0x5206D0 at the pad apply; or after 600 ticks the forced get-up)--> ALIVE
+//   DOWNED --bleed reaches 0 / a lethal hit with downhits 1 or bleed <= kRvHitCost--> DEAD (life 0, vanilla)
+//   DOWNED --a lethal death kind (rv_death_kind: swim, w+0x878 bit 0, O2, falling, below the water level,
+//            a special death-list action; review)--> DEAD (life left alone, vanilla)
+//   DOWNED --a lethal hit otherwise--> DOWNED, bleed -= kRvHitCost (at most once per kRvHitCd ticks)
+//   DOWNED --status 0x8000 (an instant death reached it: fatal landing, water, script)--> DEAD (left alone)
+//   DOWNED --scene / scripted pad-0 input (P1) / revive off / lockstep stopped / no P2 (hook A)--> ALIVE at
+//            revivelife, get-up forced when the action is a down action
+//   DOWNED --a demo state (rv_demo: damage blocked)--> DOWNED with the bleed-out and the re-down frozen
+//   DOWNED --kRvOffDownMax ticks outside a down action, not falling (knocked out of it)--> forced down again
+//   DOWNED --a new work in hook A (a load before the epoch start)--> not down, life raised to revivelife
+//   DOWNED --epoch start / P2 removed / session end (outside an update)--> not down, life raised to revivelife
+//   DOWNED --a game over running--> released (the game over restarts the stage from its checkpoint)
+//
 // - Hook A, mid hook at 0x5412AF in the life pass 0x541010 (called once per player update at 0x521083,
 //   both players: P2's update runs with P2's globals and its state-block ranges swapped in), rbx = work.
 //   VERIFIED (bytes 0x5412A1..0x5412BC): the life mirrors were just written (mov [rax+0xFA],dx at 0x5412A1
@@ -17689,9 +17783,21 @@ int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
 //   auto-ration (0x54113A..0x5411F4), the clamp and the no-death floor (0x54126B..0x541290) already ran.
 //   Not downed, life <= 0, eligible (revive_refuse): life := 1 in all three mirrors (work+0x8D2, block+0xFA
 //   of the live block = this player's, work+0x3A8), so the jg is taken and no death code runs (VERIFIED code
-//   path); downed[k] and force[k] set. Downed: life pinned to 1 every update (defeats the low-life regen
-//   0x522D46 and further hits: a lethal hit while down is absorbed in phase 0), except a debug request at
-//   this tick: reviveKill writes life 0 (the vanilla death runs from the lying pose), revive writes life N.
+//   path and live); downed[k], force[k] and bleed[k] set. Downed: life pinned to 1 every update. Life > 1
+//   while down can only come from a positive change, since the low-life regen is held off (below): the
+//   auto-ration (VERIFIED 0x541165..0x5411A5: life <= 0, equipped item w+0xBB4 == 1, count 0x74A10(1) > 0
+//   -> life := max or max/2, one ration used) on a hit while down, or a script heal (INFERRED): a self-revive
+//   with that life. Life <= 0 while down is a lethal hit (the second accumulator 0x16E9954 only applies when
+//   the result stays > 0, VERIFIED 0x541122..0x541133, so drains never reach 0). The bleed timer counts
+//   down only in hook A, i.e. on ticks the player's update runs (pause and the menus stop the world).
+//   The kill: life 0 in all three mirrors, so the cmp falls through and the vanilla death runs from the
+//   lying pose (VERIFIED live with the phase-0 debug kill: GM_GameOver on both copies, 0 mismatches).
+//   Low-life regen (VERIFIED 0x522D46..0x522DB9, later in the same update: life < max/3 and [0x17DBC78] -
+//   w+0x1444 > 0xB4 -> +2 into the accumulator 0x16E9950 every 0x30 updates): while down, hook A stamps
+//   w+0x1444 = the frame counter [0x17DBC78] (the same on both copies: the guest takes the host's at the
+//   epoch start, then one per tick), so the regen never fires. Status 0x8000 while down (an instant death
+//   wrote it, e.g. the fatal landing 0x548F54..0x548F78 sets life 0 and 0x8000): the down state is dropped
+//   and life is not touched, so the vanilla path (straight to GM_GameOver) runs.
 // - Hook B, mid hook at 0x522730 in the player update, right after the hit reaction call (0x52272B call
 //   0x526F80, rdi = work) and before the action call (0x52277B call [rdi+0xC60] with edx = the old
 //   [rdi+0xC68]), VERIFIED bytes 0x522728..0x52273E. On the force tick: 0x57BBE0(w, 0x524150) (thrown flat;
@@ -17718,60 +17824,139 @@ int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
 //   0x538640 (or prone base 0x51AFE0 under a low ceiling, w+0x148 & 2), get-up then stand 0x51A790.
 //   An action already 0x5206D0 (or the chosen down action) is left as it is (the hit reaction that chose
 //   it already ran the release above). The lying counter +0xCA0 is zeroed at the down in hook A as well.
+//   Get-up kinds (hook B): 1 forced always (debug "action" mode, or a press revive that found no lying
+//   flat for 600 ticks); 2 forced only when the action is a down action (thrown flat 0x524150, lying flat
+//   0x5206D0, hit while lying 0x52B4C0): the automatic revives, so a scene's own action is never replaced.
 // - Pad mask (ls_pads -> revive_pad, both copies, the same lockstep entry and sim state): a downed player's
 //   entry applies as neutral (kNeutral; its pad type kept): P1's to the direct pad and pad 0, P2's to pad 1.
-//   So lying flat never sees a press. Exception: the revive request's tick (press mode) puts one button in
-//   (default Triangle 0x10; INFERRED harmless while lying), the press edge lying flat needs, and only while
-//   the action is lying flat 0x5206D0 (the only action that reads it, 0x5208AE). Hook A applies a press-mode
-//   revive only on a tick the press went in; otherwise (thrown flat still running, hit while lying 0x52B4C0)
-//   the request moves to the next tick, up to 600 ticks, then falls back to the forced get-up (action mode).
-// Eligibility (revive_refuse, conservative; anything refused dies the vanilla way): revive on, lockstep
-// running and not dead (solo), P2 present, the camera / enemy view not active (g_view_active), the partner
-// neither downed nor out (0x8000), no game over running (0x6A5A0), not [0x17B49C4] & 0x20 (the no-death /
-// no-game-over mode, 0x541281 / 0x6A767), no load ([0x1540058]), no demo state ([0x1540048|0x154004C] &
-// 0x78000000: damage is blocked there anyway), no scripted scene (scene_active), the player's status
-// [0x1552098] (live = this player's in its update) without 0x8000 (already dead: an instant death),
-// 0x1000 (swimming, VERIFIED: the reaction sets 0x8000 at 0x52716C), 0x80 (locker), 0x2000 (scripted walk),
-// 0x4000 (INFERRED: hang stances 4 / 5, set by 0x520160 / 0x520370 and the code-0xC handler at 0x5418E0),
-// 0x10000 (INFERRED: ladder start 0x549EBB) or bit 41 (dummy pad); not w+0x878 bit 0 (VERIFIED: 0x5412BD
-// skips the whole death start and goes straight to 0x8000 / GM_GameOver; INFERRED an instant death); O2 (block+0xFE) > 0 (drowning goes
-// through this path, research 1 section 5); not on a ladder ([0x16E93CC] & 1, VERIFIED climb flag); not in a
-// box (item block+0x106 16 / 22..24); stance w+0x13D0 not 4 / 5 (INFERRED hang); not in the fall action
-// 0x52BD00 (INFERRED: airborne); P1 not on injected (scripted) pad 0 input; position in the world
-// (pos_in_world); and no special death: the game's own death list [0x17DF720] (the same walk as
-// 0x5413D1..0x541413: the first node whose +0x10 predicate is null or returns non-zero, then its +0x8
-// action) picks the default 0x520970, or no node matches (the drown entry
-// 0x560260 -> 0x560280 and the 0x57EEF4 entry, predicate 0x2780 = always, -> 0x57DF40 VERIFIED; the
-// predicates are pure tests).
-// Released (downed cleared, life left at 1, the pad unmasked so the player's own press gets up): revive
-// off, lockstep stopped or dead, a game over or a scene running. P2 removed (p2_remove) or dying (the
-// player die hook): P2's down state and request are cleared there (revive_p2_gone), so no state keys on a
-// freed work pointer (a rebuilt P2 could get the same address on one copy only). A downed guest's look pick
-// is refused (look_take_request). The work compare left in hook A is a fallback only.
+//   So lying flat never sees a press. Exception: a pending revive puts one Triangle press (0x10, VERIFIED
+//   harmless while lying: phase 0 live) in on a tick its action is lying flat 0x5206D0 (the only action that
+//   reads it, 0x5208AE), with the lying counter past 0x3C (hook A), so the game's own get-up 0x538640 runs.
+//   Hook A applies a pending revive only on a tick the press went in; otherwise (thrown flat still running,
+//   hit while lying 0x52B4C0) it waits, up to 600 ticks, then forces the get-up (kind 1). Not masked while a
+//   game over runs (its menu stays usable).
+// - Revive input (revive_input, ls_pads before the mask, both copies: tick T's two lockstep entries and the
+//   end-of-tick-(T-1) sim state). Exactly one player down (D), the other (R) the reviver. R qualifies when:
+//   both players' updates ran in tick T-1 (else the count freezes: pause, menus); no game over, no scene,
+//   no demo state; R's status [0x1552098] (P1 live here, P2 its saved copy) without 0x8000 (dying),
+//   0x8000000 (INFERRED: bit 27 menu open, see the viewfinder note), 0x2 (VERIFIED first person: 0x5355D0
+//   sets it with the first-person camera 0x57DCC0), 0x80 locker, 0x1000 swim, 0x4000 / 0x10000 (INFERRED
+//   hang / ladder), 0x2000 scripted walk, bit 41 dummy pad; P1 not on injected pad-0 input and pad 0 not
+//   locked ([0x167D734] & 0x103); R not in a box (item +0x106 16 / 22..24); and D within
+//   revivedist horizontally (x / z of work+0x60) and kRvReachY vertically. While R qualifies, Triangle
+//   (0x10, the action button: VERIFIED as the locker / hatch push bit, tools/bot.py TRIANGLE) is taken out
+//   of R's applied entry (so it never opens a locker or climbs next to the body), and it stays out while R
+//   keeps holding it after R stops qualifying or D got up (no press edge on release of the mask). R's entry
+//   holding Triangle counts revive_prog up one per tick; a release, R no longer qualifying or R's life
+//   dropping by 2% of its max or more in one tick (a hit; wound bleeding and drain floors lose less, review)
+//   resets it. The latch ends while a game over runs (its menu keeps Triangle). At revivehold: D's revive is pending (revivelife % of D's max life).
+//   R's stick is not touched: R can walk away (which resets the count).
+//   Kneel (phase 3, revivecrouch 1): once per hold, on the first counted tick from kRvKneelDelay on that R
+//   stands still (action the stand base 0x51A790, stance 0, its entry holding nothing but Triangle and no
+//   direction in the direction word +0x10: rv_kneel_refuse), Cross
+//   (0x40) is put into R's applied entry for kRvKneelTicks ticks, so the game's own crouch runs (the same
+//   press, 8 frames of Cross from a stand, VERIFIED live as the phase-0 test's crouch pose; from this path
+//   INFERRED). A pushed stick or another button ends the Cross ticks. Not forced through the action call
+//   (0x534AD0 + 0x57BBE0(R, 0x51AC20), design 6.7): the press needs no new state and cannot leave R in a
+//   half-set stance. R gets up again by itself (Cross), after the revive or any time.
+// Eligibility to go down (revive_refuse, conservative; anything refused dies the vanilla way): revive on,
+// lockstep running and not dead (solo), P2 present, the camera / enemy view not active (g_view_active), the
+// partner neither downed nor out (0x8000) (both down = game over), no game over running (0x6A5A0), not
+// [0x17B49C4] & 0x20 (the no-death mode, 0x541281 / 0x6A767), no load ([0x1540058]), no demo state
+// ([0x1540048|0x154004C] & 0x78000000: damage is blocked there anyway), no scripted scene (scene_active),
+// the player's status [0x1552098] (live = this player's in its update) without 0x8000 (already dead: an
+// instant death), 0x1000 (swimming, VERIFIED: the reaction sets 0x8000 at 0x52716C), 0x80 (locker), 0x2000
+// (scripted walk), 0x4000 (INFERRED: hang stances 4 / 5, set by 0x520160 / 0x520370 and the code-0xC
+// handler at 0x5418E0), 0x10000 (INFERRED: ladder start 0x549EBB) or bit 41 (dummy pad); not w+0x878 bit 0
+// (VERIFIED: 0x5412BD skips the whole death start and goes straight to 0x8000 / GM_GameOver; INFERRED an
+// instant death); O2 (block+0xFE) > 0 (drowning goes through this path, research 1 section 5); not on a
+// ladder ([0x16E93CC] & 1, VERIFIED climb flag); not in a box (item block+0x106 16 / 22..24); stance
+// w+0x13D0 not 4 / 5 (INFERRED hang); not in the fall action 0x52BD00 (INFERRED: airborne); not in a fall
+// of more than kRvFallDrop (the fatal landing height 6400.0, 0x743C20) at more than kLostSpeed per tick
+// (a per-player tracker of y = work+0x64 in hook A, sim state); not below the water level where the stage
+// has water (the vanilla sink test, VERIFIED 0x55C45B..0x55C483: [0x17B497C] > y and [0x97FC5C] != -1);
+// P1 not on injected (scripted) pad 0 input; position in the world (pos_in_world); and no special death:
+// the game's own death list [0x17DF720] (the same walk as 0x5413D1..0x541413: the first node whose +0x10
+// predicate is null or returns non-zero, then its +0x8 action) picks the default 0x520970, or no node
+// matches (the drown entry 0x560260 -> 0x560280 and the 0x57EEF4 entry, predicate 0x2780 = always, ->
+// 0x57DF40 VERIFIED; the predicates are pure tests). Not done (design 4.6 / 6.9, phase 4): the per-stage
+// denylist for scripted life drains, and a cap on the damage of the tick (ls.kill's -1000 must down).
+// P2 removed (p2_remove) or dying (the player die hook) while down: its life is raised to revivelife in its
+// work and its saved block (+0xFA, persisted by p2_persist_save right after, so the next spawn takes it)
+// and the down state is cleared (revive_p2_gone), so no state keys on a freed work pointer. A downed
+// guest's look pick is refused (look_take_request).
 // Diagnostic (not sim state): after an up, hook A watches for the get-up 0x538640 (or prone 0x51AFE0) and
 // then stand 0x51A790 (ls.state getupSeen / standSeen; log lines "revive: P%d get-up seen", "... stands").
-// Reset (sim state cleared) at each epoch start and at session end (revive_reset).
-// Debug bridge (tests): ls.revive {who, tick, life, button, mode} and ls.reviveKill {who, tick}, queued for
-// a lockstep tick of this epoch like ls.kill (send the same tick to both copies).
-// INFERRED / not seen in play: everything about how the poses look and hold; the hang / ladder bits.
-bool g_revive = false;   // shared setting "revive" (prototype: default off)
+// Sim state (fingerprinted with revive on, revive_fp; reset at each epoch start and at session end): per
+// player downed, force, getup, bleed, pending, hit cooldown, defers, the Triangle latch, the fall tracker
+// (fall_run, fall_top, last y), off_down, the exit settle after an up; the reviver, revive_prog and the
+// reviver's life at the last counted tick.
+// Review additions: the area-start checkpoint (hooked_snapshot) stores a downed P1 at revivelife, not 1
+// (the live block's +0xFA is raised around the game's copy only); exits stay held kRvUpSettle ticks after
+// an up (revive_exit_hold: the get-up must end before the exit script pad-locks and walks the player).
+// Debug bridge (tests): ls.revive {who, tick, life, button, mode} (a pending revive at that tick) and
+// ls.reviveKill {who, tick}, queued for a lockstep tick of this epoch like ls.kill (send the same tick to
+// both copies).
+bool g_revive = true;    // shared setting "revive" (default on since the phase 1-3 reviews found no blocker)
 int g_revive_down = 0;   // shared setting "revivedown": 0 thrown flat 0x524150 (default), 1 lying flat 0x5206D0 (the fallback)
+int g_revive_bleed = 60;     // shared setting "revivebleed": seconds a downed player lasts (ticks = 60 per s, INFERRED one tick per 60 Hz frame); <= 0: no bleed-out
+int g_revive_hold = 150;     // shared setting "revivehold": ticks the reviver holds Triangle
+int g_revive_life = 25;      // shared setting "revivelife": life after a revive, % of max life (1..100)
+int g_revive_dist = 1000;    // shared setting "revivedist": the reviver's horizontal reach (units)
+int g_revive_downhits = 0;   // shared setting "downhits": 0 a lethal hit while down costs bleed time, 1 it kills
+bool g_revive_crouch = false; // shared setting "revivecrouch" (default off: the kneel leaves the reviver crouched, and a stick push from a crouch is a crawl): the reviver kneels (one Cross press from a still stand) once the hold has run kRvKneelDelay ticks
+constexpr int kRvTicksPerSec = 60;
+constexpr int kRvHitCost = 10 * kRvTicksPerSec;   // bleed ticks a lethal hit while down costs (a hit with no more than this left kills)
+constexpr int kRvHitCd = 90;                       // ticks after a counted hit in which further lethal hits are absorbed (a burst counts once; INFERRED value, 1.5 s for boss bursts)
+constexpr int kRvOffDownMax = 30;                  // ticks a downed body may spend outside a down action (not falling) before it is put down again (hook B)
+constexpr int kRvUpSettle = 90;                    // ticks after an up in which exits stay held (the get-up runs; revive_exit_hold)
+constexpr int kRvKneelDelay = 15;                  // held ticks before the reviver kneels (a tap near the body does not crouch)
+constexpr float kRvReachY = 500.0f;                // the reviver's vertical reach (units)
+constexpr float kRvFallDrop = 6400.0f;             // a fall this deep (the fatal landing, 0x743C20) is not caught
+constexpr int kRvDeferMax = 600;                   // ticks a pending press revive waits for lying flat before the forced get-up
+constexpr uint32_t kRvButton = 0x10;               // Triangle (the revive button and the get-up press)
+constexpr uint32_t kRvCrouchButton = 0x40;         // Cross (crouch from a stand: VERIFIED live, revive_test.py --pose crouch presses it 8 frames)
+constexpr int kRvKneelTicks = 8;                   // ticks the reviver's Cross is held in (the same 8 as that verified press)
 SafetyHookMid g_rv_life_mid, g_rv_act_mid;
 bool revive_hooked() { return g_rv_life_mid && g_rv_act_mid; }
-enum : int { RV_REVIVE = 1, RV_KILL = 2 };
-struct ReviveReq { bool have = false; int kind = 0; uint32_t epoch = 0, tick = 0; int life = 0; uint32_t button = 0x10; bool action = false; int defers = 0; };
+enum : int { RV_REVIVE = 1, RV_KILL = 2, RV_BLEED = 3 };
+struct ReviveReq { bool have = false; int kind = 0; uint32_t epoch = 0, tick = 0; int life = 0; uint32_t button = 0x10; bool action = false; int bleed = 0; };
 ReviveReq g_rv_req[2];   // per player (0 P1, 1 P2): the debug request for a tick (both copies get the same)
 struct ReviveState {
-    bool downed[2] = {}, force[2] = {}, getup[2] = {};   // sim state (fingerprinted with revive on)
-    unsigned char* w[2] = {};                            // the work each player went down in (not hashed)
+    // sim state (fingerprinted with revive on, revive_fp)
+    bool downed[2] = {}, force[2] = {};
+    int getup[2] = {};                 // hook B this update: 1 force the get-up, 2 force it from a down action only
+    int32_t bleed[2] = {};             // ticks left (counted in hook A); meaningless when revivebleed <= 0
+    int16_t pend[2] = {};              // a revive waiting for its press tick: > 0 that life, -1 revivelife %, 0 none
+    bool pend_action[2] = {};          // ... with the forced get-up instead of the press
+    uint32_t pend_button[2] = {kRvButton, kRvButton};
+    int defers[2] = {};                // ticks the pending revive waited for lying flat
+    int hit_cd[2] = {};                // ticks left in which a lethal hit while down is absorbed
+    int off_down[2] = {};              // ticks the downed body has been outside a down action (not falling): at kRvOffDownMax it is put down again
+    uint32_t up_epoch[2] = {};         // with up_tick: the last up (exits wait kRvUpSettle ticks after it; sim state from hook A)
+    bool latch[2] = {};                // Triangle kept out of this player's entry while held (see revive_input)
+    int fall_run[2] = {}; float fall_top[2] = {}, last_y[2] = {}; unsigned char* fall_w[2] = {};   // fall tracker (hook A)
+    int reviver = -1, prog = 0; int16_t rlife = 0;
+    int kneel = 0;                     // the reviver's Cross ticks still to put in (revivecrouch)
+    bool kneel_done = false;           // this hold has kneeled (once per hold; cleared when a count starts)
+    // per tick, set by revive_input for revive_pad (same tick, both copies)
+    bool tri_mask[2] = {}; int kneel_now = -1;   // kneel_now: the player whose entry gets Cross this tick (-1 none)
+    // this tick's update ran (hook A): the revive count runs only over ticks both updates ran
+    uint32_t upd_epoch[2] = {}, upd_tick[2] = {};
+    unsigned char* w[2] = {};          // the work each player went down in (compared, never hashed)
+    // diagnostic only
     uint32_t down_epoch[2] = {}, down_tick[2] = {}, down_act[2] = {}, forced_from[2] = {}, forced_to[2] = {}, up_tick[2] = {};
     uint64_t downs[2] = {}, ups[2] = {}, kills[2] = {}, pins[2] = {}, refusals[2] = {}, releases[2] = {}, masked[2] = {}, presses[2] = {};
+    uint64_t revives[2] = {}, self_revives[2] = {}, auto_ups[2] = {}, bleedouts[2] = {}, hit_kills[2] = {}, hit_costs[2] = {}, instant[2] = {}, raises[2] = {};
+    uint64_t prog_starts[2] = {}, prog_resets[2] = {}, tri_masked[2] = {}, defer_total[2] = {};
+    uint64_t death_kinds[2] = {}, reforces[2] = {}, demo_ticks[2] = {}, rebuilt_raises[2] = {};   // a lethal death kind while down (vanilla), put down again, ticks frozen in a demo, rebuilt-while-down life raises
+    uint64_t kneels[2] = {}, kneel_ticks[2] = {}; const char* kneel_why[2] = {"", ""};   // the reviver's kneel: started, Cross ticks put in, why not (diagnostic)
     bool inj[2] = {}; uint32_t inj_epoch[2] = {}, inj_tick[2] = {};   // revive_pad put the press in at (epoch, tick)
-    // diagnostic only (not hashed): after an up, 1 waiting for the get-up, 2 waiting for stand; since tick
-    int watch[2] = {}; uint32_t watch_tick[2] = {}; uint64_t getup_seen[2] = {}, stand_seen[2] = {}, defers[2] = {};
-    const char* refuse[2] = {"", ""};
-    uint32_t refuse_tick[2] = {};
-    int logs = 0;
+    int watch[2] = {}; uint32_t watch_tick[2] = {}; uint64_t getup_seen[2] = {}, stand_seen[2] = {};
+    const char* refuse[2] = {"", ""}; uint32_t refuse_tick[2] = {};
+    const char* up_why[2] = {"", ""}; const char* end_why[2] = {"", ""};
+    const char* prog_why = "";         // why the count last reset or did not run
+    int logs = 0, prog_logs = 0;
 };
 ReviveState g_rv;
 uint32_t rv_rva(const void* p) {
@@ -17779,6 +17964,7 @@ uint32_t rv_rva(const void* p) {
     return a >= b && a < b + 0x2000000 ? static_cast<uint32_t>(a - b) : 0;
 }
 uint32_t rv_action(const unsigned char* w) { return w ? rv_rva(*reinterpret_cast<void* const*>(w + 0xC60)) : 0; }
+bool rv_down_action(uint32_t a) { return a == 0x524150 || a == 0x5206D0 || a == 0x52B4C0; }   // thrown flat, lying flat, hit while lying
 // 0 P1, 1 P2, -1 neither (in a player's update: P1's work is cached while P2's runs, p1_work)
 int rv_player(unsigned char* w) {
     if (!w) return -1;
@@ -17791,6 +17977,20 @@ void rv_set_life(unsigned char* w, int16_t v) {   // the three mirrors 0x5412A1 
     if (auto* b = state_block()) *reinterpret_cast<int16_t*>(b + 0xFA) = v;   // the live block's +0xFA is the updating player's (kBlockPlayerRanges)
     *reinterpret_cast<int16_t*>(w + 0x3A8) = v;
 }
+// the life a revive gives, from the max life mx: revivelife % (1..100), at least 1, at most mx
+int16_t rv_revive_life(int16_t mx) {
+    int pct = std::clamp(g_revive_life, 1, 100);
+    int n = mx > 0 ? mx * pct / 100 : 1;
+    n = std::max(1, n);
+    if (mx > 0) n = std::min<int>(n, mx);
+    return static_cast<int16_t>(n);
+}
+uint64_t g_rv_ckpt_raises = 0;   // diagnostic: checkpoints taken with P1 down (hooked_snapshot)
+int16_t rv_ckpt_life(int k) {   // the revive life of player k from its block's max (P1: the live block)
+    const unsigned char* b = k == 0 ? state_block() : g_p2_saved.block;
+    return rv_revive_life(b ? *reinterpret_cast<const int16_t*>(b + 0xFC) : 0);
+}
+int32_t rv_bleed_ticks() { return g_revive_bleed > 0 ? static_cast<int32_t>(std::min(g_revive_bleed, 3600)) * kRvTicksPerSec : 0; }
 // the partner's status word, read inside player k's update (k's own globals are live)
 uint64_t rv_partner_status(int k) {
     auto* q = p2_saved_global(0x1552098);
@@ -17799,38 +17999,32 @@ uint64_t rv_partner_status(int k) {
     std::memcpy(&s, k == 0 ? q : g_p1_saved.globals + (q - g_p2_saved.globals), 8);   // P1's update: P2's saved copy; P2's: P1's
     return s;
 }
-// why player k (work w, its globals live: inside its update) cannot go down now (nullptr: it can); see above
-const char* revive_refuse(unsigned char* w, int k) {
-    if (!g_ls_active || g_ls_dead || !g_ls_role) return "no lockstep";
-    if (!g_p2) return "no P2";
-    if (g_view_active) return "view experiment";
-    if (g_rv.downed[k ^ 1]) return "partner down";
-    if (rv_partner_status(k) & 0x8000) return "partner out";
-    if (gameover_running()) return "game over";
-    if (at<uint8_t>(0x17B49C4) & 0x20) return "no-death mode";
-    if (at<uint32_t>(0x1540058)) return "load";
-    if ((at<uint32_t>(0x1540048) | at<uint32_t>(0x154004C)) & 0x78000000u) return "demo";
-    if (scene_active()) return "scene";
+// hook A, every update: player k's fall run (sim state: y = work+0x64 at the same point on both copies)
+void rv_fall_track(int k, unsigned char* w) {
+    float y = *reinterpret_cast<const float*>(w + 0x64);
+    if (g_rv.fall_w[k] != w || !std::isfinite(y)) { g_rv.fall_w[k] = w; g_rv.fall_run[k] = 0; g_rv.fall_top[k] = y; g_rv.last_y[k] = y; return; }
+    if (y < g_rv.last_y[k]) { if (g_rv.fall_run[k] == 0) g_rv.fall_top[k] = g_rv.last_y[k]; ++g_rv.fall_run[k]; }
+    else g_rv.fall_run[k] = 0;
+    g_rv.last_y[k] = y;
+}
+bool rv_falling_fast(int k, float y) {
+    if (g_rv.fall_run[k] <= 0) return false;
+    float d = g_rv.fall_top[k] - y;
+    return d > kRvFallDrop && d > static_cast<float>(g_rv.fall_run[k]) * kLostSpeed;
+}
+// the death kinds that always kill the vanilla way, down or not (nullptr: none): player k (work w, its
+// globals live: inside its update). Used by revive_refuse (a standing player at life 0) and by hook A for
+// a downed player's lethal hit (review: water, an instant-death hit or a fatal fall must still kill a body
+// that is already down, not cost bleed time).
+const char* rv_death_kind(unsigned char* w, int k) {
     uint64_t st = at<uint64_t>(0x1552098);
-    if (st & 0x8000) return "dead";
     if (st & 0x1000) return "swimming";
-    if (st & 0x80) return "locker";
-    if (st & 0x2000) return "scripted walk";
-    if (st & 0x4000) return "hang (status 0x4000)";
-    if (st & 0x10000) return "ladder (status 0x10000)";
-    if (st & (1ULL << 41)) return "dummy pad";
     if (*reinterpret_cast<const uint8_t*>(w + 0x878) & 1) return "instant death (w+0x878 bit 0)";
-    if (at<uint32_t>(0x16E93CC) & 1) return "ladder";
-    unsigned char* blk = state_block();
-    if (!blk) return "no state block";
-    if (*reinterpret_cast<int16_t*>(blk + 0xFE) <= 0) return "no O2";
-    int16_t item = *reinterpret_cast<int16_t*>(blk + 0x106);
-    if (item == 16 || static_cast<uint16_t>(item - 22) <= 2) return "box";
-    int16_t stance = *reinterpret_cast<int16_t*>(w + 0x13D0);
-    if (stance == 4 || stance == 5) return "hang stance";
+    if (unsigned char* blk = state_block()) if (*reinterpret_cast<int16_t*>(blk + 0xFE) <= 0) return "no O2";
     if (rv_action(w) == 0x52BD00) return "falling";
-    if (k == 0 && g_pad0_injected) return "scripted input";
-    if (!pos_in_world(reinterpret_cast<const float*>(w + 0x60))) return "out of world";
+    auto* p = reinterpret_cast<const float*>(w + 0x60);
+    if (rv_falling_fast(k, p[1])) return "falling fast";
+    if (at<int32_t>(0x97FC5C) != -1 && at<float>(0x17B497C) > p[1]) return "below the water level";
     for (auto* n = at<unsigned char*>(0x17DF720); n; n = *reinterpret_cast<unsigned char**>(n)) {   // the death list walk of 0x5413F0..0x541413
         auto pred = *reinterpret_cast<int (**)(unsigned char*)>(n + 0x10);
         if (pred && !pred(w)) continue;   // a null predicate matches (0x5413F7)
@@ -17839,18 +18033,127 @@ const char* revive_refuse(unsigned char* w, int k) {
     }
     return nullptr;
 }
+// the demo / game states in which damage is blocked ([0x1540048|0x154004C] & 0x78000000; read where the
+// player's globals or P1's are live): a downed player's bleed-out and re-down wait, the notice hides
+bool rv_demo() { return ((at<uint32_t>(0x1540048) | at<uint32_t>(0x154004C)) & 0x78000000u) != 0; }
+// why player k (work w, its globals live: inside its update) cannot go down now (nullptr: it can); see above
+const char* revive_refuse(unsigned char* w, int k) {
+    if (!g_ls_active || g_ls_dead || !g_ls_role) return "no lockstep";
+    if (!g_p2) return "no P2";
+    if (g_view_active) return "view experiment";
+    if (g_rv.downed[k ^ 1] && !g_rv.pend[k ^ 1]) return "partner down";   // a partner whose revive is decided (pending) counts as up (review)
+    if (rv_partner_status(k) & 0x8000) return "partner out";
+    if (gameover_running()) return "game over";
+    if (at<uint8_t>(0x17B49C4) & 0x20) return "no-death mode";
+    if (at<uint32_t>(0x1540058)) return "load";
+    if (rv_demo()) return "demo";
+    if (scene_active()) return "scene";
+    uint64_t st = at<uint64_t>(0x1552098);
+    if (st & 0x8000) return "dead";
+    if (st & 0x80) return "locker";
+    if (st & 0x2000) return "scripted walk";
+    if (st & 0x4000) return "hang (status 0x4000)";
+    if (st & 0x10000) return "ladder (status 0x10000)";
+    if (st & (1ULL << 41)) return "dummy pad";
+    if (at<uint32_t>(0x16E93CC) & 1) return "ladder";
+    unsigned char* blk = state_block();
+    if (!blk) return "no state block";
+    int16_t item = *reinterpret_cast<int16_t*>(blk + 0x106);
+    if (item == 16 || static_cast<uint16_t>(item - 22) <= 2) return "box";
+    int16_t stance = *reinterpret_cast<int16_t*>(w + 0x13D0);
+    if (stance == 4 || stance == 5) return "hang stance";
+    if (k == 0 && g_pad0_injected) return "scripted input";
+    if (!pos_in_world(reinterpret_cast<const float*>(w + 0x60))) return "out of world";
+    if (const char* dk = rv_death_kind(w, k)) return dk;
+    return nullptr;
+}
+// the down state of k ends (no life change here); 'why' for the log and ls.state
+void rv_clear(int k, const char* why) {
+    g_rv.downed[k] = g_rv.force[k] = false; g_rv.w[k] = nullptr;
+    g_rv.pend[k] = 0; g_rv.pend_action[k] = false; g_rv.pend_button[k] = kRvButton; g_rv.defers[k] = 0; g_rv.hit_cd[k] = 0; g_rv.bleed[k] = 0;
+    g_rv.off_down[k] = 0; g_rv.inj[k] = false; g_rv.end_why[k] = why;
+    if (g_rv.reviver == (k ^ 1)) { g_rv.reviver = -1; g_rv.prog = 0; g_rv.rlife = 0; g_rv.kneel = 0; }
+}
 void rv_release(int k, const char* why) {
-    g_rv.downed[k] = g_rv.force[k] = g_rv.getup[k] = false; g_rv.w[k] = nullptr; ++g_rv.releases[k];
+    rv_clear(k, why); g_rv.getup[k] = 0; ++g_rv.releases[k];
     logf("revive: P%d released (%s) at epoch %u tick %u: no longer held down", k + 1, why, g_ls_epoch, g_ls_T);
 }
 bool revive_down(int k) { return k >= 0 && k < 2 && g_rv.downed[k]; }
+bool revive_any_down() { return g_rv.downed[0] || g_rv.downed[1]; }
+// a player got up within kRvUpSettle ticks (this epoch): its get-up may still run
+bool rv_settling(int k) { return g_rv.ups[k] && g_rv.up_epoch[k] == g_ls_epoch && g_ls_T - g_rv.up_tick[k] < static_cast<uint32_t>(kRvUpSettle); }
+// the exits wait (review): while anyone is down, and kRvUpSettle ticks after an up (sim state, both copies alike)
+bool revive_exit_hold() { return revive_any_down() || rv_settling(0) || rv_settling(1); }
+// ---- revive: the gates (phase 2) ----
+// A downed player has life 1 and no status 0x8000, so to the game it is alive and standing in the world.
+// Where the mod chooses "the player" for the AI it is now out, as a dying one is: p_out(k) = dying (P1:
+// the live [0x1552098] & 0x8000; P2: p2_dying(), its saved copy) || revive_down(k). Read only outside
+// P2's update and every view exchange (the callers check g_p2_swapped / g_p2_updating / g_p2h_active /
+// g_guard_x first, as before), where P1's globals are live and P2's saved copy is P2's. The down flags
+// change only in hook A (inside a player's update), revive_input / the epoch start / session end and
+// revive_p2_gone, all at the same point of the tick on both copies, so every gate decides alike.
+// Uses (VERIFIED sites in this file; the effect in play INFERRED):
+//   guard_update_inner: p1_out / p2_out (vision, alert, hold-up owner and score) -> the standing player;
+//   sensor_pick: cameras and the Cypher see the standing player; missile_pick: a downed player's missile
+//   is not exchanged in for new watches (the owner record of a watch already running is kept, so the
+//   look target does not jump); boss_sides: s[k].ok, so every bossnear picker (Olga, Fatman, Vamp,
+//   Solidus, RAY, the Harrier) leaves a downed target at its next decision point; bump: a downed player
+//   is not touchable (bump_check's own record) and never reacts (bump_gate "down").
+// The p2_dying() sites (reviewed one by one; "physical" = the downed body is still in the world):
+//   kept on p2_dying() only: lift_p2_ctl (lifts carry the body), self_live / hooked_sparks (self-effect
+//   traps hurt the body: a hit while down), hooked_lockin (a downed P2 cannot use a locker: masked pad,
+//   revive_refuse "locker"), the IR beam check (a body in the beam trips it; P1's vanilla check sees a
+//   downed P1 the same way), radar_p2_node (the partner's dot stays: it helps find the body), the P2
+//   out-of-world guard (a body that slid off still gets its last good spot), the session's P2 removal
+//   and scene hold (removing a downed P2 is itself an automatic revive: revive_p2_gone raises its life
+//   and the rebuild stands it up; a scene also gets P1 up in hook A), trap_relay_run's zone source and
+//   the plain team relay (a downed P2's body in a team trap counts, as P1's own body does in vanilla).
+//   Refused while either player is down (revive_any_down), on both copies alike: P2's look / model
+//   switch (p2_look_apply, the Select cycle, look_take_request): the rebuild would revive a downed P2,
+//   and P2 gone would auto-revive a downed P1 ("no partner"); the guest's look list (look_input,
+//   look_game_pick, look_pending_tick; local hints only, the tick decides). The relayed scripted walk
+//   (TEAM_MOVE, team_move_place): not while anyone is down (P1 would be put on a downed P2's spot, or a
+//   downed P1 walked by a scene); P1's own entry runs it later.
+//   Exit gate (policy): a downed partner still holds the door (exit_gate_live stays on p2_dying), and no
+//   exit (enter, stay, or the relaymove-wait scene) runs while either player is down, even with both in
+//   the trap: the team leaves together and standing, so walking out never revives anyone (the epoch
+//   start would). With revivebleed 0 a body nobody can reach holds the door for good (a setting choice).
+//   The hold also lasts kRvUpSettle ticks after an up (revive_exit_hold, review: the get-up ends before
+//   the exit script pad-locks the player). With exitgate 0 or camtwin 0 (exit_gate_live false) exits are
+//   not held at all, so walking out with a partner down is a free revive at the epoch start (accepted:
+//   non-default settings, review).
+//   The game's own weapon / item menus, codec and pause need the downed player's pad, which revive_pad
+//   makes neutral; the chat stays open to both.
+bool p_out(int k) {
+    if (revive_down(k)) return true;
+    return k == 0 ? (at<uint32_t>(0x1552098) & 0x8000) != 0 : p2_dying();
+}
+uint64_t g_rv_gate_exit = 0, g_rv_gate_move = 0, g_rv_gate_look = 0;   // diagnostic (ls.state revive.gates): exits held, scripted walks refused, looks refused while down
+// outside a player's update (epoch start, session end, P2 removed): a downed player's life is raised to
+// the revive life in its work and its block (P1: the live block; P2: its saved copy), so the next area,
+// the next spawn of P2 (p2_persist_save copies the saved block) or solo play goes on with it. A player at
+// life <= 0 is left alone. P1's globals must be live (not inside P2's update).
+void rv_raise_outside(int k, const char* why) {
+    if (g_p2_swapped || g_p2_updating) { logf("revive: P%d life not raised (%s): inside P2's update", k + 1, why); return; }
+    unsigned char* w = k == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
+    unsigned char* blk = k == 0 ? state_block() : g_p2_saved.block;
+    if (!blk) return;
+    int16_t mx = *reinterpret_cast<int16_t*>(blk + 0xFC), n = rv_revive_life(mx);
+    int16_t cur = w ? *reinterpret_cast<int16_t*>(w + 0x8D2) : *reinterpret_cast<int16_t*>(blk + 0xFA);
+    if (cur <= 0 || cur >= n) return;
+    *reinterpret_cast<int16_t*>(blk + 0xFA) = n;
+    if (w) { *reinterpret_cast<int16_t*>(w + 0x8D2) = n; *reinterpret_cast<int16_t*>(w + 0x3A8) = n; }
+    ++g_rv.raises[k];
+    logf("revive: P%d life %d -> %d (%s, max %d) at epoch %u tick %u", k + 1, cur, n, why, mx, g_ls_epoch, g_ls_T);
+}
 // p2_remove and the player die hook's P2 branches (both copies, the same tick): P2's work goes away, so its
-// down state and request go too (nothing may key on the freed pointer; see above)
+// down state and request go too (nothing may key on the freed pointer); a downed P2 keeps the revive life
 void revive_p2_gone(const char* why) {
     if (g_rv.downed[1] || g_rv.force[1] || g_rv.getup[1] || g_rv_req[1].have)
         logf("revive: P2 %s at epoch %u tick %u: its down state%s cleared", why, g_ls_epoch, g_ls_T, g_rv_req[1].have ? " and pending request" : "");
-    if (g_rv.downed[1]) ++g_rv.releases[1];
-    g_rv.downed[1] = g_rv.force[1] = g_rv.getup[1] = false; g_rv.w[1] = nullptr; g_rv.inj[1] = false; g_rv.watch[1] = 0;
+    if (g_rv.downed[1]) { ++g_rv.releases[1]; rv_raise_outside(1, why); }
+    rv_clear(1, why); g_rv.getup[1] = 0; g_rv.watch[1] = 0; g_rv.latch[1] = false;
+    g_rv.fall_w[1] = nullptr; g_rv.fall_run[1] = 0;
     g_rv_req[1].have = false;
 }
 // hook A, a player not down: the get-up after an up (diagnostic, see above)
@@ -17870,57 +18173,211 @@ void rv_watch(int k, unsigned char* w) {
         g_rv.watch[k] = 0;
     }
 }
+// ---- revive: the HUD (phase 3; display only, this copy's screen) ----
+// Nothing here is simulation state and nothing here writes any: the HUD only reads g_rv and the settings
+// (sim state the same on both copies) and writes display fields (the life bar label, the toast).
+// - Life bar label (names_apply_player, at the start of each player update, the same mechanism as the
+//   player names: work+0x390 char[16] and the box width +0x5C): a downed player's bar reads "DOWN 42" (the
+//   bleed-out seconds left, rounded up; "DOWN" with revivebleed 0), on both screens. When the player is
+//   up again or dead, the next update puts the name (or the game's label) back.
+// - Notice lines (lobby_draw -> revive_notice, centred at y 202 / 218, both screens): while exactly one
+//   player (D) is down and nothing has decided the end (no revive pending, no game over, the partner not
+//   dying): the partner's screen "<D> IS DOWN - HOLD TRIANGLE NEAR HIM TO REVIVE", D's own screen "YOU ARE
+//   DOWN - <R> CAN REVIVE YOU" (the design's own-perspective line, 6.8); the line turns red under 10 s of
+//   bleed. While the partner's hold counts (g_rv.prog > 0): "REVIVING <D>  ++++++------" on the reviver's
+//   screen, "<R> IS REVIVING YOU  ++++------" on D's (20 cells; '+' and '-' are in the chat's character set,
+//   which the game's 2D font draws). <X> is the player's lobby name in a lobby session, else PLAYER 1 / 2.
+// - Toast (rv_up, at the up, both copies on the same tick): "<D> REVIVED" on the partner's screen and
+//   "<R> REVIVED YOU" on D's for a partner revive; "<D> GOT UP (RATION)" / "YOU GOT UP (RATION)" for the
+//   ration self-revive; "<D> REVIVED (TEST)" for the debug ls.revive. Automatic ups (scene, area change,
+//   session end, revive off) are silent. The bleed-out has no toast: the game over follows.
+// Notices are not drawn on held frames (a known limitation of the in-game text, see chat).
+int rv_local() { return g_ls_role == 2 ? 1 : 0; }   // this copy's own player: P1 on the host, P2 on the guest
+const char* rv_name(int k) {
+    static char b[2][24];
+    if (g_session && !g_name[k].empty()) std::snprintf(b[k], sizeof b[k], "%s", g_name[k].c_str());
+    else std::snprintf(b[k], sizeof b[k], "PLAYER %d", k + 1);
+    return b[k];
+}
+int rv_bleed_sec(int k) { return (std::max(g_rv.bleed[k], 0) + kRvTicksPerSec - 1) / kRvTicksPerSec; }
+// The bleed-out left as seconds and hundredths, "42.89" (owner, 2026-12-13): from the tick count (60 per
+// second), so the hundredths step by 1.67 per tick; display only.
+const char* rv_bleed_text(int k) {
+    static char t[2][16];
+    int ticks = std::max(g_rv.bleed[k], 0), cs = ticks * 100 / kRvTicksPerSec;
+    std::snprintf(t[k & 1], sizeof t[0], "%d.%02d", cs / 100, cs % 100);
+    return t[k & 1];
+}
+bool revive_label(int k, const unsigned char* actor, std::string& out) {
+    if (k < 0 || k > 1 || !g_rv.downed[k] || !actor || actor != g_rv.w[k]) return false;
+    char b[16];
+    if (rv_bleed_ticks() > 0) std::snprintf(b, sizeof b, "DOWN %s", rv_bleed_text(k)); else std::snprintf(b, sizeof b, "DOWN");
+    out = b;
+    return true;
+}
+bool revive_notice(const char** l1, const char** l2, bool* urgent) {
+    *l1 = *l2 = nullptr; *urgent = false;
+    if (!g_revive || !g_ls_active || g_ls_dead || !g_p2 || gameover_running() || rv_demo()) return false;   // no notice over a demo (review)
+    int d = g_rv.downed[0] && !g_rv.downed[1] ? 0 : g_rv.downed[1] && !g_rv.downed[0] ? 1 : -1;
+    if (d < 0 || g_rv.pend[d]) return false;
+    int r = d ^ 1, L = rv_local();
+    if (!g_p2_swapped && !g_p2_updating && p_out(r)) return false;   // the partner dying too: the game over follows (P1's globals live only outside P2's update)
+    static char a[96], b[96];
+    const char* left = rv_bleed_ticks() > 0 ? rv_bleed_text(d) : nullptr;
+    if (L == d) std::snprintf(a, sizeof a, left ? "YOU ARE DOWN (%s) - %s CAN REVIVE YOU" : "YOU ARE DOWN%s - %s CAN REVIVE YOU", left ? left : "", rv_name(r));
+    else std::snprintf(a, sizeof a, left ? "%s IS DOWN (%s) - HOLD TRIANGLE NEAR HIM TO REVIVE" : "%s IS DOWN%s - HOLD TRIANGLE NEAR HIM TO REVIVE", rv_name(d), left ? left : "");
+    *l1 = a;
+    *urgent = rv_bleed_ticks() > 0 && g_rv.bleed[d] <= kRvHitCost;
+    if (g_rv.reviver == r && g_rv.prog > 0) {
+        constexpr int kCells = 20;
+        int hold = std::max(g_revive_hold, 1), n = std::clamp(g_rv.prog * kCells / hold, 0, kCells);
+        char bar[kCells + 1];
+        for (int i = 0; i < kCells; ++i) bar[i] = i < n ? '+' : '-';
+        bar[kCells] = 0;
+        if (L == d) std::snprintf(b, sizeof b, "%s IS REVIVING YOU  %s", rv_name(r), bar);
+        else std::snprintf(b, sizeof b, "REVIVING %s  %s", rv_name(d), bar);
+        *l2 = b;
+    }
+    return true;
+}
+// rv_up (hook A, both copies, the same tick): the toast for a revive the player sees (display only)
+void rv_hud_up(int k, const char* why) {
+    if (!why) return;
+    int L = rv_local();
+    static char b[64];
+    if (!std::strncmp(why, "revived by", 10)) {
+        if (L == k) std::snprintf(b, sizeof b, "%s REVIVED YOU", rv_name(k ^ 1));
+        else std::snprintf(b, sizeof b, "%s REVIVED", rv_name(k));
+    } else if (!std::strncmp(why, "self-revive", 11)) {
+        if (L == k) std::snprintf(b, sizeof b, "YOU GOT UP (RATION)");
+        else std::snprintf(b, sizeof b, "%s GOT UP (RATION)", rv_name(k));
+    } else if (!std::strcmp(why, "debug revive")) {
+        std::snprintf(b, sizeof b, "%s REVIVED (TEST)", L == k ? "YOU WERE" : rv_name(k));
+    } else return;   // automatic ups: silent
+    toast(b);
+}
+// hook A: player k (work w, in its update) gets up with life n; kind 0 the press went in this tick (the
+// lying counter is put past 0x3C), else the get-up kind for hook B (1 always, 2 from a down action only)
+void rv_up(int k, unsigned char* w, int16_t life, int16_t n, int kind, const char* why) {
+    uint32_t act = rv_action(w);
+    uint32_t de = g_rv.down_epoch[k], dt = g_rv.down_tick[k];
+    rv_clear(k, why);
+    ++g_rv.ups[k]; g_rv.up_tick[k] = g_ls_T; g_rv.up_epoch[k] = g_ls_epoch; g_rv.up_why[k] = why;
+    g_rv.watch[k] = 1; g_rv.watch_tick[k] = g_ls_T;
+    rv_set_life(w, n);
+    if (kind == 0) { auto& cnt = *reinterpret_cast<int32_t*>(w + 0xCA0); if (cnt < 0x3D) cnt = 0x3D; }
+    g_rv.getup[k] = kind;
+    rv_hud_up(k, why);   // display only
+    logf("revive: P%d up (%s) at tick %u: life %d -> %d, %s, action %06X, down since epoch %u tick %u", k + 1, why, g_ls_T, life, n,
+         kind == 0 ? "one press injected" : kind == 1 ? "get-up 0x538640 forced" : "get-up forced from a down action", act, de, dt);
+}
+// hook A: player k dies the vanilla way from the down state (life 0 in all three mirrors: the cmp falls through)
+void rv_kill(int k, unsigned char* w, const char* why) {
+    uint32_t act = rv_action(w);
+    rv_clear(k, why); g_rv.getup[k] = 0; ++g_rv.kills[k];
+    rv_set_life(w, 0);
+    logf("revive: P%d dies (%s): life 0, the vanilla death runs from action %06X, epoch %u tick %u", k + 1, why, act, g_ls_epoch, g_ls_T);
+}
 // Hook A (0x5412AF): see above
 void revive_life_mid(SafetyHookContext& c) {
     if (!g_revive && !g_rv.downed[0] && !g_rv.downed[1]) return;
     auto* w = reinterpret_cast<unsigned char*>(c.rbx);
     int k = rv_player(w);
     if (k < 0) return;
+    if (g_ls_active) { g_rv.upd_epoch[k] = g_ls_epoch; g_rv.upd_tick[k] = g_ls_T; }
+    rv_fall_track(k, w);
     int16_t life = *reinterpret_cast<int16_t*>(w + 0x8D2);
     if (g_rv.downed[k]) {
-        if (g_rv.w[k] != w) { rv_release(k, "the player was rebuilt"); return; }
-        if (!g_revive) { rv_release(k, "revive off"); return; }
-        if (!g_ls_active || g_ls_dead) { rv_release(k, "lockstep stopped"); return; }
+        if (g_rv.w[k] != w) {   // a new work (a load before the epoch start: revive_reset would then see nobody down): the revive life here
+            rv_release(k, "the player was rebuilt");
+            int16_t mx0 = state_block() ? *reinterpret_cast<int16_t*>(state_block() + 0xFC) : 0, n0 = rv_revive_life(mx0);
+            if (g_revive && life > 0 && life < n0) {
+                rv_set_life(w, n0); ++g_rv.auto_ups[k]; ++g_rv.rebuilt_raises[k];
+                logf("revive: P%d life %d -> %d (rebuilt while down, max %d) at epoch %u tick %u", k + 1, life, n0, mx0, g_ls_epoch, g_ls_T);
+            }
+            return;
+        }
         if (gameover_running()) { rv_release(k, "game over"); return; }
-        if (scene_active()) { rv_release(k, "scene"); return; }
-        ReviveReq& r = g_rv_req[k];
-        if (r.have && r.epoch == g_ls_epoch && r.tick == g_ls_T) {
-            r.have = false;
-            uint32_t act = rv_action(w);
-            if (r.kind == RV_KILL) {
-                g_rv.downed[k] = g_rv.force[k] = g_rv.getup[k] = false; g_rv.w[k] = nullptr; ++g_rv.kills[k];
-                rv_set_life(w, 0);   // the cmp sees 0: the vanilla death start, 0x8000, GM_GameOver
-                logf("revive: P%d killed while down (debug reviveKill): life 0, the vanilla death runs from action %06X, tick %u", k + 1, act, g_ls_T);
+        if (at<uint64_t>(0x1552098) & 0x8000) {   // an instant death reached the downed player: vanilla from here (life untouched)
+            rv_clear(k, "instant death"); g_rv.getup[k] = 0; ++g_rv.instant[k];
+            logf("revive: P%d instant death while down (status 0x8000, life %d) at epoch %u tick %u: vanilla", k + 1, life, g_ls_epoch, g_ls_T);
+            return;
+        }
+        if (life <= 0) {   // a lethal hit while down: the death kinds kill the vanilla way (life untouched), as for a standing player
+            if (const char* dk = rv_death_kind(w, k)) {
+                rv_clear(k, dk); g_rv.getup[k] = 0; ++g_rv.death_kinds[k]; ++g_rv.kills[k];
+                logf("revive: P%d lethal %s while down (life %d) at epoch %u tick %u: vanilla", k + 1, dk, life, g_ls_epoch, g_ls_T);
                 return;
             }
+        }
+        int16_t mx = state_block() ? *reinterpret_cast<int16_t*>(state_block() + 0xFC) : 0;
+        const char* au = !g_revive ? "revive off" : !g_ls_active || g_ls_dead ? "lockstep stopped" : !g_p2 ? "no partner" : scene_active() ? "scene"
+                       : k == 0 && g_pad0_injected ? "scripted input" : nullptr;   // scripted pad-0 input drives P1 (also with scenehold 0)
+        if (au) { ++g_rv.auto_ups[k]; rv_up(k, w, life, std::max<int16_t>(life, rv_revive_life(mx)), 2, au); return; }
+        *reinterpret_cast<uint32_t*>(w + 0x1444) = at<uint32_t>(0x17DBC78);   // no low-life regen while down (see above)
+        ReviveReq& r = g_rv_req[k];
+        if (r.have && r.kind == RV_KILL && r.epoch == g_ls_epoch && r.tick == g_ls_T) {
+            r.have = false;
+            rv_kill(k, w, "debug reviveKill");
+            return;
+        }
+        if (r.have && r.kind == RV_BLEED && r.epoch == g_ls_epoch && r.tick == g_ls_T) {   // test: the bleed-out timer set (counts on from here)
+            r.have = false;
+            if (rv_bleed_ticks() > 0) { logf("test: P%d bleed %d -> %d ticks at tick %u", k + 1, g_rv.bleed[k], r.bleed, g_ls_T); g_rv.bleed[k] = std::max(r.bleed, 1); }
+            else logf("test: P%d bleed not set at tick %u: revivebleed is 0 (no bleed-out)", k + 1, g_ls_T);
+        }
+        if (g_rv.hit_cd[k] > 0) --g_rv.hit_cd[k];
+        if (g_rv.pend[k]) {   // a revive waits for its press tick (or the forced get-up)
             bool pressed = g_rv.inj[k] && g_rv.inj_epoch[k] == g_ls_epoch && g_rv.inj_tick[k] == g_ls_T;
             g_rv.inj[k] = false;
-            if (!r.action && !pressed) {   // press mode, but no press went in (not lying flat at the pad): the next tick
-                ++g_rv.defers[k];
-                if (++r.defers <= 600) {
-                    if (r.defers == 1 || r.defers % 120 == 0)
-                        logf("revive: P%d revive at tick %u waits for lying flat (action %06X, %d ticks so far)", k + 1, g_ls_T, act, r.defers);
-                    r.have = true; r.tick = g_ls_T + 1;
+            if (!g_rv.pend_action[k] && !pressed) {
+                ++g_rv.defer_total[k];
+                if (++g_rv.defers[k] <= kRvDeferMax) {
+                    if (g_rv.defers[k] == 1 || g_rv.defers[k] % 120 == 0)
+                        logf("revive: P%d revive at tick %u waits for lying flat (action %06X, %d ticks so far)", k + 1, g_ls_T, rv_action(w), g_rv.defers[k]);
+                    if (life > 1) {   // an auto-ration (or a heal) while the revive waits: it is kept, not wiped
+                        int16_t base = g_rv.pend[k] > 0 ? g_rv.pend[k] : rv_revive_life(mx);
+                        if (life > base) g_rv.pend[k] = life;
+                    }
                     if (life != 1) { ++g_rv.pins[k]; rv_set_life(w, 1); }
                     return;
                 }
-                logf("revive: P%d not lying flat for 600 ticks (action %06X): get-up forced instead", k + 1, act);
-                r.action = true;
+                logf("revive: P%d not lying flat for %d ticks (action %06X): get-up forced instead", k + 1, kRvDeferMax, rv_action(w));
+                g_rv.pend_action[k] = true;
             }
-            int16_t mx = state_block() ? *reinterpret_cast<int16_t*>(state_block() + 0xFC) : 100;
-            int n = r.life > 0 ? r.life : std::max(1, mx * 30 / 100);
-            if (mx > 0) n = std::min<int>(n, mx);
-            g_rv.downed[k] = g_rv.force[k] = false; g_rv.w[k] = nullptr; ++g_rv.ups[k]; g_rv.up_tick[k] = g_ls_T;
-            g_rv.watch[k] = 1; g_rv.watch_tick[k] = g_ls_T;
-            rv_set_life(w, static_cast<int16_t>(n));
-            if (r.action) g_rv.getup[k] = true;   // hook B: 0x57BBE0(w, 0x538640) this update
-            else {   // press mode: this tick's pad holds the press (revive_pad); lying flat needs its counter > 0x3C
-                auto& cnt = *reinterpret_cast<int32_t*>(w + 0xCA0);
-                if (cnt < 0x3D) cnt = 0x3D;
-            }
-            logf("revive: P%d up at tick %u: life %d -> %d (max %d), %s, action %06X, down since epoch %u tick %u", k + 1, g_ls_T, life, n, mx,
-                 r.action ? "get-up action 0x538640 forced" : "one press injected", act, g_rv.down_epoch[k], g_rv.down_tick[k]);
+            int16_t n = g_rv.pend[k] > 0 ? g_rv.pend[k] : rv_revive_life(mx);
+            if (mx > 0) n = std::min(n, mx);
+            rv_up(k, w, life, std::max<int16_t>(n, 1), g_rv.pend_action[k] ? 1 : 0, g_rv.end_why[k] && *g_rv.end_why[k] ? g_rv.end_why[k] : "revive");
             return;
+        }
+        if (life > 1) {   // a positive change while down: the game's auto-ration on a hit (or a heal): a self-revive with that life
+            ++g_rv.self_revives[k];
+            g_rv.pend[k] = life; g_rv.pend_action[k] = false; g_rv.pend_button[k] = kRvButton; g_rv.defers[k] = 0; g_rv.end_why[k] = "self-revive (ration)";
+            logf("revive: P%d self-revive: life %d while down (the equipped ration, item %d) at tick %u; gets up at the next lying-flat tick", k + 1, life,
+                 *reinterpret_cast<int32_t*>(w + 0xBB4), g_ls_T);
+            ++g_rv.pins[k]; rv_set_life(w, 1);
+            return;
+        }
+        bool demo = rv_demo();   // a demo (damage blocked): the bleed-out and the re-down wait (the epoch start or the demo's end goes on)
+        if (demo) ++g_rv.demo_ticks[k];
+        if (!demo) {   // a body knocked out of the down action (an explosion, a fall that landed) is put down again by hook B
+            uint32_t act = rv_action(w);
+            if (rv_down_action(act) || act == 0x52BD00 || g_rv.force[k]) g_rv.off_down[k] = 0;
+            else if (++g_rv.off_down[k] >= kRvOffDownMax) {
+                g_rv.off_down[k] = 0; g_rv.force[k] = true; ++g_rv.reforces[k];
+                logf("revive: P%d out of the down action (%06X) for %d ticks at tick %u: put down again", k + 1, act, kRvOffDownMax, g_ls_T);
+            }
+        }
+        if (!demo && rv_bleed_ticks() > 0 && g_rv.bleed[k] > 0) --g_rv.bleed[k];
+        if (rv_bleed_ticks() > 0 && g_rv.bleed[k] <= 0) { ++g_rv.bleedouts[k]; rv_kill(k, w, "bled out"); return; }
+        if (life <= 0) {   // a lethal hit while down
+            if (g_rv.hit_cd[k] > 0) { /* absorbed: the same burst */ }
+            else if (g_revive_downhits || (rv_bleed_ticks() > 0 && g_rv.bleed[k] <= kRvHitCost)) { ++g_rv.hit_kills[k]; rv_kill(k, w, "hit while down"); return; }
+            else {
+                ++g_rv.hit_costs[k]; g_rv.hit_cd[k] = kRvHitCd;
+                if (rv_bleed_ticks() > 0) g_rv.bleed[k] -= kRvHitCost;
+                logf("revive: P%d hit while down at tick %u: %d bleed ticks left", k + 1, g_ls_T, g_rv.bleed[k]);
+            }
         }
         if (life != 1) { ++g_rv.pins[k]; rv_set_life(w, 1); }
         return;
@@ -17934,12 +18391,15 @@ void revive_life_mid(SafetyHookContext& c) {
     }
     rv_set_life(w, 1);
     *reinterpret_cast<int32_t*>(w + 0xCA0) = 0;   // the lying counter (0x57BBE0 zeroes it too, but not when the action is kept)
-    g_rv.downed[k] = true; g_rv.force[k] = true; g_rv.getup[k] = false; g_rv.w[k] = w; g_rv.watch[k] = 0;
+    *reinterpret_cast<uint32_t*>(w + 0x1444) = at<uint32_t>(0x17DBC78);   // no low-life regen this update either (it runs after this hook)
+    g_rv.downed[k] = true; g_rv.force[k] = true; g_rv.getup[k] = 0; g_rv.w[k] = w; g_rv.watch[k] = 0;
+    g_rv.bleed[k] = rv_bleed_ticks(); g_rv.pend[k] = 0; g_rv.pend_action[k] = false; g_rv.defers[k] = 0; g_rv.hit_cd[k] = 0; g_rv.inj[k] = false;
+    g_rv.end_why[k] = ""; g_rv.up_why[k] = "";
     g_rv.down_epoch[k] = g_ls_epoch; g_rv.down_tick[k] = g_ls_T; g_rv.down_act[k] = rv_action(w); ++g_rv.downs[k];
     auto* p = reinterpret_cast<const float*>(w + 0x60);
-    logf("revive: P%d down at (%d %d %d) (pose action %06X, stance %d, status %llX, life was %d) tick %u epoch %u", k + 1,
+    logf("revive: P%d down at (%d %d %d) (pose action %06X, stance %d, status %llX, life was %d) tick %u epoch %u, bleed %d ticks", k + 1,
          static_cast<int>(p[0]), static_cast<int>(p[1]), static_cast<int>(p[2]), g_rv.down_act[k], *reinterpret_cast<int16_t*>(w + 0x13D0),
-         static_cast<unsigned long long>(at<uint64_t>(0x1552098)), life, g_ls_T, g_ls_epoch);
+         static_cast<unsigned long long>(at<uint64_t>(0x1552098)), life, g_ls_T, g_ls_epoch, g_rv.bleed[k]);
 }
 // Hook B (0x522730): see above
 void revive_act_mid(SafetyHookContext& c) {
@@ -17982,61 +18442,240 @@ void revive_act_mid(SafetyHookContext& c) {
         }
     }
     if (g_rv.getup[k]) {
-        g_rv.getup[k] = false;
+        int kind = g_rv.getup[k];
+        g_rv.getup[k] = 0;
         uint32_t cur = rv_action(w);
-        set_action(w, g_base + 0x538640);
-        logf("revive: P%d get-up forced: action %06X -> %06X (tick %u)", k + 1, cur, rv_action(w), g_ls_T);
+        if (kind == 1 || rv_down_action(cur)) {
+            set_action(w, g_base + 0x538640);
+            logf("revive: P%d get-up forced: action %06X -> %06X (tick %u)", k + 1, cur, rv_action(w), g_ls_T);
+        } else logf("revive: P%d get-up not forced: action %06X is not a down action (tick %u)", k + 1, cur, g_ls_T);
     }
 }
-// ls_pads: a downed player's entry applies as neutral (see above); buf: kIn bytes
-const unsigned char* revive_pad(int k, const unsigned char* in, unsigned char* buf) {
-    if (!g_revive || !g_rv.downed[k] || gameover_running()) return in;
-    unsigned char* w = k == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
-    if (!w || w != g_rv.w[k]) return in;
-    std::memcpy(buf, kNeutral, kIn);
-    std::memcpy(buf, in, 2);   // the pad type
-    const ReviveReq& r = g_rv_req[k];
-    if (r.have && r.kind == RV_REVIVE && !r.action && r.epoch == g_ls_epoch && r.tick == g_ls_T && rv_action(w) == 0x5206D0) {   // only lying flat reads it
-        std::memcpy(buf + 4, &r.button, 4); ++g_rv.presses[k];
-        g_rv.inj[k] = true; g_rv.inj_epoch[k] = g_ls_epoch; g_rv.inj_tick[k] = g_ls_T;   // hook A applies the revive only on this tick
+// ls_pads, before revive_pad: tick T's revive decisions from both players' tick-T entries (see above)
+void rv_prog_reset(const char* why) {
+    if (g_rv.prog > 0) {
+        if (g_rv.reviver >= 0) ++g_rv.prog_resets[g_rv.reviver];
+        if (g_rv.prog_logs++ < 100) logf("revive: P%d's revive count reset at %d/%d (%s), tick %u", g_rv.reviver + 1, g_rv.prog, g_revive_hold, why, g_ls_T);
     }
-    ++g_rv.masked[k];
-    return buf;
+    g_rv.prog = 0; g_rv.reviver = -1; g_rv.rlife = 0; g_rv.prog_why = why; g_rv.kneel = 0;
+}
+// why R cannot revive D now (nullptr: it can); "freeze" when the count only waits (not both updates ran last tick)
+const char* rv_reviver_refuse(int r, int d) {
+    uint32_t T = g_ls_T;
+    for (int k : {r, d}) if (T == 0 || g_rv.upd_epoch[k] != g_ls_epoch || g_rv.upd_tick[k] != T - 1) return "freeze";
+    if (gameover_running()) return "game over";
+    if (scene_active()) return "scene";
+    if (rv_demo()) return "demo";
+    unsigned char* rw = r == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
+    unsigned char* dw = d == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
+    if (!rw || !dw) return "no work";
+    uint64_t st = 0;
+    if (r == 0) st = at<uint64_t>(0x1552098); else if (auto* q = p2_saved_global(0x1552098)) std::memcpy(&st, q, 8);
+    if (st & 0x8000) return "reviver out";
+    if (st & 0x8000000) return "reviver in a menu";
+    if (st & 0x2) return "reviver in first person";   // VERIFIED: 0x5355D0 sets 0x2 with the first-person camera on (0x57DCC0); bit 0x1 (0x535660) is not known to be first person
+    if (st & 0x80) return "reviver in a locker";
+    if (st & 0x1000) return "reviver swimming";
+    if (st & 0x14000) return "reviver hanging / on a ladder";
+    if (st & 0x2000) return "reviver in a scripted walk";
+    if (st & (1ULL << 41)) return "reviver on a dummy pad";
+    if (r == 0 && g_pad0_injected) return "reviver on scripted input";
+    if (r == 0 && (at<uint32_t>(0x167D734) & 0x103)) return "reviver's pad locked";   // the game locked pad 0 (ls_apply zeroes P1's buttons then; the spawnwait test)
+    const unsigned char* blk = r == 0 ? state_block() : g_p2_saved.block;
+    if (blk) { int16_t item = *reinterpret_cast<const int16_t*>(blk + 0x106); if (item == 16 || static_cast<uint16_t>(item - 22) <= 2) return "reviver in a box"; }
+    auto* a = reinterpret_cast<const float*>(rw + 0x60);
+    auto* b = reinterpret_cast<const float*>(dw + 0x60);
+    float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2], reach = static_cast<float>(std::max(g_revive_dist, 100));
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) return "no position";
+    if (dx * dx + dz * dz > reach * reach || std::fabs(dy) > kRvReachY) return "out of reach";
+    return nullptr;
+}
+// the reviver r may kneel now (revivecrouch): a still stand, nothing but Triangle held and no direction in
+// its tick-T entry e (the direction word +0x10, built by the pad parser from the d-pad / left stick: 0xFFFF
+// none, VERIFIED 0xAC5F4..0xAC705; bytes +0x14 / +0x15 are the right stick, raw +5 / +6),
+// action the stand base 0x51A790 and stance 0 (work+0x13D0) at the end of tick T-1: the game's own crouch
+// from one Cross press. Running (Cross is the roll there), aiming, wall press, a held body: not still.
+bool rv_entry_still(const unsigned char* e) { uint16_t d; std::memcpy(&d, e + 0x10, 2); return d > 0xFFF; }   // no direction (p2_stick_rotate's test)
+const char* rv_kneel_refuse(int r, const unsigned char* e) {
+    if (!g_revive_crouch) return "off";
+    uint32_t b; std::memcpy(&b, e + 4, 4);
+    if (b & ~kRvButton) return "other buttons held";
+    if (!rv_entry_still(e)) return "stick pushed";
+    unsigned char* rw = r == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
+    if (!rw) return "no work";
+    if (rv_action(rw) != 0x51A790) return "not in the stand base";
+    if (*reinterpret_cast<int16_t*>(rw + 0x13D0) != 0) return "not standing";
+    return nullptr;
+}
+void revive_input(const unsigned char* host, const unsigned char* guest) {
+    g_rv.tri_mask[0] = g_rv.tri_mask[1] = false; g_rv.kneel_now = -1;
+    uint32_t held[2] = {};
+    std::memcpy(&held[0], host + 4, 4); std::memcpy(&held[1], guest + 4, 4);
+    for (int k = 0; k < 2; ++k) {   // debug ls.revive at this tick: a pending revive
+        ReviveReq& r = g_rv_req[k];
+        if (!r.have || r.kind != RV_REVIVE || r.epoch != g_ls_epoch || r.tick != g_ls_T) continue;
+        r.have = false;
+        if (!g_rv.downed[k] || g_rv.pend[k]) { logf("test: revive for P%d at tick %u not applied (P%d %s)", k + 1, g_ls_T, k + 1, g_rv.downed[k] ? "already has a pending revive" : "not down"); continue; }
+        g_rv.pend[k] = r.life > 0 ? static_cast<int16_t>(std::min(r.life, 0x7FFF)) : -1; g_rv.pend_action[k] = r.action; g_rv.pend_button[k] = r.button ? r.button : kRvButton;
+        g_rv.defers[k] = 0; g_rv.end_why[k] = "debug revive";
+        logf("test: revive for P%d at tick %u pending (%s)", k + 1, g_ls_T, r.action ? "forced get-up" : "press");
+    }
+    int d = -1;
+    if (g_revive && g_ls_active && !g_ls_dead && g_p2) d = g_rv.downed[0] && !g_rv.downed[1] ? 0 : g_rv.downed[1] && !g_rv.downed[0] ? 1 : -1;
+    const char* why = d >= 0 ? rv_reviver_refuse(d ^ 1, d) : g_rv.downed[0] && g_rv.downed[1] ? "both down" : "nobody down";
+    for (int k = 0; k < 2; ++k) {   // the Triangle latch: kept out while held after the reach ended (see above)
+        bool cond = d >= 0 && k == (d ^ 1) && !why;
+        if (cond) g_rv.latch[k] = true;
+        if (!(held[k] & kRvButton)) g_rv.latch[k] = false;
+        g_rv.tri_mask[k] = (cond || g_rv.latch[k]) && g_revive && !gameover_running();
+    }
+    if (why) {
+        if (std::strcmp(why, "freeze") != 0) { if (g_rv.prog > 0 || g_rv.reviver >= 0) rv_prog_reset(why); else g_rv.prog_why = why; }
+        else g_rv.prog_why = "freeze";   // the count waits (kept); shown so a test does not read an old reason
+        return;
+    }
+    int r = d ^ 1;
+    if (g_rv.pend[d]) { g_rv.prog_why = "revive pending"; return; }   // decided: D gets up at its press tick
+    if (!(held[r] & kRvButton)) { if (g_rv.prog > 0) rv_prog_reset("released"); else g_rv.prog_why = "not held"; return; }
+    unsigned char* rw = r == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
+    int16_t rl = *reinterpret_cast<int16_t*>(rw + 0x8D2);
+    const unsigned char* rblk = r == 0 ? state_block() : g_p2_saved.block;
+    int rmx = rblk ? *reinterpret_cast<const int16_t*>(rblk + 0xFC) : 0;
+    int hit = std::max(1, rmx / 50);   // a drop of 2% of max life in one tick is a hit; wound bleeding / drain floors lose less (INFERRED)
+    if (g_rv.prog > 0 && (g_rv.reviver != r || rl <= g_rv.rlife - hit)) { rv_prog_reset(g_rv.reviver != r ? "reviver changed" : "reviver hit"); return; }
+    g_rv.reviver = r; g_rv.rlife = rl; g_rv.prog_why = "";
+    const unsigned char* re = r == 0 ? host : guest;
+    if (++g_rv.prog == 1) {
+        ++g_rv.prog_starts[r]; g_rv.kneel_done = false;
+        if (g_rv.prog_logs++ < 100) logf("revive: P%d starts reviving P%d at tick %u (bleed %d ticks left)", r + 1, d + 1, g_ls_T, g_rv.bleed[d]);
+    }
+    if (!g_rv.kneel_done && g_rv.prog >= kRvKneelDelay) {   // once per hold, on the first counted tick from kRvKneelDelay on that R stands still
+        const char* kw = rv_kneel_refuse(r, re);
+        g_rv.kneel_why[r] = kw ? kw : "";
+        if (!kw) {
+            g_rv.kneel_done = true; g_rv.kneel = kRvKneelTicks; ++g_rv.kneels[r];
+            if (g_rv.prog_logs++ < 100) logf("revive: P%d kneels at tick %u (count %d)", r + 1, g_ls_T, g_rv.prog);
+        }
+    }
+    if (g_rv.kneel > 0) {   // the Cross ticks run on while the entry stays still (a pushed stick or another button ends them)
+        uint32_t b; std::memcpy(&b, re + 4, 4);
+        bool still = !(b & ~(kRvButton | kRvCrouchButton)) && rv_entry_still(re);
+        if (still) { --g_rv.kneel; g_rv.kneel_now = r; ++g_rv.kneel_ticks[r]; } else { g_rv.kneel = 0; g_rv.kneel_why[r] = "moved during the kneel"; }
+    }
+    if (g_rv.prog >= std::max(g_revive_hold, 1)) {
+        g_rv.pend[d] = -1; g_rv.pend_action[d] = false; g_rv.pend_button[d] = kRvButton; g_rv.defers[d] = 0;
+        g_rv.end_why[d] = d == 0 ? "revived by P2" : "revived by P1";
+        ++g_rv.revives[r];
+        logf("revive: P%d revived by P%d at tick %u (held %d ticks, bleed %d ticks left): gets up at the next lying-flat tick", d + 1, r + 1, g_ls_T, g_rv.prog, g_rv.bleed[d]);
+        g_rv.prog = 0; g_rv.reviver = -1; g_rv.rlife = 0; g_rv.prog_why = "done"; g_rv.kneel = 0;
+    }
+}
+// ls_pads: a downed player's entry applies as neutral, the reviver's without Triangle (see above); buf: kIn bytes
+const unsigned char* revive_pad(int k, const unsigned char* in, unsigned char* buf) {
+    if (!g_revive) return in;
+    if (g_rv.downed[k] && !gameover_running()) {
+        unsigned char* w = k == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
+        if (!w || w != g_rv.w[k]) return in;
+        std::memcpy(buf, kNeutral, kIn);
+        std::memcpy(buf, in, 2);   // the pad type
+        if (g_rv.pend[k] && !g_rv.pend_action[k] && rv_action(w) == 0x5206D0) {   // only lying flat reads it
+            std::memcpy(buf + 4, &g_rv.pend_button[k], 4); ++g_rv.presses[k];
+            g_rv.inj[k] = true; g_rv.inj_epoch[k] = g_ls_epoch; g_rv.inj_tick[k] = g_ls_T;   // hook A applies the revive only on this tick
+        }
+        ++g_rv.masked[k];
+        return buf;
+    }
+    bool kn = g_rv.kneel_now == k;
+    if (g_rv.tri_mask[k] || kn) {
+        uint32_t b; std::memcpy(&b, in + 4, 4);
+        uint32_t nb = b;
+        if (g_rv.tri_mask[k]) nb &= ~kRvButton;
+        if (kn) nb |= kRvCrouchButton;   // the kneel (revive_input): Cross in, the game's own crouch
+        if (nb == b) return in;
+        if ((b & kRvButton) && !(nb & kRvButton)) ++g_rv.tri_masked[k];
+        std::memcpy(buf, in, kIn);
+        std::memcpy(buf + 4, &nb, 4);
+        return buf;
+    }
+    return in;
 }
 // ls_pre_tick: a request whose tick passed without being applied (the player was not down, or not updated)
 void revive_pre_tick() {
     for (int k = 0; k < 2; ++k) {
         ReviveReq& r = g_rv_req[k];
         if (!r.have || (r.epoch == g_ls_epoch && g_ls_T <= r.tick)) continue;
-        logf("test: revive %s for P%d at epoch %u tick %u not applied (P%d %s; now epoch %u tick %u)", r.kind == RV_KILL ? "kill" : "revive", k + 1, r.epoch, r.tick,
+        logf("test: revive %s for P%d at epoch %u tick %u not applied (P%d %s; now epoch %u tick %u)", r.kind == RV_KILL ? "kill" : r.kind == RV_BLEED ? "bleed" : "revive", k + 1, r.epoch, r.tick,
              k + 1, g_rv.downed[k] ? "down" : "not down", g_ls_epoch, g_ls_T);
         r.have = false;
     }
 }
-// epoch start and session end: no player is held down (phase 0: life stays as it is; the player gets up with a press)
+// epoch start and session end (outside the players' updates, both copies at the same point for the epoch
+// start): a downed player gets the revive life (rv_raise_outside) and nobody is held down any more; all
+// revive sim state starts again
 void revive_reset(const char* why) {
     for (int k = 0; k < 2; ++k) {
-        if (g_rv.downed[k]) logf("revive: P%d down state cleared (%s)", k + 1, why);
-        g_rv.downed[k] = g_rv.force[k] = g_rv.getup[k] = false; g_rv.w[k] = nullptr; g_rv.inj[k] = false; g_rv.watch[k] = 0;
+        if (g_rv.downed[k]) { logf("revive: P%d down state cleared (%s)", k + 1, why); ++g_rv.auto_ups[k]; rv_raise_outside(k, why); }
+        rv_clear(k, why); g_rv.getup[k] = 0; g_rv.watch[k] = 0; g_rv.latch[k] = false; g_rv.tri_mask[k] = false;
+        g_rv.fall_w[k] = nullptr; g_rv.fall_run[k] = 0; g_rv.fall_top[k] = g_rv.last_y[k] = 0;
+        g_rv.upd_epoch[k] = g_rv.upd_tick[k] = 0; g_rv.up_epoch[k] = 0; g_rv.off_down[k] = 0;
         g_rv_req[k].have = false;
     }
-    g_rv.logs = 0;
+    g_rv.reviver = -1; g_rv.prog = 0; g_rv.rlife = 0; g_rv.prog_why = ""; g_rv.kneel = 0; g_rv.kneel_now = -1; g_rv.kneel_done = false;
+    g_rv.logs = 0; g_rv.prog_logs = 0;
 }
-// the fingerprint bytes of player k (with revive on): the flags and its life
+// the fingerprint bytes of player k (with revive on): its revive sim state and its life
+constexpr size_t kRvFpBytes = 36;
 void revive_fp(int k, const unsigned char* w, unsigned char* out) {
-    out[0] = static_cast<unsigned char>((g_rv.downed[k] ? 1 : 0) | (g_rv.force[k] ? 2 : 0) | (g_rv.getup[k] ? 4 : 0));
-    out[1] = 0;
+    std::memset(out, 0, kRvFpBytes);
+    out[0] = static_cast<unsigned char>((g_rv.downed[k] ? 1 : 0) | (g_rv.force[k] ? 2 : 0) | (g_rv.pend_action[k] ? 4 : 0) | (g_rv.latch[k] ? 8 : 0));
+    out[1] = static_cast<unsigned char>(g_rv.getup[k]);
     int16_t life = w ? *reinterpret_cast<const int16_t*>(w + 0x8D2) : 0;
     std::memcpy(out + 2, &life, 2);
+    std::memcpy(out + 4, &g_rv.bleed[k], 4);
+    std::memcpy(out + 8, &g_rv.pend[k], 2);
+    int16_t cd = static_cast<int16_t>(g_rv.hit_cd[k]), df = static_cast<int16_t>(g_rv.defers[k]);
+    std::memcpy(out + 10, &cd, 2); std::memcpy(out + 12, &df, 2);
+    int16_t fr = static_cast<int16_t>(std::min(g_rv.fall_run[k], 0x7FFF));
+    std::memcpy(out + 14, &fr, 2);
+    std::memcpy(out + 16, &g_rv.fall_top[k], 4); std::memcpy(out + 20, &g_rv.last_y[k], 4);
+    if (g_rv.reviver == k) { int32_t pg = g_rv.prog; std::memcpy(out + 24, &pg, 4); std::memcpy(out + 28, &g_rv.rlife, 2); out[30] = 1; }
+    std::memcpy(out + 31, &g_rv.pend_button[k], 1);
+    if (g_rv.reviver == k) out[32] = static_cast<unsigned char>(g_rv.kneel | (g_rv.kneel_done ? 0x80 : 0));   // phase 3: the reviver's kneel ticks left / done
+    out[33] = static_cast<unsigned char>((g_rv.kneel_now == k ? 1 : 0) | (g_rv.tri_mask[k] ? 2 : 0) | (rv_settling(k) ? 4 : 0));
+    out[34] = static_cast<unsigned char>(std::min(g_rv.off_down[k], 0xFF));   // review: the re-down wait
 }
 Value revive_value() {   // ls.state "revive"
     Value v = Value::object();
     v.set("on", g_revive); v.set("hooked", revive_hooked()); v.set("down", static_cast<double>(g_revive_down));
+    v.set("bleedSec", static_cast<double>(g_revive_bleed)); v.set("bleedTicks", static_cast<double>(rv_bleed_ticks()));
+    v.set("hold", static_cast<double>(g_revive_hold)); v.set("lifePct", static_cast<double>(g_revive_life));
+    v.set("dist", static_cast<double>(g_revive_dist)); v.set("downhits", static_cast<double>(g_revive_downhits));
+    v.set("reviver", static_cast<double>(g_rv.reviver >= 0 ? g_rv.reviver + 1 : 0)); v.set("progress", static_cast<double>(g_rv.prog));
+    v.set("progressWhy", std::string(g_rv.prog_why));
+    v.set("crouch", g_revive_crouch); v.set("kneel", static_cast<double>(g_rv.kneel)); v.set("kneelNow", static_cast<double>(g_rv.kneel_now + 1));
+    {   // phase 3 (the HUD): what this copy shows (display only)
+        Value h = Value::object();
+        const char *l1 = nullptr, *l2 = nullptr; bool urgent = false;
+        revive_notice(&l1, &l2, &urgent);
+        h.set("notice", std::string(l1 ? l1 : "")); h.set("progress", std::string(l2 ? l2 : "")); h.set("urgent", urgent);
+        for (int k = 0; k < 2; ++k) {
+            unsigned char* w = k == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
+            std::string lb;
+            if (!revive_label(k, w, lb)) lb.clear();
+            h.set(k == 0 ? "label1" : "label2", lb);
+        }
+        h.set("toast", GetTickCount64() < g_toast_until ? g_toast : std::string());
+        v.set("hud", h);
+    }
     Value ps = Value::array();
     for (int k = 0; k < 2; ++k) {
         unsigned char* w = k == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
         Value p = Value::object();
         p.set("downed", g_rv.downed[k]); p.set("force", g_rv.force[k]);
+        p.set("bleed", static_cast<double>(g_rv.bleed[k])); p.set("bleedSec", static_cast<double>(g_rv.downed[k] ? (g_rv.bleed[k] + kRvTicksPerSec - 1) / kRvTicksPerSec : 0));
+        p.set("pendingLife", static_cast<double>(g_rv.pend[k])); p.set("pendingAction", g_rv.pend_action[k]);
+        p.set("hitCd", static_cast<double>(g_rv.hit_cd[k])); p.set("triMask", g_rv.tri_mask[k]); p.set("latch", g_rv.latch[k]);
+        p.set("fallRun", static_cast<double>(g_rv.fall_run[k]));
         char b[24];
         std::snprintf(b, sizeof b, "%06X", rv_action(w)); p.set("action", std::string(b));
         p.set("life", static_cast<double>(w ? *reinterpret_cast<int16_t*>(w + 0x8D2) : 0));
@@ -18052,14 +18691,32 @@ Value revive_value() {   // ls.state "revive"
         p.set("downs", static_cast<double>(g_rv.downs[k])); p.set("ups", static_cast<double>(g_rv.ups[k])); p.set("kills", static_cast<double>(g_rv.kills[k]));
         p.set("pins", static_cast<double>(g_rv.pins[k])); p.set("refusals", static_cast<double>(g_rv.refusals[k])); p.set("releases", static_cast<double>(g_rv.releases[k]));
         p.set("masked", static_cast<double>(g_rv.masked[k])); p.set("presses", static_cast<double>(g_rv.presses[k]));
+        p.set("revives", static_cast<double>(g_rv.revives[k])); p.set("selfRevives", static_cast<double>(g_rv.self_revives[k])); p.set("autoUps", static_cast<double>(g_rv.auto_ups[k]));
+        p.set("bleedouts", static_cast<double>(g_rv.bleedouts[k])); p.set("hitKills", static_cast<double>(g_rv.hit_kills[k])); p.set("hitCosts", static_cast<double>(g_rv.hit_costs[k]));
+        p.set("instant", static_cast<double>(g_rv.instant[k])); p.set("raises", static_cast<double>(g_rv.raises[k]));
+        p.set("progStarts", static_cast<double>(g_rv.prog_starts[k])); p.set("progResets", static_cast<double>(g_rv.prog_resets[k])); p.set("triMasked", static_cast<double>(g_rv.tri_masked[k]));
+        p.set("kneels", static_cast<double>(g_rv.kneels[k])); p.set("kneelTicks", static_cast<double>(g_rv.kneel_ticks[k])); p.set("kneelWhy", std::string(g_rv.kneel_why[k]));
+        p.set("deathKinds", static_cast<double>(g_rv.death_kinds[k])); p.set("reforces", static_cast<double>(g_rv.reforces[k])); p.set("offDown", static_cast<double>(g_rv.off_down[k]));
+        p.set("demoTicks", static_cast<double>(g_rv.demo_ticks[k])); p.set("rebuiltRaises", static_cast<double>(g_rv.rebuilt_raises[k])); p.set("settling", rv_settling(k));
+        {
+            Value pos = Value::array();
+            for (int i = 0; i < 3; ++i) pos.push(Value(w ? static_cast<double>(*reinterpret_cast<const float*>(w + 0x60 + i * 4)) : 0.0));
+            p.set("pos", pos);
+        }
         p.set("getupSeen", static_cast<double>(g_rv.getup_seen[k])); p.set("standSeen", static_cast<double>(g_rv.stand_seen[k]));
-        p.set("watch", static_cast<double>(g_rv.watch[k])); p.set("defers", static_cast<double>(g_rv.defers[k]));
+        p.set("watch", static_cast<double>(g_rv.watch[k])); p.set("defers", static_cast<double>(g_rv.defer_total[k]));
         p.set("refuse", std::string(g_rv.refuse[k])); p.set("refuseTick", static_cast<double>(g_rv.refuse_tick[k]));
-        p.set("pending", g_rv_req[k].have ? std::string(g_rv_req[k].kind == RV_KILL ? "kill" : "revive") : std::string());
+        p.set("upWhy", std::string(g_rv.up_why[k] ? g_rv.up_why[k] : "")); p.set("endWhy", std::string(g_rv.end_why[k] ? g_rv.end_why[k] : ""));
+        p.set("pending", g_rv_req[k].have ? std::string(g_rv_req[k].kind == RV_KILL ? "kill" : g_rv_req[k].kind == RV_BLEED ? "bleed" : "revive") : std::string());
         p.set("pendingTick", static_cast<double>(g_rv_req[k].tick));
         ps.push(p);
     }
     v.set("players", ps);
+    Value gt = Value::object();   // phase 2 (the gates): counts since the DLL loaded, both copies alike (diagnostic)
+    gt.set("out1", p_out(0)); gt.set("out2", p_out(1)); gt.set("exitHold", revive_exit_hold()); gt.set("ckptRaises", static_cast<double>(g_rv_ckpt_raises));
+    gt.set("exitHeld", static_cast<double>(g_rv_gate_exit)); gt.set("moveRefused", static_cast<double>(g_rv_gate_move)); gt.set("lookRefused", static_cast<double>(g_rv_gate_look));
+    extern uint64_t g_bump_gated[2]; gt.set("bumpGated", static_cast<double>(g_bump_gated[0] + g_bump_gated[1]));
+    v.set("gates", gt);
     return v;
 }
 // Test: give a weapon or item (bridge ls.give {who 1|2, kind "weapon"|"item", id, count, tick}) on the
@@ -20434,9 +21091,9 @@ void ls_post_tick() {
     auto player_fp = [](const unsigned char* w, unsigned char (&b)[16]) {
         std::memcpy(b, w + 0x60, 12); std::memcpy(b + 12, w + 0x82, 2); std::memcpy(b + 14, w + 0xD22, 2);
     };
-    // revive (setting on): + the player's down / force / get-up flags and its life work+0x8D2 (sim state)
-    unsigned char p1b[20] = {}, p2b[20] = {};
-    const size_t pbn = g_revive ? 20 : 16;
+    // revive (setting on): + the player's revive sim state and its life work+0x8D2 (revive_fp)
+    unsigned char p1b[16 + kRvFpBytes] = {}, p2b[16 + kRvFpBytes] = {};
+    const size_t pbn = g_revive ? 16 + kRvFpBytes : 16;
     if (auto* w = at<unsigned char*>(kPlayerWorkRva)) { player_fp(w, *reinterpret_cast<unsigned char(*)[16]>(p1b)); if (g_revive) revive_fp(0, w, p1b + 16); }
     if (g_p2) { player_fp(g_p2, *reinterpret_cast<unsigned char(*)[16]>(p2b)); if (g_revive) revive_fp(1, g_p2, p2b + 16); }
     parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(p1b, pbn) : 0;
@@ -20603,8 +21260,8 @@ void register_ls_methods(coopbridge::Server& s) {
         g_kill_who = static_cast<int>(p.get("who").asNumber(1)); g_kill_tick = static_cast<uint32_t>(p.get("tick").asNumber(0)); g_kill_epoch = g_ls_epoch;
         Value v = Value::object(); v.set("epoch", static_cast<double>(g_kill_epoch)); v.set("tick", static_cast<double>(g_kill_tick)); return v;
     });
-    // Test (revive prototype): at lockstep tick 'tick' of this epoch (send the same tick to both copies), the
-    // downed player 'who' (1 / 2) gets up (ls.revive: life := 'life', default 30 % of max; mode "press" (default):
+    // Test (revive): at lockstep tick 'tick' of this epoch (send the same tick to both copies), the
+    // downed player 'who' (1 / 2) gets up (ls.revive: life := 'life', default revivelife % of max; mode "press" (default):
     // one press of 'button' (hex, default 10 = Triangle) in its pad that tick and the lying counter past 0x3C,
     // so the game's lying flat goes to get-up 0x538640; mode "action": the get-up action is forced instead) or
     // dies the vanilla way (ls.reviveKill: life 0 from the down state). Press mode waits (tick by tick, up to
@@ -20633,8 +21290,10 @@ void register_ls_methods(coopbridge::Server& s) {
         r.button = static_cast<uint32_t>(std::strtoul(p.get("button").asString("10").c_str(), nullptr, 16));
         if (!r.button) r.button = 0x10;
         r.action = p.get("mode").asString("press") == "action";
+        r.bleed = static_cast<int>(p.get("ticks").asNumber(300));
+        if (kind == RV_BLEED && r.bleed < 1) throw coopbridge::Error(-32602, "ticks: at least 1");
         g_rv_req[who - 1] = r;
-        logf("test: revive %s for P%d queued for epoch %u tick %u (now %u; P%d %s)", kind == RV_KILL ? "kill" : "revive", who, r.epoch, tick, g_ls_T, who,
+        logf("test: revive %s for P%d queued for epoch %u tick %u (now %u; P%d %s)", kind == RV_KILL ? "kill" : kind == RV_BLEED ? "bleed" : "revive", who, r.epoch, tick, g_ls_T, who,
              g_rv.downed[who - 1] ? "down" : "not down");
         Value v = Value::object(); v.set("who", static_cast<double>(who)); v.set("epoch", static_cast<double>(r.epoch)); v.set("tick", static_cast<double>(tick));
         v.set("now", static_cast<double>(g_ls_T)); v.set("downed", g_rv.downed[who - 1]);
@@ -20642,6 +21301,10 @@ void register_ls_methods(coopbridge::Server& s) {
     };
     s.Register("ls.revive", [rv_queue](const Value& p) { return rv_queue(p, RV_REVIVE); });
     s.Register("ls.reviveKill", [rv_queue](const Value& p) { return rv_queue(p, RV_KILL); });
+    // Test (revive, phase 3): {who, tick, ticks (default 300)}: at that tick the downed player's bleed-out timer is
+    // set to 'ticks' and counts on from there (so a bleed-out test need not wait revivebleed seconds). Refused
+    // like ls.revive; at the tick nothing happens if the player is not down (logged) or revivebleed is 0.
+    s.Register("ls.reviveBleed", [rv_queue](const Value& p) { return rv_queue(p, RV_BLEED); });
     // Test: {tick, epoch}: the live boss is defeated at lockstep tick 'tick' of this epoch on this copy
     // (send the same tick and epoch to both copies), through its own damage apply, so the game's script
     // clears the fight (boss_kill_apply; see "boss.kill" for the path to the results screen and the next
@@ -21207,7 +21870,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("doorLedger", doorledger_value());   // doorledger: P2's enters the card doors counted, leaves turned off, forced updates
         v.set("hang", hang_value());           // p2hang: player-action traps run for P2 (p2ladder: the ladder traps among them)
         v.set("cold", cold_value());           // p2cold: each player's cold fields, sneezes, medicine uses, the team catches / cures
-        v.set("revive", revive_value());       // revive (prototype): each player's down state, action, life, counters, pending debug request
+        v.set("revive", revive_value());       // revive: settings, the reviver and its progress, each player's down state, bleed, pending revive, action, life, counters, debug request
         v.set("hatch", hatch_value());         // p2hatch: P2's hatch push messages, opener renames, releases, the stage's door table
         v.set("lifts", lift_value());          // p2lift: elevator ticks held open for P2, departure / Strut lift ticks waiting for P2
         v.set("radar", radar_value());     // radarscreens / radarfollow
