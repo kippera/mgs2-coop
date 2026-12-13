@@ -17911,7 +17911,7 @@ constexpr int kRvHitCd = 90;                       // ticks after a counted hit 
 constexpr int kRvOffDownMax = 30;                  // ticks a downed body may spend outside a down action (not falling) before it is put down again (hook B)
 constexpr int kRvUpSettle = 90;                    // ticks after an up in which exits stay held (the get-up runs; revive_exit_hold)
 constexpr int kRvKneelDelay = 15;                  // held ticks before the reviver kneels (a tap near the body does not crouch)
-constexpr float kRvReachY = 500.0f;                // the reviver's vertical reach (units)
+constexpr float kRvReachY = 1100.0f;               // the reviver's vertical reach (units): work+0x60 is about 600 lower for a body lying flat than for one standing (live test: 500 refused a reviver on the same floor); a floor apart is about 2000
 constexpr float kRvFallDrop = 6400.0f;             // a fall this deep (the fatal landing, 0x743C20) is not caught
 constexpr int kRvDeferMax = 600;                   // ticks a pending press revive waits for lying flat before the forced get-up
 constexpr uint32_t kRvButton = 0x10;               // Triangle (the revive button and the get-up press)
@@ -18487,7 +18487,12 @@ const char* rv_reviver_refuse(int r, int d) {
     auto* b = reinterpret_cast<const float*>(dw + 0x60);
     float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2], reach = static_cast<float>(std::max(g_revive_dist, 100));
     if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) return "no position";
-    if (dx * dx + dz * dz > reach * reach || std::fabs(dy) > kRvReachY) return "out of reach";
+    if (dx * dx + dz * dz > reach * reach || std::fabs(dy) > kRvReachY) {
+        static uint32_t logged_ep = ~0u, logged_n = 0;
+        if (logged_ep != g_ls_epoch) { logged_ep = g_ls_epoch; logged_n = 0; }
+        if (logged_n < 8 && (at<uint32_t>(0x167D7B0 + 4) & 0x10)) {   // this copy holds Triangle (diagnostic log only) ++logged_n; logf("revive: P%d out of reach of P%d: dxz %.0f dy %.0f (reach %.0f / %.0f) tick %u", r + 1, d + 1, std::sqrt(dx * dx + dz * dz), dy, reach, kRvReachY, g_ls_T); }
+        return "out of reach";
+    }
     return nullptr;
 }
 // the reviver r may kneel now (revivecrouch): a still stand, nothing but Triangle held and no direction in
