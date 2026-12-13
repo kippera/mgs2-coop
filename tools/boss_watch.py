@@ -9,13 +9,18 @@ plus the boss counters (calls, p2, switches, held).
 
 With --p2near D: at --at seconds P2 is placed D units from the boss (on the line from the boss toward
 P2's spot, at the higher player's y plus --ylift) and P1 is left where it is; at --back seconds after that,
-P2 goes back to its spot. ls.place on the same lockstep tick on both copies; no test warp.
+P2 goes back to its spot. ls.place on the same lockstep tick on both copies; no test warp. With the RAYs
+(bossnear "rays", one entry per RAY) P2 is placed near the RAY nearest to P2 (the first RAY if none has a
+position); who 2 on any RAY counts as a switch to P2.
+
+--quick (Fatman's bomb timer, a game over after about 50 s): --secs 32 --at 3 --back 17 (P2 placed at 3 s,
+back at 20 s) and --p2near 2500 unless given; an explicit --secs / --at / --back / --p2near wins.
 
 Checks (PASS / FAIL at the end): mismatches unchanged on both copies; the boss's who / since equal on both
 copies whenever both samples are past the later 'since' (samples across a switch are skipped); the
 "bossnear:" log lines of this run equal on both copies; boss calls rising; no player under --minlife of
 its start life (stops early). With --want-p2: at least one switch to P2 seen (who 2 on both copies).
-Usage: python3 -I boss_watch.py [--secs 90] [--every 2] [--p2near 2500 --at 10 --back 40] [--want-p2]"""
+Usage: python3 -I boss_watch.py [--secs 90] [--every 2] [--p2near 2500 --at 10 --back 40] [--quick] [--want-p2]"""
 import argparse
 import math
 import os
@@ -52,18 +57,34 @@ def counts(bn, name):
     return {}
 
 
+def ray_near(rays, p2):
+    """The RAY nearest to P2 (x/z), or the first RAY; None when there is none."""
+    rs = [r for r in rays if r.get("pos")]
+    if not rs:
+        return rays[0] if rays else None
+    if not p2:
+        return rs[0]
+    return min(rs, key=lambda r: math.hypot(r["pos"][0] - p2[0], r["pos"][2] - p2[2]))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--secs", type=float, default=90)
+    ap.add_argument("--secs", type=float, default=None)
     ap.add_argument("--every", type=float, default=2)
-    ap.add_argument("--p2near", type=float, default=0)
-    ap.add_argument("--at", type=float, default=10)
-    ap.add_argument("--back", type=float, default=40)
+    ap.add_argument("--p2near", type=float, default=None)
+    ap.add_argument("--at", type=float, default=None)
+    ap.add_argument("--back", type=float, default=None)
     ap.add_argument("--ylift", type=float, default=150)
     ap.add_argument("--lead", type=int, default=120)
     ap.add_argument("--minlife", type=float, default=0.3)
     ap.add_argument("--want-p2", action="store_true")
+    ap.add_argument("--quick", action="store_true", help="Fatman's bomb timer: secs 32, P2 near at 3 s, back at 20 s")
     a = ap.parse_args()
+    dflt = dict(secs=32, at=3, back=17, p2near=2500) if a.quick else dict(secs=90, at=10, back=40, p2near=0)
+    for k, v in dflt.items():
+        if getattr(a, k) is None: setattr(a, k, v)
+    if a.quick:
+        print(f"quick: secs {a.secs:.0f} p2near {a.p2near:.0f} at {a.at:.0f} back {a.back:.0f} (back at ~{a.at + a.back:.0f} s)", flush=True)
     H, G = Copy("game"), Copy("game2")
     logpos = [log_size(c.game) for c in (H, G)]
     s = [st(H), st(G)]
@@ -91,6 +112,7 @@ def main():
         s = [st(H), st(G)]
         rows = []
         objs = []
+        bpos = None  # host: the boss position used for --p2near (a RAY: the one nearest to P2)
         for lbl, x in (("host", s[0]), ("guest", s[1])):
             bn = x.get("bossnear", {})
             k, o = boss_of(bn)
@@ -101,10 +123,16 @@ def main():
                 desc = "rays " + " ".join(f"{r.get('who', 0):.0f}{'f' if r.get('free') else ''}" for r in rs)
                 objs.append(None)
                 if any(r.get("who") == 2 for r in rs): seen_p2[0 if lbl == "host" else 1] = True
+                if lbl == "host":
+                    rn = ray_near(rs, x.get("p2"))
+                    if rn is not None:
+                        bpos = rn.get("pos")
+                        desc += f" | near P2: ray {rs.index(rn)} who {rn.get('who', 0):.0f} pos {fmt(bpos)}"
             elif o is not None:
                 desc = f"{k} who {o.get('who', 0):.0f} since {o.get('since', 0):.0f} free {o.get('free')} state {o.get('state', o.get('step', o.get('think')))} pos {fmt(o.get('pos'))}"
                 objs.append(o)
                 if o.get("who") == 2: seen_p2[0 if lbl == "host" else 1] = True
+                if lbl == "host": bpos = o.get("pos")
             else:
                 desc = "no live boss"; objs.append(None)
             rows.append(f"{lbl:5} t{x['tick']:.0f} mm {x['mismatches']:.0f} {x.get('area')} | {desc} | calls {c.get('calls', 0):.0f} p2 {c.get('p2', 0):.0f} "
@@ -121,14 +149,14 @@ def main():
             print(f"stopping: {', '.join(low)} low life {lives}", flush=True); break
         if not s[0]["active"] or not s[1]["active"]:
             print("stopping: lockstep not active", flush=True); break
-        if a.p2near and not placed and el >= a.at and o1 is not None:
-            B, P = o1.get("pos"), s[0]["p2"]
+        if a.p2near and not placed and el >= a.at and bpos:
+            B, P = bpos, s[0]["p2"]
             d = math.hypot(P[0] - B[0], P[2] - B[2]) or 1
             N = (B[0] + (P[0] - B[0]) / d * a.p2near, B[2] + (P[2] - B[2]) / d * a.p2near)
             y = max(s[0]["p1"][1], s[0]["p2"][1]) + a.ylift
             T = int(max(s[0]["tick"], s[1]["tick"])) + a.lead
             r = {"who": 2, "x": N[0], "y": y, "z": N[1], "tick": T}
-            print(f"placing P2 at ({N[0]:.0f} {y:.0f} {N[1]:.0f}), {a.p2near:.0f} from the boss (was {d:.0f}), tick {T}: "
+            print(f"placing P2 at ({N[0]:.0f} {y:.0f} {N[1]:.0f}), {a.p2near:.0f} from the {name or 'boss'} (was {d:.0f}), tick {T}: "
                   f"host {H.mod.call('ls.place', r)} guest {G.mod.call('ls.place', r)}", flush=True)
             placed, tp = True, el
         if placed and not back_done and el >= tp + a.back:

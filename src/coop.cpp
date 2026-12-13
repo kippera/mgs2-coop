@@ -2281,6 +2281,7 @@ void p2_spawn_diag_log(const unsigned char* w) {
          static_cast<unsigned long long>(link));
 }
 
+void sol_diag_p2u();   // soldiag (see there)
 void hooked_player_update(unsigned char* actor) {
     names_apply_player(actor);
     // diag.shared / diag.p1update only snapshot .data around the update call; the update's flow
@@ -2317,6 +2318,7 @@ void hooked_player_update(unsigned char* actor) {
         inv_before_p2();
         g_p1w_cache = at<unsigned char*>(kPlayerWorkRva);
         swap_in();
+        sol_diag_p2u();                // soldiag (read-only): the camera eye / camera object P2's edge code compares
         at<uint32_t>(0x16E9944) = 0;   // P2's item-change flag (the item menu clears only P1's)
         at<uint32_t>(0x167D700) = 1;   // P2's "no mouse motion" flag, as the pad read 0xAB977 sets P1's each frame (see the mouse look section)
         if (sh) sh_snap();             // diag
@@ -8060,7 +8062,247 @@ bool solidus_free(unsigned char* w) {
     if (at<uint32_t>(0x17DF804) & 1) return false;   // an arm grab landed (0x5804B1)
     return !work_grabbed(at<unsigned char*>(kPlayerWorkRva)) && !work_grabbed(p2_work());
 }
+// ---- soldiag (Boss Survival run6 f7: Solidus' position split at epoch 2 tick 359, 38 ticks after he
+// switched to P2, with every hashed part equal at 358; the fingerprint holds only his W+0x60 and the
+// target byte, and of P2 only work+0x60 / +0x82 / +0xD22). Config "soldiag N" (this copy's log only,
+// default 1; 0 off, 2 every tick of the epoch): read-only, nothing here feeds the game or the hash.
+// Per lockstep tick with a Solidus update:
+// - his decision words at his update's entry (pre, outside the exchange), right after it (post) and at
+//   the end of the tick (end, after the level-10 hit manager): [W+0x1610] as an RVA, +0x1618 / +0x1620 /
+//   +0x163C / +0x1644 (request bits) / +0x1648 / +0x164C, the counters +0x15BC..+0x15D8, +0x1750, the
+//   pending damage +0x1764 / +0x1768, the timers +0x176C / +0x1778 / +0x177C / +0x1784 / +0x1790, +0x8A
+//   / +0x8C, life / stamina +0x3A8 / +0x3AA / +0x3B8 / +0x3BA, the control W+0x60..+0x8F, the distance
+//   +0x15B8 and angles +0x15B0 / +0x15B2, and [0x17DF804] (arm grab / whip / slam flags);
+// - "the player" his update reads (the view: inside the exchange, so the target's values; P1's live
+//   ones when he aims at P1): status 0x1552098, 0x15520A0, the 0x16E9AE0 copy, control +0..+0x2F (turn
+//   +0x2A), work +0xB94 / [+0xC60] as an RVA / +0xC90 / the edge words +0xCA0 / +0xCA4 / +0xCF0..+0xCF4
+//   / +0x5E4 and the motion words +0x648 / +0x64C, body +0x18, the state block's player ranges (life
+//   +0xFA); the same for P1 (live) and P2 (its saved copy) at the end of the tick;
+// - the effect RNG at his update's entry (reseeded by rng2actor, so equal on both copies) and its LCG
+//   steps through his update (a draw on one copy only shows here even though the rng part stays equal);
+// - at P2's own update (globals swapped in): the director's eye of slot 0 / 1 ([0x1540C40]+0xAE0+slot*
+//   0xBD0, what 0x80E60 returns) and P2's own camera object position [work+0xD28]: the player's edge code
+//   0x51FB2B / 0x51FF24 compares slot 0's eye with it (0xAF5C0) and sets +0xCA0 / +0xCA4, work bit 46
+//   and an action (0x57BA40); P2 stood on a ledge from its spawn to the split; slot 1's eye already
+//   differs between the copies (run6 f7 camdiag), so e1 alone is no split (tools/sol_cmp.py skips it);
+// - the arm whip / slam callbacks (0x5800E0 / 0x580870) touching either player: one event line each.
+// Lines: "soldiag: eE tT ..." every tick up to 1023 (all with soldiag 2), then every 16th; "soldiag: eE tT
+// event: ..." on a change of his state / request bits or of a player's status, edge or stance words (up to
+// 3000 an epoch); at a DESYNC (ls_log_parts, the first 3 an epoch) the last 24 ticks raw. The first tick
+// whose line differs between the two logs names the part; the raw lines name the word.
+uint32_t fnv(const void* p, size_t n);
+uint32_t r2_steps(uint32_t a, uint32_t b);
+int g_sol_diag = 1;
+constexpr int kSolEvents = 3000;   // event lines an epoch (P2 on a ledge can change its edge words every tick)
+struct SolPl {
+    uint64_t st = 0, a0[2] = {}, c90 = 0;
+    uint32_t ae0 = 0, ctl = 0, blk = 0, b94 = 0, c60 = 0, ca0 = 0, ca4 = 0, cf4 = 0, mo0 = 0, mo1 = 0;
+    int16_t turn = 0, life = 0; uint8_t cf0 = 0, cf1 = 0; uint16_t cf2 = 0; float body18 = 0, e5e4 = 0;
+    uint32_t h = 0; bool ok = false;
+};
+struct SolW {
+    uint32_t st = 0, v[24] = {}, f804 = 0, ctl = 0; int16_t life[4] = {}, r8a = 0, r8c = 0; uint16_t a0 = 0, a2 = 0; float pos[3] = {}, d = 0; uint32_t h = 0; bool ok = false;
+};
+constexpr uint32_t kSolWOff[24] = {0x1618, 0x1620, 0x163C, 0x1644, 0x1648, 0x164C, 0x15BC, 0x15C0, 0x15C4, 0x15C8, 0x15CC, 0x15D0,
+                                   0x15D4, 0x15D8, 0x1750, 0x1764, 0x1768, 0x176C, 0x1778, 0x177C, 0x1784, 0x1790, 0x15A0, 0x15A8};
+struct SolRec {
+    uint32_t ep = 0, tick = 0xFFFFFFFFu; unsigned char* w = nullptr; uint8_t who = 0, calls = 0;
+    SolW pre, post, end; SolPl view, pl[2];
+    uint32_t r2a = 0, r2b = 0, fc = 0;
+    uint64_t whip = 0, slam = 0, mown = 0, mp2 = 0;
+    bool p2u = false; uint32_t e0 = 0, e1 = 0, cam = 0; float d = 0;
+};
+SolRec g_sol_ring[64];
+bool sol_diag_on() { return g_sol_diag > 0 && g_ls_active; }
+SolRec& sol_rec() {
+    SolRec& r = g_sol_ring[g_ls_T % 64];
+    if (r.tick != g_ls_T || r.ep != g_ls_epoch) { r = SolRec{}; r.ep = g_ls_epoch; r.tick = g_ls_T; }
+    return r;
+}
+uint32_t sol_rva(uint64_t p) {   // a code / data pointer as an image RVA; 0 null, 0xFFFFFFFF elsewhere (heap)
+    uint64_t b = reinterpret_cast<uint64_t>(g_base);
+    return !p ? 0 : (p >= b && p - b < 0x2000000) ? static_cast<uint32_t>(p - b) : 0xFFFFFFFFu;
+}
+void sol_w_read(unsigned char* w, SolW& s) {
+    s = SolW{};
+    if (!w) return;
+    s.st = solidus_state(w);
+    for (int i = 0; i < 24; ++i) std::memcpy(&s.v[i], w + kSolWOff[i], 4);
+    std::memcpy(&s.life[0], w + 0x3A8, 4); std::memcpy(&s.life[2], w + 0x3B8, 4);
+    std::memcpy(&s.r8a, w + 0x8A, 2); std::memcpy(&s.r8c, w + 0x8C, 2);
+    std::memcpy(&s.a0, w + 0x15B0, 2); std::memcpy(&s.a2, w + 0x15B2, 2);
+    std::memcpy(s.pos, w + 0x60, 12); std::memcpy(&s.d, w + 0x15B8, 4);
+    s.ctl = fnv(w + 0x60, 0x30);
+    s.f804 = at<uint32_t>(0x17DF804);
+    uint32_t h = 2166136261u;
+    auto mix = [&h](const void* p, size_t n) { auto* b = static_cast<const unsigned char*>(p); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 16777619u; } };
+    mix(&s.st, 4); mix(s.v, sizeof s.v); mix(s.life, 8); mix(&s.r8a, 2); mix(&s.r8c, 2); mix(&s.a0, 2); mix(&s.a2, 2); mix(&s.ctl, 4); mix(&s.d, 4); mix(&s.f804, 4);
+    s.h = h; s.ok = true;
+}
+// one player's values as "the player": status / 0x15520A0 / 0x16E9AE0 copies, the control, work, body
+// and state block (pointers as given: the live globals, or P2's saved copy)
+void sol_pl_read(const unsigned char* st, const unsigned char* a0, const unsigned char* ae0, unsigned char* ctl, unsigned char* wk,
+                 unsigned char* body, const unsigned char* blk, SolPl& p) {
+    p = SolPl{};
+    if (!st || !a0 || !ae0) return;
+    std::memcpy(&p.st, st, 8); std::memcpy(p.a0, a0, 16);
+    p.ae0 = fnv(ae0, 0x30);
+    if (ctl && readable_span(ctl, 0x30) >= 0x30) { p.ctl = fnv(ctl, 0x30); std::memcpy(&p.turn, ctl + 0x2A, 2); }
+    if (wk && readable_span(wk, 0xD30) >= 0xD30) {
+        std::memcpy(&p.b94, wk + 0xB94, 4);
+        uint64_t c60; std::memcpy(&c60, wk + 0xC60, 8); p.c60 = sol_rva(c60);
+        std::memcpy(&p.c90, wk + 0xC90, 8); std::memcpy(&p.ca0, wk + 0xCA0, 4); std::memcpy(&p.ca4, wk + 0xCA4, 4);
+        p.cf0 = wk[0xCF0]; p.cf1 = wk[0xCF1]; std::memcpy(&p.cf2, wk + 0xCF2, 2); std::memcpy(&p.cf4, wk + 0xCF4, 4);
+        std::memcpy(&p.e5e4, wk + 0x5E4, 4); std::memcpy(&p.mo0, wk + 0x648, 4); std::memcpy(&p.mo1, wk + 0x64C, 4);
+    }
+    if (body && readable_span(body, 0x20) >= 0x20) std::memcpy(&p.body18, body + 0x18, 4);
+    if (blk) {
+        std::memcpy(&p.life, blk + 0xFA, 2);
+        uint32_t h = 2166136261u;
+        for (auto [o, n] : {std::pair<int, int>{0xE8, 0x32}, {0x11E, 0x14}, {0x146, 2}}) for (int i = 0; i < n; ++i) { h ^= blk[o + i]; h *= 16777619u; }
+        p.blk = h;
+    }
+    uint32_t h = 2166136261u;
+    auto mix = [&h](const void* q, size_t n) { auto* b = static_cast<const unsigned char*>(q); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 16777619u; } };
+    mix(&p.st, 8); mix(p.a0, 16); mix(&p.ae0, 4); mix(&p.ctl, 4); mix(&p.blk, 4); mix(&p.b94, 4); mix(&p.c60, 4); mix(&p.c90, 8); mix(&p.ca0, 4); mix(&p.ca4, 4);
+    mix(&p.cf0, 1); mix(&p.cf1, 1); mix(&p.cf2, 2); mix(&p.cf4, 4); mix(&p.e5e4, 4); mix(&p.mo0, 4); mix(&p.mo1, 4); mix(&p.turn, 2); mix(&p.life, 2); mix(&p.body18, 4);
+    p.h = h; p.ok = true;
+}
+void sol_pl_live(SolPl& p) {   // the live globals ("the player" as the code running now sees it)
+    sol_pl_read(g_base + 0x1552098, g_base + 0x15520A0, g_base + 0x16E9AE0, at<unsigned char*>(0x1552088), at<unsigned char*>(kPlayerWorkRva),
+                at<unsigned char*>(0x1552090), state_block(), p);
+}
+void sol_pl_p2saved(SolPl& p) {   // P2's saved copy (outside every exchange: P2's own values)
+    p = SolPl{};
+    if (!g_p2) return;
+    auto ptr = [](uint32_t rva) { unsigned char* v = nullptr; if (auto* s = p2_saved_global(rva)) std::memcpy(&v, s, 8); return v; };
+    sol_pl_read(p2_saved_global(0x1552098), p2_saved_global(0x15520A0), p2_saved_global(0x16E9AE0), ptr(0x1552088), ptr(kPlayerWorkRva), ptr(0x1552090),
+                g_p2_saved.block, p);
+}
+void sol_diag_pre(unsigned char* w) {
+    SolRec& r = sol_rec();
+    ++r.calls; r.w = w;
+    if (r.calls == 1) { sol_w_read(w, r.pre); r.r2a = at<uint32_t>(0x98AE08); r.fc = at<uint32_t>(0x17DBC78); }
+}
+void sol_diag_view(int who) {   // inside his wrapper, right before his update (the target's values exchanged in)
+    SolRec& r = sol_rec();
+    r.who = static_cast<uint8_t>(who);
+    sol_pl_live(r.view);
+}
+void sol_diag_post(unsigned char* w) {
+    SolRec& r = sol_rec();
+    r.r2b = at<uint32_t>(0x98AE08);
+    if (at<unsigned char*>(0x17DF648) == w) sol_w_read(w, r.post);   // not after his die (it clears the singleton)
+}
+// P2's own update, right after swap_in (P2's globals live): what its edge code 0x51FB2B / 0x51FF24 compares
+void sol_diag_p2u() {
+    if (!sol_diag_on() || !at<unsigned char*>(0x17DF648)) return;
+    SolRec& r = sol_rec();
+    r.p2u = true;
+    unsigned char z[12] = {};
+    auto* dir = at<unsigned char*>(0x1540C40);
+    if (dir && readable_span(dir, 0xAE0 + 0xBD0 + 12) < 0xAE0 + 0xBD0 + 12) dir = nullptr;
+    const unsigned char* e0 = dir ? dir + 0xAE0 : z; const unsigned char* e1 = dir ? dir + 0xAE0 + 0xBD0 : z;
+    r.e0 = fnv(e0, 12); r.e1 = fnv(e1, 12);
+    auto* wk = at<unsigned char*>(kPlayerWorkRva);
+    unsigned char* cam = wk && readable_span(wk + 0xD28, 8) >= 8 ? *reinterpret_cast<unsigned char**>(wk + 0xD28) : nullptr;
+    if (cam && readable_span(cam, 12) >= 12) {
+        r.cam = fnv(cam, 12);
+        float a[3], b[3]; std::memcpy(a, e0, 12); std::memcpy(b, cam, 12);
+        float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+        r.d = std::sqrt(dx * dx + dy * dy + dz * dz);
+    } else r.cam = 0;
+}
+// the arm whip / slam: which body they touched (P1's / P2's body hit record), the result and [0x17DF804]
+int g_sol_arm_logs = 0; uint64_t g_sol_arm_ep = ~0ull;
+void sol_diag_arm(const char* kind, uint64_t b, bool p2, uint32_t f0, uint64_t r) {
+    if (!sol_diag_on()) return;
+    if (g_sol_arm_ep != g_ls_epoch) { g_sol_arm_ep = g_ls_epoch; g_sol_arm_logs = 0; }
+    unsigned char* r1 = at<unsigned char*>(0x17DF660);
+    unsigned char* r2 = nullptr; if (auto* s = p2_saved_global(0x17DF660)) std::memcpy(&r2, s, 8);
+    const char* who = b == reinterpret_cast<uint64_t>(r1) ? "P1" : (r2 && b == reinterpret_cast<uint64_t>(r2)) ? "P2" : "other";
+    if (std::strcmp(who, "other") == 0 || g_sol_arm_logs >= 400) return;
+    ++g_sol_arm_logs;
+    logf("soldiag: e%u t%u event: arm %s touched %s's body%s: returned %llX, [0x17DF804] %X -> %X", g_ls_epoch, g_ls_T, kind, who, p2 ? " (run as P2)" : "",
+         static_cast<unsigned long long>(r), f0, at<uint32_t>(0x17DF804));
+}
+std::string sol_w_text(const SolW& s) {
+    char b[512]; size_t n = 0;
+    n += std::snprintf(b + n, sizeof b - n, "st %06X", s.st);
+    for (int i = 0; i < 24 && n < sizeof b - 20; ++i) n += std::snprintf(b + n, sizeof b - n, " %X:%X", kSolWOff[i], s.v[i]);
+    std::snprintf(b + n, sizeof b - n, " 8A %d 8C %d life %d/%d stam %d/%d ang %04X %04X d %08X pos %08X %08X %08X ctl %08X 804 %X",
+                  s.r8a, s.r8c, s.life[0], s.life[1], s.life[2], s.life[3], s.a0, s.a2, *reinterpret_cast<const uint32_t*>(&s.d),
+                  *reinterpret_cast<const uint32_t*>(&s.pos[0]), *reinterpret_cast<const uint32_t*>(&s.pos[1]), *reinterpret_cast<const uint32_t*>(&s.pos[2]), s.ctl, s.f804);
+    return b;
+}
+std::string sol_pl_text(const SolPl& p) {
+    char b[400];
+    std::snprintf(b, sizeof b, "st %016llX a0 %016llX%016llX ae0 %08X ctl %08X turn %d b94 %X c60 %X c90 %016llX ca0 %X ca4 %X cf %02X %02X %04X %08X 5e4 %08X mo %X %X body18 %08X life %d blk %08X",
+                  static_cast<unsigned long long>(p.st), static_cast<unsigned long long>(p.a0[1]), static_cast<unsigned long long>(p.a0[0]), p.ae0, p.ctl, p.turn, p.b94, p.c60,
+                  static_cast<unsigned long long>(p.c90), p.ca0, p.ca4, p.cf0, p.cf1, p.cf2, p.cf4, *reinterpret_cast<const uint32_t*>(&p.e5e4), p.mo0, p.mo1,
+                  *reinterpret_cast<const uint32_t*>(&p.body18), p.life, p.blk);
+    return b;
+}
+// After each lockstep tick (next to olgadiag, before ls_check_fp): the end-of-tick values, the lines
+void sol_diag_tick() {
+    if (!sol_diag_on()) return;
+    static uint64_t ep = ~0ull; static int events = 0; static SolRec prev; static bool have_prev = false;
+    if (ep != g_ls_epoch) { ep = g_ls_epoch; events = 0; have_prev = false; }
+    SolRec& r = g_sol_ring[g_ls_T % 64];
+    if (r.tick != g_ls_T || r.ep != g_ls_epoch || !r.calls || !r.w || at<unsigned char*>(0x17DF648) != r.w) { have_prev = false; return; }
+    sol_w_read(r.w, r.end);
+    { SolPl p1; sol_pl_live(p1); r.pl[0] = p1; }
+    sol_pl_p2saved(r.pl[1]);
+    r.whip = g_bn_whip_p2; r.slam = g_bn_slam_p2; r.mown = g_bn_solm_own2; r.mp2 = g_bn_solm_p2;
+    uint32_t steps = r.r2a ? r2_steps(r.r2a, r.r2b) : 0;
+    char sb[16]; if (steps == 0xFFFFFFFFu) std::snprintf(sb, sizeof sb, "?"); else std::snprintf(sb, sizeof sb, "%u", steps);
+    if (g_sol_diag >= 2 || g_ls_T < 1024 || g_ls_T % 16 == 0)
+        logf("soldiag: e%u t%u who %u n %u st %06X>%06X>%06X req %X>%X>%X h %08X %08X %08X v %08X r2 %08X+%s fc %u 804 %X | p1 %08X p2 %08X | p2u %s e0 %08X e1 %08X cam %08X d %.1f | arm w%llu s%llu m%llu/%llu",
+             r.ep, r.tick, r.who, r.calls, r.pre.st, r.post.st, r.end.st, r.pre.v[3], r.post.v[3], r.end.v[3], r.pre.h, r.post.h, r.end.h, r.who ? r.view.h : 0u,
+             r.r2a, sb, r.fc, r.end.f804, r.pl[0].h, r.pl[1].h, r.p2u ? "y" : "n", r.e0, r.e1, r.cam, r.d,
+             static_cast<unsigned long long>(r.whip), static_cast<unsigned long long>(r.slam), static_cast<unsigned long long>(r.mown), static_cast<unsigned long long>(r.mp2));
+    auto pl_moved = [](const SolPl& a, const SolPl& b) {
+        return a.st != b.st || a.a0[0] != b.a0[0] || a.a0[1] != b.a0[1] || a.c90 != b.c90 || a.b94 != b.b94 || a.c60 != b.c60 || a.ca0 != b.ca0 ||
+               a.cf0 != b.cf0 || a.cf1 != b.cf1 || a.cf4 != b.cf4 || a.life != b.life;
+    };
+    if (events < kSolEvents) {
+        bool sch = r.pre.st != r.post.st || r.post.st != r.end.st || r.pre.v[3] != r.end.v[3] || (have_prev && (prev.end.st != r.pre.st || prev.end.v[3] != r.pre.v[3]));
+        if (sch) { ++events; logf("soldiag: e%u t%u event: solidus who %u %s", r.ep, r.tick, r.who, sol_w_text(r.end).c_str()); }
+        for (int k = 0; k < 2 && events < kSolEvents; ++k)
+            if (r.pl[k].ok && (!have_prev || !prev.pl[k].ok || pl_moved(prev.pl[k], r.pl[k]))) { ++events; logf("soldiag: e%u t%u event: P%d %s", r.ep, r.tick, k + 1, sol_pl_text(r.pl[k]).c_str()); }
+        if (r.who == 2 && events < kSolEvents && (!have_prev || prev.who != 2 || pl_moved(prev.view, r.view))) { ++events; logf("soldiag: e%u t%u event: view %s", r.ep, r.tick, sol_pl_text(r.view).c_str()); }
+        if (events == kSolEvents) logf("soldiag: e%u t%u: event lines stop here (%d this epoch)", r.ep, r.tick, kSolEvents);
+    }
+    prev = r; have_prev = true;
+}
+int g_sol_dumps = 0; uint64_t g_sol_dump_ep = ~0ull;
+void sol_diag_dump(uint32_t tick) {   // ls_log_parts: the last 24 ticks raw
+    if (g_sol_diag <= 0) return;
+    if (g_sol_dump_ep != g_ls_epoch) { g_sol_dump_ep = g_ls_epoch; g_sol_dumps = 0; }
+    if (g_sol_dumps >= 3) return;
+    bool any = false;
+    for (uint32_t t = tick >= 23 ? tick - 23 : 0; t <= tick; ++t) {
+        const SolRec& r = g_sol_ring[t % 64];
+        if (r.tick != t || r.ep != g_ls_epoch || !r.calls) continue;
+        any = true;
+        logf("soldiag:   tick %u: who %u calls %u r2 %08X -> %08X fc %u p2u %s e0 %08X e1 %08X cam %08X d %08X", t, r.who, r.calls, r.r2a, r.r2b, r.fc, r.p2u ? "y" : "n",
+             r.e0, r.e1, r.cam, *reinterpret_cast<const uint32_t*>(&r.d));
+        logf("soldiag:   tick %u: pre  %s", t, sol_w_text(r.pre).c_str());
+        logf("soldiag:   tick %u: post %s", t, sol_w_text(r.post).c_str());
+        if (r.who) logf("soldiag:   tick %u: view %s", t, sol_pl_text(r.view).c_str());
+        logf("soldiag:   tick %u: P1 %s", t, sol_pl_text(r.pl[0]).c_str());
+        logf("soldiag:   tick %u: P2 %s", t, sol_pl_text(r.pl[1]).c_str());
+    }
+    if (any) ++g_sol_dumps;
+}
+void hooked_solidus_inner(unsigned char* w);
 void hooked_solidus(unsigned char* w) {
+    if (!sol_diag_on()) { hooked_solidus_inner(w); return; }
+    sol_diag_pre(w);
+    hooked_solidus_inner(w);
+    sol_diag_post(w);
+}
+void hooked_solidus_inner(unsigned char* w) {
     if (!g_boss_near || !boss_outside()) { g_sol_hook.call<void>(w); return; }
     const float* q = reinterpret_cast<const float*>(w + 0x60);
     bool free = solidus_free(w);
@@ -8075,6 +8317,7 @@ void hooked_solidus(unsigned char* w) {
     unsigned char* wk[3] = {nullptr, at<unsigned char*>(kPlayerWorkRva), p2_work()};   // the work objects, not the exchanged globals
     bool b57 = work_bit57(wk[who]), b49 = status_bit(who, 49);
     if (who == 2) { ++g_bn_p2[BN_SOLIDUS]; boss_view_in(true, BX_BLOCK); }
+    if (sol_diag_on()) sol_diag_view(who);   // soldiag (read-only): "the player" his update reads now
     g_sol_hook.call<void>(w);
     if (who == 2) boss_view_out(true);   // INFERRED: an actor is not freed inside its own update (as the guards' records)
     if (wk[2] != p2_work()) wk[2] = nullptr;   // P2 went inside the update (no such path is known): touch no freed work
@@ -8113,8 +8356,17 @@ void hooked_solmu(unsigned char* a) {
     if (who == 2) boss_view_out(false);
 }
 // the arm whip / slam with P2 touched: the full view plus BX_BODYHIT (P2's body hit record), else as before
-uint64_t sol_arm_cb(SafetyHookInline& h, uint64_t& n, uint64_t a, uint64_t b, uint64_t c) {
+uint64_t sol_arm_cb_inner(SafetyHookInline& h, uint64_t& n, uint64_t a, uint64_t b, uint64_t c, bool& p2);
+uint64_t sol_arm_cb(SafetyHookInline& h, uint64_t& n, uint64_t a, uint64_t b, uint64_t c, const char* kind = nullptr) {   // kind: soldiag's name (Solidus' arm only)
     bool p2 = false;
+    if (!kind || !sol_diag_on()) return sol_arm_cb_inner(h, n, a, b, c, p2);
+    uint32_t f0 = at<uint32_t>(0x17DF804);
+    uint64_t r = sol_arm_cb_inner(h, n, a, b, c, p2);
+    sol_diag_arm(kind, b, p2, f0, r);   // soldiag (read-only, after the call)
+    return r;
+}
+uint64_t sol_arm_cb_inner(SafetyHookInline& h, uint64_t& n, uint64_t a, uint64_t b, uint64_t c, bool& p2) {
+    p2 = false;
     if (g_boss_near && b && boss_outside() && p2_built() && p2_work()) {
         unsigned char* r2 = nullptr;
         if (auto* s = p2_saved_global(0x17DF660)) std::memcpy(&r2, s, 8);
@@ -8127,8 +8379,8 @@ uint64_t sol_arm_cb(SafetyHookInline& h, uint64_t& n, uint64_t a, uint64_t b, ui
     boss_view_out(true);
     return r;
 }
-uint64_t hooked_solwhip(uint64_t a, uint64_t b, uint64_t c) { return sol_arm_cb(g_solwhip_hook, g_bn_whip_p2, a, b, c); }
-uint64_t hooked_solslam(uint64_t a, uint64_t b, uint64_t c) { return sol_arm_cb(g_solslam_hook, g_bn_slam_p2, a, b, c); }
+uint64_t hooked_solwhip(uint64_t a, uint64_t b, uint64_t c) { return sol_arm_cb(g_solwhip_hook, g_bn_whip_p2, a, b, c, "whip"); }
+uint64_t hooked_solslam(uint64_t a, uint64_t b, uint64_t c) { return sol_arm_cb(g_solslam_hook, g_bn_slam_p2, a, b, c, "slam"); }
 
 // Metal Gear RAYs (Boss Survival fight 6, w46a; ctor 0x5936C0 (level 6, from the chara table; init
 // 0x593370), update 0x592EF0, die 0x5932F0; several at once, made and freed inside one epoch). VERIFIED in
@@ -11223,6 +11475,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "rng2early %d", &v) == 1) { extern bool g_r2_early; g_r2_early = v != 0; }   // shared (sim setting): the effect-RNG reseeds also in ticks 0..20, from the host's tick-0 value (see rng2early)
         else if (std::sscanf(line, "olgaseed %d", &v) == 1) { extern bool g_olga_seed; g_olga_seed = v != 0; }   // shared (sim setting): Olga's updates outside a lockstep tick run on an agreed effect RNG (see olgaseed)
         else if (std::sscanf(line, "olgadiag %d", &v) == 1) { extern int g_olga_diag; g_olga_diag = v; }   // diagnostic (this copy's log only): Olga's decision state (see olga_diag_tick)
+        else if (std::sscanf(line, "soldiag %d", &v) == 1) { extern int g_sol_diag; g_sol_diag = v; }   // diagnostic (this copy's log only): Solidus' decision words and what he reads as the player (see sol_diag_tick)
         else if (std::sscanf(line, "olgadump %d", &v) == 1) { extern int g_olga_dump; g_olga_dump = v; }   // diagnostic (this copy's file only, needs olgadiag): Olga's work for the first N ticks of an epoch (see olga_dump_tick)
         else if (std::sscanf(line, "p2guard %d", &v) == 1) g_p2_guard = v != 0;         // shared (sim setting): P2's out-of-world guard
         else if (std::sscanf(line, "spawnplace %d", &v) == 1) g_spawn_place = v != 0;   // shared (sim setting): place_player on every P2 spawn
@@ -12622,6 +12875,7 @@ std::string fpin_text(const FpIn& q) {
 }
 void fp_peer_send(uint32_t tick);
 void olga_diag_dump(uint32_t tick);
+void sol_diag_dump(uint32_t tick);
 void ls_log_parts(uint32_t tick) {
     // the input ring: the last 8 ticks of what reached the menus and the pause (see FpIn)
     for (uint32_t t = tick >= 7 ? tick - 7 : 0; t <= tick; ++t) {
@@ -12661,6 +12915,7 @@ void ls_log_parts(uint32_t tick) {
             }
     }
     olga_diag_dump(tick);   // olgadiag: Olga's decision state, the last 12 ticks
+    sol_diag_dump(tick);    // soldiag: Solidus' decision words and both players' views, the last 24 ticks
     alloc_log(tick >= 1 ? tick - 1 : 0, tick);   // who made actors in the desync tick and the one before
     snd_log(tick >= 1 ? tick - 1 : 0, tick + 1);   // sound starts around it (fpsound: a sound-only mismatch)
 }
@@ -19206,6 +19461,7 @@ void ls_post_tick() {
     FpSlot& f = g_fp_local[g_ls_T % kRing];
     f.epoch = g_ls_epoch; f.tick = g_ls_T; f.have = true; f.fp = h;
     olga_diag_tick();   // olgadiag: before ls_check_fp, so a DESYNC found now can dump this tick too
+    sol_diag_tick();    // soldiag: the same
     ls_check_fp(g_ls_T);
     ++g_ls_T;
     dl_control();   // host: adapt the guest delay (announces a change for a later tick)
