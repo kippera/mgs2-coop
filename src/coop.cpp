@@ -12006,6 +12006,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "analogagree %d", &v) == 1) { extern bool g_analog_agree; g_analog_agree = v != 0; }   // shared setting: [0x17DF840] from the host's [0x85293C] under lockstep (see analogmode; default 1)
         else if (std::sscanf(line, "voicesync %d", &v) == 1) { extern bool g_voice_sync; g_voice_sync = v != 0; }   // shared setting: the voice child's audio reads from the host's sample (see voicesync; default 1)
         else if (std::sscanf(line, "optagree %d", &v) == 1) { extern bool g_opt_agree; g_opt_agree = v != 0; }   // shared setting: the guest takes the host's state block +8 bit 0x8000 (see optagree; default 1)
+        else if (std::sscanf(line, "voicewma %d", &v) == 1) { extern bool g_voice_wma; g_voice_wma = v != 0; }   // shared setting: an xWMA voice line's queue position from each copy's own engine (see voicesync; default 1)
         else if (std::sscanf(line, "voiceown %d", &v) == 1) { extern bool g_voice_own; g_voice_own = v != 0; }   // shared setting: with different voice data on the two PCs (voicefmt) the voice child reads this copy's own engine (default 1)
         else if (std::sscanf(line, "camviewnet %d", &v) == 1 || std::sscanf(line, "cvnet %d", &v) == 1) g_cv_net = v != 0;   // display only (guest with camview): the camview safety net
         else if (std::sscanf(line, "cvfar %d", &v) == 1) g_cv_far = std::max(v, 0);       // display only: FAR distance (0: no FAR test)
@@ -12551,7 +12552,7 @@ struct FpSlot { uint32_t epoch, tick; bool have; uint32_t fp; };
 struct SndSample { uint32_t block[16]; uint32_t ch[8]; uint32_t stream; int32_t vpos[2], vq[2]; };
 // On the wire the channel states travel as bytes: the game writes only 0, 3, 4 and 6 to +0x24
 // (0x646413, 0x646624, 0x6466C3, 0x6468F3: every reference to 0x16EB030 in text.asm; VERIFIED). The host
-// keeps the byte it sends in its own sample too (ls_pads), so the copies agree even if that ever changed.
+// keeps the byte it sends in its own sample too (ls_sound_tick), so the copies agree even if that ever changed.
 inline void snd_pack(LsPacket::SndWire& w, const SndSample& s) {
     std::memcpy(w.block, s.block, sizeof w.block);
     for (int i = 0; i < 8; ++i) w.ch[i] = static_cast<uint8_t>(s.ch[i]);
@@ -14188,7 +14189,7 @@ uint32_t hooked_stream() {
 // 8 host lines "+081DD0 -081CB0" in epochs 1003, 2002..2009 and 4002; story Olga epoch 4002 tick 795
 // never came back in step). Unflagged channels read the shadowed status block (agreed already).
 // Under lockstep with the sound sync each copy calls both for each flagged channel at the start of each
-// tick (ls_pads, before the channel states: 0x6463B0 clears a channel's state +0x24 when its voice
+// tick (ls_sound_tick, before the pass, before the channel states: 0x6463B0 clears a channel's state +0x24 when its voice
 // ended, so the end falls into the same sample); the host sends its values with its sound sample (the
 // guest's own are used only once the host is gone, as for the rest of the sample); both hooks
 // still run the game's function (this copy's own engine bookkeeping goes on as before) and then return
@@ -14212,12 +14213,39 @@ uint32_t hooked_stream() {
 // (size >= free) is not written: the caller's bookkeeping (0x8272C: consumed, remaining, count, last)
 // runs whatever 0x6466D0 did, so the simulation stays agreed and only this copy's audio drops that
 // chunk (counted, logged). With the engine's xWMA formats (tags 0x161 / 0x162) the play cursor is the
-// submitted count (0x28D68), so free is always 64 KB and the guard never acts.
+// submitted count (0x28D68), so free is always 64 KB and the guard never acts: the guard is for the
+// PCM ring (tag 0) only.
+// xWMA lines (voicewma, shared setting, default 1; real session 4, both PCs stock, 2026-12-13). Stock
+// voice, codec and cutscene streams are xWMA (packet types 0x30001 / 0x40001; tag 0x161, blocks of
+// 2230 / 8917 / 8192 bytes). For those tags the "play cursor" 0x28CD0 returns [obj+0x18] & 0xFFFF
+// (0x28D68): the bytes HANDED so far, advanced only by the packet write 0x28FE0 (inside 0x6466D0, a sim
+// tick) and reset by the voice setup 0x27580 (channel start, a sim tick); the channel books it only
+// while active (+0x40, set by 0x6466B0 from 0x82750 when the AGREED state is 3). So 0x646480 is Q +
+// bytes handed in this line: a function of the line's own packets, the same on both copies with the
+// same files; the one real-time input, OnStreamEnd (0x27D20 -> [obj+0xE4] = 1, which ends the
+// booking), comes after the line's last packet and so after its last 0x646480 call. The pacing then
+// hands one packet a tick until the line's packets are out (epoch 2: 83 calls = 21+9+13+10+8+22
+// packets). With voicewma each copy answers its own 0x646480 for those tags (no sharing, no drift
+// count); the host's sample of it is still taken and sent (voicefmt reads vq != INT32_MIN as the host's
+// flag). The play position 0x646450 stays the host's sample on both copies: it drives the line clock
+// (header +8 / +0x20), simulation state, and is real time. Line ends stay agreed through the channel
+// states (ch[]): both children die on the tick the host's engine saw its stream end; each copy also
+// logs its own stream-end tick (voice_sample: "own stream end").
+// Real session 4's "queue position ... own 65536, host's 112366 ... behind the host's pace" lines (on
+// the host too, identical numbers on both copies) were line-birth artifacts, not lag: at a line's first
+// pacing call the tick-start sample still held the previous line's final total (the channel start
+// 0x6464D0 resets +0x38 mid-tick, after the sample); the packet went exactly as natively. The host's
+// silence that session was not voicesync either: its copy ran under official Proton 11.0, whose media
+// converter cannot decode xWMA and plays placeholder (silent) audio (see "proton" below).
 // A copy missing a hook turns voicesync off on both (sim hook mask bit SH_VOICESYNC).
 bool g_voice_sync = true;
+bool g_voice_wma = true;   // voicewma (shared setting): xWMA queue position from each copy's own engine
 SafetyHookInline g_vpos_hook, g_vq_hook, g_vput_hook;
 uint32_t g_voice_born_ep = 0, g_voice_born_T = 0xFFFFFFFFu;
-struct VoiceStats { uint64_t calls[2][2]; int64_t dmin[2][2], dmax[2][2]; uint64_t fresh, unsampled, skips, skip_bytes; int drift_logs, skip_logs, q_logs; uint32_t q_seen[2]; uint64_t own; };   // own: voicefmt answers from this copy's engine (voiceown)
+struct VoiceStats { uint64_t calls[2][2]; int64_t dmin[2][2], dmax[2][2]; uint64_t fresh, unsampled, skips, skip_bytes; int drift_logs, skip_logs, q_logs; uint32_t q_seen[2]; uint64_t own, own_wma, ends; int end_logs; };   // own: voicefmt answers from this copy's engine (voiceown); own_wma: xWMA queue answers (voicewma); ends: this copy's own stream ends seen
+// this copy's [obj+0xE4] (OnStreamEnd) per voice channel at the last sample, and the end seen this tick (logged after the agreement)
+uint32_t g_voice_e4[2] = {}; bool g_voice_end_now[2] = {};
+inline bool voice_tag_wma(uint32_t tag) { return tag == 0x161 || tag == 0x162; }
 VoiceStats g_vstat{};
 bool voice_agreed(int ch) { return g_voice_sync && g_snd_active && g_ls_active && (ch == 0 || ch == 1); }
 // ---- voicefmt: the two PCs' voice data differ (real session 3, 2026-12-13) ---------------------------
@@ -14257,7 +14285,7 @@ bool voice_fmt_mismatch(int ch) { return (ch == 0 || ch == 1) && g_vfmt.nonce ==
 // tick or two only (a line born on another tick on each copy while the other channel flag is still a
 // stale one from solo play). 30 ticks keeps such a blip from telling the players their files differ.
 constexpr uint32_t kVfmtSay = 30;
-// guest, ls_pads, right after the host's sample became the agreed one (start of tick T, before the pass)
+// guest, ls_sound_tick, right after the host's sample became the agreed one (start of tick T, before the pass)
 void voice_fmt_check() {
     vfmt_session();
     if (!g_voice_sync || !g_vpos_hook || !g_vq_hook || g_ls_role != 2 || g_ls_dead) { g_vfmt.run[0] = g_vfmt.run[1] = 0; return; }
@@ -14295,14 +14323,21 @@ void voice_child_seen(unsigned char* w) {
          *reinterpret_cast<const int32_t*>(hdr + 0x1C), *reinterpret_cast<const int32_t*>(hdr + 8),
          *reinterpret_cast<const int32_t*>(w + 0x80), *reinterpret_cast<const int32_t*>(w + 0x84));
 }
-void voice_drift(int f, int ch, int32_t own, int32_t agreed) {
+// first (queue position only): this copy's channel had booked nothing of the line yet at the call (state
+// +0x38 == 0): a line's first pacing call, where the tick-start sample still holds the previous line's
+// final total (the channel start resets +0x38 after the sample; real session 4: "own 65536, host's
+// 112366" on both copies). Benign: the first packet goes either way.
+void voice_drift(int f, int ch, int32_t own, int32_t agreed, bool first = false) {
     int64_t d = static_cast<int64_t>(own) - agreed;
     if (g_vstat.calls[f][ch]++ == 0) g_vstat.dmin[f][ch] = g_vstat.dmax[f][ch] = d;
     else { g_vstat.dmin[f][ch] = std::min(g_vstat.dmin[f][ch], d); g_vstat.dmax[f][ch] = std::max(g_vstat.dmax[f][ch], d); }
     if ((d > 0x2000 || d < -0x2000) && g_vstat.drift_logs < 10) {
         ++g_vstat.drift_logs;
+        const char* why = "";
+        if (f && first) why = ": first pacing call of a new line (the host's tick-start sample still holds the previous line's total; benign)";
+        else if (f && d < 0) why = ": this copy's engine has booked fewer bytes than the host's sample (PCM ring: the ring guard catches an overrun)";
         logf("voicesync: %s ch%d at epoch %u tick %u: own %d, host's %d (own - host's %lld)%s", f ? "queue position" : "play position", ch, g_ls_epoch, g_ls_T, own, agreed,
-             static_cast<long long>(d), f && d < 0 ? ": this copy's engine is behind the host's pace (the ring guard catches an overrun)" : "");
+             static_cast<long long>(d), why);
     }
 }
 void hooked_vput(int ch, const void* pkt, int size) {   // 0x6466D0 (only caller 0x826FC): the ring guard
@@ -14341,10 +14376,14 @@ int32_t hooked_vq(int ch) {   // 0x646480 (only caller 0x82633)
         if (g_voice_own && voice_fmt_mismatch(ch)) { ++g_vstat.own; return r; }   // voicefmt (see there)
         ++g_vstat.unsampled; return 0;
     }
-    voice_drift(1, ch, r, g_snd_cur.vq[ch]);
+    if (g_voice_wma) {   // voicewma: an xWMA line's queue position is the bytes handed (sim-driven): this copy's own (see voicesync)
+        auto* objs = at<unsigned char**>(0x13D4EE0);   // valid here: the engine just read [objs + ch*8] in the original
+        if (objs && objs[ch] && voice_tag_wma(*reinterpret_cast<const uint32_t*>(objs[ch] + 0xA4))) { ++g_vstat.own_wma; return r; }
+    }
+    voice_drift(1, ch, r, g_snd_cur.vq[ch], at<int32_t>(0x16EB030 + ch * 0x74 + 0x38) == 0);
     return g_snd_cur.vq[ch];
 }
-// This copy's sample (ls_pads, at the start of the tick, before the channel states are read); the host's is the agreed one.
+// This copy's sample (ls_sound_tick, at the start of the tick before the pass, before the channel states are read); the host's is the agreed one.
 void voice_sample(SndSample& s) {
     for (int ch = 0; ch < 2; ++ch) {
         s.vpos[ch] = 0; s.vq[ch] = INT32_MIN;
@@ -14357,6 +14396,11 @@ void voice_sample(SndSample& s) {
             logf("voicesync: ch%d at epoch %u tick %u: format tag %X, Q [obj+0x9C] %X", ch, g_ls_epoch, g_ls_T, tag, q);
         }
         g_vstat.q_seen[ch] = q;
+        if (voice_tag_wma(tag)) {   // this copy's own stream end (OnStreamEnd 0x27D20 sets [obj+0xE4] = 1 for xWMA): logged after the agreement (ls_sound_tick)
+            uint32_t e4 = *reinterpret_cast<const uint32_t*>(objs[ch] + 0xE4);
+            if (e4 && !g_voice_e4[ch]) g_voice_end_now[ch] = true;
+            g_voice_e4[ch] = e4;
+        }
         s.vq[ch] = g_vq_hook.call<int32_t>(ch);
         if (s.vq[ch] == INT32_MIN) s.vq[ch] = INT32_MIN + 1;
         s.vpos[ch] = g_vpos_hook.call<int32_t>(ch);
@@ -14364,16 +14408,18 @@ void voice_sample(SndSample& s) {
 }
 void voice_log_epoch(uint32_t ep) {   // the ended epoch's drift (this copy's own values - the host's), per function and channel
     uint64_t n = g_vstat.calls[0][0] + g_vstat.calls[0][1] + g_vstat.calls[1][0] + g_vstat.calls[1][1];
-    if (n || g_vstat.fresh || g_vstat.unsampled || g_vstat.skips || g_vstat.own)
-        logf("voicesync: epoch %u: play position 0x646450 ch0 %llu calls (own - host's %lld..%lld), ch1 %llu (%lld..%lld); queue position 0x646480 ch0 %llu (%lld..%lld), ch1 %llu (%lld..%lld); %llu fresh-line and %llu unsampled answers; ring guard %llu packets (%llu bytes) not written; %llu own-engine answers (voicefmt mismatch)",
+    if (n || g_vstat.fresh || g_vstat.unsampled || g_vstat.skips || g_vstat.own || g_vstat.own_wma || g_vstat.ends)
+        logf("voicesync: epoch %u: play position 0x646450 ch0 %llu calls (own - host's %lld..%lld), ch1 %llu (%lld..%lld); queue position 0x646480 ch0 %llu (%lld..%lld), ch1 %llu (%lld..%lld); %llu fresh-line and %llu unsampled answers; ring guard %llu packets (%llu bytes) not written; %llu own-engine answers (voicefmt mismatch); %llu xWMA queue positions from this copy's engine (voicewma %d); %llu own stream ends",
              ep, (unsigned long long)g_vstat.calls[0][0], (long long)g_vstat.dmin[0][0], (long long)g_vstat.dmax[0][0], (unsigned long long)g_vstat.calls[0][1], (long long)g_vstat.dmin[0][1], (long long)g_vstat.dmax[0][1],
              (unsigned long long)g_vstat.calls[1][0], (long long)g_vstat.dmin[1][0], (long long)g_vstat.dmax[1][0], (unsigned long long)g_vstat.calls[1][1], (long long)g_vstat.dmin[1][1], (long long)g_vstat.dmax[1][1],
-             (unsigned long long)g_vstat.fresh, (unsigned long long)g_vstat.unsampled, (unsigned long long)g_vstat.skips, (unsigned long long)g_vstat.skip_bytes, (unsigned long long)g_vstat.own);
+             (unsigned long long)g_vstat.fresh, (unsigned long long)g_vstat.unsampled, (unsigned long long)g_vstat.skips, (unsigned long long)g_vstat.skip_bytes, (unsigned long long)g_vstat.own,
+             (unsigned long long)g_vstat.own_wma, g_voice_wma ? 1 : 0, (unsigned long long)g_vstat.ends);
     uint32_t q0 = g_vstat.q_seen[0], q1 = g_vstat.q_seen[1];
     g_vstat = VoiceStats{};
     g_vstat.q_seen[0] = q0; g_vstat.q_seen[1] = q1;
 }
-void voice_forget() { g_vstat = VoiceStats{}; g_voice_born_T = 0xFFFFFFFFu; }   // epochs restart (ls_forget_prev): nothing of the old numbering
+extern uint32_t g_snd_T;
+void voice_forget() { g_vstat = VoiceStats{}; g_voice_born_T = 0xFFFFFFFFu; g_snd_T = 0xFFFFFFFFu; g_voice_e4[0] = g_voice_e4[1] = 0; g_voice_end_now[0] = g_voice_end_now[1] = false; }   // epochs restart (ls_forget_prev): nothing of the old numbering
 // ---- readwait: the codec's file-read waits (sim setting "readwait", default 1) ----------------------
 // The game reads files through one channel (globals 0x165A220..0x165A29F: +0 busy, +0x70 the chunk
 // request in flight). 0xA3190 -> 0xA41C0 starts a read (busy = 1, first chunk handed to the I/O
@@ -14759,6 +14805,7 @@ void ls_input_diag(uint32_t T, uint32_t own_mode) {
 }
 const unsigned char* revive_pad(int k, const unsigned char* in, unsigned char* buf);   // revive (see "revive")
 void revive_input(const unsigned char* host, const unsigned char* guest);              // revive: the revive hold (see "revive")
+uint32_t g_pads_T = 0xFFFFFFFFu, g_pads_ep = 0;   // padskip: the last (tick, epoch) whose ls_pads ran (see ls_sound_tick)
 void ls_pads() {
     uint32_t T = g_ls_T;
     unsigned char* pad0 = g_base + 0x167D710;
@@ -14777,19 +14824,7 @@ void ls_pads() {
     look_stamp_input(cap);    // bytes 8..9: this copy's look pick or none (after the filter: its neutral input clears them)
     if (g_ls_role == 2 && g_cam_twin && g_cam_view_p2 && g_p2) p2_stick_rotate(cap);
     ls_place_capture(sched, cap);   // slot sched (filling / carrying across a guest delay change); lat_capture; the packets' newest tick
-    if (g_snd_sync) {   // this copy's real sound state at the start of tick T (only the host's is used)
-        SndSlot& x = g_snd_local[T % kRing];
-        x.epoch = g_ls_epoch; x.tick = T; x.have = true;
-        std::memcpy(x.s.block, g_base + 0x153F620, sizeof x.s.block);
-        voice_sample(x.s);   // host: the voice positions, before the channel states (0x6463B0 inside clears a channel's state when its voice ended)
-        for (int ch = 0; ch < 8; ++ch) {   // as bytes, as they travel (snd_pack): the host's own answer is the guest's
-            uint32_t v = at<uint32_t>(0x16EB054 + ch * 0x74);
-            static int said = 0;
-            if (v > 0xFF && said++ < 5) logf("sound: channel %d state %X does not fit a byte; %X used on both copies", ch, v, v & 0xFF);
-            x.s.ch[ch] = v & 0xFF;
-        }
-        x.s.stream = stream_state_real();
-    }
+    // (this tick's sound sample and the agreed sound state: ls_sound_tick, at the frame start before the pass)
     ls_send();
     // 2. inputs for T: local (neutral before this copy's delay has passed), remote (neutral before the
     // peer's delay has passed, then wait for it)
@@ -14820,30 +14855,8 @@ void ls_pads() {
         g_ls_flags &= static_cast<uint8_t>(~kFlHeld);
         if (waited) { ++g_ls_stalls; g_ls_stall_ms += GetTickCount64() - t0; static int bugs = 0; if (g_hold_on && bugs++ < 5) logf("hold: BUG: tick %u waited for input inside the pass", T); }
     }
-    // 2b. the agreed sound state for T: the host's own sample; the guest waits for the host's
-    if (g_snd_sync) {
-        const SndSample* agreed = &g_snd_local[T % kRing].s;
-        if (g_ls_role == 2 && !g_ls_dead) {
-            ULONGLONG t0 = GetTickCount64(), last_send = t0;
-            g_ls_flags |= kFlHeld;
-            for (;;) {
-                ls_receive();
-                const SndSlot& x = g_snd_remote[T % kRing];
-                if (x.have && x.epoch == g_ls_epoch && x.tick == T) { agreed = &x.s; break; }
-                ULONGLONG now = GetTickCount64();
-                if (now - t0 > (!g_ls_remote_any ? 300000u : 10000u)) { g_ls_dead = true; logf("lockstep: no sound state from the host at tick %u; continuing alone", T); break; }
-                if (now - last_send >= 15) { ls_send(); last_send = now; }
-                Sleep(1);
-            }
-            g_ls_flags &= static_cast<uint8_t>(~kFlHeld);
-        }
-        g_snd_cur = *agreed;
-        std::memcpy(g_snd_shadow, g_base + 0x153F620, sizeof g_snd_shadow);
-        std::memcpy(g_snd_shadow, g_snd_cur.block, sizeof g_snd_cur.block);
-        std::memcpy(g_snd_start, g_snd_shadow, sizeof g_snd_start);
-        g_snd_active = true;
-        { void voice_fmt_check(); voice_fmt_check(); }   // voicefmt (guest): this copy's voice-line flags against the host's sample
-    }
+    // 2b. (the agreed sound state for T was installed by ls_sound_tick before the pass)
+    g_pads_T = T; g_pads_ep = g_ls_epoch;   // padskip: this tick ran its ls_pads
     lat_ran(T, remote);
     // 3. host's input -> pad 0 (and the direct pad), guest's input -> pad 1
     const unsigned char* host = g_ls_role == 1 ? local : remote;
@@ -14868,6 +14881,138 @@ void ls_pads() {
     ls_apply(pad1, guest, false, 2);
     uint32_t own_mode = analog_mode_agree();   // after the pad update's 0x01F7F0: [0x17DF840] from the host's [0x85293C] (see analogmode)
     ls_input_diag(T, own_mode);   // diagnostic: what the players' updates read this tick (logged with the parts)
+}
+
+// ---- the sound sample and the agreed sound state, once per tick before the pass (soundsync) ---------
+// Real session 4 (2026-12-13, story Olga's defeat, w00b epoch 4): the host's sample for tick T was
+// taken only inside ls_pads, which runs from the pad actor's post hook (0x0AB020) inside the actor
+// pass. The host ran tick 7940 without ls_pads (INFERRED: a level-0 run cut short by the defeat
+// sequence; padskip below names it), ls_pads(7941) filled its INPUT slot 7940 (ls_place_capture fills
+// skipped input ticks) but nothing filled its SOUND slot 7940, ls_fill stops at the first missing
+// sample, and the guest's frame gate needs one for every tick: the guest held for SOUND at 7940, the
+// host for the guest's INPUT at 7944, for ever (F8 after 16.6 s; "PEER STUCK" on both). The simulation
+// itself was in step to the end. Now every tick that runs (hooked_frame, after ls_pre_tick, before the
+// pass) samples and installs the agreed sound state, whatever the pad actor does:
+// - the sample is taken at the same point of the tick for everything the actors read (before the first
+//   level-0 actor; the clock actor 0x084C30 that may run before the pad actor touches no sound state),
+//   including 0x6463B0's clear-on-end inside voice_sample (real time and the host's alone either way);
+// - g_voice_born_T, the fresh-line answer, hooked_sndblk / sndch / sndset read g_snd_cur and
+//   g_snd_active during the pass only: unchanged. ls_pre_tick still sees the previous tick's state, as before;
+// - the guest's wait for the host's sample (sessions: the frame gate already has it; config mode
+//   without the gate: waits here, before the pass, sending as it waits) and voicefmt's check move along.
+// A guest that skips the pad actor on the same tick (a deterministic trigger) uses the same agreed
+// state as the host. ls_pads keeps its ls_send (the slot is now always there when it sends).
+uint32_t g_snd_T = 0xFFFFFFFFu, g_snd_ep = 0;   // the (tick, epoch) last sampled (once per tick)
+void ls_sound_tick() {
+    if (!g_ls_role || !g_ls_active || g_sock == INVALID_SOCKET || !g_snd_sync) return;
+    if (g_snd_T == g_ls_T && g_snd_ep == g_ls_epoch) return;
+    uint32_t T = g_snd_T = g_ls_T; g_snd_ep = g_ls_epoch;
+    {   // this copy's real sound state at the start of tick T (only the host's is used)
+        SndSlot& x = g_snd_local[T % kRing];
+        x.epoch = g_ls_epoch; x.tick = T; x.have = true;
+        std::memcpy(x.s.block, g_base + 0x153F620, sizeof x.s.block);
+        voice_sample(x.s);   // host: the voice positions, before the channel states (0x6463B0 inside clears a channel's state when its voice ended)
+        for (int ch = 0; ch < 8; ++ch) {   // as bytes, as they travel (snd_pack): the host's own answer is the guest's
+            uint32_t v = at<uint32_t>(0x16EB054 + ch * 0x74);
+            static int said = 0;
+            if (v > 0xFF && said++ < 5) logf("sound: channel %d state %X does not fit a byte; %X used on both copies", ch, v, v & 0xFF);
+            x.s.ch[ch] = v & 0xFF;
+        }
+        x.s.stream = stream_state_real();
+    }
+    // the agreed sound state for T: the host's own sample; the guest waits for the host's
+    const SndSample* agreed = &g_snd_local[T % kRing].s;
+    if (g_ls_role == 2 && !g_ls_dead) {
+        ULONGLONG t0 = GetTickCount64(), last_send = t0;
+        g_ls_flags |= kFlHeld;
+        for (;;) {
+            ls_receive();
+            const SndSlot& x = g_snd_remote[T % kRing];
+            if (x.have && x.epoch == g_ls_epoch && x.tick == T) { agreed = &x.s; break; }
+            ULONGLONG now = GetTickCount64();
+            if (now - t0 > (!g_ls_remote_any ? 300000u : 10000u)) { g_ls_dead = true; logf("lockstep: no sound state from the host at tick %u; continuing alone", T); break; }
+            if (now - last_send >= 15) { ls_send(); last_send = now; }
+            Sleep(1);
+        }
+        g_ls_flags &= static_cast<uint8_t>(~kFlHeld);
+    }
+    g_snd_cur = *agreed;
+    std::memcpy(g_snd_shadow, g_base + 0x153F620, sizeof g_snd_shadow);
+    std::memcpy(g_snd_shadow, g_snd_cur.block, sizeof g_snd_cur.block);
+    std::memcpy(g_snd_start, g_snd_shadow, sizeof g_snd_start);
+    g_snd_active = true;
+    voice_fmt_check();   // voicefmt (guest): this copy's voice-line flags against the host's sample
+    for (int ch = 0; ch < 2; ++ch) {   // voicesync diagnostic: this copy's own xWMA stream end (both copies; the line dies on the agreed state)
+        if (!g_voice_end_now[ch]) continue;
+        g_voice_end_now[ch] = false; ++g_vstat.ends;
+        if (g_vstat.end_logs++ < 40)
+            logf("voicesync: ch%d own stream end seen at epoch %u tick %u (own channel state %u, agreed %u; own play position %d ms, host's %d)", ch, g_ls_epoch, T,
+                 g_snd_local[T % kRing].s.ch[ch], g_snd_cur.ch[ch], g_snd_local[T % kRing].s.vpos[ch], g_snd_cur.vpos[ch]);
+    }
+}
+
+// ---- padskip: a lockstep tick that ran without the pad actor's ls_pads (diagnostic, read only) --------
+// Names the trigger of the real session 4 stall next time. The actor pass (0xA8DE0) walks each level's
+// list reading next = [node] BEFORE calling the update (0xA8E37), so an update that unlinks its
+// SUCCESSOR at once (node.next = 0; 0xA8D40 / 0xA8B70) ends that level's run after the successor; a
+// paused level is skipped as a whole (level 0's pause mask is 0, so the pause word cannot stop it). The
+// pass head mid hook (r2_mid, 0x0A8E30) records level 0's visits per tick (update rva, flags +0x10, and
+// whether the node's next read 0 there: the tail sentinel 0x1674DD8 ends every normal run); the frame
+// start keeps level 0's list as it was before the pass. ls_post_tick, before the tick ends: if ls_pads did
+// not run this tick, both copies log the tick, the pause word, the frame counter [0x17DBC78] and the
+// three lists (up to 20 lines an epoch). The same line in both logs = a deterministic trigger; the node
+// whose next read 0 before the tail sentinel names the run's end.
+struct L0Node { uint32_t rva, flags; uint8_t end, sentinel; };
+constexpr int kL0Max = 24;
+struct L0Walk { uint32_t ep = 0, T = 0xFFFFFFFFu; int n = 0; bool more = false; L0Node v[kL0Max]; };
+L0Walk g_l0_start, g_l0_seen;
+int g_padskip_logs = 0; uint32_t g_padskip_ep = 0xFFFFFFFFu; uint64_t g_padskip_n = 0;
+void l0_list(L0Walk& w) {
+    w.ep = g_ls_epoch; w.T = g_ls_T; w.n = 0; w.more = false;
+    unsigned char* sentinel = g_base + 0x1674DD8;
+    auto* p = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0);
+    for (int k = 0; p && k < 2000; ++k, p = *reinterpret_cast<unsigned char**>(p)) {
+        if (w.n >= kL0Max) { w.more = true; break; }
+        uint64_t u = node_update(p);
+        w.v[w.n++] = {u ? static_cast<uint32_t>(u - reinterpret_cast<uint64_t>(g_base)) : 0, *reinterpret_cast<uint32_t*>(p + 0x10),
+                      static_cast<uint8_t>(*reinterpret_cast<unsigned char**>(p) == nullptr), static_cast<uint8_t>(p == sentinel)};
+    }
+}
+// r2_mid, level 0's heads (a = the node about to run, nxt = its next as the pass read it)
+void l0_visit(unsigned char* a, uint32_t rva, bool end) {
+    L0Walk& w = g_l0_seen;
+    if (w.T != g_ls_T || w.ep != g_ls_epoch) { w.ep = g_ls_epoch; w.T = g_ls_T; w.n = 0; w.more = false; }
+    if (w.n >= kL0Max) { w.more = true; return; }
+    w.v[w.n++] = {rva, a ? *reinterpret_cast<uint32_t*>(a + 0x10) : 0, static_cast<uint8_t>(end), static_cast<uint8_t>(a == g_base + 0x1674DD8)};
+}
+std::string l0_text(const L0Walk& w) {
+    std::string out; char b[48];
+    for (int i = 0; i < w.n; ++i) {
+        const L0Node& x = w.v[i];
+        std::snprintf(b, sizeof b, "%s%s%06X/%X%s", i ? " " : "", x.sentinel ? "tail:" : "", x.rva, x.flags, x.end && !x.sentinel ? "(next 0)" : "");
+        out += b;
+    }
+    if (w.more) out += " ...";
+    if (!w.n) out = "(none)";
+    return out;
+}
+void padskip_check() {   // ls_post_tick, before ++g_ls_T
+    if (!g_ls_role || !g_ls_active || g_sock == INVALID_SOCKET) return;
+    if (g_pads_T == g_ls_T && g_pads_ep == g_ls_epoch) return;
+    ++g_padskip_n;
+    if (g_padskip_ep != g_ls_epoch) { g_padskip_ep = g_ls_epoch; g_padskip_logs = 0; }
+    if (g_padskip_logs++ >= 20) return;
+    L0Walk now; l0_list(now);
+    bool seen_ok = g_l0_seen.T == g_ls_T && g_l0_seen.ep == g_ls_epoch, start_ok = g_l0_start.T == g_ls_T && g_l0_start.ep == g_ls_epoch;
+    logf("padskip: epoch %u tick %u ran without the pad actor's ls_pads (pause %X, level 0 mask %X, frame counter %u, P2 %s): level 0 before the pass: %s; visited: %s; now: %s",
+         g_ls_epoch, g_ls_T, at<uint32_t>(0x17DBC7C), at<uint32_t>(0x1674DA0 + 0x70), at<uint32_t>(0x17DBC78), g_p2 ? "on" : "off",
+         start_ok ? l0_text(g_l0_start).c_str() : "(not taken)", seen_ok ? l0_text(g_l0_seen).c_str() : "(no level-0 head this tick)", l0_text(now).c_str());
+}
+// hooked_frame, after ls_pre_tick, before the pass: the tick's sound state and level 0's list
+void ls_tick_start() {
+    if (!g_ls_role || !g_ls_active) return;
+    l0_list(g_l0_start);
+    ls_sound_tick();
 }
 
 // Outside lockstep (no player: cinematics, their skip prompts, area loads) each copy runs on its
@@ -15336,7 +15481,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"p2ladder", 'b', &g_p2_ladder, false}, {"p2lift", 'b', &g_p2_lift, false}, {"irbeamp2", 'i', &g_irbeam_p2, false},
         {"readwait", 'i', &g_read_wait, false}, {"p2guard", 'b', &g_p2_guard, false}, {"spawnplace", 'b', &g_spawn_place, false},
         {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false}, {"p2hatch", 'b', &g_p2_hatch, false},
-        {"padgate", 'b', &g_pad_gate, false}, {"analogagree", 'b', &g_analog_agree, false}, {"analogsrc", 'i', &g_analog_src, false}, {"voicesync", 'b', &g_voice_sync, false}, {"voiceown", 'b', &g_voice_own, false}, {"optagree", 'b', &g_opt_agree, false},
+        {"padgate", 'b', &g_pad_gate, false}, {"analogagree", 'b', &g_analog_agree, false}, {"analogsrc", 'i', &g_analog_src, false}, {"voicesync", 'b', &g_voice_sync, false}, {"voiceown", 'b', &g_voice_own, false}, {"voicewma", 'b', &g_voice_wma, false}, {"optagree", 'b', &g_opt_agree, false},
         {"p1modellabel", 's', &g_p1_model_label, false},   // P1's look (experimental): the host's pick
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
         {"simhooks", 'i', &g_guest_hooks, true},   // the guest's sim_hook_mask (see sim_hooks_agree)
@@ -19196,6 +19341,7 @@ void ls_epoch_begin() {
             std::memset(g_ml, 0, sizeof g_ml); std::memset(g_ml_prev, 0, sizeof g_ml_prev); std::memset(g_ml_raw, 0, sizeof g_ml_raw); g_ml_zoom_owner = 0;
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
             std::memset(g_fp_local, 0, sizeof g_fp_local); std::memset(g_fp_remote, 0, sizeof g_fp_remote);
+            std::memset(g_snd_local, 0, sizeof g_snd_local); g_snd_T = 0xFFFFFFFFu;   // (kept by ls_keep_prev above) epoch numbers repeat across sessions: no old sample may go out as this epoch's
             std::memset(g_ls_prev_buttons, 0, sizeof g_ls_prev_buttons);
             logf("lockstep: epoch %u starts (%s, delay %d, host delay %d)", g_ls_epoch, g_ls_role == 1 ? "host" : "guest", guest_delay(), host_delay());
             heap2_log("epoch start");   // diagnostic: heap 2's layout per copy at the start (a 256-byte difference was seen in a run that parted)
@@ -19833,7 +19979,35 @@ bool skip_wait_pressed(uint64_t now) {
     g_skip_prev = down;
     return edge && g_notice_on && g_hold_since && now - g_hold_since >= kSkipWaitMs;
 }
+// deadlock (diagnostic): this copy held for over 3 s while the peer's STATUS (250 ms, carries its tick and
+// hold reason) says it is held too, in the same epoch: both wait for each other (real session 4: the
+// guest for the host's SOUND sample of tick 7940, the host for the guest's INPUT of 7944; only "PEER
+// STUCK" was logged). Once per hold, with what this copy has of the data the peer waits for.
+void deadlock_check(uint64_t now) {
+    static uint64_t logged = 0;
+    if (!g_hold_since || now - g_hold_since < 3000 || logged == g_hold_since || !g_ls_active) return;
+    const PeerStatus& st = g_peer_status;
+    if (!st.have || now - st.ms > 1000 || !(st.flags & 2) || st.epoch != g_ls_epoch) return;
+    logged = g_hold_since;
+    static const char* const k[] = {"?", "CLOCK0", "RNG2K", "INPUT", "SOUND", "TEST"};
+    const char* peer_why = st.reason <= 5 ? k[st.reason] : "?";
+    char have[200] = "";
+    if (st.reason == 4 && g_ls_role == 1) {   // the guest waits for this host's sound sample of st.tick
+        const SndSlot& x = g_snd_local[st.tick % kRing];
+        bool ok = x.have && x.epoch == g_ls_epoch && x.tick == st.tick;
+        extern uint64_t g_padskip_n;
+        std::snprintf(have, sizeof have, "; this host's sound sample for tick %u is %s (ticks run without ls_pads this session: %llu)", st.tick,
+                      ok ? "there (sent with every reply)" : st.tick >= g_ls_T ? "not taken yet (that tick has not run here)" : "MISSING", static_cast<unsigned long long>(g_padskip_n));
+    } else if (st.reason == 3) {   // the peer waits for this copy's input
+        const InSlot& x = g_ls_local[st.tick % kRing];
+        bool ok = x.have && x.epoch == g_ls_epoch && x.tick == st.tick;
+        std::snprintf(have, sizeof have, "; this copy's input for tick %u is %s (newest captured %u)", st.tick, ok ? "there" : "not captured", g_ls_newest_in);
+    }
+    logf("deadlock: this copy held at epoch %u tick %u for %s for %llu ms; the peer is held at tick %u for %s%s", g_ls_epoch, g_ls_T, g_hold_reason,
+         static_cast<unsigned long long>(now - g_hold_since), st.tick, peer_why, have);
+}
 void notice_update(uint64_t now) {
+    deadlock_check(now);
     if (!(g_hold_since && now - g_hold_since >= static_cast<uint64_t>(g_notice_ms))) { notice_off(now); return; }
     const char* why = notice_reason(now);
     int cd = -1;
@@ -21710,6 +21884,7 @@ void r2_mid(SafetyHookContext& ctx) {
     uintptr_t off = static_cast<uintptr_t>(ctx.rdi) - reinterpret_cast<uintptr_t>(g_base + 0x1674DA0);
     if (off >= 12 * 0x78 || off % 0x78 != 0) return;
     uint32_t L = static_cast<uint32_t>(off / 0x78);
+    if (L == 0 && g_ls_active) { void l0_visit(unsigned char*, uint32_t, bool); l0_visit(a, rva, nxt == 0); }   // padskip: level 0's visits this tick
     // the run of L's list this head belongs to (kept whatever the settings, so it is right when they apply)
     if (g_r2_run_end || L != g_r2_run_L || g_r2_run_T != g_ls_T || g_r2_run_ep != g_ls_epoch) {
         g_r2_run_L = L; g_r2_run_T = g_ls_T; g_r2_run_ep = g_ls_epoch; g_r2_run_n = 0;
@@ -22157,6 +22332,15 @@ void ls_post_tick() {
     olga_diag_tick();   // olgadiag: before ls_check_fp, so a DESYNC found now can dump this tick too
     sol_diag_tick();    // soldiag: the same
     ls_check_fp(g_ls_T);
+    padskip_check();   // diagnostic: a tick that ran without ls_pads (see padskip)
+    if (g_ls_role == 1 && g_snd_sync && g_sock != INVALID_SOCKET) {   // safety net (cannot happen with ls_sound_tick): no tick leaves the host's sound ring with a gap
+        SndSlot& x = g_snd_local[g_ls_T % kRing];
+        if (!(x.have && x.epoch == g_ls_epoch && x.tick == g_ls_T)) {
+            static int said = 0;
+            if (said++ < 5) logf("sound: epoch %u tick %u had no sample at its end; the state this tick used is sent for it", g_ls_epoch, g_ls_T);
+            x.epoch = g_ls_epoch; x.tick = g_ls_T; x.have = true; x.s = g_snd_cur;
+        }
+    }
     ++g_ls_T;
     dl_control();   // host: adapt the guest delay (announces a change for a later tick)
 }
@@ -23252,6 +23436,70 @@ void fps_cap_wait() {
     while ((now = qpc_now()) < g_fps_next) { if (g_fps_next - now > f / 500) Sleep(1); else YieldProcessor(); }
     g_fps_next += per;
 }
+// ---- proton: Wine / Proton and the media converter's placeholder audio (diagnostic, read only) ---------
+// Real session 4 (2026-12-13): the host (KIP) heard no dialogue once his install was stock again. The
+// game's voice, codec and cutscene streams are xWMA (WMA format tags 0x161 / 0x162: 44.1 kHz mono 48 kbps
+// blocks of 2230 bytes, stereo 192 kbps blocks of 8917, 48 kHz stereo / 6-channel blocks of 8192). His
+// copy ran under official Proton 11.0, whose media converter (winegstreamer) cannot decode xWMA and plays
+// placeholder (silent) audio instead; it then touches the marker file "placeholder-audio-used" in
+// STEAM_COMPAT_TRANSCODED_MEDIA_PATH (the game's shadercache folder) and dumps the undecodable packets
+// into its audiov2.foz (1830 packets of exactly those sizes; the marker's time was the session's). The
+// guest on Windows heard everything; voicesync gave the host its own engine's values. The fix is a
+// Proton with a WMA decoder for MGS2 on that PC (Steam, MGS2, Properties, Compatibility: GE-Proton or
+// Proton-CachyOS), not the mod. This copy logs whether it runs under Wine (ntdll's wine_get_version),
+// the compat tool and the marker; while it runs it looks at the marker's time every 2 s (one file
+// attribute read; Wine maps the Unix path to Z:) and when the converter touches it, logs it and
+// toasts once per launch. Nothing is written anywhere.
+struct ProtonInfo { bool wine = false, have_mt = false, said = false; std::wstring marker; FILETIME mt{}; uint64_t next = 0; };
+ProtonInfo g_proton;
+std::wstring proton_env(const wchar_t* name) {
+    wchar_t b[2048]; DWORD n = GetEnvironmentVariableW(name, b, 2048);
+    return n && n < 2048 ? std::wstring(b, n) : std::wstring();
+}
+std::string proton_narrow(const std::wstring& w) {
+    std::string out;
+    for (wchar_t c : w) out += c < 0x80 ? static_cast<char>(c) : '?';
+    return out;
+}
+void proton_init() {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    auto ver = reinterpret_cast<const char* (*)()>(nt ? reinterpret_cast<void*>(GetProcAddress(nt, "wine_get_version")) : nullptr);
+    if (!ver) { logf("proton: not running under Wine (Windows): xWMA voice decodes natively"); return; }
+    g_proton.wine = true;
+    const char* v = ver();
+    std::wstring tool = proton_env(L"STEAM_COMPAT_TOOL_PATHS");
+    if (size_t c = tool.find(L':'); c != std::wstring::npos) tool.resize(c);
+    std::wstring dir = proton_env(L"STEAM_COMPAT_TRANSCODED_MEDIA_PATH");
+    if (dir.empty()) dir = proton_env(L"STEAM_COMPAT_SHADER_PATH");
+    if (!dir.empty()) {
+        g_proton.marker = L"Z:" + dir + L"/placeholder-audio-used";
+        for (auto& c : g_proton.marker) if (c == L'/') c = L'\\';
+        WIN32_FILE_ATTRIBUTE_DATA d;
+        if (GetFileAttributesExW(g_proton.marker.c_str(), GetFileExInfoStandard, &d)) { g_proton.mt = d.ftLastWriteTime; g_proton.have_mt = true; }
+    }
+    char when[48] = "absent";
+    if (g_proton.have_mt) {
+        SYSTEMTIME t; FileTimeToSystemTime(&g_proton.mt, &t);
+        std::snprintf(when, sizeof when, "last touched %04u-%02u-%02u %02u:%02u:%02u UTC", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    }
+    logf("proton: running under Wine %s; compat tool %s; media converter marker %s: %s", v ? v : "?", tool.empty() ? "(not set)" : proton_narrow(tool).c_str(),
+         g_proton.marker.empty() ? "(no STEAM_COMPAT_TRANSCODED_MEDIA_PATH)" : proton_narrow(g_proton.marker).c_str(), g_proton.marker.empty() ? "-" : when);
+    logf("proton: note: a Proton whose media converter cannot decode xWMA plays this game's voice lines, codec calls and cutscene dialogue silent (real session 4: Proton 11.0); "
+         "GE-Proton or Proton-CachyOS decode them. %s", g_proton.have_mt ? "The marker exists: this PC has played placeholder audio for this game before (check whether it is touched again this run)." : "");
+}
+void proton_watch(uint64_t now) {   // hooked_frame, once a second
+    if (!g_proton.wine || g_proton.marker.empty() || g_proton.said || now < g_proton.next) return;
+    g_proton.next = now + 2000;
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(g_proton.marker.c_str(), GetFileExInfoStandard, &d)) return;
+    if (g_proton.have_mt && CompareFileTime(&d.ftLastWriteTime, &g_proton.mt) <= 0) return;
+    g_proton.said = true; g_proton.mt = d.ftLastWriteTime; g_proton.have_mt = true;
+    logf("proton: the media converter just played placeholder audio (marker touched; epoch %u tick %u, lockstep %s): this PC's Proton cannot decode a stream (xWMA voice / codec / cutscene): "
+         "it is SILENT here. Use GE-Proton or Proton-CachyOS for MGS2 (Steam: Properties, Compatibility). The game and co-op are not affected otherwise.", g_ls_epoch, g_ls_T, g_ls_active ? "running" : "off");
+    toast("NO VOICE AUDIO: PROTON LACKS WMA - USE GE-PROTON");
+    g_toast_until = GetTickCount64() + 12000;
+}
+
 void hooked_frame() {
     g_tick_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
     fps_cap_wait();   // test knob fpscap (off by default)   // the actor pass runs on this thread (readwait: only its polls are looked at)
@@ -23292,6 +23540,7 @@ void hooked_frame() {
     autostart_pre_tick();
     if (g_ls_role) {
         ls_pre_tick();
+        ls_tick_start();   // the tick's sound sample and agreed sound state (every tick that runs, pad actor or not), padskip's level-0 list
     } else {
         session_p2_tick();   // after a session ended: P2 is removed once it is safe
         if (g_net) { net_receive(); net_auto_spawn(); }
@@ -23324,7 +23573,7 @@ void hooked_frame() {
     session_quit_check();   // the loop exits right after its quit check: BYE now
     upnp_exit_check();      // and the router port (after the BYE: it may wait up to 1.5 s)
     bool second = now - g_last_ms >= 1000;
-    if (second) { g_last_ms = now; lat_minute(); }
+    if (second) { g_last_ms = now; lat_minute(); proton_watch(now); }
     sample(second);
 }
 
@@ -23383,6 +23632,7 @@ DWORD WINAPI worker(LPVOID) {
     upnp_register(server);
     net_load_config(dir);
     { void lobby_prefs_load(const std::wstring&); lobby_prefs_load(dir); }
+    proton_init();   // diagnostic: Wine / Proton and the media converter's placeholder-audio marker (see "proton")
     if (g_ls_role) g_fixed_time = true;   // lockstep needs one clock step per tick
     logf("net: %s; lockstep %s, delay %d, host delay %d, P2 spawn tick %d", g_net_info.c_str(), g_ls_role == 1 ? "host" : g_ls_role == 2 ? "guest" : "off", g_ls_delay, host_delay(), g_ls_spawn_tick);
     static const unsigned char padpost_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x45, 0x33, 0xDB};
