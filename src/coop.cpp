@@ -21937,7 +21937,12 @@ void ls_post_tick() {
         parts.snd = sh;
     }
     parts.rng0 = at<uint32_t>(0x85278C); parts.rng1 = at<uint32_t>(0x16CB9C4); parts.rng2 = at<uint32_t>(0x98AE08);
-    parts.block = state_block() ? fnv(state_block(), 0x200) : 0;
+    // block +6..+0x0F: per-PC option words the start routine keeps from each PC's old block (the world
+    // id leaves out +6..+0x1B too). Real session 3 (2026-12-13): the guest's +9 had bit 0x80 set, the
+    // host's not, and every tick of every epoch read OUT OF SYNC with everything else equal. Left out of
+    // the per-tick hash; +0x10.. (difficulty $SB_10 and the rest) stays in.
+    if (auto* sb = state_block()) { unsigned char b[0x200]; std::memcpy(b, sb, sizeof b); std::memset(b + 6, 0, 10); parts.block = fnv(b, sizeof b); }
+    else parts.block = 0;
     if (state_block()) std::memcpy(parts.head, state_block(), 0x200); else std::memset(parts.head, 0, 0x200);
     // a player's part: position work+0x60, facing +0x82 and look yaw +0xD22 (a facing split from a
     // per-copy mouse showed nowhere else: Issue B)
@@ -21969,7 +21974,7 @@ void ls_post_tick() {
         q.f50 = at<uint32_t>(0x1540050) | at<uint32_t>(0x1540054); q.f2098 = at<uint64_t>(0x1552098);
         for (int k = 0; k < 2; ++k) { q.m40[k] = g_menu_seen40[k]; q.m44[k] = g_menu_seen44[k]; if (g_menu_seen_T1[k] == g_ls_T + 1) q.ran |= static_cast<uint8_t>(1 << k); }
     }
-    if (auto* blk = state_block()) mix(blk, 0x200);
+    if (auto* blk = state_block()) { unsigned char b[0x200]; std::memcpy(b, blk, sizeof b); std::memset(b + 6, 0, 10); mix(b, sizeof b); }   // without the per-PC option words +6..+0x0F (see parts.block above)
     if (at<unsigned char*>(kPlayerWorkRva)) mix(p1b, pbn);
     if (g_p2) mix(p2b, pbn);
     if (g_fp_sound) mix(&parts.snd, 4);   // config "fpsound 1" (diagnostic): flag real-time sound state differences too
