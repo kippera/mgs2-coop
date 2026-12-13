@@ -3756,6 +3756,7 @@ void p2_doors_release();
 void p2_team_release();
 void p2_hatch_release(const char* why);   // p2hatch: a P2 removed mid-push lets go of the hatch (see "P2 opens the hatches")
 void boss_p2_gone();   // bossnear: Olga's cached pointers into P2's objects move to P1's (see "bosses target either player")
+void revive_p2_gone(const char* why);   // revive: P2's down state and request go with its work (see "revive")
 void hooked_player_die(unsigned char* actor) {
     if (g_view_active) {
         if (actor && actor == g_p2) {
@@ -3763,6 +3764,7 @@ void hooked_player_die(unsigned char* actor) {
             p2_unlink("removed");   // a guard it holds lets go (see "bodies"); reads no globals
             p2_ladder_release("died");   // before as_p2_in_view and the die (see p2_ladder_release)
             p2_hatch_release("died");    // reads only P2's work
+            revive_p2_gone("died");
             // The twins first (p2_remove's order): the attach twins' die (0x2766A0) needs the body alive;
             // g_p2h_active makes p2h_die_thunk call each twin's die directly (in view the globals are
             // already P2's). Also clears g_p2_twins. P2's shadow slots are dropped before it is freed.
@@ -3793,6 +3795,7 @@ void hooked_player_die(unsigned char* actor) {
         p2_unlink("removed");   // a guard it holds lets go (see "bodies"); reads no globals
         p2_ladder_release("died");   // P1's globals live, P2's in its saved copy (see p2_ladder_release)
         p2_hatch_release("died");    // a hatch P2 was pushing goes back to idle (see "P2 opens the hatches")
+        revive_p2_gone("died");      // its down state goes with its work (see "revive")
         swap_in();
         g_p2h_active = true;   // helpers destroyed from inside run without a second swap
         self_p2_removed();     // selftrap: P2's script values and callback go, its self helpers are removed
@@ -11780,6 +11783,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "olgaseed %d", &v) == 1) { extern bool g_olga_seed; g_olga_seed = v != 0; }   // shared (sim setting): Olga's updates outside a lockstep tick run on an agreed effect RNG (see olgaseed)
         else if (std::sscanf(line, "fcstamp %d", &v) == 1) { extern bool g_fc_stamp; g_fc_stamp = v != 0; }   // shared (sim setting): Solidus' load-time frame-counter stamps set to the epoch's base (see fcstamp)
         else if (std::sscanf(line, "olgafc %d", &v) == 1) { extern bool g_olga_fc; g_olga_fc = v != 0; }   // shared (sim setting): Olga's frame-counter-gated counters set back to their no-boundary values at the epoch start (see olgafc)
+        else if (std::sscanf(line, "revivedown %d", &v) == 1) { extern int g_revive_down; g_revive_down = v == 1 ? 1 : 0; }   // shared (sim setting): the forced down action, 0 thrown flat 0x524150, 1 lying flat 0x5206D0 (see revive)
+        else if (std::sscanf(line, "revive %d", &v) == 1) { extern bool g_revive; g_revive = v != 0; }   // shared (sim setting, prototype, default 0): a player at life 0 goes down instead of dying (see revive)
         else if (std::sscanf(line, "fatsoft %d", &v) == 1) { extern bool g_fat_soft; g_fat_soft = v != 0; }   // shared (sim setting): Fatman's fixed firing hold and mid-behaviour decision points (see fatsoft)
         else if (std::sscanf(line, "olgadiag %d", &v) == 1) { extern int g_olga_diag; g_olga_diag = v; }   // diagnostic (this copy's log only): Olga's decision state (see olga_diag_tick)
         else if (std::sscanf(line, "soldiag %d", &v) == 1) { extern int g_sol_diag; g_sol_diag = v; }   // diagnostic (this copy's log only): Solidus' decision words and what he reads as the player (see sol_diag_tick)
@@ -14396,6 +14401,7 @@ void ls_input_diag(uint32_t T, uint32_t own_mode) {
     d.view = fnv(g_base + 0x1552320, 0x40);
     d.mode = at<uint32_t>(0x17DF840); d.own = own_mode; d.raw = at<uint32_t>(0x85293C); d.fpv = at<uint32_t>(0x16E9AD0);
 }
+const unsigned char* revive_pad(int k, const unsigned char* in, unsigned char* buf);   // revive (see "revive")
 void ls_pads() {
     uint32_t T = g_ls_T;
     unsigned char* pad0 = g_base + 0x167D710;
@@ -14493,6 +14499,9 @@ void ls_pads() {
         if (g_snd_played <= 40) logf("sound: effect %03X from %s's input at tick %u", g_snd_last, in == host ? "P1" : "P2", T);
     }
     if (g_session) look_take_request(guest);   // the guest's look pick in this tick's input (applied at the next tick on both copies)
+    unsigned char rv_host[kIn], rv_guest[kIn];   // revive: a downed player's entry applies as neutral (its mouse block too), both copies alike
+    host = revive_pad(0, host, rv_host);
+    guest = revive_pad(1, guest, rv_guest);
     ml_take(host, guest);   // both players' mouse blocks for this tick (served by the mouse look hooks; the Nikita throttle)
     ls_apply(g_base + 0x167D7B0, host, false, 0);
     if (g_pad0_injected) std::memcpy(&g_ls_prev_buttons[1], pad0 + 4, 4);
@@ -14839,7 +14848,7 @@ enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, 
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
              SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_FLASHALIGN = 0x80000, SH_P2HATCH = 0x100000, SH_VOICESYNC = 0x200000,
              SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000, SH_FCSTAMP = 0x1000000, SH_FATSOFT = 0x2000000, SH_BUMP = 0x4000000,
-             SH_OLGAFC = 0x8000000 };
+             SH_OLGAFC = 0x8000000, SH_REVIVE = 0x10000000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -14862,6 +14871,7 @@ int g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: 
 // and cam.wrap (g_cw_level)
 bool cam_wraps_objects() { return (g_cam_follow_p2 && g_cam_follow_mode != 3) || g_cw_level >= 0; }
 extern SafetyHookMid g_r2_mid;
+bool revive_hooked(); extern bool g_revive; extern int g_revive_down;
 int sim_hook_mask() {
     int m = 0;
     if (g_radarupd_hook && g_radarmark_hook && g_radarchild_hook && g_radarflags_hook) m |= SH_RADAR;
@@ -14888,6 +14898,7 @@ int sim_hook_mask() {
     m |= SH_FLASHALIGN;   // no hook: this build has flash_align
     m |= SH_FCSTAMP;      // no hook: this build has fc_stamp_align
     if (olga_hooked()) m |= SH_OLGAFC;   // olgafc: no hook of its own; with Olga's update hook (as olgaseed), which counts her updates outside lockstep for its log
+    if (revive_hooked()) m |= SH_REVIVE;   // revive: the life-decision mid hook (0x5412AF) and the action mid hook (0x522730), both or none
     if (fatman_hooked()) m |= SH_FATSOFT;   // fatsoft: Fatman's update hook (the rule runs in hooked_fatman)
     if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook) m |= SH_P2HATCH;   // see "P2 opens the hatches"
     if (bossnear_hooked() && !cam_wraps_objects()) m |= SH_BOSSNEAR;   // all or nothing: one bit cannot describe a partial set; no per-copy camera wrap (see "bosses target either player")
@@ -14910,7 +14921,8 @@ void sim_hooks_agree() {
                            {SH_VOICESYNC, "voicesync", &g_voice_sync, false},
                            {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false},
                            {SH_FCSTAMP, "fcstamp", &g_fc_stamp, false}, {SH_FATSOFT, "fatsoft", &g_fat_soft, false},
-                           {SH_BUMP, "bump", nullptr, false, &g_bump}, {SH_OLGAFC, "olgafc", &g_olga_fc, false}};
+                           {SH_BUMP, "bump", nullptr, false, &g_bump}, {SH_OLGAFC, "olgafc", &g_olga_fc, false},
+                           {SH_REVIVE, "revive", &g_revive, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -14926,9 +14938,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d, fcstamp %d, fatsoft %d, bump %d, olgafc %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d, fcstamp %d, fatsoft %d, bump %d, olgafc %d, revive %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0, g_fc_stamp ? 1 : 0, g_fat_soft ? 1 : 0, g_bump, g_olga_fc ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0, g_fc_stamp ? 1 : 0, g_fat_soft ? 1 : 0, g_bump, g_olga_fc ? 1 : 0, g_revive ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -14939,6 +14951,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"delay", 'i', &g_ls_delay, false}, {"hostdelay", 'i', &g_ls_delay_host, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
         {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"twinretire", 'b', &g_twin_retire, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false}, {"flashalign", 'b', &g_flash_align, false},
         {"rng2early", 'b', &g_r2_early, false}, {"olgaseed", 'b', &g_olga_seed, false}, {"fcstamp", 'b', &g_fc_stamp, false}, {"olgafc", 'b', &g_olga_fc, false}, {"fatsoft", 'b', &g_fat_soft, false},
+        {"revive", 'b', &g_revive, false}, {"revivedown", 'i', &g_revive_down, false},   // revive (prototype, see "revive")
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"bump", 'i', &g_bump, false}, {"bumpv", 'f', &g_bump_v, false}, {"bumpcool", 'i', &g_bump_cool, false}, {"bumpr", 'f', &g_bump_r, false},
@@ -17056,6 +17069,7 @@ int p2_remove() {
     p2_unlink("removed (p2_remove)");
     p2_ladder_release("removed");   // P1's menu bits a climb set (see p2_ladder_release)
     p2_hatch_release("removed");    // a hatch P2 was pushing (see "P2 opens the hatches")
+    revive_p2_gone("removed");      // its down state goes with its work (see "revive")
     std::vector<unsigned char*> owners{g_p2};
     for (auto& kv : g_p2h_orig) owners.push_back(kv.first);
     for (auto* t : g_p2_twins) owners.push_back(t);
@@ -17351,7 +17365,9 @@ void look_take_request(const unsigned char* guest) {
     if (!(r & 0x8000u)) return;
     if (g_ls_role == 2) g_look_inflight = false;   // the guest: its own pick's tick
     int i = r & 0x7FFF;
-    if (i < kLookCount) g_look_req = i;
+    extern bool g_revive; bool revive_down(int k);
+    if (i < kLookCount && g_revive && revive_down(1)) look_req_result(i, "P2 is down");   // revive: no rebuild of a downed P2 (both copies alike)
+    else if (i < kLookCount) g_look_req = i;
     else logf("look: request %04X out of range at tick %u", r, g_ls_T);
 }
 // p2_model_switch_tick, both copies: the result of a request ("" applied).
@@ -17456,6 +17472,394 @@ bool gameover_running() { return ((at<uint32_t>(0x154004C) | at<uint32_t>(0x1540
 bool p2_dying() { auto* st = p2_saved_global(0x1552098); return st && (*reinterpret_cast<uint32_t*>(st) & 0x8000); }
 // Test trigger (bridge ls.kill {who, tick}): lethal damage on the same lockstep tick on both copies.
 int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
+// ---- revive: a player at life 0 goes down instead of dying (PROTOTYPE, phase 0) ----------------------
+// Design: scratchpad revive_design.md (sections 3, 4, 6, 8); research revive_research1/2.md. Phase 0 only:
+// down, hold, get up by a debug command, and a debug real death from the down state. No bleed-out timer,
+// no revive input, no AI / feature gates (guards still shoot a downed player: it stays down at life 1),
+// no HUD. Shared setting "revive" (default 0 while a prototype; the host's value wins) with its own sim
+// hook bit SH_REVIVE (set when both hooks below are in), so a peer without it turns it off on both.
+// - Hook A, mid hook at 0x5412AF in the life pass 0x541010 (called once per player update at 0x521083,
+//   both players: P2's update runs with P2's globals and its state-block ranges swapped in), rbx = work.
+//   VERIFIED (bytes 0x5412A1..0x5412BC): the life mirrors were just written (mov [rax+0xFA],dx at 0x5412A1
+//   with rax = [0x949340]; mov [rbx+0x3A8],dx at 0x5412A8), then `cmp word [rbx+0x8D2],r14w(0); jg
+//   0x541484`: life <= 0 falls through to the death start (release, death action from the list [0x17DF720],
+//   0x8000 at 0x541466, slot-7 proc 0x6F490(7), GM_GameOver 0x6A750 at 0x54147F). Damage, the game's own
+//   auto-ration (0x54113A..0x5411F4), the clamp and the no-death floor (0x54126B..0x541290) already ran.
+//   Not downed, life <= 0, eligible (revive_refuse): life := 1 in all three mirrors (work+0x8D2, block+0xFA
+//   of the live block = this player's, work+0x3A8), so the jg is taken and no death code runs (VERIFIED code
+//   path); downed[k] and force[k] set. Downed: life pinned to 1 every update (defeats the low-life regen
+//   0x522D46 and further hits: a lethal hit while down is absorbed in phase 0), except a debug request at
+//   this tick: reviveKill writes life 0 (the vanilla death runs from the lying pose), revive writes life N.
+// - Hook B, mid hook at 0x522730 in the player update, right after the hit reaction call (0x52272B call
+//   0x526F80, rdi = work) and before the action call (0x52277B call [rdi+0xC60] with edx = the old
+//   [rdi+0xC68]), VERIFIED bytes 0x522728..0x52273E. On the force tick: 0x57BBE0(w, 0x524150) (thrown flat;
+//   revivedown 1: 0x5206D0 lying flat). 0x57BBE0 (VERIFIED, makes no calls, Windows x64: rcx = work, rdx =
+//   action): clears +0xC70 / +0xC68 (so the action call runs it at t = 0, its entry branch) / +0xC58 / +0xCA0
+//   (the lying counter, qword at 0x57BCA5), stores +0xC60 = action (or an override slot 0x17DF700/708/710
+//   when [[0x17DF780]+0xC90] bit 55 is set and rdx is a stance base from 0x97E530: so the stored action is
+//   read back, not assumed), zeroes +0x8C / +0x1438, sets +0x13D3, resets +0xCF0..0xCF2 when +0xC78 == 0
+//   and clears +0x13D6 / +0xD20 when [0x16E9AD0] == 0 and status & 0x21 == 0 (all per player or swapped).
+//   Before it, on the force tick, the release both vanilla paths into a down run (the death start
+//   0x5412DD..0x541372 and the hit reaction's alive thrown-flat tail 0x52782C..0x52787D, VERIFIED code):
+//   weapon away 0x534530 when 0x57C020(w) & 0x40, item away 0x534490 when 0x57B2C0(w) & 0xC (the death
+//   start's; INFERRED: items that cannot stay in hand lying down), 0x535880 (lying flat only: thrown flat
+//   calls it itself at 0x52417B), 0x5357B0, +0x13D3 floor 4, +0xA4 &= 0xFEEF, the held body [w+0xA20]
+//   let go (rec+0x18 |= 1, +0xA20 / +0xA28 = 0, +0x878 bit 1, +0xA4 bit 6), the upper-body sub-action
+//   cleared 0x57BD00(w, 0) and 0x57BA40(w, 0) (both edx = 0 at both vanilla call sites). Not copied: the
+//   sounds, +0x1444, 0x81740 / 0x79BB0 (thrown flat runs 0x79BB0 itself), +0xB94 = 3 and the 0x17DF7E4
+//   slot (death / reaction bookkeeping; INFERRED not needed for a down). Thrown flat at t = 0 (0x524170..):
+//   0x535880 (the first-person / look reset: status bit 1, 0x9471D8, +0xD20; not a hold release), resets
+//   the hit body, stance 0, status 0x2000000000; at its motion end
+//   (0x5244DC..0x524557) life <= 0 -> death 0x520970, else lying flat 0x5206D0 (VERIFIED code; not seen in
+//   play). Lying flat (0x52087E..0x52094A, VERIFIED): +0xCA0 += 1 (+4 when [pad+4] & 0xF000 or [pad+8] &
+//   0xF0, pad = [w+0xD00]); it leaves only when +0xCA0 > 0x3C and [pad+8] (new presses) != 0: get-up
+//   0x538640 (or prone base 0x51AFE0 under a low ceiling, w+0x148 & 2), get-up then stand 0x51A790.
+//   An action already 0x5206D0 (or the chosen down action) is left as it is (the hit reaction that chose
+//   it already ran the release above). The lying counter +0xCA0 is zeroed at the down in hook A as well.
+// - Pad mask (ls_pads -> revive_pad, both copies, the same lockstep entry and sim state): a downed player's
+//   entry applies as neutral (kNeutral; its pad type kept): P1's to the direct pad and pad 0, P2's to pad 1.
+//   So lying flat never sees a press. Exception: the revive request's tick (press mode) puts one button in
+//   (default Triangle 0x10; INFERRED harmless while lying), the press edge lying flat needs, and only while
+//   the action is lying flat 0x5206D0 (the only action that reads it, 0x5208AE). Hook A applies a press-mode
+//   revive only on a tick the press went in; otherwise (thrown flat still running, hit while lying 0x52B4C0)
+//   the request moves to the next tick, up to 600 ticks, then falls back to the forced get-up (action mode).
+// Eligibility (revive_refuse, conservative; anything refused dies the vanilla way): revive on, lockstep
+// running and not dead (solo), P2 present, the camera / enemy view not active (g_view_active), the partner
+// neither downed nor out (0x8000), no game over running (0x6A5A0), not [0x17B49C4] & 0x20 (the no-death /
+// no-game-over mode, 0x541281 / 0x6A767), no load ([0x1540058]), no demo state ([0x1540048|0x154004C] &
+// 0x78000000: damage is blocked there anyway), no scripted scene (scene_active), the player's status
+// [0x1552098] (live = this player's in its update) without 0x8000 (already dead: an instant death),
+// 0x1000 (swimming, VERIFIED: the reaction sets 0x8000 at 0x52716C), 0x80 (locker), 0x2000 (scripted walk),
+// 0x4000 (INFERRED: hang stances 4 / 5, set by 0x520160 / 0x520370 and the code-0xC handler at 0x5418E0),
+// 0x10000 (INFERRED: ladder start 0x549EBB) or bit 41 (dummy pad); not w+0x878 bit 0 (VERIFIED: 0x5412BD
+// skips the whole death start and goes straight to 0x8000 / GM_GameOver; INFERRED an instant death); O2 (block+0xFE) > 0 (drowning goes
+// through this path, research 1 section 5); not on a ladder ([0x16E93CC] & 1, VERIFIED climb flag); not in a
+// box (item block+0x106 16 / 22..24); stance w+0x13D0 not 4 / 5 (INFERRED hang); not in the fall action
+// 0x52BD00 (INFERRED: airborne); P1 not on injected (scripted) pad 0 input; position in the world
+// (pos_in_world); and no special death: the game's own death list [0x17DF720] (the same walk as
+// 0x5413D1..0x541413: the first node whose +0x10 predicate is null or returns non-zero, then its +0x8
+// action) picks the default 0x520970, or no node matches (the drown entry
+// 0x560260 -> 0x560280 and the 0x57EEF4 entry, predicate 0x2780 = always, -> 0x57DF40 VERIFIED; the
+// predicates are pure tests).
+// Released (downed cleared, life left at 1, the pad unmasked so the player's own press gets up): revive
+// off, lockstep stopped or dead, a game over or a scene running. P2 removed (p2_remove) or dying (the
+// player die hook): P2's down state and request are cleared there (revive_p2_gone), so no state keys on a
+// freed work pointer (a rebuilt P2 could get the same address on one copy only). A downed guest's look pick
+// is refused (look_take_request). The work compare left in hook A is a fallback only.
+// Diagnostic (not sim state): after an up, hook A watches for the get-up 0x538640 (or prone 0x51AFE0) and
+// then stand 0x51A790 (ls.state getupSeen / standSeen; log lines "revive: P%d get-up seen", "... stands").
+// Reset (sim state cleared) at each epoch start and at session end (revive_reset).
+// Debug bridge (tests): ls.revive {who, tick, life, button, mode} and ls.reviveKill {who, tick}, queued for
+// a lockstep tick of this epoch like ls.kill (send the same tick to both copies).
+// INFERRED / not seen in play: everything about how the poses look and hold; the hang / ladder bits.
+bool g_revive = false;   // shared setting "revive" (prototype: default off)
+int g_revive_down = 0;   // shared setting "revivedown": 0 thrown flat 0x524150 (default), 1 lying flat 0x5206D0 (the fallback)
+SafetyHookMid g_rv_life_mid, g_rv_act_mid;
+bool revive_hooked() { return g_rv_life_mid && g_rv_act_mid; }
+enum : int { RV_REVIVE = 1, RV_KILL = 2 };
+struct ReviveReq { bool have = false; int kind = 0; uint32_t epoch = 0, tick = 0; int life = 0; uint32_t button = 0x10; bool action = false; int defers = 0; };
+ReviveReq g_rv_req[2];   // per player (0 P1, 1 P2): the debug request for a tick (both copies get the same)
+struct ReviveState {
+    bool downed[2] = {}, force[2] = {}, getup[2] = {};   // sim state (fingerprinted with revive on)
+    unsigned char* w[2] = {};                            // the work each player went down in (not hashed)
+    uint32_t down_epoch[2] = {}, down_tick[2] = {}, down_act[2] = {}, forced_from[2] = {}, forced_to[2] = {}, up_tick[2] = {};
+    uint64_t downs[2] = {}, ups[2] = {}, kills[2] = {}, pins[2] = {}, refusals[2] = {}, releases[2] = {}, masked[2] = {}, presses[2] = {};
+    bool inj[2] = {}; uint32_t inj_epoch[2] = {}, inj_tick[2] = {};   // revive_pad put the press in at (epoch, tick)
+    // diagnostic only (not hashed): after an up, 1 waiting for the get-up, 2 waiting for stand; since tick
+    int watch[2] = {}; uint32_t watch_tick[2] = {}; uint64_t getup_seen[2] = {}, stand_seen[2] = {}, defers[2] = {};
+    const char* refuse[2] = {"", ""};
+    uint32_t refuse_tick[2] = {};
+    int logs = 0;
+};
+ReviveState g_rv;
+uint32_t rv_rva(const void* p) {
+    auto a = reinterpret_cast<uintptr_t>(p), b = reinterpret_cast<uintptr_t>(g_base);
+    return a >= b && a < b + 0x2000000 ? static_cast<uint32_t>(a - b) : 0;
+}
+uint32_t rv_action(const unsigned char* w) { return w ? rv_rva(*reinterpret_cast<void* const*>(w + 0xC60)) : 0; }
+// 0 P1, 1 P2, -1 neither (in a player's update: P1's work is cached while P2's runs, p1_work)
+int rv_player(unsigned char* w) {
+    if (!w) return -1;
+    if (g_p2 && w == g_p2) return 1;
+    unsigned char* p1 = p1_work();
+    return p1 && w == p1 ? 0 : -1;
+}
+void rv_set_life(unsigned char* w, int16_t v) {   // the three mirrors 0x5412A1 / 0x5412A8 wrote (inside the player's own update)
+    *reinterpret_cast<int16_t*>(w + 0x8D2) = v;
+    if (auto* b = state_block()) *reinterpret_cast<int16_t*>(b + 0xFA) = v;   // the live block's +0xFA is the updating player's (kBlockPlayerRanges)
+    *reinterpret_cast<int16_t*>(w + 0x3A8) = v;
+}
+// the partner's status word, read inside player k's update (k's own globals are live)
+uint64_t rv_partner_status(int k) {
+    auto* q = p2_saved_global(0x1552098);
+    if (!q) return 0;
+    uint64_t s = 0;
+    std::memcpy(&s, k == 0 ? q : g_p1_saved.globals + (q - g_p2_saved.globals), 8);   // P1's update: P2's saved copy; P2's: P1's
+    return s;
+}
+// why player k (work w, its globals live: inside its update) cannot go down now (nullptr: it can); see above
+const char* revive_refuse(unsigned char* w, int k) {
+    if (!g_ls_active || g_ls_dead || !g_ls_role) return "no lockstep";
+    if (!g_p2) return "no P2";
+    if (g_view_active) return "view experiment";
+    if (g_rv.downed[k ^ 1]) return "partner down";
+    if (rv_partner_status(k) & 0x8000) return "partner out";
+    if (gameover_running()) return "game over";
+    if (at<uint8_t>(0x17B49C4) & 0x20) return "no-death mode";
+    if (at<uint32_t>(0x1540058)) return "load";
+    if ((at<uint32_t>(0x1540048) | at<uint32_t>(0x154004C)) & 0x78000000u) return "demo";
+    if (scene_active()) return "scene";
+    uint64_t st = at<uint64_t>(0x1552098);
+    if (st & 0x8000) return "dead";
+    if (st & 0x1000) return "swimming";
+    if (st & 0x80) return "locker";
+    if (st & 0x2000) return "scripted walk";
+    if (st & 0x4000) return "hang (status 0x4000)";
+    if (st & 0x10000) return "ladder (status 0x10000)";
+    if (st & (1ULL << 41)) return "dummy pad";
+    if (*reinterpret_cast<const uint8_t*>(w + 0x878) & 1) return "instant death (w+0x878 bit 0)";
+    if (at<uint32_t>(0x16E93CC) & 1) return "ladder";
+    unsigned char* blk = state_block();
+    if (!blk) return "no state block";
+    if (*reinterpret_cast<int16_t*>(blk + 0xFE) <= 0) return "no O2";
+    int16_t item = *reinterpret_cast<int16_t*>(blk + 0x106);
+    if (item == 16 || static_cast<uint16_t>(item - 22) <= 2) return "box";
+    int16_t stance = *reinterpret_cast<int16_t*>(w + 0x13D0);
+    if (stance == 4 || stance == 5) return "hang stance";
+    if (rv_action(w) == 0x52BD00) return "falling";
+    if (k == 0 && g_pad0_injected) return "scripted input";
+    if (!pos_in_world(reinterpret_cast<const float*>(w + 0x60))) return "out of world";
+    for (auto* n = at<unsigned char*>(0x17DF720); n; n = *reinterpret_cast<unsigned char**>(n)) {   // the death list walk of 0x5413F0..0x541413
+        auto pred = *reinterpret_cast<int (**)(unsigned char*)>(n + 0x10);
+        if (pred && !pred(w)) continue;   // a null predicate matches (0x5413F7)
+        if (rv_rva(*reinterpret_cast<void**>(n + 8)) != 0x520970) return "special death";
+        break;   // the first match decides (0x54140C)
+    }
+    return nullptr;
+}
+void rv_release(int k, const char* why) {
+    g_rv.downed[k] = g_rv.force[k] = g_rv.getup[k] = false; g_rv.w[k] = nullptr; ++g_rv.releases[k];
+    logf("revive: P%d released (%s) at epoch %u tick %u: no longer held down", k + 1, why, g_ls_epoch, g_ls_T);
+}
+bool revive_down(int k) { return k >= 0 && k < 2 && g_rv.downed[k]; }
+// p2_remove and the player die hook's P2 branches (both copies, the same tick): P2's work goes away, so its
+// down state and request go too (nothing may key on the freed pointer; see above)
+void revive_p2_gone(const char* why) {
+    if (g_rv.downed[1] || g_rv.force[1] || g_rv.getup[1] || g_rv_req[1].have)
+        logf("revive: P2 %s at epoch %u tick %u: its down state%s cleared", why, g_ls_epoch, g_ls_T, g_rv_req[1].have ? " and pending request" : "");
+    if (g_rv.downed[1]) ++g_rv.releases[1];
+    g_rv.downed[1] = g_rv.force[1] = g_rv.getup[1] = false; g_rv.w[1] = nullptr; g_rv.inj[1] = false; g_rv.watch[1] = 0;
+    g_rv_req[1].have = false;
+}
+// hook A, a player not down: the get-up after an up (diagnostic, see above)
+void rv_watch(int k, unsigned char* w) {
+    if (!g_rv.watch[k]) return;
+    uint32_t act = rv_action(w);
+    if (g_rv.watch[k] == 1 && (act == 0x538640 || act == 0x51AFE0)) {
+        ++g_rv.getup_seen[k]; g_rv.watch[k] = act == 0x51AFE0 ? 0 : 2;
+        if (act == 0x51AFE0) ++g_rv.stand_seen[k];
+        logf("revive: P%d get-up seen: action %06X at tick %u (%u ticks after the up)", k + 1, act, g_ls_T, g_ls_T - g_rv.watch_tick[k]);
+        g_rv.watch_tick[k] = g_ls_T;
+    } else if (g_rv.watch[k] == 2 && act == 0x51A790) {
+        ++g_rv.stand_seen[k]; g_rv.watch[k] = 0;
+        logf("revive: P%d stands: action 51A790 at tick %u (%u ticks after the get-up)", k + 1, g_ls_T, g_ls_T - g_rv.watch_tick[k]);
+    } else if (g_ls_T - g_rv.watch_tick[k] > 600) {
+        logf("revive: P%d %s not seen within 600 ticks (action %06X at tick %u)", k + 1, g_rv.watch[k] == 1 ? "get-up" : "stand", act, g_ls_T);
+        g_rv.watch[k] = 0;
+    }
+}
+// Hook A (0x5412AF): see above
+void revive_life_mid(SafetyHookContext& c) {
+    if (!g_revive && !g_rv.downed[0] && !g_rv.downed[1]) return;
+    auto* w = reinterpret_cast<unsigned char*>(c.rbx);
+    int k = rv_player(w);
+    if (k < 0) return;
+    int16_t life = *reinterpret_cast<int16_t*>(w + 0x8D2);
+    if (g_rv.downed[k]) {
+        if (g_rv.w[k] != w) { rv_release(k, "the player was rebuilt"); return; }
+        if (!g_revive) { rv_release(k, "revive off"); return; }
+        if (!g_ls_active || g_ls_dead) { rv_release(k, "lockstep stopped"); return; }
+        if (gameover_running()) { rv_release(k, "game over"); return; }
+        if (scene_active()) { rv_release(k, "scene"); return; }
+        ReviveReq& r = g_rv_req[k];
+        if (r.have && r.epoch == g_ls_epoch && r.tick == g_ls_T) {
+            r.have = false;
+            uint32_t act = rv_action(w);
+            if (r.kind == RV_KILL) {
+                g_rv.downed[k] = g_rv.force[k] = g_rv.getup[k] = false; g_rv.w[k] = nullptr; ++g_rv.kills[k];
+                rv_set_life(w, 0);   // the cmp sees 0: the vanilla death start, 0x8000, GM_GameOver
+                logf("revive: P%d killed while down (debug reviveKill): life 0, the vanilla death runs from action %06X, tick %u", k + 1, act, g_ls_T);
+                return;
+            }
+            bool pressed = g_rv.inj[k] && g_rv.inj_epoch[k] == g_ls_epoch && g_rv.inj_tick[k] == g_ls_T;
+            g_rv.inj[k] = false;
+            if (!r.action && !pressed) {   // press mode, but no press went in (not lying flat at the pad): the next tick
+                ++g_rv.defers[k];
+                if (++r.defers <= 600) {
+                    if (r.defers == 1 || r.defers % 120 == 0)
+                        logf("revive: P%d revive at tick %u waits for lying flat (action %06X, %d ticks so far)", k + 1, g_ls_T, act, r.defers);
+                    r.have = true; r.tick = g_ls_T + 1;
+                    if (life != 1) { ++g_rv.pins[k]; rv_set_life(w, 1); }
+                    return;
+                }
+                logf("revive: P%d not lying flat for 600 ticks (action %06X): get-up forced instead", k + 1, act);
+                r.action = true;
+            }
+            int16_t mx = state_block() ? *reinterpret_cast<int16_t*>(state_block() + 0xFC) : 100;
+            int n = r.life > 0 ? r.life : std::max(1, mx * 30 / 100);
+            if (mx > 0) n = std::min<int>(n, mx);
+            g_rv.downed[k] = g_rv.force[k] = false; g_rv.w[k] = nullptr; ++g_rv.ups[k]; g_rv.up_tick[k] = g_ls_T;
+            g_rv.watch[k] = 1; g_rv.watch_tick[k] = g_ls_T;
+            rv_set_life(w, static_cast<int16_t>(n));
+            if (r.action) g_rv.getup[k] = true;   // hook B: 0x57BBE0(w, 0x538640) this update
+            else {   // press mode: this tick's pad holds the press (revive_pad); lying flat needs its counter > 0x3C
+                auto& cnt = *reinterpret_cast<int32_t*>(w + 0xCA0);
+                if (cnt < 0x3D) cnt = 0x3D;
+            }
+            logf("revive: P%d up at tick %u: life %d -> %d (max %d), %s, action %06X, down since epoch %u tick %u", k + 1, g_ls_T, life, n, mx,
+                 r.action ? "get-up action 0x538640 forced" : "one press injected", act, g_rv.down_epoch[k], g_rv.down_tick[k]);
+            return;
+        }
+        if (life != 1) { ++g_rv.pins[k]; rv_set_life(w, 1); }
+        return;
+    }
+    rv_watch(k, w);
+    if (life > 0 || !g_revive) return;
+    if (const char* why = revive_refuse(w, k)) {
+        ++g_rv.refusals[k]; g_rv.refuse[k] = why; g_rv.refuse_tick[k] = g_ls_T;
+        if (g_rv.logs++ < 50) logf("revive: P%d not downed (%s): the vanilla death runs, epoch %u tick %u", k + 1, why, g_ls_epoch, g_ls_T);
+        return;
+    }
+    rv_set_life(w, 1);
+    *reinterpret_cast<int32_t*>(w + 0xCA0) = 0;   // the lying counter (0x57BBE0 zeroes it too, but not when the action is kept)
+    g_rv.downed[k] = true; g_rv.force[k] = true; g_rv.getup[k] = false; g_rv.w[k] = w; g_rv.watch[k] = 0;
+    g_rv.down_epoch[k] = g_ls_epoch; g_rv.down_tick[k] = g_ls_T; g_rv.down_act[k] = rv_action(w); ++g_rv.downs[k];
+    auto* p = reinterpret_cast<const float*>(w + 0x60);
+    logf("revive: P%d down at (%d %d %d) (pose action %06X, stance %d, status %llX, life was %d) tick %u epoch %u", k + 1,
+         static_cast<int>(p[0]), static_cast<int>(p[1]), static_cast<int>(p[2]), g_rv.down_act[k], *reinterpret_cast<int16_t*>(w + 0x13D0),
+         static_cast<unsigned long long>(at<uint64_t>(0x1552098)), life, g_ls_T, g_ls_epoch);
+}
+// Hook B (0x522730): see above
+void revive_act_mid(SafetyHookContext& c) {
+    if (!g_rv.force[0] && !g_rv.force[1] && !g_rv.getup[0] && !g_rv.getup[1]) return;
+    auto* w = reinterpret_cast<unsigned char*>(c.rdi);
+    int k = rv_player(w);
+    if (k < 0) return;
+    auto set_action = reinterpret_cast<void (*)(unsigned char*, void*)>(g_base + 0x57BBE0);
+    auto call_w = [&](uint32_t rva) { reinterpret_cast<void (*)(unsigned char*)>(g_base + rva)(w); };
+    auto call_w0 = [&](uint32_t rva) { reinterpret_cast<void (*)(unsigned char*, void*)>(g_base + rva)(w, nullptr); };
+    auto flags_of = [&](uint32_t rva) { return reinterpret_cast<uint32_t (*)(unsigned char*)>(g_base + rva)(w); };
+    if (g_rv.force[k]) {
+        g_rv.force[k] = false;
+        if (g_rv.downed[k] && g_rv.w[k] == w) {
+            uint32_t cur = rv_action(w), to = g_revive_down == 1 ? 0x5206D0u : 0x524150u;
+            bool keep = cur == 0x5206D0 || cur == to;
+            bool held = false;
+            if (!keep) {   // the release of the vanilla death start / alive thrown-flat tail (see above), then the action
+                if (flags_of(0x57C020) & 0x40) call_w(0x534530);
+                if (flags_of(0x57B2C0) & 0xC) call_w(0x534490);
+                if (to != 0x524150) call_w(0x535880);
+                call_w(0x5357B0);
+                if (static_cast<int8_t>(w[0x13D3]) <= 0) w[0x13D3] = 4;
+                *reinterpret_cast<uint16_t*>(w + 0xA4) &= 0xFEEF;
+                if (auto* rec = *reinterpret_cast<unsigned char**>(w + 0xA20)) {
+                    held = true;
+                    *reinterpret_cast<uint32_t*>(rec + 0x18) |= 1;
+                    *reinterpret_cast<unsigned char**>(w + 0xA20) = nullptr;
+                    *reinterpret_cast<uint64_t*>(w + 0x878) &= ~2ull;
+                    *reinterpret_cast<uint32_t*>(w + 0xA28) = 0;
+                    *reinterpret_cast<uint16_t*>(w + 0xA4) &= 0xFFBF;
+                }
+                call_w0(0x57BD00);
+                call_w0(0x57BA40);
+                set_action(w, g_base + to);
+            }
+            g_rv.forced_from[k] = cur; g_rv.forced_to[k] = rv_action(w);   // read back: 0x57BBE0 may store an override
+            logf("revive: P%d forced down: action %06X -> %06X%s%s (tick %u)", k + 1, cur, g_rv.forced_to[k], keep ? " (kept)" : "",
+                 held ? ", a held body let go" : "", g_ls_T);
+        }
+    }
+    if (g_rv.getup[k]) {
+        g_rv.getup[k] = false;
+        uint32_t cur = rv_action(w);
+        set_action(w, g_base + 0x538640);
+        logf("revive: P%d get-up forced: action %06X -> %06X (tick %u)", k + 1, cur, rv_action(w), g_ls_T);
+    }
+}
+// ls_pads: a downed player's entry applies as neutral (see above); buf: kIn bytes
+const unsigned char* revive_pad(int k, const unsigned char* in, unsigned char* buf) {
+    if (!g_revive || !g_rv.downed[k] || gameover_running()) return in;
+    unsigned char* w = k == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
+    if (!w || w != g_rv.w[k]) return in;
+    std::memcpy(buf, kNeutral, kIn);
+    std::memcpy(buf, in, 2);   // the pad type
+    const ReviveReq& r = g_rv_req[k];
+    if (r.have && r.kind == RV_REVIVE && !r.action && r.epoch == g_ls_epoch && r.tick == g_ls_T && rv_action(w) == 0x5206D0) {   // only lying flat reads it
+        std::memcpy(buf + 4, &r.button, 4); ++g_rv.presses[k];
+        g_rv.inj[k] = true; g_rv.inj_epoch[k] = g_ls_epoch; g_rv.inj_tick[k] = g_ls_T;   // hook A applies the revive only on this tick
+    }
+    ++g_rv.masked[k];
+    return buf;
+}
+// ls_pre_tick: a request whose tick passed without being applied (the player was not down, or not updated)
+void revive_pre_tick() {
+    for (int k = 0; k < 2; ++k) {
+        ReviveReq& r = g_rv_req[k];
+        if (!r.have || (r.epoch == g_ls_epoch && g_ls_T <= r.tick)) continue;
+        logf("test: revive %s for P%d at epoch %u tick %u not applied (P%d %s; now epoch %u tick %u)", r.kind == RV_KILL ? "kill" : "revive", k + 1, r.epoch, r.tick,
+             k + 1, g_rv.downed[k] ? "down" : "not down", g_ls_epoch, g_ls_T);
+        r.have = false;
+    }
+}
+// epoch start and session end: no player is held down (phase 0: life stays as it is; the player gets up with a press)
+void revive_reset(const char* why) {
+    for (int k = 0; k < 2; ++k) {
+        if (g_rv.downed[k]) logf("revive: P%d down state cleared (%s)", k + 1, why);
+        g_rv.downed[k] = g_rv.force[k] = g_rv.getup[k] = false; g_rv.w[k] = nullptr; g_rv.inj[k] = false; g_rv.watch[k] = 0;
+        g_rv_req[k].have = false;
+    }
+    g_rv.logs = 0;
+}
+// the fingerprint bytes of player k (with revive on): the flags and its life
+void revive_fp(int k, const unsigned char* w, unsigned char* out) {
+    out[0] = static_cast<unsigned char>((g_rv.downed[k] ? 1 : 0) | (g_rv.force[k] ? 2 : 0) | (g_rv.getup[k] ? 4 : 0));
+    out[1] = 0;
+    int16_t life = w ? *reinterpret_cast<const int16_t*>(w + 0x8D2) : 0;
+    std::memcpy(out + 2, &life, 2);
+}
+Value revive_value() {   // ls.state "revive"
+    Value v = Value::object();
+    v.set("on", g_revive); v.set("hooked", revive_hooked()); v.set("down", static_cast<double>(g_revive_down));
+    Value ps = Value::array();
+    for (int k = 0; k < 2; ++k) {
+        unsigned char* w = k == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
+        Value p = Value::object();
+        p.set("downed", g_rv.downed[k]); p.set("force", g_rv.force[k]);
+        char b[24];
+        std::snprintf(b, sizeof b, "%06X", rv_action(w)); p.set("action", std::string(b));
+        p.set("life", static_cast<double>(w ? *reinterpret_cast<int16_t*>(w + 0x8D2) : 0));
+        p.set("stance", static_cast<double>(w ? *reinterpret_cast<int16_t*>(w + 0x13D0) : -1));
+        p.set("counter", static_cast<double>(w ? *reinterpret_cast<int32_t*>(w + 0xCA0) : 0));
+        uint64_t st = 0;
+        if (k == 0) st = at<uint64_t>(0x1552098); else if (auto* q = p2_saved_global(0x1552098)) std::memcpy(&st, q, 8);
+        std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(st)); p.set("status", std::string(b));
+        p.set("downEpoch", static_cast<double>(g_rv.down_epoch[k])); p.set("downTick", static_cast<double>(g_rv.down_tick[k])); p.set("upTick", static_cast<double>(g_rv.up_tick[k]));
+        std::snprintf(b, sizeof b, "%06X", g_rv.down_act[k]); p.set("downAction", std::string(b));
+        std::snprintf(b, sizeof b, "%06X", g_rv.forced_from[k]); p.set("forcedFrom", std::string(b));
+        std::snprintf(b, sizeof b, "%06X", g_rv.forced_to[k]); p.set("forcedTo", std::string(b));
+        p.set("downs", static_cast<double>(g_rv.downs[k])); p.set("ups", static_cast<double>(g_rv.ups[k])); p.set("kills", static_cast<double>(g_rv.kills[k]));
+        p.set("pins", static_cast<double>(g_rv.pins[k])); p.set("refusals", static_cast<double>(g_rv.refusals[k])); p.set("releases", static_cast<double>(g_rv.releases[k]));
+        p.set("masked", static_cast<double>(g_rv.masked[k])); p.set("presses", static_cast<double>(g_rv.presses[k]));
+        p.set("getupSeen", static_cast<double>(g_rv.getup_seen[k])); p.set("standSeen", static_cast<double>(g_rv.stand_seen[k]));
+        p.set("watch", static_cast<double>(g_rv.watch[k])); p.set("defers", static_cast<double>(g_rv.defers[k]));
+        p.set("refuse", std::string(g_rv.refuse[k])); p.set("refuseTick", static_cast<double>(g_rv.refuse_tick[k]));
+        p.set("pending", g_rv_req[k].have ? std::string(g_rv_req[k].kind == RV_KILL ? "kill" : "revive") : std::string());
+        p.set("pendingTick", static_cast<double>(g_rv_req[k].tick));
+        ps.push(p);
+    }
+    v.set("players", ps);
+    return v;
+}
 // Test: give a weapon or item (bridge ls.give {who 1|2, kind "weapon"|"item", id, count, tick}) on the
 // same lockstep tick on both copies. The counts are written straight into the active character's
 // arrays (state block +6 bit 0x1000 = Snake: weapons +0x15C / max +0x1A4, items +0x1EC / max +0x24C;
@@ -17788,6 +18192,7 @@ void ls_epoch_begin() {
             irb_reset();   // IR beam line test: epoch numbers repeat across lobby sessions
             g_p2_door_net.clear();   // doorledger: the doors of the last load are gone (an area reload keeps its name)
             squad_reset();
+            revive_reset("epoch start");   // revive: nobody starts an epoch held down
             std::memset(g_nik_mouse, 0, sizeof g_nik_mouse); std::memset(g_nik_moved, 0, sizeof g_nik_moved);
             std::memset(g_ml, 0, sizeof g_ml); std::memset(g_ml_prev, 0, sizeof g_ml_prev); std::memset(g_ml_raw, 0, sizeof g_ml_raw); g_ml_zoom_owner = 0;
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
@@ -18042,6 +18447,7 @@ void ls_pre_tick() {
     // P1's "no mouse motion" flag starts each tick at 1 on both copies (the pad read 0xAB977 sets it
     // only on a copy whose pad read ran; P2's is set at the start of its update: mouse look section)
     if (g_ls_active) at<uint32_t>(0x167D700) = 1;
+    if (g_revive || g_rv_req[0].have || g_rv_req[1].have) revive_pre_tick();   // revive: debug requests whose tick passed unapplied
     if (g_ls_active && g_kill_who && g_ls_epoch == g_kill_epoch && g_ls_T == g_kill_tick) {
         if (g_kill_who == 1) at<int32_t>(0x16E9950) = -1000;
         else if (auto* q = p2_saved_global(0x16E9950)) { int32_t v = -1000; std::memcpy(q, &v, 4); }
@@ -19148,6 +19554,7 @@ void session_end(int why, bool send_bye) {
     if (send_bye) { session_send_bye(); g_bye_left = 9; g_bye_last = now; }
     if (g_ls_active) ls_keep_prev();
     g_ls_active = false; g_snd_active = false; g_ls_dead = false; g_idle_was = false; g_ls_flags = 0;
+    revive_reset("session ended");   // revive: solo has no partner
     if (g_hold_since) { ++g_ls_stalls; g_ls_stall_ms += now - g_hold_since; }
     g_hold_since = 0; g_reason_since = 0; g_holdtest_left = 0; g_stall_until = 0; g_stall_arm = 0;
     notice_off(now);
@@ -19824,11 +20231,13 @@ void ls_post_tick() {
     auto player_fp = [](const unsigned char* w, unsigned char (&b)[16]) {
         std::memcpy(b, w + 0x60, 12); std::memcpy(b + 12, w + 0x82, 2); std::memcpy(b + 14, w + 0xD22, 2);
     };
-    unsigned char p1b[16] = {}, p2b[16] = {};
-    if (auto* w = at<unsigned char*>(kPlayerWorkRva)) player_fp(w, p1b);
-    if (g_p2) player_fp(g_p2, p2b);
-    parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(p1b, 16) : 0;
-    parts.p2 = g_p2 ? fnv(p2b, 16) : 0;
+    // revive (setting on): + the player's down / force / get-up flags and its life work+0x8D2 (sim state)
+    unsigned char p1b[20] = {}, p2b[20] = {};
+    const size_t pbn = g_revive ? 20 : 16;
+    if (auto* w = at<unsigned char*>(kPlayerWorkRva)) { player_fp(w, *reinterpret_cast<unsigned char(*)[16]>(p1b)); if (g_revive) revive_fp(0, w, p1b + 16); }
+    if (g_p2) { player_fp(g_p2, *reinterpret_cast<unsigned char(*)[16]>(p2b)); if (g_revive) revive_fp(1, g_p2, p2b + 16); }
+    parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(p1b, pbn) : 0;
+    parts.p2 = g_p2 ? fnv(p2b, pbn) : 0;
     for (int k = 0; k < 2; ++k) {   // diagnostic (not hashed): the stick magnitude +0x514 and the motion words +0x648 / +0x64C (walk / run, see analogmode)
         const unsigned char* w = k == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
         for (int j = 0; j < 3; ++j) parts.pw[k][j] = w ? *reinterpret_cast<const uint32_t*>(w + (j == 0 ? 0x514 : j == 1 ? 0x648 : 0x64C)) : 0;
@@ -19848,8 +20257,8 @@ void ls_post_tick() {
         for (int k = 0; k < 2; ++k) { q.m40[k] = g_menu_seen40[k]; q.m44[k] = g_menu_seen44[k]; if (g_menu_seen_T1[k] == g_ls_T + 1) q.ran |= static_cast<uint8_t>(1 << k); }
     }
     if (auto* blk = state_block()) mix(blk, 0x200);
-    if (at<unsigned char*>(kPlayerWorkRva)) mix(p1b, 16);
-    if (g_p2) mix(p2b, 16);
+    if (at<unsigned char*>(kPlayerWorkRva)) mix(p1b, pbn);
+    if (g_p2) mix(p2b, pbn);
     if (g_fp_sound) mix(&parts.snd, 4);   // config "fpsound 1" (diagnostic): flag real-time sound state differences too
     FpSlot& f = g_fp_local[g_ls_T % kRing];
     f.epoch = g_ls_epoch; f.tick = g_ls_T; f.have = true; f.fp = h;
@@ -19991,6 +20400,45 @@ void register_ls_methods(coopbridge::Server& s) {
         g_kill_who = static_cast<int>(p.get("who").asNumber(1)); g_kill_tick = static_cast<uint32_t>(p.get("tick").asNumber(0)); g_kill_epoch = g_ls_epoch;
         Value v = Value::object(); v.set("epoch", static_cast<double>(g_kill_epoch)); v.set("tick", static_cast<double>(g_kill_tick)); return v;
     });
+    // Test (revive prototype): at lockstep tick 'tick' of this epoch (send the same tick to both copies), the
+    // downed player 'who' (1 / 2) gets up (ls.revive: life := 'life', default 30 % of max; mode "press" (default):
+    // one press of 'button' (hex, default 10 = Triangle) in its pad that tick and the lying counter past 0x3C,
+    // so the game's lying flat goes to get-up 0x538640; mode "action": the get-up action is forced instead) or
+    // dies the vanilla way (ls.reviveKill: life 0 from the down state). Press mode waits (tick by tick, up to
+    // 600) while the player is not yet lying flat 0x5206D0, then forces the get-up. Refused: no lockstep epoch,
+    // revive off, a tick not after this copy's current tick. A request whose tick passes with the player not
+    // down is dropped and logged. {who, cancel: true} withdraws this copy's queued request of player 'who' (a
+    // caller whose send to the other copy failed: reply {cancelled}). Reply {who, epoch, tick, now, downed}.
+    auto rv_queue = [](const Value& p, int kind) {
+        int who = static_cast<int>(p.get("who").asNumber(2));
+        if (who != 1 && who != 2) throw coopbridge::Error(-32602, "who: 1 or 2");
+        if (p.get("cancel").asBool(false)) {
+            Value v = Value::object(); v.set("cancelled", g_rv_req[who - 1].have);
+            if (g_rv_req[who - 1].have) logf("test: revive request for P%d at tick %u cancelled (now epoch %u tick %u)", who, g_rv_req[who - 1].tick, g_ls_epoch, g_ls_T);
+            g_rv_req[who - 1].have = false;
+            return v;
+        }
+        if (!g_ls_active) throw coopbridge::Error(-32000, "no lockstep epoch is running");
+        if (!g_revive) throw coopbridge::Error(-32000, "revive is off (shared setting 'revive')");
+        uint32_t tick = static_cast<uint32_t>(p.get("tick").asNumber(0));
+        if (tick <= g_ls_T) {
+            char why[120]; std::snprintf(why, sizeof why, "tick %u is not after this copy's tick %u (it would apply late here)", tick, g_ls_T);
+            throw coopbridge::Error(-32000, why);
+        }
+        ReviveReq r; r.have = true; r.kind = kind; r.epoch = g_ls_epoch; r.tick = tick;
+        r.life = static_cast<int>(p.get("life").asNumber(0));
+        r.button = static_cast<uint32_t>(std::strtoul(p.get("button").asString("10").c_str(), nullptr, 16));
+        if (!r.button) r.button = 0x10;
+        r.action = p.get("mode").asString("press") == "action";
+        g_rv_req[who - 1] = r;
+        logf("test: revive %s for P%d queued for epoch %u tick %u (now %u; P%d %s)", kind == RV_KILL ? "kill" : "revive", who, r.epoch, tick, g_ls_T, who,
+             g_rv.downed[who - 1] ? "down" : "not down");
+        Value v = Value::object(); v.set("who", static_cast<double>(who)); v.set("epoch", static_cast<double>(r.epoch)); v.set("tick", static_cast<double>(tick));
+        v.set("now", static_cast<double>(g_ls_T)); v.set("downed", g_rv.downed[who - 1]);
+        return v;
+    };
+    s.Register("ls.revive", [rv_queue](const Value& p) { return rv_queue(p, RV_REVIVE); });
+    s.Register("ls.reviveKill", [rv_queue](const Value& p) { return rv_queue(p, RV_KILL); });
     // Test: {tick, epoch}: the live boss is defeated at lockstep tick 'tick' of this epoch on this copy
     // (send the same tick and epoch to both copies), through its own damage apply, so the game's script
     // clears the fight (boss_kill_apply; see "boss.kill" for the path to the results screen and the next
@@ -20539,6 +20987,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("splash", splash_value());       // p2splash: water-plane updates with P2's control appended, P2's crossings
         v.set("doorLedger", doorledger_value());   // doorledger: P2's enters the card doors counted, leaves turned off, forced updates
         v.set("hang", hang_value());           // p2hang: player-action traps run for P2 (p2ladder: the ladder traps among them)
+        v.set("revive", revive_value());       // revive (prototype): each player's down state, action, life, counters, pending debug request
         v.set("hatch", hatch_value());         // p2hatch: P2's hatch push messages, opener renames, releases, the stage's door table
         v.set("lifts", lift_value());          // p2lift: elevator ticks held open for P2, departure / Strut lift ticks waiting for P2
         v.set("radar", radar_value());     // radarscreens / radarfollow
@@ -21403,6 +21852,44 @@ DWORD WINAPI worker(LPVOID) {
         if (std::memcmp(g_base + 0x0AC1C8, inj_bytes, sizeof inj_bytes) == 0) g_pad_inject_mid = safetyhook::create_mid(g_base + 0x0AC1C8, pad_inject_mid);
         logf("pad: injected-input mid hook (0x0AC1C8) %s", g_pad_inject_mid ? "ok" : "failed");
     }
+    {   // revive (prototype, see "revive"): both mid hooks or none. Byte checks (VERIFIED in text_1000.bin):
+        // 0x5412A1 mov [rax+0xFA],dx; 0x5412A8 mov [rbx+0x3A8],dx; 0x5412AF cmp word [rbx+0x8D2],r14w (8 bytes,
+        // the detour relocates it, no RIP-relative operand); jg 0x541484. 0x522728 mov rcx,rdi; call 0x526F80;
+        // 0x522730 movabs rcx,0x4000000044000 (10 bytes, relocated); call 0x57C000. No branch in text.asm lands
+        // on 0x5412B0..0x5412B6 or 0x522731..0x522739. MGSHDFix patterns: none overlap 0x5412AF+24 / 0x522730+24
+        // (hdchk/chk.py: 0 overlaps each). The actions it sets begin their .pdata entries (code_matches): thrown
+        // flat 0x524150, lying flat 0x5206D0, get-up 0x538640; 0x57BBE0 makes no calls (bytes only). The release
+        // hook B runs before a forced down calls what the vanilla code calls (VERIFIED by the call sites' bytes):
+        // death start 0x5412DD..0x541314 (0x57C020 / 0x534530 / 0x57B2C0 / 0x534490 / 0x535880 / 0x5357B0, rcx =
+        // work) and the reaction tail 0x52783C..0x527881 (the [w+0xA20] release, 0x57BD00(w, 0), 0x57BA40(w, 0)).
+        static const unsigned char life_bytes[] = {0x66, 0x89, 0x90, 0xFA, 0x00, 0x00, 0x00, 0x66, 0x89, 0x93, 0xA8, 0x03, 0x00, 0x00,
+                                                   0x66, 0x44, 0x39, 0xB3, 0xD2, 0x08, 0x00, 0x00, 0x0F, 0x8F, 0xC7, 0x01, 0x00, 0x00};
+        static const unsigned char act_bytes[] = {0x48, 0x8B, 0xCF, 0xE8, 0x50, 0x48, 0x00, 0x00, 0x48, 0xB9, 0x00, 0x40, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00,
+                                                  0xE8, 0xC1, 0x98, 0x05, 0x00};
+        static const unsigned char flat_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20};   // 0x524150
+        static const unsigned char lie_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x8B, 0xDA};    // 0x5206D0 and 0x538640
+        static const unsigned char set_bytes[] = {0x48, 0x8B, 0x05, 0x99, 0x3B, 0x26, 0x01, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80};   // 0x57BBE0 mov rax,[0x17DF780]; movabs r8,...
+        static const unsigned char death_bytes[] = {0x48, 0x8B, 0xCB, 0xE8, 0x3B, 0xAD, 0x03, 0x00, 0xA8, 0x40, 0x74, 0x08, 0x48, 0x8B, 0xCB, 0xE8, 0x3F, 0x32, 0xFF, 0xFF,
+                                                    0x48, 0x8B, 0xCB, 0xE8, 0xC7, 0x9F, 0x03, 0x00, 0xA8, 0x0C, 0x74, 0x08, 0x48, 0x8B, 0xCB, 0xE8, 0x8B, 0x31, 0xFF, 0xFF,
+                                                    0x48, 0x8B, 0xCB, 0xE8, 0x73, 0x45, 0xFF, 0xFF, 0x48, 0x8B, 0xCB, 0xE8, 0x9B, 0x44, 0xFF, 0xFF};   // 0x5412DD
+        static const unsigned char tail_bytes[] = {0x48, 0x8B, 0x87, 0x20, 0x0A, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x26, 0x83, 0x48, 0x18, 0x01, 0xB8, 0xBF, 0xFF, 0x00,
+                                                   0x00, 0x4C, 0x89, 0xBF, 0x20, 0x0A, 0x00, 0x00, 0x48, 0x83, 0xA7, 0x78, 0x08, 0x00, 0x00, 0xFD, 0x44, 0x89, 0xBF, 0x28,
+                                                   0x0A, 0x00, 0x00, 0x66, 0x21, 0x87, 0xA4, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x48, 0x8B, 0xCF, 0xE8, 0x88, 0x44, 0x05, 0x00,
+                                                   0x33, 0xD2, 0x48, 0x8B, 0xCF, 0xE8, 0xBE, 0x41, 0x05, 0x00};   // 0x52783C
+        bool ok_life = std::memcmp(g_base + 0x5412A1, life_bytes, sizeof life_bytes) == 0;
+        bool ok_act = std::memcmp(g_base + 0x522728, act_bytes, sizeof act_bytes) == 0;
+        bool ok_fn = code_matches(0x524150, flat_bytes, sizeof flat_bytes) && code_matches(0x5206D0, lie_bytes, sizeof lie_bytes) &&
+                     code_matches(0x538640, lie_bytes, sizeof lie_bytes) && std::memcmp(g_base + 0x57BBE0, set_bytes, sizeof set_bytes) == 0 &&
+                     std::memcmp(g_base + 0x5412DD, death_bytes, sizeof death_bytes) == 0 && std::memcmp(g_base + 0x52783C, tail_bytes, sizeof tail_bytes) == 0;
+        if (ok_life && ok_act && ok_fn) {
+            g_rv_life_mid = safetyhook::create_mid(g_base + 0x5412AF, revive_life_mid);
+            g_rv_act_mid = safetyhook::create_mid(g_base + 0x522730, revive_act_mid);
+            if (!revive_hooked()) { g_rv_life_mid = {}; g_rv_act_mid = {}; }
+        }
+        logf("revive: life-decision mid hook (0x5412AF) %s, action mid hook (0x522730) %s, revive %s (down action %s)",
+             g_rv_life_mid ? "ok" : !ok_life ? "bytes differ; not hooked" : "not hooked", g_rv_act_mid ? "ok" : !ok_act ? "bytes differ; not hooked" : !ok_fn ? "target functions differ; not hooked" : "not hooked",
+             g_revive ? "on" : "off", g_revive_down == 1 ? "lying flat 0x5206D0" : "thrown flat 0x524150");
+    }
     static const unsigned char slotfollow_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x81, 0xC4, 0x0B, 0x00, 0x00};
     logf("camera: slot follow hook (0x075750) %s", hook(g_slotfollow_hook, 0x075750, slotfollow_bytes, sizeof slotfollow_bytes, &hooked_slotfollow));
     static const unsigned char vecread_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20};
@@ -21791,7 +22278,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook), 0x1000000 fcstamp (no hook), 0x2000000 fatsoft (Fatman's update hook), 0x4000000 bump (the collide mid hook), 0x8000000 olgafc (no hook; with Olga's update hook); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook), 0x1000000 fcstamp (no hook), 0x2000000 fatsoft (Fatman's update hook), 0x4000000 bump (the collide mid hook), 0x8000000 olgafc (no hook; with Olga's update hook), 0x10000000 revive (the life-decision and action mid hooks); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
