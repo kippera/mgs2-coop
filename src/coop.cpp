@@ -11743,6 +11743,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "rng2early %d", &v) == 1) { extern bool g_r2_early; g_r2_early = v != 0; }   // shared (sim setting): the effect-RNG reseeds also in ticks 0..20, from the host's tick-0 value (see rng2early)
         else if (std::sscanf(line, "olgaseed %d", &v) == 1) { extern bool g_olga_seed; g_olga_seed = v != 0; }   // shared (sim setting): Olga's updates outside a lockstep tick run on an agreed effect RNG (see olgaseed)
         else if (std::sscanf(line, "fcstamp %d", &v) == 1) { extern bool g_fc_stamp; g_fc_stamp = v != 0; }   // shared (sim setting): Solidus' load-time frame-counter stamps set to the epoch's base (see fcstamp)
+        else if (std::sscanf(line, "olgafc %d", &v) == 1) { extern bool g_olga_fc; g_olga_fc = v != 0; }   // shared (sim setting): Olga's frame-counter-gated counters set back to their no-boundary values at the epoch start (see olgafc)
         else if (std::sscanf(line, "fatsoft %d", &v) == 1) { extern bool g_fat_soft; g_fat_soft = v != 0; }   // shared (sim setting): Fatman's fixed firing hold and mid-behaviour decision points (see fatsoft)
         else if (std::sscanf(line, "olgadiag %d", &v) == 1) { extern int g_olga_diag; g_olga_diag = v; }   // diagnostic (this copy's log only): Olga's decision state (see olga_diag_tick)
         else if (std::sscanf(line, "soldiag %d", &v) == 1) { extern int g_sol_diag; g_sol_diag = v; }   // diagnostic (this copy's log only): Solidus' decision words and what he reads as the player (see sol_diag_tick)
@@ -12427,6 +12428,17 @@ bool g_olga_seed = true;
 // 3-frame gap split at 358/359). Both copies set both stamps to the epoch's shared base g_ls_frame0 at the
 // same point before tick 0 (see fc_stamp_align).
 bool g_fc_stamp = true;
+// olgafc (shared setting, default on; sim hook bit SH_OLGAFC, no hook of its own, set when Olga's update hook is
+// there): Olga's frame-counter-gated counters set back to "no 64-frame boundary before tick 0" on both copies at
+// the same point as fcstamp (see olga_fc_align). Her ctor 0x1FAD80 runs a perception pass (0x1FAE16 -> 0x21E5F0)
+// and each of her updates outside lockstep another (0x1FAC94), on this copy's own frame counter (the guest takes
+// the host's only in ls_guest_apply). Each pass counts her taunt timer w+0x14EE (+1, 0x21E8E3) and her re-alert
+// cooldown w+0x14F2 (-1, 0x21E1AE) when fc & 0x3F == 0, and w+0x14F8 (+1, 0x21E766) when fc & 0xFF == 0. Boss
+// Survival w00b: the guest's load frame was fc 12736 = 199 * 64, so it started tick 0 at 2 / 14, the host at the
+// ctor's 0 / 16; at tick 333 the guest's taunt periods reached 0x21D070's ">= 8" event (w+0x13E4 bit 14, reset
+// sequence 0x954C90) and the host's would only at tick 461: actors + boss parts parted at tick 334.
+// Its own bit (not fcstamp's): an older build with fcstamp but without this would run it on one copy only.
+bool g_olga_fc = true;
 // olgadiag (config, per copy, logging only, default 1): Olga's decision state per tick (see olga_diag_tick).
 int g_olga_diag = 1;
 // olgadump N (config, per copy, default 450): Olga's whole work and the pointer bases for her first N
@@ -14790,7 +14802,8 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
              SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_FLASHALIGN = 0x80000, SH_P2HATCH = 0x100000, SH_VOICESYNC = 0x200000,
-             SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000, SH_FCSTAMP = 0x1000000, SH_FATSOFT = 0x2000000, SH_BUMP = 0x4000000 };
+             SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000, SH_FCSTAMP = 0x1000000, SH_FATSOFT = 0x2000000, SH_BUMP = 0x4000000,
+             SH_OLGAFC = 0x8000000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -14838,6 +14851,7 @@ int sim_hook_mask() {
     if (g_collide_mid) m |= SH_BUMP;   // bump: runs in the collide mid hook (0x521593); a peer without the bit (an older build) turns it off on both
     m |= SH_FLASHALIGN;   // no hook: this build has flash_align
     m |= SH_FCSTAMP;      // no hook: this build has fc_stamp_align
+    if (olga_hooked()) m |= SH_OLGAFC;   // olgafc: no hook of its own; with Olga's update hook (as olgaseed), which counts her updates outside lockstep for its log
     if (fatman_hooked()) m |= SH_FATSOFT;   // fatsoft: Fatman's update hook (the rule runs in hooked_fatman)
     if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook) m |= SH_P2HATCH;   // see "P2 opens the hatches"
     if (bossnear_hooked() && !cam_wraps_objects()) m |= SH_BOSSNEAR;   // all or nothing: one bit cannot describe a partial set; no per-copy camera wrap (see "bosses target either player")
@@ -14860,7 +14874,7 @@ void sim_hooks_agree() {
                            {SH_VOICESYNC, "voicesync", &g_voice_sync, false},
                            {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false},
                            {SH_FCSTAMP, "fcstamp", &g_fc_stamp, false}, {SH_FATSOFT, "fatsoft", &g_fat_soft, false},
-                           {SH_BUMP, "bump", nullptr, false, &g_bump}};
+                           {SH_BUMP, "bump", nullptr, false, &g_bump}, {SH_OLGAFC, "olgafc", &g_olga_fc, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -14876,9 +14890,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d, fcstamp %d, fatsoft %d, bump %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d, fcstamp %d, fatsoft %d, bump %d, olgafc %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0, g_fc_stamp ? 1 : 0, g_fat_soft ? 1 : 0, g_bump);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0, g_fc_stamp ? 1 : 0, g_fat_soft ? 1 : 0, g_bump, g_olga_fc ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -14888,7 +14902,7 @@ const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
         {"delay", 'i', &g_ls_delay, false}, {"hostdelay", 'i', &g_ls_delay_host, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
         {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"twinretire", 'b', &g_twin_retire, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false}, {"flashalign", 'b', &g_flash_align, false},
-        {"rng2early", 'b', &g_r2_early, false}, {"olgaseed", 'b', &g_olga_seed, false}, {"fcstamp", 'b', &g_fc_stamp, false}, {"fatsoft", 'b', &g_fat_soft, false},
+        {"rng2early", 'b', &g_r2_early, false}, {"olgaseed", 'b', &g_olga_seed, false}, {"fcstamp", 'b', &g_fc_stamp, false}, {"olgafc", 'b', &g_olga_fc, false}, {"fatsoft", 'b', &g_fat_soft, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"bump", 'i', &g_bump, false}, {"bumpv", 'f', &g_bump_v, false}, {"bumpcool", 'i', &g_bump_cool, false}, {"bumpr", 'f', &g_bump_r, false},
@@ -17670,6 +17684,44 @@ void fc_stamp_align(const char* side) {
          at<uint32_t>(0x17DBC78), (*reinterpret_cast<uint32_t*>(w + 0x1644) & 0x10000000) ? 1 : 0);
     *a = g_ls_frame0; *b = g_ls_frame0;
 }
+extern uint64_t g_olga_seed_ep; extern uint32_t g_olga_out_n; uint64_t olga_ep_key(uint32_t ep);
+// olgafc (see g_olga_fc): Olga's counters that only her pre-epoch perception passes (the ctor's and her updates
+// outside lockstep, on each copy's own frame counter) can have moved apart, put back to what they hold with no
+// 64- / 256-frame boundary before tick 0, on both copies before tick 0 (host: at its epoch start; guest: in
+// ls_guest_apply). A pure function of her state with one constant window K, so equal states stay equal and states
+// that differ only by up to K boundary hits become equal:
+// - w+0x14EE taunt timer (bits 12..15 stage, 0..11 64-frame periods; +1 at 0x21E8E3): periods <= K -> 0, stage kept
+//   (a stage change, 0x21E967 / 0x22A3C6, resets the periods to 0 anyway);
+// - w+0x14F2 re-alert cooldown (-1 at 0x21E1AE while > 0): K below the ctor's 16 (0x222A83) -> 16, K below a
+//   sighting's 30 (0x21E474 / 0x227CB6) -> 30;
+// - w+0x14F8 (+1 at 0x21E766 on fc & 0xFF == 0): 3..2+K -> the ctor's 2 (0x222A5E).
+// Left alone: 0x14FA (0 at tick 0 on both, its fc & 0x7F path runs only while > 0, 0x21E69C) and the lost-sight
+// counters 0x153A..0x153E (0x21EB45 / 0x21EB7F / 0x21EC71: reached only while w+0x153C is negative; the ctor
+// sets 0x3000 (0x222B4C), and the w00b dumps show 0x8000 with no count at tick 0 on both although the guest's
+// load frame was a multiple of 64, so the ctor's pass and the first update's skip them; INFERRED: a second
+// update outside lockstep would count them on its own frame counter, not covered here).
+// Gate: Olga live at the epoch start. Every such Olga was built in this load outside lockstep, so her ctor's
+// pass at least ran on the copy's own frame counter (also with no update outside lockstep, which a gate on that
+// count would miss); an Olga built inside lockstep ticks is not there yet. The count of her updates outside
+// lockstep (olga_seed_in) is logged only. Nothing here reads the frame counter, so the guest may run it after
+// the hand-over.
+void olga_fc_align(const char* side) {
+    if (!g_olga_fc) return;
+    unsigned char* w = boss_live(0x1FAC70);
+    if (!w) return;
+    uint32_t pre = g_olga_seed_ep == olga_ep_key(g_ls_epoch - 1) ? g_olga_out_n : 0;   // ++g_ls_epoch already ran: the pre-epoch updates counted under the previous number
+    constexpr uint32_t K = 4;   // > the ctor's pass + the pre-epoch updates (1 + 1 in every logged run); same constant on both copies
+    auto& t = *reinterpret_cast<uint16_t*>(w + 0x14EE);
+    auto& c = *reinterpret_cast<uint16_t*>(w + 0x14F2);
+    auto& h = *reinterpret_cast<uint16_t*>(w + 0x14F8);
+    uint16_t t0 = t, c0 = c, h0 = h;
+    if ((t & 0xFFFu) <= K) t = static_cast<uint16_t>(t & 0xF000u);
+    if (c < 16 && c + K >= 16) c = 16;
+    else if (c < 30 && c + K >= 30) c = 30;
+    if (h > 2 && h <= 2 + K) h = 2;
+    logf("olgafc: epoch %u (%s): Olga w+0x14EE %04X -> %04X, w+0x14F2 %u -> %u, w+0x14F8 %u -> %u%s (%u update(s) outside lockstep, fc %u)",
+         g_ls_epoch, side, t0, t, c0, c, h0, h, t0 != t || c0 != c || h0 != h ? " (changed)" : "", pre, at<uint32_t>(0x17DBC78));
+}
 void ls_epoch_begin() {
     if (g_ls_delay < 1) g_ls_delay = 1;   // also when it arrived through the shared settings (the guest's delay; the host's may be 0)
     g_ls_delay_host = host_delay();
@@ -17724,6 +17776,7 @@ void ls_epoch_begin() {
                 g_ls_clock0 = at<unsigned char*>(kStateBlockPtrRva) ? *reinterpret_cast<uint32_t*>(state_block() + 0x138) : 0;
                 g_ls_frame0 = at<uint32_t>(0x17DBC78);
                 fc_stamp_align("host");   // fcstamp: Solidus' load-time stamps = g_ls_frame0 (the guest does the same in ls_guest_apply)
+                olga_fc_align("host");    // olgafc: Olga's frame-counter-gated counters (the guest does the same in ls_guest_apply)
                 g_ls_rng2 = at<uint32_t>(0x98AE08);
                 g_ls_world = ls_world(g_ls_area);
                 g_ls_have_clock0 = true;
@@ -17760,6 +17813,7 @@ void ls_guest_apply() {
         logf("lockstep: guest frame counter %u -> host's %u", at<uint32_t>(0x17DBC78), g_ls_frame0);
         at<uint32_t>(0x17DBC78) = g_ls_frame0;
         fc_stamp_align("guest");   // fcstamp: Solidus' load-time stamps = the host's g_ls_frame0 (as the host did at its epoch start)
+        olga_fc_align("guest");    // olgafc: Olga's frame-counter-gated counters (as the host did at its epoch start)
         logf("lockstep: guest effect RNG %08X -> host's %08X", at<uint32_t>(0x98AE08), g_ls_rng2);
         at<uint32_t>(0x98AE08) = g_ls_rng2;
         logf("lockstep: guest clock set to the host's %u", g_ls_clock0);
@@ -21701,7 +21755,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook), 0x1000000 fcstamp (no hook), 0x2000000 fatsoft (Fatman's update hook), 0x4000000 bump (the collide mid hook); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook), 0x1000000 fcstamp (no hook), 0x2000000 fatsoft (Fatman's update hook), 0x4000000 bump (the collide mid hook), 0x8000000 olgafc (no hook; with Olga's update hook); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
