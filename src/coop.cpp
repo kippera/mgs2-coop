@@ -20,6 +20,7 @@
 #include <windows.h>
 
 #include <ws2tcpip.h>
+#include <iphlpapi.h>   // UPnP: the adapter list (GetAdaptersAddresses, loaded at run time)
 #include <d3d11.h>   // the hold banner (notice v2): COM calls only, no import from d3d11.dll
 #include <dxgi.h>
 
@@ -12079,6 +12080,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "holdspin %d", &v) == 1) g_holdspin_ms = std::clamp(v, 0, 15);
         else if (std::sscanf(line, "holdbanner %d", &v) == 1) { extern bool g_banner_on; g_banner_on = v != 0; }   // notice v2 (lobby sessions; default on)
         else if (std::sscanf(line, "udpconnect %d", &v) == 1) { extern bool g_udp_connect; g_udp_connect = v != 0; }
+        else if (std::sscanf(line, "upnp %d", &v) == 1) { extern bool g_upnp_on; g_upnp_on = v != 0; }   // this copy only (not shared): the host opens its port on the router (see "UPnP")
         else if (std::sscanf(line, "rejoin %d", &v) == 1) { extern bool g_rejoin_on; g_rejoin_on = v != 0; }   // the guest's rejoin after a drop (lobby sessions; default on)
         else if (std::sscanf(line, "simloss %d", &v) == 1) { g_netsim.loss_pct = std::clamp(v, 0, 100); sim_init(); }
         else if (std::sscanf(line, "simdelay %d", &v) == 1) { g_netsim.delay_ms = std::max(0, v); sim_init(); }
@@ -16433,6 +16435,7 @@ const char* menu_notice_text() {
 extern std::string g_end_msg, g_end_msg2; extern uint64_t g_end_until, g_session_ends;
 bool chat_draw_wanted(uint64_t now); void chat_draw(uint64_t now); void look_draw();
 bool rejoin_text(uint64_t now, const char** l1, const char** l2);
+bool upnp_panel_lines(std::string& l1, std::string& l2, bool& bad);   // UPnP (the host's panel)
 bool revive_notice(const char** l1, const char** l2, bool* urgent);   // revive HUD (see "revive: the HUD")
 void lobby_draw() {
     uint64_t now = GetTickCount64();
@@ -16533,6 +16536,13 @@ void lobby_draw() {
         y += 8;
         std::snprintf(line, sizeof line, "STATUS: %s", states[g_lobby_state]); lobby_text(x, y, 0x60, 0x80, 0x60, line); y += 16;
         if (!g_lobby_msg.empty()) { lobby_text(x, y, 0x80, 0x70, 0x40, g_lobby_msg.c_str()); y += 16; }
+        {   // the host's router port (UPnP), while it waits for a player; the public address shows only here
+            std::string u1, u2; bool ubad = false;
+            if (upnp_panel_lines(u1, u2, ubad)) {
+                lobby_text(x, y, ubad ? 0x80 : 0x60, ubad ? 0x60 : 0x80, ubad ? 0x40 : 0x60, u1.c_str()); y += 16;
+                if (!u2.empty()) { lobby_text(x, y, ubad ? 0x80 : 0x60, ubad ? 0x70 : 0x80, ubad ? 0x50 : 0x70, u2.c_str()); y += 16; }
+            }
+        }
         if (g_lobby_state == 3 || g_lobby_state == 4) {   // the other side's look: P2's on the host, P1's (test) on the guest when set
             if (g_lobby_mode == 0) { std::snprintf(line, sizeof line, "P2 LOOK: %s", model_display_name(g_p2_model_label)); lobby_text(x, y, 0x60, 0x70, 0x70, line); y += 16; }
             else if (!g_p1_model_label.empty()) { std::snprintf(line, sizeof line, "P1 LOOK (TEST): %s", p1_look_name(g_p1_model_label)); lobby_text(x, y, 0x60, 0x70, 0x70, line); y += 16; }
@@ -18490,7 +18500,8 @@ const char* rv_reviver_refuse(int r, int d) {
     if (dx * dx + dz * dz > reach * reach || std::fabs(dy) > kRvReachY) {
         static uint32_t logged_ep = ~0u, logged_n = 0;
         if (logged_ep != g_ls_epoch) { logged_ep = g_ls_epoch; logged_n = 0; }
-        if (logged_n < 8 && (at<uint32_t>(0x167D7B0 + 4) & 0x10)) {   // this copy holds Triangle (diagnostic log only) ++logged_n; logf("revive: P%d out of reach of P%d: dxz %.0f dy %.0f (reach %.0f / %.0f) tick %u", r + 1, d + 1, std::sqrt(dx * dx + dz * dz), dy, reach, kRvReachY, g_ls_T); }
+        if (logged_n < 8 && (at<uint32_t>(0x167D7B0 + 4) & 0x10)) {   // this copy holds Triangle (diagnostic log only)
+            ++logged_n; logf("revive: P%d out of reach of P%d: dxz %.0f dy %.0f (reach %.0f / %.0f) tick %u", r + 1, d + 1, std::sqrt(dx * dx + dz * dz), dy, reach, kRvReachY, g_ls_T); }
         return "out of reach";
     }
     return nullptr;
@@ -20497,9 +20508,846 @@ bool stall_frame() {
     if (at<uint32_t>(0x8526DC) == 0) Sleep(1);
     return true;
 }
+// ---- UPnP: the host opens its UDP port on the router ---------------------------------------------
+// A lobby host (HOST GAME) asks its router to forward the lobby port (UDP, g_lobby_port) to this PC,
+// so a friend can join over the internet without a manual port forward or Tailscale. A small UPnP
+// IGD client of its own on Winsock (not Windows' NATUPnP COM, which Wine may not provide):
+//   SSDP M-SEARCH (UDP 239.255.255.250:1900, one socket per local IPv4 adapter plus the default
+//   route, also unicast to each adapter's gateway; the STs WANIPConnection:1 / :2, WANPPPConnection:1
+//   and InternetGatewayDevice:1 / :2, as some routers answer only one) -> LOCATION (its host must be
+//   the reply's sender) -> HTTP GET of the device description (Content-Length or chunked) -> the
+//   WAN*Connection serviceType and controlURL (URLBase / relative URLs resolved) -> SOAP
+//   GetExternalIPAddress on each service (a connected one, with a real address, is tried first: a
+//   DSL router can list an unused WANIPConnection beside the PPP one that is up) -> AddPortMapping
+//   (NewInternalClient: this PC's address toward the router, getsockname of a socket connected to
+//   it, taken again on every open; lease 7200 s, error 725 -> lease 0; error 718 with the port
+//   mapped to this PC, or a permanent "MGS2 co-op" mapping left behind, -> delete it and add again)
+//   -> GetExternalIPAddress (own 1.5 s; once more a second later if it gave none) -> DeletePortMapping.
+// Gateways: the replies from an adapter's gateway (the default route's first) are tried before any
+// other device that answered; discovery waits 300 ms after a gateway's reply (1 s after another's).
+// Threads: everything on the network runs on one worker thread (up_worker) with short timeouts (an
+// open takes ~5 s at most); the game thread only flips the wanted port (upnp_tick, every frame start)
+// and reads a snapshot for the panel (upnp_panel_lines) and the bridge, under g_up_lock. The worker
+// logs through a queue that upnp_tick writes to the log (logf is not shared between threads).
+// When: the host while it waits for a player (lobby state 1), in its lobby session (3 / 4), in game
+// as P1 (g_session, role 1) and while its rejoin after a drop listens in game (g_rj.role 1). The
+// guest never uses UPnP. The lease is renewed at half its time; the mapping is deleted when hosting
+// stops (LEAVE, session end, the title) and at game exit (upnp_exit_check, at the frame start and
+// at the three end-of-frame quit checks, as the loop exits right after its quit check: it waits up
+// to 1.5 s for the worker). A delete the router did not take is tried again (10 / 30 / 90 s later);
+// a game that dies leaves the router to expire the 7200 s lease.
+// Privacy: the public address only ever goes to the host's own panel (masked there too on a same-PC
+// test copy, "bginput 1", whose screen the test tools capture); the log and the bridge get it masked
+// (first two octets). Router text is checked (an IPv4 address for the external address; no spaces,
+// quotes or control bytes in a control path or service type) and cleaned before it is logged. No DNS
+// lookups: the router's LOCATION / controlURL must be a LAN address (RFC 1918, 169.254/16,
+// 100.64/10) and the control host must be the description's host.
+// Config "upnp 0" (this copy's own setting, mgs2coop_net.txt; not a shared sim setting) turns all of
+// it off. Bridge: upnp.state, upnp.probe {} (discovery + GetExternalIPAddress only, no mapping).
+bool g_upnp_on = true;   // config "upnp 0|1"
+enum : int { UP_IDLE = 0, UP_OPENING, UP_OPEN, UP_CGNAT, UP_NOROUTER, UP_NOSERVICE, UP_REFUSED, UP_NOANSWER };
+const char* const kUpPhase[] = {"idle", "opening", "open", "cgnat", "noRouter", "noService", "refused", "noAnswer"};
+struct UpProbe {
+    bool found = false, service_ok = false, ip_ok = false, cgnat = false;
+    int replies = 0, adapters = 0, gateways = 0; uint64_t ms = 0;
+    std::string router, server, friendly, service, control, ip_masked, error;
+};
+struct UpShared {
+    // game thread -> worker
+    int want_port = 0; uint32_t want_gen = 0; uint32_t probe_req = 0; bool exiting = false;
+    // worker -> game thread
+    int phase = UP_IDLE, port = 0, code = 0, mapped_port = 0, lease = 0, pending = 0;
+    std::string ext_ip;   // full (a checked IPv4 address or ""): the host's own panel only (never logged, never on the bridge)
+    std::string router, service, control, friendly, last_error;
+    uint64_t opens = 0, renews = 0, deletes = 0, fails = 0, op_ms = 0;
+    uint32_t probe_done = 0; bool probe_running = false; UpProbe probe;
+    std::vector<std::string> log;
+};
+UpShared g_up; SRWLOCK g_up_lock = SRWLOCK_INIT; HANDLE g_up_wake = nullptr; bool g_up_thread = false, g_up_exited = false;
+struct UpLock { UpLock() { AcquireSRWLockExclusive(&g_up_lock); } ~UpLock() { ReleaseSRWLockExclusive(&g_up_lock); } };
+void up_log(const char* fmt, ...) {   // worker: queued for upnp_tick
+    char b[400]; va_list ap; va_start(ap, fmt); std::vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    UpLock l; if (g_up.log.size() < 200) g_up.log.emplace_back(b);
+}
+// Router text for the log and the bridge: control bytes replaced, at most `cap` bytes.
+std::string up_clean(const std::string& s, size_t cap = 64) {
+    std::string o = s.substr(0, cap);
+    for (char& c : o) if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) c = '?';
+    return o;
+}
+// A control path or a service type that goes into a request line / header / attribute as is.
+bool up_safe(const std::string& s) {
+    if (s.empty() || s.size() > 256) return false;
+    for (char c : s) { unsigned char u = static_cast<unsigned char>(c); if (u <= 0x20 || u == 0x7F || c == '"' || c == '<' || c == '>') return false; }
+    return true;
+}
+uint32_t up_hostorder(uint32_t net) { return ntohl(net); }
+std::string up_ip_str(uint32_t net) { char b[INET_ADDRSTRLEN] = ""; in_addr a{}; a.s_addr = net; inet_ntop(AF_INET, &a, b, sizeof b); return b; }
+std::string up_mask(const std::string& ip) {   // "203.0.113.7" -> "203.0.x.x" (the log and the bridge)
+    if (ip.empty()) return "";
+    size_t d1 = ip.find('.'), d2 = d1 == std::string::npos ? d1 : ip.find('.', d1 + 1);
+    return d2 == std::string::npos ? std::string("x.x.x.x") : ip.substr(0, d2) + ".x.x";
+}
+bool up_lan(uint32_t net) {   // an address a router's LAN side can have
+    uint32_t h = up_hostorder(net);
+    return (h >> 24) == 10 || (h >> 20) == 0xAC1 || (h >> 16) == 0xC0A8 || (h >> 16) == 0xA9FE || (h >> 22) == (100u << 2 | 1);
+}
+// GetExternalIPAddress's text -> a checked address ("" when it is not an IPv4 address, or 0.0.0.0:
+// that service is not connected).
+std::string up_ext_norm(const std::string& raw) {
+    in_addr a{};
+    if (raw.empty() || raw.size() > 15 || inet_pton(AF_INET, raw.c_str(), &a) != 1 || a.s_addr == 0) return "";
+    return up_ip_str(a.s_addr);
+}
+bool up_not_public(const std::string& ip) {   // a checked external address that is private, CGNAT (100.64/10) or loopback
+    in_addr a{};
+    if (ip.empty() || inet_pton(AF_INET, ip.c_str(), &a) != 1) return false;
+    uint32_t h = up_hostorder(a.s_addr);
+    return up_lan(a.s_addr) || (h >> 24) == 127 || (h >> 24) == 0;
+}
+// Local IPv4 addresses (network order) with their gateways: every adapter that is up (iphlpapi,
+// loaded at run time), then the default route's address (a UDP connect picks the route, sends nothing).
+struct UpLocal { uint32_t ip = 0, gw = 0; bool def = false; };
+std::vector<UpLocal> up_locals() {
+    std::vector<UpLocal> out;
+    auto add = [&](uint32_t ip, uint32_t gw, bool def) {
+        uint32_t h = up_hostorder(ip);
+        if (!ip || (h >> 24) == 127 || (h >> 16) == 0xA9FE) return;
+        for (auto& e : out) if (e.ip == ip) { if (!e.gw) e.gw = gw; e.def |= def; return; }
+        out.push_back({ip, gw, def});
+    };
+    using Gaa = ULONG(WINAPI*)(ULONG, ULONG, PVOID, PIP_ADAPTER_ADDRESSES, PULONG);
+    static HMODULE m = LoadLibraryA("iphlpapi.dll");
+    auto gaa = m ? reinterpret_cast<Gaa>(reinterpret_cast<void*>(GetProcAddress(m, "GetAdaptersAddresses"))) : nullptr;
+    if (gaa) {
+        ULONG sz = 32768; std::vector<unsigned char> buf; bool ok = false;
+        for (int i = 0; i < 3 && !ok; ++i) {
+            buf.assign(sz, 0);
+            ULONG r = gaa(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr,
+                          reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &sz);
+            if (r == ERROR_BUFFER_OVERFLOW) continue;
+            if (r != NO_ERROR) break;
+            ok = true;
+        }
+        if (!ok) buf.clear();   // never walk a buffer the call did not fill
+        if (!buf.empty())
+            for (auto* a = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()); a; a = a->Next) {
+                if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+                uint32_t gw = 0;
+                for (auto* g = a->FirstGatewayAddress; g && !gw; g = g->Next)
+                    if (g->Address.lpSockaddr && g->Address.lpSockaddr->sa_family == AF_INET) gw = reinterpret_cast<sockaddr_in*>(g->Address.lpSockaddr)->sin_addr.s_addr;
+                for (auto* u = a->FirstUnicastAddress; u; u = u->Next)
+                    if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET) add(reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr)->sin_addr.s_addr, gw, false);
+            }
+    }
+    // the default route's address (marks its adapter's gateway as the preferred one), then the
+    // multicast route's (a UDP connect picks the route and sends nothing)
+    for (const char* to : {"8.8.8.8", "239.255.255.250"}) {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) continue;
+        sockaddr_in d{}; d.sin_family = AF_INET; d.sin_port = htons(1900); inet_pton(AF_INET, to, &d.sin_addr);
+        sockaddr_in me{}; int n = sizeof me;
+        if (connect(s, reinterpret_cast<sockaddr*>(&d), sizeof d) == 0 && getsockname(s, reinterpret_cast<sockaddr*>(&me), &n) == 0) add(me.sin_addr.s_addr, 0, to[0] == '8');
+        closesocket(s);
+    }
+    return out;
+}
+// This PC's address toward a router (the adapter the route to it uses): NewInternalClient. 0: none.
+uint32_t up_local_toward(uint32_t ip, uint16_t port) {
+    uint32_t out = 0;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return 0;
+    sockaddr_in to{}; to.sin_family = AF_INET; to.sin_port = htons(port ? port : 1900); to.sin_addr.s_addr = ip;
+    sockaddr_in me{}; int n = sizeof me;
+    if (connect(s, reinterpret_cast<sockaddr*>(&to), sizeof to) == 0 && getsockname(s, reinterpret_cast<sockaddr*>(&me), &n) == 0) out = me.sin_addr.s_addr;
+    closesocket(s);
+    return out;
+}
+// "http://192.168.1.1:5000/rootDesc.xml" -> host (an IPv4 literal on the LAN), port, path (no
+// spaces, quotes or control bytes: it goes into a request line).
+bool up_url(const std::string& url, uint32_t& ip, uint16_t& port, std::string& path) {
+    if (url.size() < 8 || _strnicmp(url.c_str(), "http://", 7) != 0) return false;
+    size_t hs = 7, he = url.find_first_of(":/", hs);
+    std::string host = url.substr(hs, he == std::string::npos ? std::string::npos : he - hs);
+    port = 80; path = "/";
+    if (he != std::string::npos && url[he] == ':') {
+        size_t pe = url.find('/', he);
+        std::string ps = url.substr(he + 1, pe == std::string::npos ? std::string::npos : pe - he - 1);
+        if (ps.empty() || ps.size() > 5 || ps.find_first_not_of("0123456789") != std::string::npos) return false;
+        int p = std::atoi(ps.c_str());
+        if (p <= 0 || p > 65535) return false;
+        port = static_cast<uint16_t>(p);
+        if (pe != std::string::npos) path = url.substr(pe);
+    } else if (he != std::string::npos) path = url.substr(he);
+    in_addr a{};
+    if (inet_pton(AF_INET, host.c_str(), &a) != 1 || !up_lan(a.s_addr)) return false;   // no DNS; LAN routers only
+    if (!up_safe(path)) return false;
+    ip = a.s_addr;
+    return true;
+}
+const char* up_ci_find(const std::string& s, const char* key, size_t from = 0) {   // case-insensitive header search
+    size_t n = std::strlen(key);
+    for (size_t i = from; i + n <= s.size(); ++i) if (_strnicmp(s.c_str() + i, key, n) == 0) return s.c_str() + i;
+    return nullptr;
+}
+std::string up_header(const std::string& head, const char* name) {   // "LOCATION" -> its value (trimmed)
+    std::string key = std::string("\n") + name + ":";
+    const char* p = up_ci_find(head, key.c_str());
+    if (!p) return "";
+    p += key.size();
+    while (*p == ' ' || *p == '\t') ++p;
+    const char* e = p; while (*e && *e != '\r' && *e != '\n') ++e;
+    while (e > p && (e[-1] == ' ' || e[-1] == '\t')) --e;
+    return std::string(p, e);
+}
+// XML, as far as a gateway's description and a SOAP answer need it. up_elem: the next element named
+// `name` (any namespace prefix, any attributes, whitespace in the tag) starting in [from, to): its
+// content [b, e) and the position after its end tag. A <name/> has an empty content.
+bool up_name_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.'; }
+bool up_elem(const std::string& x, const char* name, size_t from, size_t to, size_t& b, size_t& e, size_t& after) {
+    size_t n = std::strlen(name), lim = std::min(to, x.size());
+    auto ends_name = [&](size_t k, bool start) {   // x[k] right after the name
+        if (k >= x.size()) return false;
+        char c = x[k];
+        return c == '>' || std::isspace(static_cast<unsigned char>(c)) || (start && c == '/');
+    };
+    auto tag_open = [&](size_t i) -> size_t {   // the '<' position (npos: not a tag start) of a name at i, any prefix
+        size_t j = i;
+        if (j && x[j - 1] == ':') { --j; while (j && up_name_char(x[j - 1])) --j; }
+        return j ? j - 1 : std::string::npos;
+    };
+    for (size_t i = x.find(name, from); i != std::string::npos && i + n < lim; i = x.find(name, i + 1)) {
+        size_t lt = tag_open(i);
+        if (lt == std::string::npos || x[lt] != '<' || !ends_name(i + n, true)) continue;   // also skips "</name"
+        size_t s = x.find('>', i + n); if (s == std::string::npos) return false;
+        b = s + 1;
+        if (x[s - 1] == '/') { e = b; after = b; return true; }   // <name/>
+        for (size_t k = x.find(name, b); k != std::string::npos; k = x.find(name, k + 1)) {   // its end tag
+            size_t m = tag_open(k);
+            if (m == std::string::npos || m == 0 || x[m] != '/' || x[m - 1] != '<' || !ends_name(k + n, false)) continue;
+            e = m - 1;
+            size_t gt = x.find('>', k + n); after = gt == std::string::npos ? x.size() : gt + 1;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+std::string up_unescape(const std::string& s) {   // &amp; &lt; &gt; &quot; &apos; &#N; &#xN; (ASCII)
+    std::string o; o.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '&') { o += s[i]; continue; }
+        size_t sc = s.find(';', i);
+        if (sc == std::string::npos || sc - i > 8) { o += s[i]; continue; }
+        std::string ent = s.substr(i + 1, sc - i - 1); int c = -1;
+        if (ent == "amp") c = '&'; else if (ent == "lt") c = '<'; else if (ent == "gt") c = '>'; else if (ent == "quot") c = '"'; else if (ent == "apos") c = '\'';
+        else if (ent.size() > 1 && ent[0] == '#') {
+            char* endp = nullptr; bool hex = ent[1] == 'x' || ent[1] == 'X';
+            const char* d = ent.c_str() + (hex ? 2 : 1);
+            long v = std::strtol(d, &endp, hex ? 16 : 10);
+            if (endp != d && *endp == 0 && v > 0 && v < 0x80) c = static_cast<int>(v);
+        }
+        if (c < 0) { o += s[i]; continue; }
+        o += static_cast<char>(c); i = sc;
+    }
+    return o;
+}
+// The text of the first element named `name` in [from, to) (trimmed, entities decoded); "" if none.
+std::string up_tag(const std::string& x, const char* name, size_t from = 0, size_t to = std::string::npos) {
+    size_t b, e, after;
+    if (!up_elem(x, name, from, to, b, e, after) || e <= b) return "";
+    std::string v = x.substr(b, e - b);
+    if (v.find('<') != std::string::npos) return "";   // not a text element
+    size_t a = v.find_first_not_of(" \t\r\n"), z = v.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : up_unescape(v.substr(a, z - a + 1));
+}
+bool up_dechunk(const std::string& in, std::string& out) {   // true once the last chunk is in (false: incomplete or garbled)
+    out.clear(); size_t p = 0;
+    for (;;) {
+        size_t le = in.find("\r\n", p); if (le == std::string::npos) return false;
+        std::string line = in.substr(p, le - p);
+        char* endp = nullptr;
+        unsigned long n = std::strtoul(line.c_str(), &endp, 16);
+        if (endp == line.c_str() || n > (1u << 24)) return false;   // no hex digit: not a chunk header
+        if (n == 0) return true;
+        if (le + 2 + n > in.size()) return false;
+        out.append(in, le + 2, n); p = le + 2 + n;
+        if (p + 2 > in.size()) return false;
+        p += 2;
+    }
+}
+// One HTTP/1.1 request over a fresh TCP connection (Connection: close). The status (0: no answer in
+// time), the body decoded (Content-Length, chunked, or up to the close).
+int up_http(uint32_t ip, uint16_t port, const std::string& req, std::string& body, uint64_t deadline) {
+    body.clear();
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return 0;
+    u_long nb = 1; ioctlsocket(s, FIONBIO, &nb);
+    sockaddr_in to{}; to.sin_family = AF_INET; to.sin_port = htons(port); to.sin_addr.s_addr = ip;
+    auto wait = [&](bool wr) {
+        uint64_t now = GetTickCount64(); if (now >= deadline) return false;
+        uint64_t ms = deadline - now; timeval tv{static_cast<long>(ms / 1000), static_cast<long>(ms % 1000 * 1000)};
+        fd_set f; FD_ZERO(&f); FD_SET(s, &f); fd_set ex; FD_ZERO(&ex); FD_SET(s, &ex);
+        return select(0, wr ? nullptr : &f, wr ? &f : nullptr, &ex, &tv) > 0 && FD_ISSET(s, &f);
+    };
+    int status = 0;
+    if (connect(s, reinterpret_cast<sockaddr*>(&to), sizeof to) != 0 && WSAGetLastError() != WSAEWOULDBLOCK) { closesocket(s); return 0; }
+    if (!wait(true)) { closesocket(s); return 0; }
+    int err = 0, el = sizeof err; getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &el);
+    if (err) { closesocket(s); return 0; }
+    for (size_t sent = 0; sent < req.size();) {
+        int k = send(s, req.data() + sent, static_cast<int>(req.size() - sent), 0);
+        if (k > 0) { sent += static_cast<size_t>(k); continue; }
+        if (WSAGetLastError() != WSAEWOULDBLOCK || !wait(true)) { closesocket(s); return 0; }
+    }
+    std::string in; size_t hend = std::string::npos; long long clen = -1; bool chunked = false, done = false;
+    char buf[4096];
+    while (!done && in.size() < 262144) {
+        int k = recv(s, buf, sizeof buf, 0);
+        if (k == 0) { done = true; break; }   // closed
+        if (k < 0) { if (WSAGetLastError() != WSAEWOULDBLOCK || !wait(false)) break; continue; }
+        in.append(buf, static_cast<size_t>(k));
+        if (hend == std::string::npos && (hend = in.find("\r\n\r\n")) != std::string::npos) {
+            std::string head = "\n" + in.substr(0, hend + 2);
+            std::string cl = up_header(head, "Content-Length"), te = up_header(head, "Transfer-Encoding");
+            if (!cl.empty()) clen = std::atoll(cl.c_str());
+            chunked = up_ci_find(te, "chunked") != nullptr;
+        }
+        if (hend != std::string::npos) {
+            std::string tmp;
+            if (chunked) done = up_dechunk(in.substr(hend + 4), tmp);
+            else if (clen >= 0) done = static_cast<long long>(in.size() - hend - 4) >= clen;
+        }
+    }
+    closesocket(s);
+    if (hend == std::string::npos || in.compare(0, 5, "HTTP/") != 0) return 0;
+    size_t sp = in.find(' '); status = sp == std::string::npos ? 0 : std::atoi(in.c_str() + sp + 1);
+    std::string raw = in.substr(hend + 4);
+    if (chunked) { if (!up_dechunk(raw, body)) body = raw; }
+    else body = clen >= 0 && static_cast<long long>(raw.size()) > clen ? raw.substr(0, static_cast<size_t>(clen)) : raw;
+    return status;
+}
+std::string up_hostport(uint32_t ip, uint16_t port) { return up_ip_str(ip) + ":" + std::to_string(port); }
+// A gateway's WAN connection service (one router can list several): its type, control path and the
+// control port (the gateway's host; an absolute controlURL may name another port).
+struct UpSvc { std::string type, path; uint16_t port = 0; };
+struct UpIgd {
+    std::string location, server, friendly; uint32_t ip = 0; uint16_t port = 0;
+    std::vector<UpSvc> svcs; int pick = -1;   // the service the mapping / the probe used
+    uint32_t local = 0;                        // this PC's address toward the router (NewInternalClient; taken again on every open)
+    const UpSvc* svc() const { return pick >= 0 && pick < static_cast<int>(svcs.size()) ? &svcs[pick] : nullptr; }
+};
+struct UpReply { std::string location, st, server; uint32_t src = 0; int rank = 2; };   // rank 0: the default route's gateway, 1: an adapter's gateway, 2: another device
+// Worker: stop what runs now (the game exits, or the wanted port changed while it opens g_upw_cur).
+int g_upw_cur = 0;
+bool up_abort() { UpLock l; return g_up.exiting || (g_upw_cur && g_up.want_port != g_upw_cur); }
+// SSDP: M-SEARCH on every adapter (multicast, and unicast to its gateway) for up to ~2 s; replies whose
+// ST is a gateway or a WAN connection service and whose LOCATION is on their sender, one per
+// LOCATION (8 at most), the adapters' gateways first.
+std::vector<UpReply> up_discover(uint64_t deadline, const std::vector<UpLocal>& locals) {
+    static const char* const kSt[] = {"urn:schemas-upnp-org:service:WANIPConnection:1", "urn:schemas-upnp-org:service:WANIPConnection:2",
+                                      "urn:schemas-upnp-org:service:WANPPPConnection:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+                                      "urn:schemas-upnp-org:device:InternetGatewayDevice:2"};
+    struct Sk { SOCKET s; uint32_t gw; };
+    std::vector<Sk> socks;
+    auto open_on = [&](uint32_t ip, uint32_t gw) {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) return;
+        sockaddr_in me{}; me.sin_family = AF_INET; me.sin_addr.s_addr = ip;
+        if (bind(s, reinterpret_cast<sockaddr*>(&me), sizeof me) != 0) { closesocket(s); return; }
+        if (ip) { in_addr ifa{}; ifa.s_addr = ip; setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&ifa), sizeof ifa); }
+        DWORD ttl = 2; setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof ttl);
+        u_long nb = 1; ioctlsocket(s, FIONBIO, &nb);
+        socks.push_back({s, gw && up_lan(gw) ? gw : 0});
+    };
+    open_on(0, 0);
+    for (auto& l : locals) if (socks.size() < 16) open_on(l.ip, l.gw);
+    std::vector<UpReply> out;
+    if (socks.empty()) return out;
+    auto src_rank = [&](uint32_t src) {
+        int r = 2;
+        for (auto& l : locals) if (l.gw && l.gw == src) r = std::min(r, l.def ? 0 : 1);
+        return r;
+    };
+    sockaddr_in mc{}; mc.sin_family = AF_INET; mc.sin_port = htons(1900); inet_pton(AF_INET, "239.255.255.250", &mc.sin_addr);
+    uint64_t start = GetTickCount64(), next_tx = start, first_any = 0, first_gw = 0; int rounds = 0;
+    for (;;) {
+        uint64_t now = GetTickCount64();
+        if (now >= deadline || (first_gw && now - first_gw >= 300) || (first_any && now - first_any >= 1000) || out.size() >= 8 || up_abort()) break;
+        if (now >= next_tx && rounds < 3) {   // 3 rounds (UDP may drop one), 0 / 600 / 1300 ms
+            for (auto& k : socks) for (const char* st : kSt) {
+                char m[256];
+                int n = std::snprintf(m, sizeof m, "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: %s\r\n\r\n", st);
+                sendto(k.s, m, n, 0, reinterpret_cast<sockaddr*>(&mc), sizeof mc);
+                if (k.gw) { sockaddr_in g = mc; g.sin_addr.s_addr = k.gw; sendto(k.s, m, n, 0, reinterpret_cast<sockaddr*>(&g), sizeof g); }
+            }
+            ++rounds; next_tx = now + (rounds == 1 ? 600 : 700);
+        }
+        uint64_t until = std::min(deadline, rounds < 3 ? next_tx : deadline);
+        if (first_gw) until = std::min(until, first_gw + 300);
+        if (first_any) until = std::min(until, first_any + 1000);
+        uint64_t ms = std::min<uint64_t>(until > now ? until - now : 1, 100);   // short waits: up_abort is checked often
+        fd_set f; FD_ZERO(&f); for (auto& k : socks) FD_SET(k.s, &f);
+        timeval tv{0, static_cast<long>(ms * 1000)};
+        int sel = select(0, &f, nullptr, nullptr, &tv);
+        if (sel < 0) { Sleep(10); continue; }   // a socket in a bad state (Wine): do not spin
+        if (sel == 0) continue;
+        for (auto& k : socks) {
+            if (!FD_ISSET(k.s, &f)) continue;
+            char b[2048];
+            for (int guard = 0; guard < 32; ++guard) {
+                sockaddr_in from{}; int fl = sizeof from;
+                int n = recvfrom(k.s, b, sizeof b - 1, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+                if (n <= 0) break;
+                std::string r(b, static_cast<size_t>(n));
+                if (r.compare(0, 12, "HTTP/1.1 200") != 0 && r.compare(0, 12, "HTTP/1.0 200") != 0) continue;
+                std::string head = "\n" + r;
+                UpReply rep{up_header(head, "LOCATION"), up_header(head, "ST"), up_clean(up_header(head, "SERVER")), from.sin_addr.s_addr, 2};
+                if (rep.location.empty() || !(up_ci_find(rep.st, "InternetGatewayDevice") || up_ci_find(rep.st, "WANIPConnection") || up_ci_find(rep.st, "WANPPPConnection"))) continue;
+                uint32_t lip = 0; uint16_t lport = 0; std::string lpath;
+                if (!up_url(rep.location, lip, lport, lpath) || lip != rep.src) continue;   // the description must be on the device that answered
+                bool dup = false; for (auto& o : out) dup |= o.location == rep.location;
+                if (dup || out.size() >= 8) continue;
+                rep.rank = src_rank(rep.src);
+                out.push_back(rep);
+                uint64_t t = GetTickCount64();
+                if (!first_any) first_any = t;
+                if (rep.rank < 2 && !first_gw) first_gw = t;
+            }
+        }
+    }
+    for (auto& k : socks) closesocket(k.s);
+    std::stable_sort(out.begin(), out.end(), [](const UpReply& a, const UpReply& b) { return a.rank < b.rank; });
+    return out;
+}
+// The device description: the gateway's WAN connection services (WANIPConnection:1, :2, then
+// WANPPPConnection:1) and their control paths. false: no answer / not a gateway with one.
+bool up_describe(const UpReply& r, UpIgd& g, uint64_t deadline, std::string& why) {
+    std::string path;
+    if (!up_url(r.location, g.ip, g.port, path)) { why = "location not on the LAN"; return false; }
+    g.location = r.location; g.server = r.server;
+    std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + up_hostport(g.ip, g.port) + "\r\nConnection: close\r\nUser-Agent: Windows UPnP/1.1 client/1.0\r\n\r\n", body;
+    int st = up_http(g.ip, g.port, req, body, deadline);
+    if (st != 200) { why = st ? "description HTTP " + std::to_string(st) : "description: no answer"; return false; }
+    g.friendly = up_clean(up_tag(body, "friendlyName"));
+    std::string base = up_tag(body, "URLBase");
+    uint16_t bport = g.port; std::string bpath = path;
+    if (!base.empty()) { uint32_t i; uint16_t p; std::string pa; if (up_url(base, i, p, pa) && i == g.ip) { bport = p; bpath = pa; } }
+    struct C { UpSvc s; int rank; };
+    std::vector<C> found;
+    size_t b, e, after;
+    for (size_t p = 0; found.size() < 16 && up_elem(body, "service", p, std::string::npos, b, e, after); p = after) {
+        std::string type = up_tag(body, "serviceType", b, e), ctl = up_tag(body, "controlURL", b, e);
+        int rank = type.find("WANIPConnection:1") != std::string::npos ? 0 : type.find("WANIPConnection:2") != std::string::npos ? 1
+                 : type.find("WANPPPConnection:1") != std::string::npos ? 2 : -1;
+        if (rank < 0 || ctl.empty() || !up_safe(type) || !up_safe(ctl)) continue;
+        UpSvc s; s.type = type; s.port = bport;
+        if (_strnicmp(ctl.c_str(), "http://", 7) == 0) {   // absolute: must be the same router (its own port)
+            uint32_t i; uint16_t pt; if (!up_url(ctl, i, pt, s.path) || i != g.ip) continue;
+            s.port = pt;
+        } else if (ctl[0] == '/') s.path = ctl;
+        else { size_t sl = bpath.rfind('/'); s.path = (sl == std::string::npos ? std::string("/") : bpath.substr(0, sl + 1)) + ctl; }
+        found.push_back({s, rank});
+    }
+    std::stable_sort(found.begin(), found.end(), [](const C& x, const C& y) { return x.rank < y.rank; });
+    for (auto& c : found) g.svcs.push_back(c.s);
+    if (g.svcs.empty()) { why = "no WAN connection service"; return false; }
+    g.local = up_local_toward(g.ip, g.port);   // the adapter the route to the router uses (several adapters)
+    if (!g.local) { why = "no local address toward the router"; return false; }
+    return true;
+}
+// One SOAP action: 0 done, > 0 the router's UPnP errorCode, -1 no answer, -2 an HTTP error without one.
+int up_soap(const UpIgd& g, const UpSvc& sv, const char* action, const std::string& args, std::string& resp, uint64_t deadline) {
+    uint16_t port = sv.port ? sv.port : g.port;
+    std::string body = "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+                       "<s:Body><u:" + std::string(action) + " xmlns:u=\"" + sv.type + "\">" + args + "</u:" + action + "></s:Body></s:Envelope>\r\n";
+    std::string req = "POST " + sv.path + " HTTP/1.1\r\nHost: " + up_hostport(g.ip, port) + "\r\nContent-Type: text/xml; charset=\"utf-8\"\r\n"
+                      "SOAPAction: \"" + sv.type + "#" + action + "\"\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\nUser-Agent: Windows UPnP/1.1 client/1.0\r\n\r\n" + body;
+    int st = up_http(g.ip, port, req, resp, deadline);
+    if (st == 200) return 0;
+    if (!st) return -1;
+    std::string code = up_tag(resp, "errorCode");
+    return code.empty() ? -2 : std::max(1, std::atoi(code.c_str()));
+}
+std::string up_map_args(int port, uint32_t local, int lease) {
+    return "<NewRemoteHost></NewRemoteHost><NewExternalPort>" + std::to_string(port) + "</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>" + std::to_string(port) +
+           "</NewInternalPort><NewInternalClient>" + up_ip_str(local) + "</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>MGS2 co-op</NewPortMappingDescription>"
+           "<NewLeaseDuration>" + std::to_string(lease) + "</NewLeaseDuration>";
+}
+std::string up_port_args(int port) { return "<NewRemoteHost></NewRemoteHost><NewExternalPort>" + std::to_string(port) + "</NewExternalPort><NewProtocol>UDP</NewProtocol>"; }
+// AddPortMapping with lease 7200, or 0 when the router takes only permanent ones (725). *lease_out.
+int up_add(const UpIgd& g, const UpSvc& sv, int port, int* lease_out, uint64_t deadline) {
+    std::string resp; int lease = 7200;
+    int r = up_soap(g, sv, "AddPortMapping", up_map_args(port, g.local, lease), resp, deadline);
+    if (r == 725) { lease = 0; r = up_soap(g, sv, "AddPortMapping", up_map_args(port, g.local, lease), resp, deadline); }
+    if (lease_out) *lease_out = lease;
+    return r;
+}
+int up_del_on(const UpIgd& g, const UpSvc& sv, int port, uint64_t deadline) { std::string resp; return up_soap(g, sv, "DeletePortMapping", up_port_args(port), resp, deadline); }
+// GetExternalIPAddress: ip is a checked address, or "" (none, not IPv4, or 0.0.0.0: not connected).
+int up_external(const UpIgd& g, const UpSvc& sv, std::string& ip, uint64_t deadline) {
+    std::string resp; ip.clear();
+    int r = up_soap(g, sv, "GetExternalIPAddress", "", resp, deadline);
+    if (!r) ip = up_ext_norm(up_tag(resp, "NewExternalIPAddress"));
+    return r;
+}
+std::string up_code_str(int r) { return r == -1 ? std::string("no answer") : r == -2 ? std::string("HTTP error") : std::to_string(r); }
+// 718 (ConflictInMappingEntry): who has the port. A mapping to this PC (some routers answer 718 even
+// for the same client), or a permanent "MGS2 co-op" one (left behind by a copy that died on a router
+// that takes only permanent mappings, before this PC's address changed), is deleted so the add can be
+// tried again; true then. A live mapping of another PC is left alone.
+bool up_reclaim(const UpIgd& g, const UpSvc& sv, int port, uint64_t deadline) {
+    std::string resp;
+    int r = up_soap(g, sv, "GetSpecificPortMappingEntry", up_port_args(port), resp, deadline);
+    if (r) { up_log("upnp: port %d conflict: GetSpecificPortMappingEntry %s", port, up_code_str(r).c_str()); return false; }
+    std::string client = up_tag(resp, "NewInternalClient"), desc = up_tag(resp, "NewPortMappingDescription"), lease = up_tag(resp, "NewLeaseDuration");
+    bool mine = client == up_ip_str(g.local), stale = desc == "MGS2 co-op" && !lease.empty() && std::atoi(lease.c_str()) == 0;
+    up_log("upnp: port %d is mapped to %s (\"%s\", lease %s): %s", port, up_clean(client, 40).c_str(), up_clean(desc, 40).c_str(), up_clean(lease, 12).c_str(),
+           mine ? "this PC: deleting it" : stale ? "a permanent MGS2 co-op mapping left behind: deleting it" : "another PC: leaving it");
+    if (!mine && !stale) return false;
+    r = up_del_on(g, sv, port, deadline);
+    return r == 0 || r == 714;
+}
+// Discovery + descriptions: the gateways found (a reply per LOCATION), adapters' gateways first.
+std::vector<UpIgd> up_find(uint64_t deadline, int* replies, int* adapters, std::string& why, int* gateways = nullptr) {
+    auto locals = up_locals();
+    if (adapters) *adapters = static_cast<int>(locals.size());
+    auto reps = up_discover(std::min(deadline, GetTickCount64() + 2200), locals);
+    if (replies) *replies = static_cast<int>(reps.size());
+    if (gateways) { *gateways = 0; for (auto& r : reps) *gateways += r.rank < 2; }
+    std::vector<UpIgd> out;
+    if (reps.empty()) { why = "no router answered"; return out; }
+    for (auto& r : reps) {
+        if (GetTickCount64() >= deadline || up_abort()) break;
+        UpIgd g; std::string w;
+        if (up_describe(r, g, std::min(deadline, GetTickCount64() + 1500), w)) out.push_back(std::move(g));
+        else { why = w; up_log("upnp: %s: %s", up_clean(r.location, 96).c_str(), w.c_str()); }
+    }
+    return out;
+}
+// Worker-only state: the gateway holding the mapping; deletes the router did not take yet.
+UpIgd g_upw_igd; int g_upw_mapped = 0, g_upw_lease = 0; uint64_t g_upw_renew = 0; bool g_upw_ext_retry = false;
+struct UpPend { UpIgd g; int port = 0, tries = 0; uint64_t next = 0; };
+std::vector<UpPend> g_upw_pend;
+void up_pub_pending() { UpLock l; g_up.pending = static_cast<int>(g_upw_pend.size()); }
+void up_publish(int phase, int port, int code, const std::string& ext, const UpIgd* g, const std::string& err) {
+    UpLock l;
+    g_up.phase = phase; g_up.port = port; g_up.code = code; g_up.ext_ip = ext; g_up.last_error = err;
+    g_up.mapped_port = g_upw_mapped; g_up.lease = g_upw_lease; g_up.op_ms = GetTickCount64(); g_up.pending = static_cast<int>(g_upw_pend.size());
+    if (g) { g_up.router = up_hostport(g->ip, g->port); g_up.friendly = g->friendly; g_up.service = g->svc() ? g->svc()->type : ""; g_up.control = g->svc() ? g->svc()->path : ""; }
+}
+void up_pend_add(const UpIgd& g, int port) {
+    if (!g.svc() || !port) return;
+    for (auto& p : g_upw_pend) if (p.g.ip == g.ip && p.port == port) return;
+    if (g_upw_pend.size() >= 8) return;
+    UpPend p; p.g = g; p.port = port; p.next = GetTickCount64() + 10000;
+    g_upw_pend.push_back(p); up_pub_pending();
+}
+void up_pend_cancel(uint32_t ip, int port) {   // a new mapping of that port on that gateway: its old delete must not remove it
+    size_t n = g_upw_pend.size();
+    g_upw_pend.erase(std::remove_if(g_upw_pend.begin(), g_upw_pend.end(), [&](const UpPend& p) { return p.g.ip == ip && p.port == port; }), g_upw_pend.end());
+    if (g_upw_pend.size() != n) up_pub_pending();
+}
+// The pending deletes that are due (all of them, one try each, at game exit): 10 / 30 / 90 s apart.
+void up_pend_run(bool now_all) {
+    static const uint64_t kGap[] = {30000, 90000, 90000};   // after try 1, 2, 3 (the first try is 10 s after the failed delete; a 4th failure gives up)
+    for (size_t i = 0; i < g_upw_pend.size();) {
+        UpPend& p = g_upw_pend[i];
+        uint64_t now = GetTickCount64();
+        if (!now_all && now < p.next) { ++i; continue; }
+        int r = up_del_on(p.g, *p.g.svc(), p.port, now + 1500);
+        ++p.tries;
+        bool gone = r == 0 || r == 714, give_up = !gone && (now_all || p.tries >= 4);
+        if (gone || give_up) {
+            up_log("upnp: port %d UDP on %s: %s (try %d)", p.port, up_hostport(p.g.ip, p.g.port).c_str(),
+                   gone ? (r == 0 ? "closed" : "it was gone already") : ("still mapped, giving up (" + up_code_str(r) + ")").c_str(), p.tries);
+            if (gone) { UpLock l; ++g_up.deletes; }
+            g_upw_pend.erase(g_upw_pend.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        p.next = now + kGap[std::min(p.tries, 3) - 1];
+        up_log("upnp: port %d UDP on %s: delete failed (%s), trying again in %llu s", p.port, up_hostport(p.g.ip, p.g.port).c_str(), up_code_str(r).c_str(),
+               static_cast<unsigned long long>((p.next - now) / 1000));
+        ++i;
+    }
+    up_pub_pending();
+}
+void up_open(int port) {
+    struct Cur { explicit Cur(int p) { g_upw_cur = p; } ~Cur() { g_upw_cur = 0; } } cur(port);
+    uint64_t t0 = GetTickCount64(), deadline = t0 + 5000;
+    std::vector<UpIgd> igds;
+    if (g_upw_igd.ip && !g_upw_igd.svcs.empty()) igds.push_back(g_upw_igd);   // the last gateway first (fast re-host); a failure rediscovers
+    std::string why; int replies = -1, adapters = 0, last = 0; bool rediscovered = false;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (igds.empty() && !rediscovered) { igds = up_find(deadline, &replies, &adapters, why); rediscovered = true; }
+        for (auto& g : igds) {
+            if (GetTickCount64() >= deadline || up_abort()) break;
+            g.local = up_local_toward(g.ip, g.port);   // again on every open: DHCP or Wi-Fi / Ethernet may have changed it
+            if (!g.local) { why = "no local address toward the router"; continue; }
+            // a connected service (a real external address) first: GetExternalIPAddress on each
+            struct C { size_t i; std::string ext; };
+            std::vector<C> cs;
+            for (size_t i = 0; i < g.svcs.size() && GetTickCount64() < deadline; ++i) { std::string e; up_external(g, g.svcs[i], e, std::min(deadline, GetTickCount64() + 1000)); cs.push_back({i, e}); }
+            std::stable_sort(cs.begin(), cs.end(), [](const C& a, const C& b) { return !a.ext.empty() && b.ext.empty(); });
+            for (size_t k = 0; k < cs.size(); ++k) {
+                if (GetTickCount64() >= deadline || up_abort()) break;
+                size_t i = cs[k].i; const UpSvc& sv = g.svcs[i];
+                g.pick = static_cast<int>(i);
+                int lease = 0, r = up_add(g, sv, port, &lease, deadline);
+                if (r == 718 && up_reclaim(g, sv, port, deadline)) r = up_add(g, sv, port, &lease, deadline);
+                if (r == 0) {
+                    std::string ext; int er = up_external(g, sv, ext, std::min(GetTickCount64() + 1500, t0 + 6000));   // its own time after the add
+                    bool later = false; for (size_t q = k + 1; q < cs.size(); ++q) later |= !cs[q].ext.empty();
+                    if (ext.empty() && later) {   // this service is not the connected one: the next is
+                        up_log("upnp: port %d mapped on %s (%s) but it has no external address: trying the next service", port, up_hostport(g.ip, g.port).c_str(), sv.type.c_str());
+                        up_del_on(g, sv, port, std::min(deadline, GetTickCount64() + 1000));
+                        continue;
+                    }
+                    up_pend_cancel(g.ip, port);
+                    g_upw_igd = g; g_upw_mapped = port; g_upw_lease = lease; g_upw_renew = lease ? GetTickCount64() + static_cast<uint64_t>(lease) * 500 : 0;
+                    g_upw_ext_retry = ext.empty();
+                    bool cg = up_not_public(ext);
+                    up_log("upnp: port %d UDP open on %s (%s, %s), for %s, lease %d s, external address %s%s (%llu ms)", port, up_hostport(g.ip, sv.port).c_str(),
+                           g.friendly.empty() ? "-" : g.friendly.c_str(), sv.type.c_str(), up_ip_str(g.local).c_str(), lease,
+                           ext.empty() ? (er ? ("unknown, error " + up_code_str(er)).c_str() : "none (not connected?)") : up_mask(ext).c_str(), cg ? " (not public: CGNAT / double NAT)" : "",
+                           static_cast<unsigned long long>(GetTickCount64() - t0));
+                    { UpLock l; ++g_up.opens; }
+                    up_publish(cg ? UP_CGNAT : UP_OPEN, port, 0, ext, &g, "");
+                    return;
+                }
+                up_log("upnp: AddPortMapping %d on %s (%s): %s", port, up_hostport(g.ip, sv.port).c_str(), sv.type.c_str(), up_code_str(r).c_str());
+                if (r == 718) {   // ConflictInMappingEntry: the port is mapped to another PC
+                    { UpLock l; ++g_up.fails; }
+                    up_publish(UP_REFUSED, port, 718, "", &g, "conflict: the port is mapped to another client");
+                    return;
+                }
+                if (r != -1 || !last) last = r;
+            }
+        }
+        if (rediscovered || GetTickCount64() >= deadline || up_abort()) break;
+        igds.clear();   // the remembered gateway failed: look again
+    }
+    if (up_abort()) {   // the game exits, or hosting stopped / changed port: nothing was mapped
+        up_log("upnp: opening port %d stopped (%llu ms)", port, static_cast<unsigned long long>(GetTickCount64() - t0));
+        up_publish(UP_IDLE, 0, 0, "", nullptr, "");
+        return;
+    }
+    { UpLock l; ++g_up.fails; }
+    if (igds.empty()) {
+        bool none = replies == 0;
+        up_log("upnp: %s (%d adapters, %d replies, %llu ms)", none ? "no router answered" : why.c_str(), adapters, replies, static_cast<unsigned long long>(GetTickCount64() - t0));
+        up_publish(none ? UP_NOROUTER : UP_NOSERVICE, port, 0, "", nullptr, none ? "no router answered" : why);
+    } else if (last == -1 || last == 0) {
+        up_log("upnp: the router did not answer the mapping request (%llu ms)", static_cast<unsigned long long>(GetTickCount64() - t0));
+        up_publish(UP_NOANSWER, port, -1, "", &igds.front(), "no answer to AddPortMapping");
+    } else {
+        up_publish(UP_REFUSED, port, last, "", &igds.front(), "AddPortMapping error " + up_code_str(last));
+    }
+}
+void up_delete(bool exiting) {
+    if (!g_upw_mapped) return;
+    int port = g_upw_mapped;
+    const UpSvc* sv = g_upw_igd.svc();
+    int r = sv ? up_del_on(g_upw_igd, *sv, port, GetTickCount64() + 1500) : -1;
+    bool gone = r == 0 || r == 714, retry = !gone && sv && !exiting;
+    up_log("upnp: port %d UDP closed on %s: %s", port, up_hostport(g_upw_igd.ip, g_upw_igd.port).c_str(),
+           r == 0 ? "done" : r == 714 ? "it was gone already" : (up_code_str(r) + (retry ? " (trying again later)" : g_upw_lease ? " (the lease runs out by itself)" : " (it stays on the router)")).c_str());
+    if (retry) up_pend_add(g_upw_igd, port);
+    if (gone) { UpLock l; ++g_up.deletes; }
+    g_upw_mapped = 0; g_upw_lease = 0; g_upw_renew = 0; g_upw_ext_retry = false;
+    up_publish(UP_IDLE, 0, 0, "", nullptr, "");
+}
+void up_renew() {
+    const UpSvc* sv = g_upw_igd.svc();
+    int lease = 0, r = sv ? up_add(g_upw_igd, *sv, g_upw_mapped, &lease, GetTickCount64() + 3000) : -1;
+    if (r == 0) {
+        g_upw_lease = lease; g_upw_renew = lease ? GetTickCount64() + static_cast<uint64_t>(lease) * 500 : 0;
+        up_log("upnp: port %d lease renewed (%d s)", g_upw_mapped, lease);
+        UpLock l; ++g_up.renews; g_up.lease = lease;
+        return;
+    }
+    up_log("upnp: renewing port %d failed (%s): opening it again", g_upw_mapped, up_code_str(r).c_str());
+    int port = g_upw_mapped;
+    up_pend_add(g_upw_igd, port);   // the old gateway's mapping goes unless the new open lands on the same gateway (up_pend_cancel)
+    g_upw_mapped = 0; g_upw_igd = UpIgd{};
+    up_open(port);
+}
+void up_probe() {
+    uint64_t t0 = GetTickCount64(), deadline = t0 + 5000;
+    UpProbe p; std::string why;
+    auto igds = up_find(deadline, &p.replies, &p.adapters, why, &p.gateways);
+    p.found = p.replies > 0;
+    for (auto& g : igds) {
+        p.router = up_hostport(g.ip, g.port); p.server = g.server; p.friendly = g.friendly;
+        for (size_t i = 0; i < g.svcs.size() && GetTickCount64() < deadline; ++i) {
+            std::string ext; int r = up_external(g, g.svcs[i], ext, deadline);
+            p.service = g.svcs[i].type; p.control = g.svcs[i].path; p.service_ok = true;
+            if (r == 0 && !ext.empty()) { p.ip_ok = true; p.ip_masked = up_mask(ext); p.cgnat = up_not_public(ext); break; }
+            why = "GetExternalIPAddress: " + (r == 0 ? std::string("no address (not connected)") : up_code_str(r));
+        }
+        if (p.ip_ok) break;
+    }
+    if (!p.ip_ok) p.error = why;
+    p.ms = GetTickCount64() - t0;
+    up_log("upnp: probe: %d adapters, %d replies (%d from a gateway), router %s (%s), service %s, control %s, external address %s%s (%llu ms)%s%s", p.adapters, p.replies, p.gateways,
+           p.router.empty() ? "-" : p.router.c_str(), p.friendly.empty() ? "-" : p.friendly.c_str(), p.service.empty() ? "-" : p.service.c_str(),
+           p.control.empty() ? "-" : p.control.c_str(), p.ip_ok ? p.ip_masked.c_str() : "not obtained", p.cgnat ? " (not public)" : "",
+           static_cast<unsigned long long>(p.ms), p.error.empty() ? "" : ": ", p.error.c_str());
+    UpLock l; g_up.probe = p; g_up.probe_running = false; ++g_up.probe_done;
+}
+DWORD WINAPI up_worker(LPVOID) {
+    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
+    uint32_t gen_done = 0, probe_seen = 0;
+    for (;;) {
+        WaitForSingleObject(g_up_wake, 1000);
+        int want; uint32_t gen, probe; bool exiting;
+        { UpLock l; want = g_up.want_port; gen = g_up.want_gen; probe = g_up.probe_req; exiting = g_up.exiting; }
+        if (g_upw_mapped && (want != g_upw_mapped || exiting)) up_delete(exiting);
+        if (exiting) {   // game exit: the deletes still pending get one try each now, nothing new starts
+            if (!g_upw_pend.empty()) up_pend_run(true);
+            if (probe != probe_seen) { probe_seen = probe; UpLock l; g_up.probe_running = false; ++g_up.probe_done; }
+            { UpLock l; if (g_up.phase == UP_OPENING) g_up.phase = UP_IDLE; }   // an open the game asked for just before it quit: never started
+            continue;
+        }
+        if (want && gen != gen_done) {
+            gen_done = gen;
+            if (g_upw_mapped == want) { std::string ext; { UpLock l; ext = g_up.ext_ip; } up_publish(up_not_public(ext) ? UP_CGNAT : UP_OPEN, want, 0, ext, &g_upw_igd, ""); }
+            else up_open(want);
+        } else if (!want) gen_done = gen;
+        if (g_upw_mapped && g_upw_renew && GetTickCount64() >= g_upw_renew) up_renew();
+        if (g_upw_mapped && g_upw_ext_retry && g_upw_igd.svc()) {   // the add worked but the address did not come: once more
+            g_upw_ext_retry = false;
+            std::string ext; int er = up_external(g_upw_igd, *g_upw_igd.svc(), ext, GetTickCount64() + 1500);
+            up_log("upnp: external address, second try: %s", !ext.empty() ? (up_mask(ext) + (up_not_public(ext) ? " (not public: CGNAT / double NAT)" : "")).c_str()
+                                                                           : er ? ("error " + up_code_str(er)).c_str() : "none");
+            if (!ext.empty()) up_publish(up_not_public(ext) ? UP_CGNAT : UP_OPEN, g_upw_mapped, 0, ext, &g_upw_igd, "");
+        }
+        if (!g_upw_pend.empty()) up_pend_run(false);
+        if (probe != probe_seen) { probe_seen = probe; up_probe(); }
+    }
+    return 0;
+}
+void up_start_thread() {
+    if (g_up_thread || g_up_exited) return;
+    g_up_wake = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    HANDLE t = g_up_wake ? CreateThread(nullptr, 0, up_worker, nullptr, 0, nullptr) : nullptr;
+    if (t) { CloseHandle(t); g_up_thread = true; logf("upnp: worker started"); }
+    else logf("upnp: no worker thread (error %lu): UPnP is off", GetLastError());
+}
+void up_flush_log() {
+    if (!g_up_thread) return;
+    std::vector<std::string> lines;
+    { UpLock l; lines.swap(g_up.log); }
+    for (auto& s : lines) logf("%s", s.c_str());
+}
+// Game exit (the game's quit flag): the worker deletes the mapping and any pending delete; the game
+// waits up to 1.5 s for it. Called at the frame start (upnp_tick) and at the three end-of-frame quit
+// checks (hooked_frame), as the main loop exits right after its own quit check.
+void upnp_exit_check() {
+    if (g_up_exited || !g_upnp_on || !quit_requested()) return;
+    g_up_exited = true;
+    if (!g_up_thread) return;
+    { UpLock l; g_up.exiting = true; g_up.want_port = 0; ++g_up.want_gen; }
+    uint64_t t0 = GetTickCount64(); bool held;
+    do {
+        { UpLock l; held = g_up.mapped_port != 0 || g_up.phase == UP_OPENING || g_up.pending > 0; }
+        if (held) { SetEvent(g_up_wake); Sleep(20); }
+    } while (held && GetTickCount64() - t0 < 1500);
+    up_flush_log();
+    logf("upnp: game exit: %s (%llu ms)", held ? "the mapping may stay until its lease ends" : "no mapping left", static_cast<unsigned long long>(GetTickCount64() - t0));
+}
+// Game thread, every frame start (session_tick): the wanted port, the exit, the worker's log lines.
+void upnp_tick() {
+    up_flush_log();
+    if (!g_upnp_on || g_up_exited) return;
+    if (quit_requested()) { upnp_exit_check(); return; }
+    int port = std::atoi(g_lobby_port.c_str());
+    bool hosting = port > 0 && port <= 65535 &&
+                   (g_lobby_state == 1 || ((g_lobby_state == 3 || g_lobby_state == 4) && g_ls_role == 1) || (g_session && g_ls_role == 1) ||
+                    (g_rj.role == 1 && g_rejoin_on && !g_ls_role && !main_menu_idle()));   // the host's rejoin listens in game (not on the title)
+    int want = hosting ? port : 0;
+    static int last_want = 0;
+    if (want != last_want) {
+        if (want && !g_up_thread) up_start_thread();
+        if (g_up_thread) {
+            UpLock l;
+            g_up.want_port = want; ++g_up.want_gen;
+            if (want && g_up.mapped_port != want) { g_up.phase = UP_OPENING; g_up.port = want; g_up.code = 0; g_up.ext_ip.clear(); }
+        }
+        if (g_up_thread) SetEvent(g_up_wake);
+        if (want || last_want) logf("upnp: %s port %d", want ? "hosting: open" : "hosting stopped: close", want ? want : last_want);
+        last_want = want;
+    }
+}
+// The co-op panel's UPnP lines (lobby_draw): the host while it waits for a player. The public address
+// is shown here, on the host's own screen, and nowhere else (masked on a same-PC test copy,
+// "bginput 1", as the test tools take screenshots of it).
+bool upnp_panel_lines(std::string& l1, std::string& l2, bool& bad) {
+    if (!g_upnp_on || !g_up_thread || g_lobby_state != 1) return false;
+    int phase, port, code; std::string ext;
+    { UpLock l; phase = g_up.phase; port = g_up.port; code = g_up.code; ext = g_up.ext_ip; }
+    char a[64], b[64]; a[0] = b[0] = 0; bad = true;
+    switch (phase) {
+    case UP_OPENING: std::snprintf(a, sizeof a, "UPNP: OPENING PORT %d...", port); bad = false; break;
+    case UP_OPEN:
+        std::snprintf(a, sizeof a, "UPNP: PORT %d OPEN - GIVE YOUR FRIEND", port);
+        std::snprintf(b, sizeof b, "YOUR PUBLIC IP: %s%s", ext.empty() ? "UNKNOWN" : g_bginput ? up_mask(ext).c_str() : ext.c_str(), !ext.empty() && g_bginput ? " (TEST)" : "");
+        bad = false; break;
+    case UP_CGNAT: std::snprintf(a, sizeof a, "UPNP: YOUR ISP SHARES YOUR ADDRESS"); std::snprintf(b, sizeof b, "(CGNAT) - USE TAILSCALE"); break;
+    case UP_NOROUTER: std::snprintf(a, sizeof a, "UPNP: NO ROUTER ANSWERED"); std::snprintf(b, sizeof b, "FORWARD UDP %d OR USE TAILSCALE", port); break;
+    case UP_NOSERVICE: std::snprintf(a, sizeof a, "UPNP: ROUTER HAS NO PORT CONTROL"); std::snprintf(b, sizeof b, "FORWARD UDP %d OR USE TAILSCALE", port); break;
+    case UP_NOANSWER: std::snprintf(a, sizeof a, "UPNP: ROUTER DID NOT ANSWER"); std::snprintf(b, sizeof b, "FORWARD UDP %d OR USE TAILSCALE", port); break;
+    case UP_REFUSED:
+        std::snprintf(a, sizeof a, "UPNP: ROUTER REFUSED (%d)", code);
+        if (code == 718) std::snprintf(b, sizeof b, "PORT %d IS SET FOR ANOTHER PC", port);
+        else std::snprintf(b, sizeof b, "FORWARD UDP %d OR USE TAILSCALE", port);
+        break;
+    default: return false;
+    }
+    l1 = a; l2 = b;
+    return true;
+}
+void upnp_register(coopbridge::Server& s) {
+    // upnp.state: the worker's view (the external address masked: first two octets).
+    s.Register("upnp.state", [](const Value&) {
+        Value v = Value::object();
+        UpLock l;
+        v.set("enabled", g_upnp_on); v.set("thread", g_up_thread);
+        v.set("phase", std::string(kUpPhase[std::clamp(g_up.phase, 0, 7)])); v.set("port", g_up.port); v.set("code", g_up.code);
+        v.set("wantPort", g_up.want_port); v.set("mappedPort", g_up.mapped_port); v.set("lease", g_up.lease); v.set("pendingDeletes", g_up.pending);
+        v.set("externalIp", up_mask(g_up.ext_ip)); v.set("externalIpObtained", !g_up.ext_ip.empty()); v.set("cgnat", up_not_public(g_up.ext_ip));
+        v.set("router", g_up.router); v.set("friendlyName", g_up.friendly); v.set("serviceType", g_up.service); v.set("controlUrl", g_up.control);
+        v.set("error", g_up.last_error); v.set("opens", static_cast<double>(g_up.opens)); v.set("renews", static_cast<double>(g_up.renews));
+        v.set("deletes", static_cast<double>(g_up.deletes)); v.set("fails", static_cast<double>(g_up.fails));
+        v.set("opAgoMs", static_cast<double>(g_up.op_ms ? GetTickCount64() - g_up.op_ms : 0));
+        Value p = Value::object(); const UpProbe& q = g_up.probe;
+        p.set("seq", static_cast<double>(g_up.probe_done)); p.set("running", g_up.probe_running);
+        p.set("routerFound", q.found); p.set("serviceFound", q.service_ok); p.set("adapters", q.adapters); p.set("replies", q.replies); p.set("gatewayReplies", q.gateways);
+        p.set("router", q.router); p.set("server", q.server); p.set("friendlyName", q.friendly); p.set("serviceType", q.service); p.set("controlUrl", q.control);
+        p.set("externalIpObtained", q.ip_ok); p.set("externalIp", q.ip_masked); p.set("cgnat", q.cgnat); p.set("error", q.error); p.set("ms", static_cast<double>(q.ms));
+        v.set("probe", p);
+        return v;
+    });
+    // upnp.probe {}: discovery + GetExternalIPAddress on the worker (no mapping). Returns at once with
+    // the probe's number; poll upnp.state until probe.seq reaches it (~5 s at most).
+    s.Register("upnp.probe", [](const Value&) {
+        Value v = Value::object();
+        if (!g_upnp_on) { v.set("started", false); v.set("error", "upnp 0 in the config"); return v; }
+        up_start_thread();
+        if (!g_up_thread) { v.set("started", false); v.set("error", "no worker thread"); return v; }
+        UpLock l;
+        if (g_up.probe_running) { v.set("started", false); v.set("error", "a probe is running"); v.set("seq", static_cast<double>(g_up.probe_done + 1)); return v; }
+        g_up.probe_running = true; ++g_up.probe_req;
+        v.set("started", true); v.set("seq", static_cast<double>(g_up.probe_done + 1));
+        SetEvent(g_up_wake);
+        return v;
+    });
+}
+
 // Start of every frame (hooked_frame, before the hold point; held frames too).
 void session_tick() {
     uint64_t now = GetTickCount64();
+    upnp_tick();   // the host's router port (UPnP worker), the exit, its log lines
     if (g_bye_left > 0 && now - g_bye_last >= 100) {
         session_send_bye(); g_bye_last = now;
         if (--g_bye_left == 0 && !g_session) session_disconnect();
@@ -22231,10 +23079,10 @@ void hooked_frame() {
     }
     if (!g_ls_role) pad_gate_sync();   // no session: the game's own window gate (see padgate)
     if (g_ls_role) {
-        if (stall_frame()) { session_quit_check(); return; }   // test knob ls.stall
+        if (stall_frame()) { session_quit_check(); upnp_exit_check(); return; }   // test knob ls.stall
         ls_epoch_begin();
         pad_gate_sync();   // lockstep running: the pad update runs on every tick on both copies (see padgate)
-        if (ls_hold_frame()) { banner_held(); session_quit_check(); return; }   // this tick cannot run yet: nothing below runs this frame; the hold banner (render only; its Present can block a vblank) first, then the quit flag again (BYE) last, as the loop's quit check 0xF970 runs right after
+        if (ls_hold_frame()) { banner_held(); session_quit_check(); upnp_exit_check(); return; }   // this tick cannot run yet: nothing below runs this frame; the hold banner (render only; its Present can block a vblank) first, then the quit flag again (BYE) last, as the loop's quit check 0xF970 runs right after
     } else if (g_boss_fight_ovr >= 0 && at<unsigned char*>(kPlayerWorkRva)) {
         boss_fight_override("the first player (no session)");   // test (boss.fight) without lockstep
     }
@@ -22278,6 +23126,7 @@ void hooked_frame() {
     ULONGLONG now = GetTickCount64();
     g_self_progress_ms = now;
     session_quit_check();   // the loop exits right after its quit check: BYE now
+    upnp_exit_check();      // and the router port (after the BYE: it may wait up to 1.5 s)
     bool second = now - g_last_ms >= 1000;
     if (second) { g_last_ms = now; lat_minute(); }
     sample(second);
@@ -22335,6 +23184,7 @@ DWORD WINAPI worker(LPVOID) {
     register_methods(server);
     register_net_methods(server);
     register_ls_methods(server);
+    upnp_register(server);
     net_load_config(dir);
     { void lobby_prefs_load(const std::wstring&); lobby_prefs_load(dir); }
     if (g_ls_role) g_fixed_time = true;   // lockstep needs one clock step per tick
