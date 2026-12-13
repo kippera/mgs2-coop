@@ -12121,6 +12121,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "simjitter %d", &v) == 1) { g_netsim.jitter_ms = std::max(0, v); sim_init(); }
         else if (std::sscanf(line, "camfollow %d", &v) == 1) { g_cam_follow_p2 = v != 0; g_cam_follow_mode = v; }
         else if (chat_config_line(line)) {}   // chatkey / chatmod / chatpreset (see "chat")
+        else if (float fc = 0; std::sscanf(line, "fpscap %f", &fc) == 1) { extern double g_fps_cap; g_fps_cap = fc > 1.0f ? fc : 0.0; }   // test knob (this copy): frames no faster than this per second (see fps_cap_wait)
         else if (std::sscanf(line, "bginput %d", &v) == 1 && v) {
             g_bginput = true;   // also: keep the window-active flag set every frame (see hooked_frame)
             // Two copies on one PC: the pad update (0x0AC160) only runs when the window-active
@@ -23235,8 +23236,25 @@ void c7_wrap() {
     }
 }
 
+// Test knob "fpscap F" (this copy's config only, not shared; 0 = off): this copy's frames start no
+// faster than F per second, on an accumulating QPC schedule (a stall longer than 4 frames restarts it).
+// Purpose: a same-PC test guest at 59.94 like the owner's friend's display, so the guest runs a little
+// slower than the host's 60.00 frame limiter as in real sessions (the delay controller's drift case).
+double g_fps_cap = 0;
+int64_t g_fps_next = 0;
+uint64_t g_fps_waits = 0;
+void fps_cap_wait() {
+    if (g_fps_cap <= 1.0) return;
+    const int64_t f = qpc_freq(), per = static_cast<int64_t>(static_cast<double>(f) / g_fps_cap);
+    int64_t now = qpc_now();
+    if (!g_fps_next || now - g_fps_next > per * 4) g_fps_next = now;
+    if (now < g_fps_next) ++g_fps_waits;
+    while ((now = qpc_now()) < g_fps_next) { if (g_fps_next - now > f / 500) Sleep(1); else YieldProcessor(); }
+    g_fps_next += per;
+}
 void hooked_frame() {
-    g_tick_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);   // the actor pass runs on this thread (readwait: only its polls are looked at)
+    g_tick_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    fps_cap_wait();   // test knob fpscap (off by default)   // the actor pass runs on this thread (readwait: only its polls are looked at)
     if (g_cam_follow_mode == 7) { cam6_wrap_p2(); if (g_p2) c7_wrap(); }
     cam6_restore();
     if (g_cam_follow_mode == 6) cam6_wrap_p2();
