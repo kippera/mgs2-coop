@@ -7429,7 +7429,11 @@ struct BossSide { bool ok; float x, z; uint64_t st; unsigned char *ctl, *body, *
 // since: g_ls_T of the last switch (logs, bridge); upd / upd_at: the boss's hooked updates counted in
 // this record and that count at the last switch (the hold: g_ls_T stands still outside lockstep, e.g.
 // a local P2 or after lockstep gave up); p2*: P2's last-seen non-null control / bones / camera.
-struct BossTgt { uint8_t who = 1; uint32_t since = 0, upd = 0, upd_at = 0; unsigned char *p2ctl = nullptr, *p2bones = nullptr, *p2cam = nullptr; };
+// Fatman only (fatsoft, see fatman_hold): mag: his magazine [W+0x23F4] at the last update's entry (-1: none
+// yet); shot_upd: upd of the last update after which it had dropped (a shot); adv: updates in a row the
+// other player passed boss_pick's distance test; hold: the last FatHold (0xFF: none; for the change log).
+struct BossTgt { uint8_t who = 1; uint32_t since = 0, upd = 0, upd_at = 0; unsigned char *p2ctl = nullptr, *p2bones = nullptr, *p2cam = nullptr;
+                 int32_t mag = -1; uint32_t shot_upd = 0, adv = 0; uint8_t hold = 0xFF; };
 // margin: absolute; frac: a further part of the current target's distance (Vamp's 25%; 0 adds exactly 0.0f);
 // maxof: the larger of the two instead of their sum (Solidus: max(2000, 25%))
 struct BossRule { float margin; uint32_t hold; float frac = 0.0f; bool maxof = false; };
@@ -7443,10 +7447,11 @@ uint64_t g_bn_calls[BN_COUNT], g_bn_p2[BN_COUNT], g_bn_switches[BN_COUNT], g_bn_
 uint64_t g_bn_gone = 0, g_bn_gun_p2 = 0, g_bn_obs_p2 = 0;   // P2-gone re-points; Olga's gun / sight helper updates run with P2's view
 bool g_bn_logged[BN_COUNT];
 int g_bn_logs = 0;
+int g_fat_hold_logs = 0;   // fatsoft: Fatman's hold-change lines (own cap, so they never use up the switch lines')
 void boss_reset() {   // from squad_reset (P2 spawn, epoch start); the log limits too, so both copies log the same lines
     g_boss_tgt.clear(); g_boss_sub.clear(); g_boss_ctx_who = 1;
     for (auto& b : g_bn_logged) b = false;
-    g_bn_logs = 0;
+    g_bn_logs = 0; g_fat_hold_logs = 0;
 }
 
 unsigned char* bones_of(unsigned char* body) { return body ? *reinterpret_cast<unsigned char**>(body) : nullptr; }
@@ -7748,11 +7753,18 @@ void boss_p2_gone() {
 // this update (boss_pick; force1: P1 at once, Vamp's shadow pin), the switch log and the counters.
 // from: the target before this update (the caller's switch fixes). Called with P2 present, outside
 // every exchange; pos: the boss's x / y / z (sim floats).
-int boss_choose(int bn, unsigned char* w, const BossRule& rule, const float* pos, bool free, bool force1, const BossSide (&s)[3], uint32_t state, int& from) {
+// The boss's record, made on its first call (fresh: free to switch at once). A caller that needs the
+// record before boss_choose (Fatman's fatsoft rule) takes it here and passes free || fresh itself.
+BossTgt& boss_record(unsigned char* w, const BossRule& rule, bool& fresh) {
     auto it = g_boss_tgt.find(w);
-    bool fresh = it == g_boss_tgt.end();
+    fresh = it == g_boss_tgt.end();
     BossTgt& r = fresh ? g_boss_tgt[w] : it->second;
     if (fresh) { r.who = 1; r.since = g_ls_T - rule.hold; r.upd = 0; r.upd_at = 0u - rule.hold; }   // free to switch at once
+    return r;
+}
+int boss_choose(int bn, unsigned char* w, const BossRule& rule, const float* pos, bool free, bool force1, const BossSide (&s)[3], uint32_t state, int& from) {
+    bool fresh;
+    BossTgt& r = boss_record(w, rule, fresh);
     ++g_bn_calls[bn];
     from = r.who;
     free = free || fresh;
@@ -7799,7 +7811,8 @@ void boss_first_log(int bn, const float* q, bool free, uint32_t state) {
 // 17 / 18 / 19: 0x36CC20 (hang-stomp, 0x37827B), 0x36CF20 (0x378315), 0x36C690 (0x37832A), 0x36C930
 // (0x378349), else 0x36DF60 (normal, 0x378303 / 0x3783F9; init 0x377C1C). Hold (not free) while: a
 // behaviour runs ([W+0x8CD0] != 0), the 16-tick push ([W+0x238C] > 0: set 0x36FFD2, counted down
-// 0x37020C), a reaction think, brain mode 1, or a burst ([W+0x23F4] rounds > 0, dec at 0x376B86) in a
+// 0x37020C), a reaction think, brain mode 1, or (fatsoft 0 only: [W+0x23F4] is his magazine, not a burst;
+// fatsoft holds on the burst [W+0x8CDC] / a recent shot and adds soft points, see fatman_hold) [W+0x23F4] > 0 in a
 // firing action [W+0x410] (dword; jump table 0x379548): 9, 0xA (0x3696D0 fires too: added to the design's
 // list), 0xB, 0xC, 0xD, 0xE, 0x17, 0x19, 0x1A, 0x29, 0x2B. No pointer to a player object is stored in W
 // (fatman.md, scan); the value caches (last-known +0x24A0, timers +0x2450 / +0x244C / +0x2474, route
@@ -7814,6 +7827,11 @@ void boss_first_log(int bn, const float* q, bool free, uint32_t state) {
 // Left per copy (pre-existing, fatman.md hazard 1): the voice chooser's main-view frustum / LOS
 // (0x3741A0 / 0x3751B0) sets the firing window [W+0x8CD8]; the "boss" fingerprint part may show it.
 SafetyHookInline g_fatman_hook;
+// fatsoft (shared setting, default on; sim hook bit SH_FATSOFT, needs Fatman's update hook): Fatman's
+// target decision points (see fatman_hold): the firing hold reads the burst [W+0x8CDC] / a recent shot, not
+// the magazine [W+0x23F4], and a quiet mid-behaviour update is a decision point once the other player has
+// been the better target for kFatSoft updates in a row. Off: the old rule (fatman_free_old).
+bool g_fat_soft = true;
 constexpr BossRule kFatmanRule{1500.0f, 180};   // INFERRED values (design A.3; tune live)
 uint64_t g_bn_fat_bit41 = 0;   // bit 41 cleared on a dropped player
 bool fatman_hooked() { return static_cast<bool>(g_fatman_hook); }
@@ -7822,7 +7840,7 @@ uint32_t fatman_think(unsigned char* w) {   // the RVA of the think override [W+
     uint64_t t = *reinterpret_cast<uint64_t*>(w + 0x558), b = reinterpret_cast<uint64_t>(g_base);
     return t > b && t - b < 0x1000000 ? static_cast<uint32_t>(t - b) : 0;
 }
-bool fatman_free(unsigned char* w) {
+bool fatman_free_old(unsigned char* w) {   // the rule before fatsoft (g_fat_soft off)
     auto i32 = [w](uint32_t o) { return *reinterpret_cast<int32_t*>(w + o); };
     if (i32(0x8CD0) != 0 || i32(0x238C) > 0 || i32(0x8CC4) == 1) return false;
     switch (fatman_think(w)) { case 0x36CC20: case 0x36CF20: case 0x36C690: case 0x36C930: return false; default: break; }
@@ -7831,6 +7849,80 @@ bool fatman_free(unsigned char* w) {
         default: break;
     }
     return true;
+}
+// fatsoft (see g_fat_soft; run7 f2: P2 at 2500 against P1's ~6000 for 18 s and no switch, because no
+// update was free: decision points came only at a behaviour's first update ([W+0x8CD0] == 0), his
+// behaviours run 250..700 updates, and the boundaries in the window were held). VERIFIED in text.asm
+// (fat_diag.md): [W+0x23F4] is his 20-round magazine (shot 0x376AC0 needs it non-zero 0x376AF5, takes one
+// per shot 0x376B86, refilled to 0x14 at 0x373F26 / 0x36A3A9 / 0x37BDA9 ...), so the old test "rounds > 0
+// in a firing action" was just "a firing action", and a boundary after any shooting behaviour was held
+// (the action [W+0x410] is still the previous behaviour's: the dispatcher 0x153FC0 runs before the brain).
+// The burst counter is [W+0x8CDC] (set 0x368B4F / 0x369D78 / 0x36B0D6 / 0x37BDBD / 0x37CB25, counted
+// down 0x368BA3 / 0x369DB1 / 0x36B156 / 0x37C076 / 0x37CC05); the states that fire on frame tests only
+// (0xE, 0xD, 0x19, 0xA, 0xC, 0x2B) show a shot as a magazine drop, so "a shot in the last kFatShotGap
+// updates" covers them (bursts fire every 3rd update: 0x368B6E..0x368B85, 0x37C05C).
+// Holds (no switch): MODE1 brain mode [W+0x8CC4] == 1 (reaction / knock-down), THINK a reaction think,
+// PUSH [W+0x238C] > 0, FIRE a firing action with a burst left or a recent shot. Hard point (FREE): none of
+// those and step [W+0x8CD0] == 0 (a behaviour's first update; behaviour 1 "decide" while it waits). Soft
+// point: mid-behaviour (step != 0) in mode 0, not a firing or bomb-placement action (0x12..0x15), no
+// recent shot (else SHOT / BOMB), and the other player passed boss_pick's test on each of the last
+// kFatSoft updates (r.adv). The behaviour's plan (route node +0x8C8C, bomb record +0x8C60) stays; the
+// perception follows the new target at once and his next behaviour plans against it. All sim values.
+constexpr uint32_t kFatSoft = 90, kFatShotGap = 45;   // INFERRED values (fat_diag.md 4.3; tune live)
+enum FatHold : uint8_t { FH_FREE, FH_STEP, FH_MODE1, FH_THINK, FH_PUSH, FH_FIRE, FH_SHOT, FH_BOMB, FH_COUNT };
+const char* const kFatHoldNames[FH_COUNT] = {"FREE", "STEP", "MODE1", "THINK", "PUSH", "FIRE", "SHOT", "BOMB"};
+bool fat_fire_action(int32_t a) {
+    switch (a) { case 0x9: case 0xA: case 0xB: case 0xC: case 0xD: case 0xE: case 0x17: case 0x19: case 0x1A: case 0x29: case 0x2B: return true; default: return false; }
+}
+// read-only (the bridge calls it too); r: the record (nullptr: none, no shot known)
+FatHold fatman_hold(unsigned char* w, const BossTgt* r) {
+    auto i32 = [w](uint32_t o) { return *reinterpret_cast<int32_t*>(w + o); };
+    bool shot = r && r->upd - r->shot_upd < kFatShotGap;
+    int32_t act = i32(0x410);
+    bool fire = fat_fire_action(act);
+    if (i32(0x8CC4) == 1) return FH_MODE1;
+    switch (fatman_think(w)) { case 0x36CC20: case 0x36CF20: case 0x36C690: case 0x36C930: return FH_THINK; default: break; }
+    if (i32(0x238C) > 0) return FH_PUSH;
+    if (fire && (i32(0x8CDC) > 0 || shot)) return FH_FIRE;
+    if (i32(0x8CD0) == 0) return FH_FREE;          // hard point
+    if (fire || shot) return FH_SHOT;               // mid-behaviour: a soft point only when quiet
+    if (act >= 0x12 && act <= 0x15) return FH_BOMB; // bomb placement (0x367DD0 / 0x368080 / 0x368350): let it finish
+    return FH_STEP;
+}
+// the bridge's / first log's "free": a hard point (fatsoft) or the old rule
+bool fatman_free(unsigned char* w) {
+    if (!g_fat_soft) return fatman_free_old(w);
+    auto it = g_boss_tgt.find(w);
+    return fatman_hold(w, it == g_boss_tgt.end() ? nullptr : &it->second) == FH_FREE;
+}
+// once per update with P2 present, before boss_choose (r.upd not advanced yet): the shot tracking, the
+// adv count, the hold and its change line; returns this update's free (hard or soft point)
+bool fatman_decide(unsigned char* w, BossTgt& r, bool fresh, const BossSide (&s)[3], const float* q) {
+    auto i32 = [w](uint32_t o) { return *reinterpret_cast<int32_t*>(w + o); };
+    int32_t mag = i32(0x23F4);
+    if (fresh) r.shot_upd = r.upd - kFatShotGap;               // no shot known
+    else if (r.mag >= 0 && mag < r.mag) r.shot_upd = r.upd - 1; // 0x376B86 ran in the last update (a refill only raises it)
+    r.mag = mag;
+    int cur = r.who == 2 ? 2 : 1, oth = 3 - cur;
+    auto d = [&](int k) { float x = s[k].x - q[0], z = s[k].z - q[2]; return std::sqrt(x * x + z * z); };
+    bool better = s[oth].ok && (!s[cur].ok || d(oth) + kFatmanRule.margin < d(cur));   // boss_pick's test (Fatman: frac 0)
+    r.adv = better ? std::min<uint32_t>(r.adv + 1, 1u << 20) : 0;
+    FatHold h = fatman_hold(w, &r);
+    bool soft = h == FH_STEP && i32(0x8CC4) == 0 && r.adv >= kFatSoft;
+    if (h != r.hold) {
+        if (g_fat_hold_logs < 200) {
+            ++g_fat_hold_logs;
+            logf("bossnear: fatman hold %s -> %s: step %d beh %d phase %d mode %d action %X burst %d mag %d push %d think %06X adv %u, d1 %d d2 %d, tick %u",
+                 r.hold < FH_COUNT ? kFatHoldNames[r.hold] : "-", kFatHoldNames[h], i32(0x8CD0), i32(0x8CCC), i32(0x8CC8), i32(0x8CC4), i32(0x410), i32(0x8CDC), mag,
+                 i32(0x238C), fatman_think(w), r.adv, s[1].ctl ? static_cast<int>(d(1)) : -1, s[2].ctl ? static_cast<int>(d(2)) : -1, g_ls_T);
+        }
+        r.hold = h;
+    }
+    if (soft && r.upd - r.upd_at >= kFatmanRule.hold && g_bn_logs < 299) {   // 299: room left for the switch line (bn_log's cap is 300)
+        ++g_bn_logs;   // the switch line follows in boss_choose (boss_pick's checks are the same as `better`'s, so it switches)
+        logf("bossnear: fatman soft decision point: step %d beh %d action %X adv %u (tick %u)", i32(0x8CD0), i32(0x8CCC), i32(0x410), r.adv, g_ls_T);
+    }
+    return h == FH_FREE || soft;
 }
 void boss_clear_bit41(int who) {   // status bit 41 of a player Fatman no longer targets (P1 live, P2 its saved copy)
     constexpr uint64_t b41 = 1ull << 41;
@@ -7846,9 +7938,14 @@ void hooked_fatman(unsigned char* w) {
     boss_first_log(BN_FATMAN, q, free, static_cast<uint32_t>(*reinterpret_cast<int32_t*>(w + 0x410)));
     if (!g_p2 || !q) { if (!g_p2) boss_drop_record(BN_FATMAN, w); g_fatman_hook.call<void>(w); return; }
     BossSide s[3]; boss_sides(s);
+    if (g_fat_soft) {   // fatsoft: the record first (shot / adv tracking), then the hard or soft point
+        bool fresh;
+        BossTgt& r = boss_record(w, kFatmanRule, fresh);
+        free = fatman_decide(w, r, fresh, s, q) || fresh;
+    }
     int from = 1;
     int who = boss_choose(BN_FATMAN, w, kFatmanRule, q, free, false, s, static_cast<uint32_t>(*reinterpret_cast<int32_t*>(w + 0x410)), from);
-    if (who != from) boss_clear_bit41(from);
+    if (who != from) { boss_clear_bit41(from); if (auto it = g_boss_tgt.find(w); it != g_boss_tgt.end()) it->second.adv = 0; }
     if (who == 2) { ++g_bn_p2[BN_FATMAN]; boss_view_in(true, BX_BODYHIT); }
     g_fatman_hook.call<void>(w);
     if (who == 2) boss_view_out(true);   // INFERRED: an actor is not freed inside its own update (as the guards' records)
@@ -8931,6 +9028,15 @@ Value bossnear_value() {
         w.set("think", hex6(fatman_think(f)));
         w.set("action", static_cast<double>(*reinterpret_cast<int32_t*>(f + 0x410)));
         w.set("step", static_cast<double>(*reinterpret_cast<int32_t*>(f + 0x8CD0)));
+        auto fi = [f](uint32_t o) { return static_cast<double>(*reinterpret_cast<int32_t*>(f + o)); };
+        w.set("beh", fi(0x8CCC)); w.set("phase", fi(0x8CC8)); w.set("mode", fi(0x8CC4)); w.set("burst", fi(0x8CDC)); w.set("mag", fi(0x23F4)); w.set("push", fi(0x238C));
+        {
+            auto it = g_boss_tgt.find(f);
+            const BossTgt* r = it == g_boss_tgt.end() ? nullptr : &it->second;
+            w.set("hold", std::string(kFatHoldNames[fatman_hold(f, r)]));
+            w.set("adv", static_cast<double>(r ? r->adv : 0));
+            w.set("soft", g_fat_soft);
+        }
         v.set("fatman", w);
     }
     if (auto* p = boss_live(0x3F80A0)) {
@@ -11474,6 +11580,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "flashalign %d", &v) == 1) { extern bool g_flash_align; g_flash_align = v != 0; }   // shared (sim setting): line up the lightning-flash emitters at tick 21 (see flash_align)
         else if (std::sscanf(line, "rng2early %d", &v) == 1) { extern bool g_r2_early; g_r2_early = v != 0; }   // shared (sim setting): the effect-RNG reseeds also in ticks 0..20, from the host's tick-0 value (see rng2early)
         else if (std::sscanf(line, "olgaseed %d", &v) == 1) { extern bool g_olga_seed; g_olga_seed = v != 0; }   // shared (sim setting): Olga's updates outside a lockstep tick run on an agreed effect RNG (see olgaseed)
+        else if (std::sscanf(line, "fcstamp %d", &v) == 1) { extern bool g_fc_stamp; g_fc_stamp = v != 0; }   // shared (sim setting): Solidus' load-time frame-counter stamps set to the epoch's base (see fcstamp)
+        else if (std::sscanf(line, "fatsoft %d", &v) == 1) { extern bool g_fat_soft; g_fat_soft = v != 0; }   // shared (sim setting): Fatman's fixed firing hold and mid-behaviour decision points (see fatsoft)
         else if (std::sscanf(line, "olgadiag %d", &v) == 1) { extern int g_olga_diag; g_olga_diag = v; }   // diagnostic (this copy's log only): Olga's decision state (see olga_diag_tick)
         else if (std::sscanf(line, "soldiag %d", &v) == 1) { extern int g_sol_diag; g_sol_diag = v; }   // diagnostic (this copy's log only): Solidus' decision words and what he reads as the player (see sol_diag_tick)
         else if (std::sscanf(line, "olgadump %d", &v) == 1) { extern int g_olga_dump; g_olga_dump = v; }   // diagnostic (this copy's file only, needs olgadiag): Olga's work for the first N ticks of an epoch (see olga_dump_tick)
@@ -12148,6 +12256,15 @@ bool g_r2_early = true;
 // node history w+0x1500 / +0x1508) run on a value both copies compute (session nonce, epoch, the
 // count of such updates), and the copy's own value is put back after. See olga_seed_in.
 bool g_olga_seed = true;
+// fcstamp (shared setting, default on; sim hook bit SH_FCSTAMP, no hook): Solidus' init 0x56D300 (from his
+// ctor 0x56EE20 at 0x56EE92) stamps the frame counter [0x17DBC78] into W+0x1778 (0x56D65D / 0x56D663) and
+// W+0x176C (0x56D756 / 0x56D760) while the stage loads, before the epoch's frame-counter hand-over, so each
+// copy kept its own load-time value (run7 f7: host 11748, guest 11493). His opening exit 0x56ACB0
+// (fc - [W+0x1778] > 360) and the 571750 picks 0x571A93 / 0x571C4D (fc - [W+0x176C] > 180) then fired on
+// different ticks (run7: guest left the opening at tick 105, the host would at ~360: desync at 107; run6's
+// 3-frame gap split at 358/359). Both copies set both stamps to the epoch's shared base g_ls_frame0 at the
+// same point before tick 0 (see fc_stamp_align).
+bool g_fc_stamp = true;
 // olgadiag (config, per copy, logging only, default 1): Olga's decision state per tick (see olga_diag_tick).
 int g_olga_diag = 1;
 // olgadump N (config, per copy, default 450): Olga's whole work and the pointer bases for her first N
@@ -14511,7 +14628,7 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
              SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_FLASHALIGN = 0x80000, SH_P2HATCH = 0x100000, SH_VOICESYNC = 0x200000,
-             SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000 };
+             SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000, SH_FCSTAMP = 0x1000000, SH_FATSOFT = 0x2000000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -14557,6 +14674,8 @@ int sim_hook_mask() {
     if (g_r2_mid) m |= SH_RNG2LEVEL | SH_RNG2ACTOR | SH_RNG2EARLY;   // rng2early: the same mid hook, no hook of its own
     if (olga_hooked()) m |= SH_OLGASEED;   // olgaseed: Olga's update hook (seeds only outside lockstep ticks)
     m |= SH_FLASHALIGN;   // no hook: this build has flash_align
+    m |= SH_FCSTAMP;      // no hook: this build has fc_stamp_align
+    if (fatman_hooked()) m |= SH_FATSOFT;   // fatsoft: Fatman's update hook (the rule runs in hooked_fatman)
     if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook) m |= SH_P2HATCH;   // see "P2 opens the hatches"
     if (bossnear_hooked() && !cam_wraps_objects()) m |= SH_BOSSNEAR;   // all or nothing: one bit cannot describe a partial set; no per-copy camera wrap (see "bosses target either player")
     if (g_vpos_hook && g_vq_hook && g_vput_hook && g_alloc_hook) m |= SH_VOICESYNC;   // the allocator hook: a line started in the tick; the ring guard (see voicesync)
@@ -14576,7 +14695,8 @@ void sim_hooks_agree() {
                            {SH_BOSSNEAR, "bossnear", &g_boss_near, false}, {SH_FLASHALIGN, "flashalign", &g_flash_align, false},
                            {SH_P2HATCH, "p2hatch", &g_p2_hatch, false},
                            {SH_VOICESYNC, "voicesync", &g_voice_sync, false},
-                           {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false}};
+                           {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false},
+                           {SH_FCSTAMP, "fcstamp", &g_fc_stamp, false}, {SH_FATSOFT, "fatsoft", &g_fat_soft, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -14592,9 +14712,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d, fcstamp %d, fatsoft %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0, g_fc_stamp ? 1 : 0, g_fat_soft ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -14604,7 +14724,7 @@ const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
         {"delay", 'i', &g_ls_delay, false}, {"hostdelay", 'i', &g_ls_delay_host, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
         {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"twinretire", 'b', &g_twin_retire, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false}, {"flashalign", 'b', &g_flash_align, false},
-        {"rng2early", 'b', &g_r2_early, false}, {"olgaseed", 'b', &g_olga_seed, false},
+        {"rng2early", 'b', &g_r2_early, false}, {"olgaseed", 'b', &g_olga_seed, false}, {"fcstamp", 'b', &g_fc_stamp, false}, {"fatsoft", 'b', &g_fat_soft, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"modelguard", 'b', &g_model_guard, false}, {"lookbudget", 'i', &g_look_budget, false}, {"cachereserve", 'i', &g_cache_reserve, false},
@@ -17369,6 +17489,20 @@ void input_epoch_log() {
          g_analog_agree ? 1 : 0, static_cast<unsigned long long>(g_analog_fixes), g_pad_gate ? 1 : 0, window_active() ? "active" : "NOT active");
     voice_log_epoch(g_ls_epoch - 1);
 }
+// fcstamp (see g_fc_stamp): Solidus' two load-time frame-counter stamps W+0x176C / W+0x1778 set to the
+// epoch's shared base g_ls_frame0, on both copies before tick 0 (host: at its epoch start, right after it
+// takes g_ls_frame0; guest: in ls_guest_apply, right after it takes the host's frame counter). boss_live
+// only reads the actor lists. A Solidus built inside lockstep ticks (equal fc on both) is not there yet: no-op.
+void fc_stamp_align(const char* side) {
+    if (!g_fc_stamp) return;
+    unsigned char* w = boss_live(0x568D50);
+    if (!w) return;
+    auto* a = reinterpret_cast<uint32_t*>(w + 0x176C);
+    auto* b = reinterpret_cast<uint32_t*>(w + 0x1778);
+    logf("fcstamp: epoch %u (%s): Solidus W+0x176C %u, W+0x1778 %u -> %u (fc %u, opening bit %d)", g_ls_epoch, side, *a, *b, g_ls_frame0,
+         at<uint32_t>(0x17DBC78), (*reinterpret_cast<uint32_t*>(w + 0x1644) & 0x10000000) ? 1 : 0);
+    *a = g_ls_frame0; *b = g_ls_frame0;
+}
 void ls_epoch_begin() {
     if (g_ls_delay < 1) g_ls_delay = 1;   // also when it arrived through the shared settings (the guest's delay; the host's may be 0)
     g_ls_delay_host = host_delay();
@@ -17422,6 +17556,7 @@ void ls_epoch_begin() {
             } else if (g_ls_role == 1) {
                 g_ls_clock0 = at<unsigned char*>(kStateBlockPtrRva) ? *reinterpret_cast<uint32_t*>(state_block() + 0x138) : 0;
                 g_ls_frame0 = at<uint32_t>(0x17DBC78);
+                fc_stamp_align("host");   // fcstamp: Solidus' load-time stamps = g_ls_frame0 (the guest does the same in ls_guest_apply)
                 g_ls_rng2 = at<uint32_t>(0x98AE08);
                 g_ls_world = ls_world(g_ls_area);
                 g_ls_have_clock0 = true;
@@ -17457,6 +17592,7 @@ void ls_guest_apply() {
         *reinterpret_cast<uint32_t*>(state_block() + 0x138) = g_ls_clock0;
         logf("lockstep: guest frame counter %u -> host's %u", at<uint32_t>(0x17DBC78), g_ls_frame0);
         at<uint32_t>(0x17DBC78) = g_ls_frame0;
+        fc_stamp_align("guest");   // fcstamp: Solidus' load-time stamps = the host's g_ls_frame0 (as the host did at its epoch start)
         logf("lockstep: guest effect RNG %08X -> host's %08X", at<uint32_t>(0x98AE08), g_ls_rng2);
         at<uint32_t>(0x98AE08) = g_ls_rng2;
         logf("lockstep: guest clock set to the host's %u", g_ls_clock0);

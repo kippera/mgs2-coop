@@ -133,6 +133,8 @@ def main():
                         desc += f" | near P2: ray {rs.index(rn)} who {rn.get('who', 0):.0f} pos {fmt(bpos)}"
             elif o is not None:
                 desc = f"{k} who {o.get('who', 0):.0f} since {o.get('since', 0):.0f} free {o.get('free')} state {o.get('state', o.get('step', o.get('think')))} pos {fmt(o.get('pos'))}"
+                if "hold" in o:   # Fatman (fatsoft): the hold reason, the other player's run of better updates, brain words
+                    desc += f" hold {o.get('hold')} adv {o.get('adv', 0):.0f} beh {o.get('beh', 0):.0f}/{o.get('phase', 0):.0f}/{o.get('mode', 0):.0f} act {o.get('action', 0):.0f} burst {o.get('burst', 0):.0f} mag {o.get('mag', 0):.0f}"
                 objs.append(o)
                 if o.get("who") == 2: seen_p2[0 if lbl == "host" else 1] = True
                 if lbl == "host": bpos = o.get("pos")
