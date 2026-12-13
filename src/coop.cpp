@@ -15817,8 +15817,8 @@ void lobby_tick() {   // pad post hook, every frame
     lobby_apply_load();
     lobby_input();
 }
-void lobby_text(int x, int y, int r, int g, int b, const char* s) {
-    reinterpret_cast<void (*)(int, int, int, int)>(g_base + 0x77970)(1, x, y, 0);   // flags & 3: 0 left, 1 right, 2 centred
+void lobby_text(int x, int y, int r, int g, int b, const char* s, int align = 0) {
+    reinterpret_cast<void (*)(int, int, int, int)>(g_base + 0x77970)(1, x, y, align);   // flags & 3: 0 left, 1 right, 2 centred (the game's own text is 512 wide: 0x5C7380 centres at x 0x100)
     reinterpret_cast<void (*)(int, int, int, int, int)>(g_base + 0x77940)(1, r, g, b, 0x80);
     reinterpret_cast<void (*)(const char*, ...)>(g_base + 0x777A0)("%s", s);
 }
@@ -15894,7 +15894,7 @@ void lobby_draw() {
             lobby_text(20, 202, 0x80, 0x60, 0x40, g_end_msg.c_str());
             if (!g_end_msg2.empty()) lobby_text(20, 218, 0x80, 0x70, 0x50, g_end_msg2.c_str());
         }
-        if (menumsg) lobby_text(20, 234, 0x70, 0x80, 0x80, menumsg);
+        if (menumsg) lobby_text(256, 234, 0x70, 0x80, 0x80, menumsg, 2);   // centred (owner, 2026-12-13)
         if (toastmsg) {
             lobby_text(20, 250, 0x80, 0x80, 0x60, g_toast.c_str());
         } else if (syncmsg) {
