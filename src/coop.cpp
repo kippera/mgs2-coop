@@ -3020,13 +3020,16 @@ unsigned char* p2_missile() {   // P2's missile ([0x16E8950] in P2's saved globa
 // [0x1552088], P1). Mid-hook at 0x521593 (the player update's call to its control routine 0x0730D0,
 // after the player's own step logic): each player adds a push away from the other player to its own
 // step (control +0x10/+0x18) before the engine integrates it and runs the wall check. Pure function
-// of simulation state, the same on both copies.
+// of simulation state, the same on both copies. With bump on (below, the default) the push is replaced:
+// the players pass through each other and collide 1 keeps only P2's spawn step-aside (p2_age() < 60);
+// collide 0 turns every push off, the step-aside too. The full push (blocking) needs bump 0.
 bool g_collide = true;
 float g_collide_r = 450.0f;   // body half-width is 286; melee reach is short, so keep it tight
 SafetyHookMid g_collide_mid;
 void door_brake(unsigned char* w, unsigned char* p1w);   // a player waiting at an area exit (see "Door brake")
+extern int g_bump;
 void collide_push(unsigned char* w, unsigned char* p1w) {
-    if (!g_collide) return;
+    if (!g_collide || (g_bump && p2_age() >= 60)) return;   // bump: only the spawn step-aside (a coincident P2 would stay inside P1)
     unsigned char* c = w + 0x60;
     unsigned char* o = (w == g_p2 ? p1w : g_p2) + 0x60;
     if ((*reinterpret_cast<uint32_t*>(c + 0x44) & 0x100) || (*reinterpret_cast<uint32_t*>(o + 0x44) & 0x100)) return;
@@ -3046,8 +3049,162 @@ void collide_push(unsigned char* w, unsigned char* p1w) {
     reinterpret_cast<float*>(c + 0x10)[0] += ux * push;
     reinterpret_cast<float*>(c + 0x18)[0] += uz * push;
 }
+// ---- players pass through each other and stumble on contact (bump) ---------------------------------
+// The game's own bump (see bump_research1/2): every player submits a touch collider at work+0xA30
+// (type 0x11000080: class 0x80, attacker list; half 160/400/160; flags bit 38; callback 0x540E20) at
+// 0x522EE2..0x522EFF, guards a target-list touch at A+0x1230. The hit manager (0x785C0 -> 0x795F0) tests
+// attackers against targets only, so P1's touch never meets P2's: the players never bump in vanilla code,
+// and the mod's push (collide) made them block each other on stairs and in doorways. A player's touch
+// meeting a guard's runs 0x540E20, which (gates: status & 0x301000001B680, [w+0x1418] == [w+0x1458],
+// [w+0xC90] & 0x1000000, the held object) ORs into [w+0x142C] 0x10 | side (status bit 43 set, bit 35
+// clear: moving, an upper-body flinch) or 0x20 | front 0x100 / back 0x200 | side 0x40 / 0x80 (a full-body
+// stumble); the hit manager has set the touch's +0xA8 bit 0x80 (= work+0xAD8). The player's reaction
+// 0x526F80 (called at 0x52272B, later in the same player update as this hook) then enters the bump action
+// 0x5373F0 (0x5278C8..0x5279ED: the game's motion, voice and, after a full stumble, its own 32-tick
+// re-arm [w+0x13DE] = 0x20); the guard plays its stagger 0x166B20.
+// bump (shared setting, default 2; sim hook bit SH_BUMP, it runs in the collide mid hook 0x521593):
+// 0 off (the collide push as before); 1 the player who runs into the other reacts; 2 the player run
+// into reacts too, as a guard does (when the other closed in at bumpv or faster). With bump on the
+// collide push is off (pass-through; with collide 1 only P2's spawn step-aside remains).
+// In each player's own update (its globals live: P2's run swapped in), at the hook: contact = the box
+// test of its next position (pos + step) against the other player's position, |dx|, |dz| <= bumpr
+// (default 210 = player touch 160 + guard touch 50, the player-vs-guard contact distance) and
+// |dy| <= 800. A per-player latch lets only an apart -> overlap onset act (released after 10 updates
+// apart at bumpr + 60), and the onset is used up even when nothing reacts, so overlapping players
+// (passing, standing inside each other) never bump again. At an onset, with u the unit vector to the
+// other, a_k = own step . u, a_o = the other's last recorded step . -u, v = a_k + a_o (the closing
+// speed): the player reacts as the runner when a_k >= 8 and v >= bumpv, as the one run into (bump 2)
+// when a_o >= bumpv and v >= bumpv. So following each other on stairs (v ~ 0; a faster partner
+// overtaking closes only at the speed difference), placements, teleports and spawns never bump. The
+// other player must be touchable as recorded in its own last update (the vanilla touch submit gates
+// below, not dying 0x8000, not in a locker 0x80): vanilla needs both touches live. It then needs
+// the vanilla gates (touch submit: re-arm [w+0x13DE] <= 0, status & 0x3640, stance [w+0x13D0] != 2,
+// [w+0xC90] & 0x1000000; callback: status & 0x301000001B680 (scripted walk 0x2000, dying 0x8000, ...),
+// [w+0x1418] == [w+0x1458]; no body hit pending [w+0x878] & 1 (the damage path comes first); no guard
+// contact pending [w+0xAD8] & 0x80 (the reaction takes one contact a tick); not already in 0x5373F0)
+// and the mod's own: the vanilla bump branch (0x5278DF..0x52794B) puts the item (0x57C020 & 0x40 ->
+// 0x534530) and the weapon (0x57B2C0 & 0xC -> 0x534490) away and drops the held body or guard [w+0xA20],
+// so no player reacts while holding one [w+0xA20], and the one run into (role 2: it did nothing) does
+// not react with a weapon or item out either; (not on the dummy pad (status bit 41), no load
+// [0x1540058], no scripted scene, P1's pad 0 not locked ([0x167D734] & 0x103), the bumpcool ticks
+// since its last mod bump, P2 built 120 updates ago, neither control hidden (+0x44 & 0x100), shared
+// room bits (+0xC4)). Then it writes what 0x540E20 and the hit manager would have left: [w+0x142C] |=
+// the flags (direction from the game's own atan2 helper 0xAF460, its angle-difference rules 0xAEEE0 /
+// 0xAEF00) and [w+0xAD8] |= 0x80; the game's reaction does the rest. Not done: the equipment touch
+// handler [w+0x1450] (it expects a guard's collider) and the "push" effect 0x6EDA0 of the moving case.
+// Inputs: positions, steps, statuses, work fields, the shared settings and this per-player latch /
+// cooldown state (reset at each epoch start and P2 spawn: squad_reset), all simulation state, the same
+// on both copies at the same point of each player's update; the reaction itself is vanilla code in that
+// player's update (its pad-slot write is P2's through p2_index_mid, as for a guard bump today).
+int g_bump = 2;
+float g_bump_v = 15.0f;     // minimum closing speed (units per tick; a run is about 25)
+int g_bump_cool = 90;       // updates before the same player can be bumped by the other again
+float g_bump_r = 210.0f;    // contact half-sum on x and z
+struct BumpState { uint32_t epoch = 0xFFFFFFFFu; bool have = false, contact = true, touch = false; int apart = 0, cool = 0; float step[2] = {}; };
+BumpState g_bump_st[2];
+uint64_t g_bump_onsets[2] = {}, g_bump_hits[2] = {}, g_bump_gated[2] = {}, g_bump_slow[2] = {};
+struct BumpLast { uint32_t epoch = 0, tick = 0; int k = -1, role = 0; uint32_t flags = 0; float ak = 0, ao = 0; const char* gate = ""; };
+BumpLast g_bump_last;
+int g_bump_logs = 0;
+extern uint32_t g_ls_epoch, g_ls_T;
+bool scene_active();
+void bump_reset() { for (auto& b : g_bump_st) b = BumpState{}; g_bump_logs = 0; }   // from squad_reset (P2 spawn, epoch start)
+// whether player w (its globals live) would submit its touch now (0x522E9F..0x522EE0) and is not dying
+// (0x8000) or in a locker (0x80): recorded in its own update for the other player's onset test
+bool bump_touchable(unsigned char* w) {
+    uint64_t st = at<uint64_t>(0x1552098);
+    return *reinterpret_cast<int16_t*>(w + 0x13DE) <= 0 && !(st & 0x3640) && *reinterpret_cast<int16_t*>(w + 0x13D0) != 2 &&
+           !(*reinterpret_cast<uint64_t*>(w + 0xC90) & 0x1000000) && !(st & 0x8080);
+}
+// the flags word [[w+off]+0x10] of the weapon (0xBC8, 0x57B2C0) or item (0xBA0, 0x57C020) object; 0 without one
+uint32_t bump_equip(unsigned char* w, uint32_t off) {
+    auto o = *reinterpret_cast<unsigned char**>(w + off);
+    return o ? *reinterpret_cast<uint32_t*>(o + 0x10) : 0;
+}
+// why player w (k: 0 P1, 1 P2; its globals live; role 1 ran in, 2 was run into) cannot react now (nullptr: it can)
+const char* bump_gate(unsigned char* w, int k, unsigned char* ow, int role) {
+    uint64_t st = at<uint64_t>(0x1552098);
+    const BumpState& O = g_bump_st[k ^ 1];
+    if (!(O.have && O.epoch == g_ls_epoch && O.touch)) return "other not touchable";
+    if (*reinterpret_cast<int16_t*>(w + 0x13DE) > 0) return "re-arm";                       // 0x522E9F: the touch is not submitted
+    if (st & 0x3640) return "status 3640";                                                   // 0x522EBA
+    if (*reinterpret_cast<int16_t*>(w + 0x13D0) == 2) return "stance 2";                    // 0x522EC9
+    if (*reinterpret_cast<uint64_t*>(w + 0xC90) & 0x1000000) return "stumbling";            // 0x522ED3 / 0x540E6A
+    if (st & 0x301000001B680ULL) return "status";                                            // 0x540E3D
+    if (*reinterpret_cast<uint32_t*>(w + 0x1418) != *reinterpret_cast<uint32_t*>(w + 0x1458)) return "motion set";   // 0x540E58
+    if (*reinterpret_cast<uint64_t*>(w + 0xA20)) return "holding";                          // 0x527920 would drop it (covers 0x540E7D's held test)
+    if (role == 2 && (bump_equip(w, 0xBC8) & 0xC)) return "weapon out";                    // 0x5278F3: would put the weapon away
+    if (role == 2 && (bump_equip(w, 0xBA0) & 0x40)) return "item out";                     // 0x5278DF: would put the item away
+    if (*reinterpret_cast<unsigned char*>(w + 0x878) & 1) return "hit";                     // 0x526FF0: the damage path first
+    if (*reinterpret_cast<unsigned char*>(w + 0xAD8) & 0x80) return "pending";              // a guard contact waits for 0x5278C8 this update
+    if (*reinterpret_cast<uint64_t*>(w + 0xC60) == reinterpret_cast<uint64_t>(g_base + 0x5373F0)) return "in bump";
+    if (st & (1ULL << 41)) return "dummy pad";
+    if (at<uint32_t>(0x1540058)) return "load";
+    if (scene_active()) return "scene";
+    if (k == 0 && (at<uint32_t>(0x167D734) & 0x103)) return "pad locked";
+    if (g_bump_st[k].cool > 0) return "cooldown";
+    return nullptr;
+}
+void bump_check(unsigned char* w, unsigned char* p1w) {
+    if (!g_bump) return;
+    int k = w == g_p2 ? 1 : 0;
+    unsigned char* ow = k ? p1w : g_p2;
+    BumpState& B = g_bump_st[k];
+    if (B.epoch != g_ls_epoch) { B = BumpState{}; B.epoch = g_ls_epoch; }   // a new epoch starts "in contact": no onset from the first look
+    auto* cp = reinterpret_cast<float*>(w + 0x60); auto* op = reinterpret_cast<float*>(ow + 0x60);
+    auto* s = reinterpret_cast<float*>(w + 0x70);   // step x +0, z +8 (control +0x10 / +0x18)
+    B.step[0] = s[0]; B.step[1] = s[2]; B.have = true; B.touch = bump_touchable(w);
+    if (B.cool > 0) --B.cool;
+    const BumpState& O = g_bump_st[k ^ 1];
+    float so[2] = {0.0f, 0.0f};
+    if (O.have && O.epoch == g_ls_epoch) { so[0] = O.step[0]; so[1] = O.step[1]; }
+    auto u32 = [](unsigned char* p) { return *reinterpret_cast<uint32_t*>(p); };
+    // not comparable now: stay "in contact" (no onset when it ends while they overlap)
+    if (p2_age() < 120 || (u32(w + 0xA4) & 0x100) || (u32(ow + 0xA4) & 0x100) || (u32(w + 0x124) & u32(ow + 0x124)) == 0) { B.contact = true; B.apart = 0; return; }
+    float dx = op[0] - (cp[0] + s[0]), dz = op[2] - (cp[2] + s[2]), dy = std::fabs(op[1] - cp[1]);
+    bool over = std::fabs(dx) <= g_bump_r && std::fabs(dz) <= g_bump_r && dy <= 800.0f;
+    bool close_by = std::fabs(dx) <= g_bump_r + 60.0f && std::fabs(dz) <= g_bump_r + 60.0f && dy <= 860.0f;
+    bool onset = false;
+    if (over) { onset = !B.contact; B.contact = true; B.apart = 0; }
+    else if (close_by) B.apart = 0;
+    else if (B.contact && ++B.apart >= 10) { B.contact = false; B.apart = 0; }
+    if (!onset) return;
+    ++g_bump_onsets[k];
+    float ux = op[0] - cp[0], uz = op[2] - cp[2], d = std::sqrt(ux * ux + uz * uz);
+    if (d < 1.0f) { ++g_bump_slow[k]; return; }
+    ux /= d; uz /= d;
+    float ak = s[0] * ux + s[2] * uz, ao = -(so[0] * ux + so[1] * uz);
+    float v = ak + ao;   // closing speed
+    int role = ak >= 8.0f && v >= g_bump_v ? 1 : g_bump >= 2 && ao >= g_bump_v && v >= g_bump_v ? 2 : 0;   // 1 ran in, 2 was run into
+    if (!role) { ++g_bump_slow[k]; return; }
+    const char* why = bump_gate(w, k, ow, role);
+    g_bump_last = BumpLast{}; g_bump_last.epoch = g_ls_epoch; g_bump_last.tick = g_ls_T; g_bump_last.k = k; g_bump_last.role = role; g_bump_last.ak = ak; g_bump_last.ao = ao;
+    if (why) {
+        ++g_bump_gated[k]; g_bump_last.gate = why;
+        if (g_bump_logs < 40) { ++g_bump_logs; logf("bump: P%d %s (a %.1f, other %.1f): no reaction (%s) (tick %u)", k + 1, role == 1 ? "ran into the other" : "was run into", ak, ao, why, g_ls_T); }
+        return;
+    }
+    // as 0x540E20: dir = atan2 to the other (0..0xFFF), facing = [w+0x82]
+    float v4[4] = {op[0] - cp[0], op[1] - cp[1], op[2] - cp[2], 0.0f};
+    using AngleFn = uint64_t (*)(const float*);
+    int dir = static_cast<int>(reinterpret_cast<AngleFn>(g_base + 0xAF460)(v4) & 0xFFF);
+    int face = *reinterpret_cast<int16_t*>(w + 0x82);
+    int sd = (dir - face) & 0xFFF; if (sd > 0x800) sd -= 0x1000;            // 0xAEF00(face, dir)
+    int ad = (face - dir) & 0xFFF; if (ad > 0x800) ad = 0x1000 - ad;         // 0xAEEE0(dir, face)
+    uint32_t side = sd >= 0 ? 0x40 : 0x80, flags;
+    uint64_t st = at<uint64_t>(0x1552098);
+    if ((st & 0x80000000000ULL) && !(st & 0x800000000ULL)) flags = 0x10 | side;   // 0x540F01..0x540F59: moving, upper-body flinch
+    else flags = 0x20 | (ad < 0x400 ? 0x100 : 0x200) | side;                      // 0x540F6F..0x540FBF: full stumble, front / back
+    *reinterpret_cast<uint32_t*>(w + 0x142C) |= flags;
+    *reinterpret_cast<uint64_t*>(w + 0xAD8) |= 0x80;   // the touch's contact class (+0xA30 +0xA8), read by 0x5278C8
+    B.cool = g_bump_cool;
+    ++g_bump_hits[k]; g_bump_last.flags = flags;
+    if (g_bump_logs < 40) { ++g_bump_logs; logf("bump: P%d %s (a %.1f, other %.1f, dir %03X facing %03X): flags %03X (tick %u)", k + 1, role == 1 ? "ran into the other" : "was run into", ak, ao, dir, face & 0xFFF, flags, g_ls_T); }
+}
 // The same mid hook also runs the door brake, after the push (so a push cannot shove a waiting player
-// through the door either); the brake works with collide off.
+// through the door either; the brake works with collide off), then the bump check, so its contact test
+// and the step it records see the braked step (a player held at an exit does not bump the partner in
+// the doorway). The brake reads no bump state and the bump check changes no step.
 void collide_mid(SafetyHookContext& ctx) {
     if (!g_p2) return;
     auto* w = reinterpret_cast<unsigned char*>(ctx.rbx);
@@ -3055,6 +3212,7 @@ void collide_mid(SafetyHookContext& ctx) {
     if (!p1w || p1w == g_p2 || (w != p1w && w != g_p2)) return;
     collide_push(w, p1w);
     door_brake(w, p1w);
+    bump_check(w, p1w);
 }
 // Hits: both player bodies (target at work+0x7D0) are on side mask 1 and player attacks use mask 2,
 // so the hit manager's pair filter (0x798F5: mov eax,[rbx+0x10]; test [rsi+0x10],eax) skipped every
@@ -9331,7 +9489,7 @@ SquadRec g_squad{};
 bool g_guard_squad = true;
 uint64_t g_squad_updates = 0, g_squad_snaps = 0, g_squad_swaps = 0, g_squad_seeds = 0;
 SafetyHookInline g_squad_hook;
-void squad_reset() { g_squad.on = false; g_hold_owner.clear(); g_missile_owner.clear(); boss_reset(); }   // also the hold-up and missile-watch owners and the bossnear records (same events)
+void squad_reset() { g_squad.on = false; g_hold_owner.clear(); g_missile_owner.clear(); boss_reset(); bump_reset(); }   // also the hold-up and missile-watch owners, the bossnear records and the bump latches (same events)
 unsigned char* squad_field(uint32_t off) {
     size_t o = 0;
     for (auto& f : kSquadFields) { if (f.off == off) return g_squad.f + o; o += f.size; }
@@ -11458,10 +11616,14 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "p2doors %d", &v) == 1) g_p2_doors = v != 0;
         else if (std::sscanf(line, "p2lockers %d", &v) == 1) g_p2_lockers = v != 0;   // shared (sim setting)
         else if (std::sscanf(line, "p2hatch %d", &v) == 1) g_p2_hatch = v != 0;       // shared (sim setting): P2 opens the Tanker's watertight hatches (see "P2 opens the hatches")
-        else if (std::sscanf(line, "collide %d", &v) == 1) g_collide = v != 0;
+        else if (std::sscanf(line, "collide %d", &v) == 1) g_collide = v != 0;   // shared: the players push each other apart (blocking) only with bump 0; with bump 1 / 2 collide 1 keeps just P2's spawn step-aside, collide 0 no push at all
         else if (std::sscanf(line, "friendlyfire %d", &v) == 1) g_friendly_fire = v != 0;
         else if (std::sscanf(line, "ffpunch %d", &v) == 1) g_ff_punch = v;
         else if (std::sscanf(line, "collider %d", &v) == 1) g_collide_r = static_cast<float>(v);
+        else if (std::sscanf(line, "bump %d", &v) == 1) g_bump = std::clamp(v, 0, 2);          // shared (sim setting): 0 the collide push, 1 / 2 pass-through and the game's bump (see "bump")
+        else if (std::sscanf(line, "bumpv %d", &v) == 1) g_bump_v = static_cast<float>(std::max(v, 0));   // shared: minimum closing speed (units per tick)
+        else if (std::sscanf(line, "bumpcool %d", &v) == 1) g_bump_cool = std::max(v, 0);    // shared: updates between two mod bumps of one player
+        else if (std::sscanf(line, "bumpr %d", &v) == 1) g_bump_r = static_cast<float>(std::clamp(v, 50, 1000));   // shared: contact half-sum on x and z
         else if (std::sscanf(line, "p2persist %d", &v) == 1) g_p2_persist_on = v != 0;
         else if (std::sscanf(line, "blockswap %63s", a) == 1) g_block_swap_full = std::strcmp(a, "full") == 0;
         else if (std::sscanf(line, "hitwrap %d", &v) == 1) g_hit_wrap = v != 0;
@@ -14511,7 +14673,7 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
              SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_FLASHALIGN = 0x80000, SH_P2HATCH = 0x100000, SH_VOICESYNC = 0x200000,
-             SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000 };
+             SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000, SH_BUMP = 0x1000000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -14556,6 +14718,7 @@ int sim_hook_mask() {
     if (ml_hooks() == 0xFF && g_ml_tables_ok) m |= SH_MOUSELOOK;
     if (g_r2_mid) m |= SH_RNG2LEVEL | SH_RNG2ACTOR | SH_RNG2EARLY;   // rng2early: the same mid hook, no hook of its own
     if (olga_hooked()) m |= SH_OLGASEED;   // olgaseed: Olga's update hook (seeds only outside lockstep ticks)
+    if (g_collide_mid) m |= SH_BUMP;   // bump: runs in the collide mid hook (0x521593); a peer without the bit (an older build) turns it off on both
     m |= SH_FLASHALIGN;   // no hook: this build has flash_align
     if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook) m |= SH_P2HATCH;   // see "P2 opens the hatches"
     if (bossnear_hooked() && !cam_wraps_objects()) m |= SH_BOSSNEAR;   // all or nothing: one bit cannot describe a partial set; no per-copy camera wrap (see "bosses target either player")
@@ -14576,7 +14739,8 @@ void sim_hooks_agree() {
                            {SH_BOSSNEAR, "bossnear", &g_boss_near, false}, {SH_FLASHALIGN, "flashalign", &g_flash_align, false},
                            {SH_P2HATCH, "p2hatch", &g_p2_hatch, false},
                            {SH_VOICESYNC, "voicesync", &g_voice_sync, false},
-                           {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false}};
+                           {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false},
+                           {SH_BUMP, "bump", nullptr, false, &g_bump}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -14592,9 +14756,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d, bump %d", mine, g_guest_hooks,
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0, g_bump);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -14607,6 +14771,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"rng2early", 'b', &g_r2_early, false}, {"olgaseed", 'b', &g_olga_seed, false},
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
+        {"bump", 'i', &g_bump, false}, {"bumpv", 'f', &g_bump_v, false}, {"bumpcool", 'i', &g_bump_cool, false}, {"bumpr", 'f', &g_bump_r, false},
         {"modelguard", 'b', &g_model_guard, false}, {"lookbudget", 'i', &g_look_budget, false}, {"cachereserve", 'i', &g_cache_reserve, false},
         {"friendlyfire", 'b', &g_friendly_fire, false}, {"ffpunch", 'i', &g_ff_punch, false}, {"collider", 'f', &g_collide_r, false},
         {"p2persist", 'b', &g_p2_persist_on, false}, {"blockswapfull", 'b', &g_block_swap_full, false}, {"hitwrap", 'b', &g_hit_wrap, false},
@@ -20112,6 +20277,22 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("teamRelays", static_cast<double>(g_team_relays)); v.set("teamKept", static_cast<double>(g_team_kept)); v.set("teamOpen", static_cast<double>(team_open_count()));
         v.set("teamSkips", static_cast<double>(g_team_skips)); v.set("teamDenied", static_cast<double>(g_relay_denied));
         v.set("doorBrake", g_door_brake); v.set("doorHeld", static_cast<double>((g_door_hold[0].trap && !g_door_hold[0].skip ? 1 : 0) | (g_door_hold[1].trap && !g_door_hold[1].skip ? 2 : 0)));
+        {   // bump (see "bump"): per player [P1, P2] counters and the last onset that reacted or was refused
+            Value b = Value::object();
+            auto pair = [](const uint64_t (&a)[2]) { Value x = Value::array(); x.push(Value(static_cast<double>(a[0]))); x.push(Value(static_cast<double>(a[1]))); return x; };
+            b.set("mode", static_cast<double>(g_bump)); b.set("onsets", pair(g_bump_onsets)); b.set("hits", pair(g_bump_hits)); b.set("gated", pair(g_bump_gated)); b.set("slow", pair(g_bump_slow));
+            b.set("contact", static_cast<double>((g_bump_st[0].contact ? 1 : 0) | (g_bump_st[1].contact ? 2 : 0)));
+            b.set("touchable", static_cast<double>((g_bump_st[0].touch ? 1 : 0) | (g_bump_st[1].touch ? 2 : 0)));
+            b.set("cool1", static_cast<double>(g_bump_st[0].cool)); b.set("cool2", static_cast<double>(g_bump_st[1].cool));
+            if (g_bump_last.k >= 0) {
+                Value l = Value::object();
+                l.set("epoch", static_cast<double>(g_bump_last.epoch)); l.set("tick", static_cast<double>(g_bump_last.tick)); l.set("player", static_cast<double>(g_bump_last.k + 1));
+                l.set("role", static_cast<double>(g_bump_last.role)); l.set("a", static_cast<double>(g_bump_last.ak)); l.set("aOther", static_cast<double>(g_bump_last.ao));
+                l.set("flags", static_cast<double>(g_bump_last.flags)); l.set("gate", std::string(g_bump_last.gate));
+                b.set("last", l);
+            }
+            v.set("bump", b);
+        }
         v.set("doorHolds1", static_cast<double>(g_door_holds[0])); v.set("doorHolds2", static_cast<double>(g_door_holds[1])); v.set("doorClamps1", static_cast<double>(g_door_clamps[0])); v.set("doorClamps2", static_cast<double>(g_door_clamps[1]));
         v.set("selfRuns", static_cast<double>(g_self_runs)); v.set("selfCallbacks", static_cast<double>(g_self_cbs)); v.set("selfHelperRuns", static_cast<double>(g_self_helper_runs));
         v.set("selfHelpers", static_cast<double>(g_p2_self_helpers.size())); v.set("selfVars", static_cast<double>(g_p2_vars.size())); v.set("selfDropped", static_cast<double>(g_self_dropped));
@@ -21382,7 +21563,7 @@ DWORD WINAPI worker(LPVOID) {
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook), 0x1000000 bump (the collide mid hook); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
