@@ -16477,10 +16477,10 @@ void lobby_draw() {
         else std::snprintf(b, sizeof b, "BACK IN SYNC");
         lobby_text(20, 186, desync_on ? 0x80 : 0x60, desync_on ? 0x50 : 0x80, desync_on ? 0x40 : 0x60, b);
     }
-    if (rvmsg) {   // centred, y 202 / 218 (the session-end lines there only show after a session, when nobody is down)
+    if (rvmsg) {   // centred near the bottom, y 352 / 368, above the item / weapon boxes (owner: not mid-screen, 2026-12-13)
         auto fits = [](const char* t) { return at<uint64_t>(0x15410D8) + (std::strlen(t) + 4) * 0x20 + 0x100 <= at<uint64_t>(0x1541140); };   // chat_text's buffer check (lobby_text has none)
-        if (rv1 && fits(rv1)) lobby_text(256, 202, 0x80, rv_urgent ? 0x48 : 0x70, rv_urgent ? 0x40 : 0x40, rv1, 2);
-        if (rv2 && fits(rv2)) lobby_text(256, 218, 0x60, 0x80, 0x60, rv2, 2);
+        if (rv1 && fits(rv1)) lobby_text(256, 352, 0x80, rv_urgent ? 0x48 : 0x70, rv_urgent ? 0x40 : 0x40, rv1, 2);
+        if (rv2 && fits(rv2)) lobby_text(256, 368, 0x60, 0x80, 0x60, rv2, 2);
     }
     if (endmsg || menumsg || toastmsg || syncmsg || rjmsg) {   // in game: each kind on its own line
         if (rjmsg) {   // above the end message, so both can show
