@@ -346,7 +346,7 @@ def check_hud_down(cs, who):
             hud = s["revive"]["hud"]
             lab = gauge_label(c, who)
             own = (c is H) == (who == 1)
-            want = "YOU ARE DOWN" if own else "IS DOWN - HOLD TRIANGLE"
+            want = "YOU ARE DOWN" if own else "HOLD TRIANGLE NEAR"   # the notice carries the time left: "X IS DOWN (42.89) - HOLD TRIANGLE ..."
             print(f"  hud {c.game}: gauge P{who} '{lab}' label{who} '{hud[f'label{who}']}' notice '{hud['notice']}' urgent {hud['urgent']}", flush=True)
             if not (lab or "").startswith("DOWN"):
                 bad.append(f"{c.game}: P{who}'s life bar reads '{lab}', not DOWN nn")
@@ -560,7 +560,7 @@ def run_both(cs, who, a, mm0, logpos):
         print("  " + line(c, s, other), flush=True)
         if p["downs"] != g0[c.game]["downs"]:
             raise Fail(f"{c.game}: P{other} went down although P{who} was down")
-        if p["refuse"] != "partner down":
+        if p["refuse"] not in ("partner down", "game over"):   # the refusal is refreshed: 'game over' once the vanilla game over runs
             raise Fail(f"{c.game}: P{other} refuse '{p['refuse']}', not 'partner down'")
         if s["mismatches"] != mm0[c.game]:
             raise Fail(f"{c.game}: mismatches {mm0[c.game]:.0f} -> {s['mismatches']:.0f}")
