@@ -9860,6 +9860,32 @@ SquadRec g_squad{};
 bool g_guard_squad = true;
 uint64_t g_squad_updates = 0, g_squad_snaps = 0, g_squad_swaps = 0, g_squad_seeds = 0;
 SafetyHookInline g_squad_hook;
+// squaddiag (real session 3: epochs 3 / 4 read 'guard' with 'actors' equal, so P2's squad record parted;
+// which field and from which input is not in the logs). Diagnostic only, sim values: the inputs the last
+// command update read from P2's saved globals (logged with the parts at a desync, both copies), and each
+// change of the record's words except the command update's own nav / x / y / z refresh (P2 moving),
+// with the tick and the writer: "command" (hooked_squad), "guard" (a guard update with P2's copy
+// exchanged in, e.g. P2's hold-up; all words). The first 200 per epoch.
+std::string hexs(const unsigned char* p, size_t n);
+struct SquadIn { uint32_t ep, T, e, map; uint64_t st; unsigned char pp[16]; uint8_t set, snap; };
+SquadIn g_squad_in{};
+struct SquadWatch { uint32_t ep = 0xFFFFFFFFu; int logs = 0; bool have = false; unsigned char f[0x1C] = {}; };
+SquadWatch g_sqw;
+void squad_watch(const char* src) {
+    extern bool g_ls_active; extern uint32_t g_ls_epoch, g_ls_T;
+    if (!g_ls_active) return;
+    if (g_sqw.ep != g_ls_epoch) { g_sqw = SquadWatch{}; g_sqw.ep = g_ls_epoch; }
+    if (!g_squad.on) { g_sqw.have = false; return; }
+    static const char* const kName[7] = {"valid +4A4", "nav +4B0", "x +4C0", "y +4C4", "z +4C8", "w +4CC", "map +4F0"};
+    bool cmd = std::strcmp(src, "command") == 0;
+    for (int i = 0; i < 7; ++i) {
+        uint32_t a = 0, b = 0; std::memcpy(&a, g_sqw.f + i * 4, 4); std::memcpy(&b, g_squad.f + i * 4, 4);
+        if (!g_sqw.have) { if (i == 0 && g_sqw.logs++ < 200) logf("squad: e%u t%u %s: P2's record starts: %s", g_ls_epoch, g_ls_T, src, hexs(g_squad.f, sizeof g_squad.f).c_str()); continue; }
+        if (a == b || (cmd && i >= 1 && i <= 4)) continue;   // the command update's nav / x / y / z follow P2 every tick (the parts line at a desync has them)
+        if (g_sqw.logs++ < 200) logf("squad: e%u t%u %s: %s %08X -> %08X", g_ls_epoch, g_ls_T, src, kName[i], a, b);
+    }
+    std::memcpy(g_sqw.f, g_squad.f, sizeof g_sqw.f); g_sqw.have = true;
+}
 void squad_reset() { g_squad.on = false; g_hold_owner.clear(); g_missile_owner.clear(); boss_reset(); bump_reset(); }   // also the hold-up and missile-watch owners, the bossnear records and the bump latches (same events)
 unsigned char* squad_field(uint32_t off) {
     size_t o = 0;
@@ -9924,6 +9950,12 @@ void hooked_squad(unsigned char* actor) {
     std::memcpy(squad_field(0x4A4), &valid, 4);
     if ((st & 0x3000) == 0x1000) squad_snap();
     ++g_squad_updates;
+    {   // squaddiag: the inputs of this update and the record's changes
+        extern uint32_t g_ls_epoch, g_ls_T;
+        SquadIn& q = g_squad_in; q.ep = g_ls_epoch; q.T = g_ls_T; q.e = e; q.st = st; q.map = c ? *reinterpret_cast<uint32_t*>(c + 0xC4) : 0;
+        std::memcpy(q.pp, pp, 16); q.set = lo == hi && lo != 0xFF && !(st & 0x2000) && c; q.snap = (st & 0x3000) == 0x1000;
+        squad_watch("command");
+    }
 }
 
 void guard_update_inner(int i, unsigned char* actor) {
@@ -9991,7 +10023,7 @@ void guard_update_inner(int i, unsigned char* actor) {
     }
     h.call<void>(actor);
     if (x) {
-        if (sq) squad_xchg(g_base + kSquadBlockRva);
+        if (sq) { squad_xchg(g_base + kSquadBlockRva); squad_watch("guard"); }   // squaddiag: what the guard wrote to P2's copy
         g_guard_x = false; guard_view_xchg(full); g_guard_x_full = false;
     }
     if (g_guard_hold) {   // INFERRED: an actor is not freed inside its own update (they die through the manager)
@@ -11973,6 +12005,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "padgate %d", &v) == 1) { extern bool g_pad_gate; g_pad_gate = v != 0; }   // shared setting (the host's wins): the pad update runs on every lockstep tick, an unfocused copy sends neutral input (see padgate; default 1)
         else if (std::sscanf(line, "analogagree %d", &v) == 1) { extern bool g_analog_agree; g_analog_agree = v != 0; }   // shared setting: [0x17DF840] from the host's [0x85293C] under lockstep (see analogmode; default 1)
         else if (std::sscanf(line, "voicesync %d", &v) == 1) { extern bool g_voice_sync; g_voice_sync = v != 0; }   // shared setting: the voice child's audio reads from the host's sample (see voicesync; default 1)
+        else if (std::sscanf(line, "optagree %d", &v) == 1) { extern bool g_opt_agree; g_opt_agree = v != 0; }   // shared setting: the guest takes the host's state block +8 bit 0x8000 (see optagree; default 1)
+        else if (std::sscanf(line, "voiceown %d", &v) == 1) { extern bool g_voice_own; g_voice_own = v != 0; }   // shared setting: with different voice data on the two PCs (voicefmt) the voice child reads this copy's own engine (default 1)
         else if (std::sscanf(line, "camviewnet %d", &v) == 1 || std::sscanf(line, "cvnet %d", &v) == 1) g_cv_net = v != 0;   // display only (guest with camview): the camview safety net
         else if (std::sscanf(line, "cvfar %d", &v) == 1) g_cv_far = std::max(v, 0);       // display only: FAR distance (0: no FAR test)
         else if (std::sscanf(line, "cvbadn %d", &v) == 1) g_cv_badn = std::max(v, 0);     // display only: BAD draws before the net acts
@@ -13273,6 +13307,7 @@ struct Life {
     uint32_t ep = 0, born = kLifeNone, dep = 0, died = kLifeNone;   // (ep, born) / (dep, died): epoch and tick; born kLifeNone: made outside lockstep (load) or before the ledger
     uint32_t rva0 = 0, rva = 0, ret = 0, by = 0, gen = 0;   // ret / by: creator's return address and running actor (0: not seen by the allocator hook)
     int32_t L = -1; bool hooked = false;
+    bool vlog = false;   // voicefmt: this voice child was logged
 };
 std::unordered_map<unsigned char*, Life> g_life;
 constexpr size_t kGrave = 4096;
@@ -13393,7 +13428,7 @@ void snd_log(uint32_t t0, uint32_t t1) {
 #pragma pack(push, 1)
 struct FpIn { uint32_t tick, pad0, pad1, pause, f50; uint64_t f2098; int32_t m40[2], m44[2]; uint8_t ran, pad_[3]; };
 #pragma pack(pop)
-struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, boss, snd, status[2]; uint32_t pw[2][3], mode; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; std::vector<unsigned char*> node[12]; unsigned char head[0x200]; FpIn in; };   // node: list's nodes (life ledger lookups)
+struct FpParts { uint32_t tick, actors, rng0, rng1, rng2, block, p1, p2, guard, boss, snd, status[2]; uint32_t pw[2][3], mode; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; std::vector<unsigned char*> node[12]; unsigned char head[0x200]; FpIn in; uint8_t sq_on; unsigned char sq[0x1C]; SquadIn sqin; };   // node: list's nodes (life ledger lookups); sq*: squaddiag (P2's squad record, the inputs of its last command update)
 void inert_update(unsigned char*);
 FpParts g_fp_parts[kRing];
 struct InDiag { uint32_t ep, tick, pad0, pad1, view, mode, own, raw, fpv; };   // ls_input_diag (see analogmode)
@@ -13456,6 +13491,11 @@ void ls_log_parts(uint32_t tick) {
         for (int i = 0; i < 12 && n < sizeof lv - 24; ++i) n += std::snprintf(lv + n, sizeof lv - n, " L%d:%u/%08X", i, f.cnt[i], f.lv[i]);
         logf("lockstep:   levels tick %u:%s", t, lv);
         logf("lockstep:   sound tick %u: %08X", t, f.snd);
+        if (f.sq_on) {   // squaddiag: P2's squad record (the 'guard' part's last input) and what its last command update read from P2's saved globals
+            const SquadIn& q = f.sqin;
+            logf("lockstep:   squad tick %u: valid/nav/x/y/z/w/map %s | update e%u t%u: nav [0x17DF7F0] %08X status %llX map %08X pos [0x16E9AE0] %s%s%s",
+                 t, hexs(f.sq, sizeof f.sq).c_str(), q.ep, q.T, q.e, static_cast<unsigned long long>(q.st), q.map, hexs(q.pp, 16).c_str(), q.set ? " (copied)" : "", q.snap ? " (nav snap)" : "");
+        }
         {   // diagnostic: the players' inputs (see analogmode / ls_input_diag)
             const InDiag& d = g_in_diag[t % kRing];
             if (d.tick == t && d.ep == g_ls_epoch)
@@ -14176,9 +14216,84 @@ uint32_t hooked_stream() {
 bool g_voice_sync = true;
 SafetyHookInline g_vpos_hook, g_vq_hook, g_vput_hook;
 uint32_t g_voice_born_ep = 0, g_voice_born_T = 0xFFFFFFFFu;
-struct VoiceStats { uint64_t calls[2][2]; int64_t dmin[2][2], dmax[2][2]; uint64_t fresh, unsampled, skips, skip_bytes; int drift_logs, skip_logs, q_logs; uint32_t q_seen[2]; };
+struct VoiceStats { uint64_t calls[2][2]; int64_t dmin[2][2], dmax[2][2]; uint64_t fresh, unsampled, skips, skip_bytes; int drift_logs, skip_logs, q_logs; uint32_t q_seen[2]; uint64_t own; };   // own: voicefmt answers from this copy's engine (voiceown)
 VoiceStats g_vstat{};
 bool voice_agreed(int ch) { return g_voice_sync && g_snd_active && g_ls_active && (ch == 0 || ch == 1); }
+// ---- voicefmt: the two PCs' voice data differ (real session 3, 2026-12-13) ---------------------------
+// The child's flag [0x15520B8 + ch*4] comes from the line's packet type (0x30001 / 0x40001: an
+// engine-paced line, xWMA ring, format tag 0x161; else the status-block-paced line whose packets go
+// out as sound commands from 0x82727). Real session 3: the guest (WTRAIN) was flagged on every line,
+// the host (KIP) never (real session 2 the same; two copies on the owner's PC agree), and 0x822E0
+// parses a different header per flag (duration, packet sizes, remaining count): the voice files of
+// the two installs differ (an audio mod, the voice language or changed files; INFERRED, not visible
+// in the logs). The host never samples an unflagged channel, so every read of the guest's flagged
+// child was "unsampled" and answered 0: the pacing 0x82626 never handed a packet, the guest heard no
+// streamed voice, and its line lived until the next line preempted it (w01d 5118: host end 5274,
+// guest 5418), so Olga's talk word w+0x1380 (cleared when the line dies) stayed set on the guest
+// (story Olga 1002: never ended) and her steps parted at every line end of epochs 1002 / 2001 / 3001.
+// The same tick's data cannot be made to agree by the mod (different packets on each PC). What it does:
+// - detection (guest; the host's sample carries its flag as vq != INT32_MIN): at the start of each tick,
+//   once a voice line was made on a channel in this session (both copies make it on the same tick), this
+//   copy's flag and the host's differing on 2 ticks in a row is a format mismatch (voiceown acts from
+//   there); after 30 ticks in a row (kVfmtSay) it is logged once per
+//   channel and session ("voicefmt:"), a notice on this screen and a chat line on both screens;
+// - voiceown (shared setting, default 1): in that mismatch only, the two hooks answer this copy's own
+//   engine value instead of 0 (as before voicesync): the guest hears its lines and they end on their
+//   own (the copies still part at each line end, by the length difference only, instead of never).
+//   Identical installs never mismatch, so nothing changes for them;
+// - each voice child is logged once on both copies (ch, packet type, flag, duration, remaining count),
+//   so a log diff names the two formats per line.
+// The fix is the same voice data on both PCs (same game language, no audio / voice replacement files).
+bool g_voice_own = true;
+extern bool g_opt_agree;   // optagree (sim_settings)
+struct VoiceFmt { uint32_t nonce = 0; bool line[2] = {}, said[2] = {}, told = false; uint32_t run[2] = {}, type[2] = {}; uint64_t ticks[2] = {}; uint32_t log_ep = 0xFFFFFFFFu; int logs = 0; };
+VoiceFmt g_vfmt;
+bool g_vfmt_chat = false;   // the chat line is sent from chat_pump (session_tick), not from the pass
+void vfmt_session() { if (g_vfmt.nonce != g_session_nonce) { g_vfmt = VoiceFmt{}; g_vfmt.nonce = g_session_nonce; } }
+bool voice_fmt_mismatch(int ch) { return (ch == 0 || ch == 1) && g_vfmt.nonce == g_session_nonce && g_vfmt.run[ch] >= 2; }
+// The notice waits longer than voiceown: a mismatch of the real kind lasts the whole session (the flags
+// differ on every tick from the first line on), while two installs with the same data can differ for a
+// tick or two only (a line born on another tick on each copy while the other channel flag is still a
+// stale one from solo play). 30 ticks keeps such a blip from telling the players their files differ.
+constexpr uint32_t kVfmtSay = 30;
+// guest, ls_pads, right after the host's sample became the agreed one (start of tick T, before the pass)
+void voice_fmt_check() {
+    vfmt_session();
+    if (!g_voice_sync || !g_vpos_hook || !g_vq_hook || g_ls_role != 2 || g_ls_dead) { g_vfmt.run[0] = g_vfmt.run[1] = 0; return; }
+    for (int ch = 0; ch < 2; ++ch) {
+        bool own = at<uint32_t>(0x15520B8 + ch * 4) != 0, host = g_snd_cur.vq[ch] != INT32_MIN;
+        if (!g_vfmt.line[ch] || own == host) { g_vfmt.run[ch] = 0; continue; }
+        ++g_vfmt.ticks[ch];
+        if (++g_vfmt.run[ch] != kVfmtSay || g_vfmt.said[ch]) continue;
+        g_vfmt.said[ch] = true;
+        logf("voicefmt: ch%d at epoch %u tick %u: %s (this copy's last line on ch%d: packet type %X): the two PCs have different voice data (an audio mod, "
+             "the voice language or changed voice files); voice lines, codec calls and Olga will go out of step. Use the same game language and audio files on both PCs. voiceown %d",
+             ch, g_ls_epoch, g_ls_T, own ? "this copy's voice line is engine-paced (flagged, xWMA ring) and the host's is not"
+                                         : "the host's voice line is engine-paced (flagged) and this copy's is not",
+             ch, g_vfmt.type[ch], g_voice_own ? 1 : 0);
+        if (!g_vfmt.told) {
+            g_vfmt.told = true; g_vfmt_chat = true;
+            toast("VOICE FILES DIFFER ON THE 2 PCS - VOICES WILL DESYNC");
+            g_toast_until = GetTickCount64() + 12000;
+        }
+    }
+}
+// the fingerprint walk (ls_post_tick, both copies): a voice child (update 0x081CB0) seen for the first time
+void voice_child_seen(unsigned char* w) {
+    if (readable_span(w, 0x88) < 0x88) return;
+    auto* hdr = *reinterpret_cast<unsigned char**>(w + 0x60);
+    if (!hdr || readable_span(hdr, 0x20) < 0x20) return;
+    int ch = *reinterpret_cast<const int16_t*>(hdr + 0x1A);
+    uint32_t type = *reinterpret_cast<const uint32_t*>(w + 0x58);
+    vfmt_session();
+    if (ch == 0 || ch == 1) { g_vfmt.line[ch] = true; g_vfmt.type[ch] = type; }
+    if (g_vfmt.log_ep != g_ls_epoch) { g_vfmt.log_ep = g_ls_epoch; g_vfmt.logs = 0; }
+    if (g_vfmt.logs++ >= 60) return;
+    logf("voicefmt: e%u t%u voice child: ch %d packet type %X flag %u, duration [hdr+0x1C] %d, clock [hdr+8] %d, remaining [w+0x80] %d, [w+0x84] %d",
+         g_ls_epoch, g_ls_T, ch, type, (ch == 0 || ch == 1) ? at<uint32_t>(0x15520B8 + ch * 4) : 0xFFFFFFFFu,
+         *reinterpret_cast<const int32_t*>(hdr + 0x1C), *reinterpret_cast<const int32_t*>(hdr + 8),
+         *reinterpret_cast<const int32_t*>(w + 0x80), *reinterpret_cast<const int32_t*>(w + 0x84));
+}
 void voice_drift(int f, int ch, int32_t own, int32_t agreed) {
     int64_t d = static_cast<int64_t>(own) - agreed;
     if (g_vstat.calls[f][ch]++ == 0) g_vstat.dmin[f][ch] = g_vstat.dmax[f][ch] = d;
@@ -14211,14 +14326,20 @@ int32_t hooked_vpos(int ch, void*, void*, const unsigned char* hdr) {   // 0x646
         ++g_vstat.fresh;
         return 0;   // a line started after this tick's sample: just started
     }
-    if (g_snd_cur.vq[ch] == INT32_MIN) { ++g_vstat.unsampled; return 0; }
+    if (g_snd_cur.vq[ch] == INT32_MIN) {
+        if (g_voice_own && voice_fmt_mismatch(ch)) { ++g_vstat.own; return r; }   // voicefmt: the host's line is not engine-paced (different voice data): this copy's own
+        ++g_vstat.unsampled; return 0;
+    }
     voice_drift(0, ch, r, g_snd_cur.vpos[ch]);
     return g_snd_cur.vpos[ch];
 }
 int32_t hooked_vq(int ch) {   // 0x646480 (only caller 0x82633)
     int32_t r = g_vq_hook.call<int32_t>(ch);
     if (!voice_agreed(ch)) return r;
-    if (g_snd_cur.vq[ch] == INT32_MIN) { ++g_vstat.unsampled; return 0; }
+    if (g_snd_cur.vq[ch] == INT32_MIN) {
+        if (g_voice_own && voice_fmt_mismatch(ch)) { ++g_vstat.own; return r; }   // voicefmt (see there)
+        ++g_vstat.unsampled; return 0;
+    }
     voice_drift(1, ch, r, g_snd_cur.vq[ch]);
     return g_snd_cur.vq[ch];
 }
@@ -14242,11 +14363,11 @@ void voice_sample(SndSample& s) {
 }
 void voice_log_epoch(uint32_t ep) {   // the ended epoch's drift (this copy's own values - the host's), per function and channel
     uint64_t n = g_vstat.calls[0][0] + g_vstat.calls[0][1] + g_vstat.calls[1][0] + g_vstat.calls[1][1];
-    if (n || g_vstat.fresh || g_vstat.unsampled || g_vstat.skips)
-        logf("voicesync: epoch %u: play position 0x646450 ch0 %llu calls (own - host's %lld..%lld), ch1 %llu (%lld..%lld); queue position 0x646480 ch0 %llu (%lld..%lld), ch1 %llu (%lld..%lld); %llu fresh-line and %llu unsampled answers; ring guard %llu packets (%llu bytes) not written",
+    if (n || g_vstat.fresh || g_vstat.unsampled || g_vstat.skips || g_vstat.own)
+        logf("voicesync: epoch %u: play position 0x646450 ch0 %llu calls (own - host's %lld..%lld), ch1 %llu (%lld..%lld); queue position 0x646480 ch0 %llu (%lld..%lld), ch1 %llu (%lld..%lld); %llu fresh-line and %llu unsampled answers; ring guard %llu packets (%llu bytes) not written; %llu own-engine answers (voicefmt mismatch)",
              ep, (unsigned long long)g_vstat.calls[0][0], (long long)g_vstat.dmin[0][0], (long long)g_vstat.dmax[0][0], (unsigned long long)g_vstat.calls[0][1], (long long)g_vstat.dmin[0][1], (long long)g_vstat.dmax[0][1],
              (unsigned long long)g_vstat.calls[1][0], (long long)g_vstat.dmin[1][0], (long long)g_vstat.dmax[1][0], (unsigned long long)g_vstat.calls[1][1], (long long)g_vstat.dmin[1][1], (long long)g_vstat.dmax[1][1],
-             (unsigned long long)g_vstat.fresh, (unsigned long long)g_vstat.unsampled, (unsigned long long)g_vstat.skips, (unsigned long long)g_vstat.skip_bytes);
+             (unsigned long long)g_vstat.fresh, (unsigned long long)g_vstat.unsampled, (unsigned long long)g_vstat.skips, (unsigned long long)g_vstat.skip_bytes, (unsigned long long)g_vstat.own);
     uint32_t q0 = g_vstat.q_seen[0], q1 = g_vstat.q_seen[1];
     g_vstat = VoiceStats{};
     g_vstat.q_seen[0] = q0; g_vstat.q_seen[1] = q1;
@@ -14720,6 +14841,7 @@ void ls_pads() {
         std::memcpy(g_snd_shadow, g_snd_cur.block, sizeof g_snd_cur.block);
         std::memcpy(g_snd_start, g_snd_shadow, sizeof g_snd_start);
         g_snd_active = true;
+        { void voice_fmt_check(); voice_fmt_check(); }   // voicefmt (guest): this copy's voice-line flags against the host's sample
     }
     lat_ran(T, remote);
     // 3. host's input -> pad 0 (and the direct pad), guest's input -> pad 1
@@ -15213,7 +15335,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"p2ladder", 'b', &g_p2_ladder, false}, {"p2lift", 'b', &g_p2_lift, false}, {"irbeamp2", 'i', &g_irbeam_p2, false},
         {"readwait", 'i', &g_read_wait, false}, {"p2guard", 'b', &g_p2_guard, false}, {"spawnplace", 'b', &g_spawn_place, false},
         {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false}, {"p2hatch", 'b', &g_p2_hatch, false},
-        {"padgate", 'b', &g_pad_gate, false}, {"analogagree", 'b', &g_analog_agree, false}, {"analogsrc", 'i', &g_analog_src, false}, {"voicesync", 'b', &g_voice_sync, false},
+        {"padgate", 'b', &g_pad_gate, false}, {"analogagree", 'b', &g_analog_agree, false}, {"analogsrc", 'i', &g_analog_src, false}, {"voicesync", 'b', &g_voice_sync, false}, {"voiceown", 'b', &g_voice_own, false}, {"optagree", 'b', &g_opt_agree, false},
         {"p1modellabel", 's', &g_p1_model_label, false},   // P1's look (experimental): the host's pick
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
         {"simhooks", 'i', &g_guest_hooks, true},   // the guest's sim_hook_mask (see sim_hooks_agree)
@@ -16769,6 +16891,7 @@ bool chat_send(const std::string& text, int kind, int preset, uint32_t sound) {
     return true;
 }
 void chat_pump(uint64_t now) {   // session_tick, every frame in a session
+    { extern bool g_vfmt_chat; if (g_vfmt_chat) { g_vfmt_chat = false; chat_send("VOICE FILES DIFFER: AUDIO MOD/LANGUAGE?", 0, -1, kNoSound); } }   // voicefmt: on both screens (the guest detects it)
     for (size_t i = 0; i < g_chat_out.size();) {
         ChatOut& o = g_chat_out[i];
         if (now - o.first > static_cast<uint64_t>(g_to_silence)) { logf("chat: message %d was not acknowledged in %d ms", o.p.seq, g_to_silence); ++g_chat_lost; g_chat_out.erase(g_chat_out.begin() + static_cast<long>(i)); continue; }   // the session ends (NO SIGNAL) by then
@@ -19544,8 +19667,45 @@ void session_send_status() {
     p.arg[2] = static_cast<int16_t>(g_lobby_state);
     p.blk6 = g_ls_T; p.blk158a = static_cast<uint32_t>(g_frames);
     if (auto* blk = state_block()) std::memcpy(p.text, blk + 0x2C, 15);
+    if (auto* blk = state_block(); blk && g_ls_role == 1) { p.arg[3] = 1; std::memcpy(p.text + 16, blk + 8, 4); }   // optagree: the host's state block +8 word (see there)
     net_tx(&p, sizeof p);
     ++g_status_tx;
+}
+// ---- optagree (shared setting, default 1): the state block's +8 bit 0x8000 from the host ------------
+// A per-PC option: the start routine keeps +6..+0x0F from each PC's old block (real session 3: the
+// guest's +9 had bit 0x80, the host's not; 3a0d2af only leaves +6..+0x0F out of the fingerprint).
+// Written by a menu choice (0xDE646 / 0xDE64F, [rbx+0x150] == 1) and set at 0xDF87F. Not cosmetic:
+// four soldier ctors (0x13E3B4, 0x14123C, 0x15489C, 0x15D829) read another script argument column
+// with it set, an id tested against the block's +0x3C bitset (0x45CFC0) and registered by 0x350730
+// (VERIFIED code; INFERRED: the guards' dog tags). The host sends its +8 word in every STATUS (250 ms;
+// arg[3] bit 0, text +16); the guest puts the host's bit 0x8000 into its live block at each frame start
+// (session_tick: outside the pass, before an area builds) and gives its own value back when the
+// session ends (its later saves keep its own option). The other option bits stay per PC (meanings
+// unknown; +6 bit 0x400 is one the voice ctor reads, equal on both PCs in real session 3).
+bool g_opt_agree = true;
+struct OptAgree { bool have = false, saved = false; uint32_t host = 0, own = 0; int logs = 0; };
+OptAgree g_opt;
+void opt_agree_tick() {
+    if (!g_session || g_ls_role != 2 || !g_opt_agree || !g_opt.have) return;
+    auto* blk = state_block();
+    if (!blk) return;
+    uint32_t w; std::memcpy(&w, blk + 8, 4);
+    uint32_t want = (w & ~0x8000u) | (g_opt.host & 0x8000u);
+    if (w == want) return;
+    if (!g_opt.saved) { g_opt.saved = true; g_opt.own = w & 0x8000u; }
+    if (g_opt.logs++ < 10) logf("optagree: state block +8 %08X -> %08X (the host's bit 0x8000; host's word %08X) at epoch %u tick %u%s", w, want, g_opt.host, g_ls_epoch, g_ls_T, g_ls_active ? " (lockstep running)" : "");
+    std::memcpy(blk + 8, &want, 4);
+}
+void opt_agree_end() {   // session_end: this copy's own option back
+    if (g_opt.saved) {
+        if (auto* blk = state_block()) {
+            uint32_t w; std::memcpy(&w, blk + 8, 4);
+            uint32_t back = (w & ~0x8000u) | g_opt.own;
+            logf("optagree: session over: state block +8 %08X -> %08X (this copy's own bit 0x8000 back)", w, back);
+            std::memcpy(blk + 8, &back, 4);
+        }
+    }
+    g_opt = OptAgree{};
 }
 void session_send_bye() { lobby_send(LP_BYE); ++g_bye_tx; }
 // STATUS and BYE (lobby_handle, after the sync messages): only the peer's, only with this session's nonce.
@@ -19562,10 +19722,19 @@ bool session_handle(const LobbyPacket& p, bool from_peer) {
     if (p.type == LP_STATUS) {
         PeerStatus& st = g_peer_status;
         uint32_t frames = p.blk158a;
+        bool stale = st.have && static_cast<int32_t>(frames - st.frames) < 0;   // optagree: an older STATUS overtaken by a newer one (UDP) must not bring an old +8 word back
         if (!st.have || static_cast<int32_t>(frames - st.frames) > 0) { g_peer_progress_ms = now; st.frames = frames; }
         st.epoch = static_cast<uint32_t>(p.seq); st.tick = p.blk6;
         st.flags = static_cast<uint16_t>(p.arg[0]); st.reason = static_cast<uint16_t>(p.arg[1]); st.lobby = static_cast<uint16_t>(p.arg[2]);
         std::memcpy(st.area, p.text, 15); st.area[15] = 0;
+        if ((p.arg[3] & 1) && g_ls_role == 2 && !stale) {   // optagree: the host's state block +8 word
+            extern OptAgree g_opt; uint32_t w; std::memcpy(&w, p.text + 16, 4);
+            if (!g_opt.have || ((w ^ g_opt.host) & 0x8000u)) {
+                auto* blk = state_block(); uint32_t mine = 0; if (blk) std::memcpy(&mine, blk + 8, 4);
+                logf("optagree: the host's state block +8 is %08X, this copy's %08X%s", w, mine, g_opt.have ? " (the host's bit 0x8000 changed)" : "");
+            }
+            g_opt.host = w; g_opt.have = true;
+        }
         st.ms = now; st.have = true; ++g_status_rx;
         return true;
     }
@@ -20430,6 +20599,7 @@ void session_end(int why, bool send_bye) {
     if (send_bye) { session_send_bye(); g_bye_left = 9; g_bye_last = now; }
     if (g_ls_active) ls_keep_prev();
     g_ls_active = false; g_snd_active = false; g_ls_dead = false; g_idle_was = false; g_ls_flags = 0;
+    { void opt_agree_end(); opt_agree_end(); }   // optagree: the guest's own +8 bit 0x8000 back
     revive_reset("session ended");   // revive: solo has no partner
     if (g_hold_since) { ++g_ls_stalls; g_ls_stall_ms += now - g_hold_since; }
     g_hold_since = 0; g_reason_since = 0; g_holdtest_left = 0; g_stall_until = 0; g_stall_arm = 0;
@@ -21359,6 +21529,7 @@ void session_tick() {
         if (w == SE_CRASH && g_sock != INVALID_SOCKET) { closesocket(g_sock); g_sock = INVALID_SOCKET; logf("test: socket closed (as if this game had crashed)"); }
     }
     session_quit_check();
+    opt_agree_tick();   // optagree (guest): the host's state block +8 bit 0x8000, at frame start
     rejoin_tick(now);   // after the pending end (a just-ended session is armed already), in and out of a session
     now = GetTickCount64();   // a session the rejoin began just now set g_peer_last_rx from a later clock read: the checks below must not see it in the future
     notice_update(now);
@@ -21871,6 +22042,7 @@ void ls_post_tick() {
             uint64_t upd = node_update(p);   // the real update: the mod's thunks unwrapped (a mod address differs per copy)
             uint32_t u = upd ? static_cast<uint32_t>(upd - reinterpret_cast<uint64_t>(g_base)) : 0;
             life_seen(p, lvl, u);   // every node, so one whose update is 0 for a while keeps its record
+            if (u == 0x081CB0) { Life& le = g_life[p]; if (!le.vlog) { le.vlog = true; void voice_child_seen(unsigned char*); voice_child_seen(p); } }   // voicefmt: each voice child once
             bool clock = (lvl == 0 && u == 0x084C30) || (lvl == 11 && u == 0x084C90);
             if (upd && !clock) {
                 mix(&lvl, 4); mix(&u, 4);
@@ -21961,6 +22133,7 @@ void ls_post_tick() {
         for (int j = 0; j < 3; ++j) parts.pw[k][j] = w ? *reinterpret_cast<const uint32_t*>(w + (j == 0 ? 0x514 : j == 1 ? 0x648 : 0x64C)) : 0;
     }
     if (g_squad.on) mixg(g_squad.f, sizeof g_squad.f);   // P2's squad record: sim state, made the same way on both copies
+    parts.sq_on = g_squad.on ? 1 : 0; std::memcpy(parts.sq, g_squad.f, sizeof parts.sq); parts.sqin = g_squad_in;   // squaddiag (logged with the parts)
     parts.guard = gh; parts.boss = bh;
     mix(g_base + 0x85278C, 4); mix(g_base + 0x16CB9C4, 4);   // the effect RNG [0x98AE08] is a logged part only (see sync_restart)
     mix(g_base + 0x1540048, 8);   // game-status word (the camera director writes bit 0x40)
