@@ -916,6 +916,15 @@ constexpr uint8_t LF_WIG = 8;      // on the Tanker (r_tnk*, which has none of R
 // and built for P2 at P2's spawn as an attach actor 0x276850 (p2_make_accessories), adopted as a twin.
 struct AccDef { const char* stage; uint32_t key; char type; uint8_t joint; };
 const AccDef kEmaAcc[] = {{"a16a", 0xAB31CA, 'k', 12}};   // ema_glasses_mt_stage_a16a (bank ema_bounding 0x961318: 3 textures)
+// Solidus's eyepatch sol_gantai_obj: his actor builds it apart and attaches it to body + 0x1310 (0x56DB65),
+// joint 12; a61a's copy (bank sol_sword_tex 0xCF9AFE: 16 textures; w41a's has a 77-texture bank).
+const AccDef kSolAcc[] = {{"a61a", 0xF2FDFC, 'k', 12}};
+// The bald civilian men's heads end at the ears (object 12 to y 37): their separate hair pieces
+// cit_male_hair0N (one object each, head-joint local) close the skull. Pairing hair0N with face 0N is
+// inferred from the numbering (no hair03: malec, the cit look, has its hair built in). Bank cit_def 0x71369F (56 textures).
+const AccDef kCmaAcc[] = {{"d082p01", 0x6F0021, 'k', 12}};   // cit_male_hair01
+const AccDef kCmbAcc[] = {{"d082p01", 0x6F0022, 'k', 12}};   // cit_male_hair02
+const AccDef kCmdAcc[] = {{"d082p01", 0x6F0024, 'k', 12}};   // cit_male_hair04
 struct LookDef {
     const char* label; LookGroup group; const char* name; const char* bar;
     const char* stage; uint32_t key; const char* cv2_stage; uint32_t cv2_key; uint8_t flags;
@@ -933,7 +942,10 @@ const LookDef kLooks[] = {
     {"sna", LG_PLAYERS,    "SNAKE (TANKER)",            "SNAKE",     "r_tnk0",  0x413AA8, nullptr, 0,        LF_TESTED | LF_P1},  // sna_def_stage_r_plt10_r + sna_def.cv2
     {"iro", LG_PLAYERS,    "PLISKIN",                   "PLISKIN",   "r_vr_p",  0x413AA8, nullptr, 0,        LF_TESTED | LF_P1},  // iro_def_mt + sna_def_stage_r_vr_p_r.cv2
     {"sn1", LG_PLAYERS,    "SNAKE (MGS1)",              "SNAKE",     "r_plt10", 0x2BDED9, RCV2,              LF_P1},              // 180-texture shared bank
-    {"stx", LG_PLAYERS,    "SNAKE (TUXEDO)",            "SNAKE",     "r_plt10", 0xC4CC69, RCV2,              LF_P1},              // 7.8 MB bank
+    {"stx", LG_PLAYERS,    "SNAKE (TUXEDO)",            "SNAKE",     "r_plt10", 0xC4CC69, RCV2,              LF_P1},              // 7.5 MB bank (17.7 MB with the ovr_stm copies)
+    {"sdv", LG_PLAYERS,    "SNAKE (BRIDGE DIVE)",       "SNAKE",     "d00t",    0x3F6623, RCV2,              LF_P1},              // sna_dive_sh_mt: the Tanker suit + rope bag (the poncho is a separate model)
+    {"spd", LG_PLAYERS,    "SNAKE (PADDED SUIT)",       "SNAKE",     "r_plt7",  0xBFA829, RCV2,              LF_P1},              // sna_oss_sh_mt, select-screen costume 18; r_plt7's bank (r_plt10 / r_plt6 name noIcon, on disk noicon)
+    {"gbm", LG_PLAYERS,    "RAIDEN (MASKED GUARD)",     "RAIDEN",    "sp03a",   0x9500D1, "r_plt4", 0xC13A4E, LF_P1},              // rai_gbs_vsg_mt: the gbs body, the soldier's balaclava head; gbs's cv2 (18 of 21 match, legs included)
     // SOLDIERS
     {"tng", LG_SOLDIERS,   "TENGU SOLDIER",             "TENGU",     "w41a",    0x296D9C, RCV2,              LF_TESTED | LF_P1},  // tng_high (22 joints)
     {"gtk", LG_SOLDIERS,   "GURLUKOVICH SOLDIER",       "SOLDIER",   "a00a",    0x613791, RCV2,              LF_P1},              // gbs_def; its own cv2 (21)
@@ -944,10 +956,19 @@ const LookDef kLooks[] = {
     {"gpr", LG_SOLDIERS,   "PLANT SOLDIER (RADIO)",     "SOLDIER",   "a12a",    0xD7AAAF, RCV2,              LF_P1},
     {"sel", LG_SOLDIERS,   "NAVY SEAL",                 "SEAL",      "a45a",    0xF13A96, RCV2,              LF_P1},
     {"mar", LG_SOLDIERS,   "US MARINE",                 "MARINE",    "w04a",    0x77E995, RCV2,              LF_P1},
+    {"mr2", LG_SOLDIERS,   "US MARINE 2",               "MARINE",    "w04a",    0xA67232, RCV2,              LF_P1},              // us_def_5_s: us_def_5 (d12t3 0x77E999)'s body and textures, no helmet
+    {"mrp", LG_SOLDIERS,   "US MARINE (TROUSERS)",      "MARINE",    "w04a",    0x79C590, RCV2,              LF_P1},              // us_def_pants: another face, leg02 trousers
     {"nyp", LG_SOLDIERS,   "NYPD OFFICER",              "NYPD",      "d001p01", 0x273017, RCV2,              LF_P1},
+    {"ny2", LG_SOLDIERS,   "NYPD OFFICER 2",            "NYPD",      "d001p01", 0x273018, RCV2,              LF_P1},              // nyp_def2: nyp with another face
+    {"ny3", LG_SOLDIERS,   "NYPD OFFICER 3",            "NYPD",      "d001p01", 0x273019, RCV2,              LF_P1},              // nyp_def3: same
+    {"ny4", LG_SOLDIERS,   "NYPD OFFICER 4",            "NYPD",      "d001p01", 0x0E9DAC, RCV2,              LF_P1},              // nyp_def4_mt: same, HD overlays
+    {"nya", LG_SOLDIERS,   "NYPD OFFICER (ARMOR)",      "NYPD",      "d082p01", 0x25E52A, RCV2,              LF_P1},              // nyp_armd: helmet + body armour
+    {"vr1", LG_SOLDIERS,   "VR SOLDIER",                "SOLDIER",   "vs01a",   0x9E69A3, nullptr, 0,        LF_P1},              // vr2_gbs1_sh_mt: 41 objects, its own cv2 (41; RCV2 has 22)
+    {"vr2", LG_SOLDIERS,   "VR SOLDIER (RADIO)",        "SOLDIER",   "vs01a",   0x9E69E3, nullptr, 0,        LF_P1},              // vr2_gbs2_sh_mt: 41 objects, its own cv2 (41)
     // CHARACTERS
     {"olg", LG_CHARACTERS, "OLGA (TANKER)",             "OLGA",      "w01e",    0xB3F701, RCV2,              LF_TESTED | LF_P1},  // org_def_sh_mt (23 joints)
     {"olp", LG_CHARACTERS, "OLGA (PLANT)",              "OLGA",      "a13c",    0xF4B943, RCV2,              LF_TESTED | LF_P1},  // org_plant_sh_mt
+    {"olr", LG_CHARACTERS, "OLGA (RADIO)",              "OLGA",      "a02b",    0xA175F6, RCV2,              LF_P1},              // org_sgl: low-detail Olga with radio and pouches; its own cv2 (23) pairs too
     {"mrx", LG_CHARACTERS, "MR. X",                     "MR. X",     "d021p01", 0xC43F41, RCV2,              LF_P1},
     {"for", LG_CHARACTERS, "FORTUNE",                   "FORTUNE",   "w51a",    0xB365AD, RCV2,              LF_P1},
     {"mer", LG_CHARACTERS, "MERYL",                     "MERYL",     "sp06a",   0xB3D715, RCV2,              LF_P1},
@@ -957,18 +978,33 @@ const LookDef kLooks[] = {
     {"vmp", LG_CHARACTERS, "VAMP",                      "VAMP",      "a31c",    0xE650A6, RCV2,              0},                  // bone scale 1.075
     {"fat", LG_CHARACTERS, "FATMAN",                    "FATMAN",    "w20c",    0xB35EB5, RCV2,              0},                  // bone scale 1.11
     {"ema", LG_CHARACTERS, "EMMA",                      "EMMA",      "a16a",    0xB35469, RCV2,              0, kEmaAcc, 1},      // bone scale 0.875; her glasses
+    {"sol", LG_CHARACTERS, "SOLIDUS",                   "SOLIDUS",   "w24e",    0xB43595, RCV2,              0, kSolAcc, 1},      // sol_def_sh_mt (24 objects); his eyepatch (P1 builds no accessories)
     // EXTRAS
     {"ptr", LG_EXTRAS,     "PETER STILLMAN",            "STILLMAN",  "a24f",    0xB4082D, RCV2,              LF_P1},
     {"jam", LG_EXTRAS,     "PRESIDENT JOHNSON",         "JOHNSON",   "a24f",    0xB39E99, RCV2,              LF_P1},
     {"ric", LG_EXTRAS,     "RICHARD AMES",              "AMES",      "a24c",    0x613A5E, RCV2,              LF_P1},
     {"sco", LG_EXTRAS,     "SCOTT DOLPH",               "DOLPH",     "a24f",    0x44CF01, RCV2,              LF_P1},              // 6288 vertices
     {"hos", LG_EXTRAS,     "HOSTAGE",                   "HOSTAGE",   "a24c",    0x97FA2E, RCV2,              LF_P1},
+    {"hoc", LG_EXTRAS,     "HOSTAGE 2",                 "HOSTAGE",   "a24f",    0xB7FA2E, RCV2,              LF_P1},              // hos_malec_def: hos with other hair and arms
+    {"hfa", LG_EXTRAS,     "HOSTAGE (WOMAN 1)",         "HOSTAGE",   "a24c",    0x0CA565, RCV2,              LF_P1},              // hos_femalea_def_mt; her skirt is an evm (0x7B4AE3), not loaded
+    {"hfb", LG_EXTRAS,     "HOSTAGE (WOMAN 2)",         "HOSTAGE",   "a24c",    0x0CAD65, RCV2,              LF_P1},              // hos_femaleb_def_mt; skirt evm 0x9347B9 not loaded
     {"cit", LG_EXTRAS,     "CIVILIAN",                  "CIVILIAN",  "d082p01", 0xB7A732, RCV2,              LF_P1},              // cit_malec_def: cit_malea_def 0x97A732 with a haired head (object 12 only differs)
+    {"cmy", LG_EXTRAS,     "CIVILIAN 2",                "CIVILIAN",  "d082p01", 0x9B969B, RCV2,              LF_P1},              // cit_maley_def_sh: outfit 01, hi-detail face + hair
+    {"cmz", LG_EXTRAS,     "CIVILIAN 3",                "CIVILIAN",  "d082p01", 0x9B9E9B, RCV2,              LF_P1},              // cit_malez_def_sh: outfit 01, another face + hair
+    {"cmb", LG_EXTRAS,     "CIVILIAN 4",                "CIVILIAN",  "d082p01", 0xA7A732, RCV2,              0, kCmbAcc, 1},      // cit_maleb_def + its hair piece
+    {"cmd", LG_EXTRAS,     "CIVILIAN 5",                "CIVILIAN",  "d082p01", 0xC7A732, RCV2,              0, kCmdAcc, 1},      // cit_maled_def + its hair piece
+    {"cma", LG_EXTRAS,     "CIVILIAN 6",                "CIVILIAN",  "d082p01", 0x97A732, RCV2,              0, kCmaAcc, 1},      // cit_malea_def + its hair piece (outfit 01, as cmy / cmz)
+    {"cmg", LG_EXTRAS,     "CIVILIAN (GLASSES)",        "CIVILIAN",  "d082p01", 0x8C169A, RCV2,              LF_P1},              // cit_maley_ctg_sh: the Casting Theater civilian (glasses, shoulder bag in the mesh)
+    {"cfa", LG_EXTRAS,     "CIVILIAN (WOMAN 1)",        "CIVILIAN",  "d082p01", 0xEAB214, RCV2,              LF_P1},              // cit_femalea_def (cti_femalea_def's mesh, smaller bank); skirt evm not loaded
+    {"cfb", LG_EXTRAS,     "CIVILIAN (WOMAN 2)",        "CIVILIAN",  "d082p01", 0xFAB214, RCV2,              LF_P1},              // cit_femaleb_def
+    {"cfc", LG_EXTRAS,     "CIVILIAN (WOMAN 3)",        "CIVILIAN",  "d082p01", 0x0AB215, RCV2,              LF_P1},              // cit_femalec_def (= cit_femalee_def); skirt evm not loaded
+    {"cfd", LG_EXTRAS,     "CIVILIAN (WOMAN 4)",        "CIVILIAN",  "d082p01", 0x1AB215, RCV2,              LF_P1},              // cit_femaled_def, a Casting Theater actor
     {"tnc", LG_EXTRAS,     "TANKER CREW",               "CREW",      "a02b",    0x613AE8, RCV2,              LF_P1},              // identity not checked
 };
 #undef RCV2
-constexpr int kLookCount = static_cast<int>(sizeof kLooks / sizeof kLooks[0]);   // 39 (an in-game request carries 15 bits)
+constexpr int kLookCount = static_cast<int>(sizeof kLooks / sizeof kLooks[0]);   // 63 (an in-game request carries 15 bits)
 static_assert(kLookCount < 0x8000, "look index must fit the input entry's request word");
+static_assert(kLookCount < 0xFF, "1 + look index must fit the epoch's P2 look tag (g_ls_p2tag, 0xFF: not a catalogue look)");
 const char* const kGroupName[LG_COUNT] = {"PLAYERS", "SOLDIERS", "CHARACTERS", "EXTRAS"};
 int look_find(const std::string& label) { for (int i = 0; i < kLookCount; ++i) if (label == kLooks[i].label) return i; return -1; }
 // Names for the panel and the pickers ("" = P1's model; an unknown label is a raw model, shown as is).
@@ -1685,7 +1721,7 @@ std::string gear_load(const std::string& label) {
 // the wig's and p2cv2's cache entries), each block counted as look_blk(file size) (the tri also with its
 // 0x460-byte bank record): file sizes and cache contents are the same on both copies, so the refusal
 // ("look budget for this area used up") is too. With the unload at P2's rebuild only P2's current look
-// is held (two during a switch's 32 ticks; the largest look takes about 1 MB), plus P1's look when P1
+// is held (two during a switch's 32 ticks; the largest look, sol with its eyepatch, takes about 1.15 MB), plus P1's look when P1
 // wears one (loaded at P1's constructor, the area's first load, counted here like any look, and kept
 // for the area: looks_unload_unused leaves g_p1_look_label alone), so the budget bounds gear, the wig
 // and failure cases. Heap 2's real headroom per area is in the "look heap:" log lines.
