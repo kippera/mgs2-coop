@@ -78,6 +78,8 @@ def main():
     ap.add_argument("--lead", type=int, default=120)
     ap.add_argument("--minlife", type=float, default=0.3)
     ap.add_argument("--want-p2", action="store_true")
+    ap.add_argument("--edge", type=float, default=3000, help="RAYs: P2 and P1 go this far from the arena centre (the players' start midpoint), "
+                    "P2 toward the RAY nearest to P2, P1 the other way (the RAYs sit outside the arena: placing P2 next to one drops it in the water)")
     ap.add_argument("--quick", action="store_true", help="Fatman's bomb timer: secs 32, P2 near at 3 s, back at 20 s")
     a = ap.parse_args()
     dflt = dict(secs=32, at=3, back=17, p2near=2500) if a.quick else dict(secs=90, at=10, back=40, p2near=0)
@@ -103,7 +105,8 @@ def main():
     calls0 = counts(s[0].get("bossnear", {}), name or "").get("calls", 0)
     life0 = None
     seen_p2 = [False, False]
-    spot2 = s[0]["p2"]
+    spot2, spot1 = s[0]["p2"], s[0]["p1"]
+    centre = ((spot1[0] + spot2[0]) / 2, (spot1[2] + spot2[2]) / 2)
     placed = back_done = False
     t0 = time.time(); skipped = 0
     while time.time() - t0 < a.secs:
@@ -149,7 +152,17 @@ def main():
             print(f"stopping: {', '.join(low)} low life {lives}", flush=True); break
         if not s[0]["active"] or not s[1]["active"]:
             print("stopping: lockstep not active", flush=True); break
-        if a.p2near and not placed and el >= a.at and bpos:
+        if a.p2near and not placed and el >= a.at and bpos and name == "ray":
+            B = bpos
+            d = math.hypot(B[0] - centre[0], B[2] - centre[1]) or 1
+            ux, uz = (B[0] - centre[0]) / d, (B[2] - centre[1]) / d
+            T = int(max(s[0]["tick"], s[1]["tick"])) + a.lead
+            for who, sg, spot in ((2, 1, spot2), (1, -1, spot1)):
+                r = {"who": who, "x": centre[0] + sg * a.edge * ux, "y": spot[1] + a.ylift, "z": centre[1] + sg * a.edge * uz, "tick": T}
+                print(f"placing P{who} at ({r['x']:.0f} {r['y']:.0f} {r['z']:.0f}), {a.edge:.0f} from the arena centre {'toward' if sg > 0 else 'away from'} "
+                      f"the RAY at {fmt(B)} ({d:.0f} from the centre), tick {T}: host {H.mod.call('ls.place', r)} guest {G.mod.call('ls.place', r)}", flush=True)
+            placed, tp = True, el
+        elif a.p2near and not placed and el >= a.at and bpos:
             B, P = bpos, s[0]["p2"]
             d = math.hypot(P[0] - B[0], P[2] - B[2]) or 1
             N = (B[0] + (P[0] - B[0]) / d * a.p2near, B[2] + (P[2] - B[2]) / d * a.p2near)
@@ -161,8 +174,9 @@ def main():
             placed, tp = True, el
         if placed and not back_done and el >= tp + a.back:
             T = int(max(s[0]["tick"], s[1]["tick"])) + a.lead
-            r = {"who": 2, "x": spot2[0], "y": spot2[1] + a.ylift, "z": spot2[2], "tick": T}
-            print(f"placing P2 back at {fmt(spot2)}, tick {T}: host {H.mod.call('ls.place', r)} guest {G.mod.call('ls.place', r)}", flush=True)
+            for who, spot in ((2, spot2),) + (((1, spot1),) if name == "ray" else ()):
+                r = {"who": who, "x": spot[0], "y": spot[1] + a.ylift, "z": spot[2], "tick": T}
+                print(f"placing P{who} back at {fmt(spot)}, tick {T}: host {H.mod.call('ls.place', r)} guest {G.mod.call('ls.place', r)}", flush=True)
             back_done = True
     s = [st(H), st(G)]
     for lbl, x, m in (("host", s[0], mm0[0]), ("guest", s[1], mm0[1])):
