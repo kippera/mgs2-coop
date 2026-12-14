@@ -1,29 +1,169 @@
 # METAL GEAR SOLID 2 COOP MOD
 
-Experimental co-op mod for METAL GEAR SOLID 2 (Master Collection Vol.1, Steam, build with PE
-timestamp 0x696EFC83). Work in progress; notes and findings live in coop-anything's
-`games/metal-gear-solid-2/NOTES.md`.
+Experimental online co-op for **METAL GEAR SOLID 2: Sons of Liberty** in the **Master Collection
+Vol.1 (Steam, PC)**. One player hosts (player 1), the other joins as **player 2**, a second
+character in the same world. Both games run the same simulation in lockstep, so guards, bosses,
+items and cutscenes play out identically on both PCs.
 
-## What is here
-- `src/coop.cpp` -> `mgs2coop.asi`: the mod. Area/position logger, a second player (P2) spawned
-  from player 1's chara options with the player globals swapped around it, a UDP link, lockstep
-  (shared input, fixed per-tick clock, desync check), and diagnostics (`diag.shared`, traces).
-  Configured by `plugins/mgs2coop_net.txt`; controlled through a coop-anything bridge server.
-- `src/re_bridge.cpp` + `src/bot_io.cpp` -> `mgs2coop_re.asi`: read-only RE bridge (disassembly,
-  xrefs, memory reads) plus bot input (raw-pad injection), screenshots and memory snapshots.
-- `src/probe.cpp` -> `mgs2coop_probe.asi`: the first identity/decryption probe.
-- `tools/`: Python clients and bots (`bot.py`, `goto_vr.py`, `goto_plant.py`, `p2.py`,
-  `lockstep_test.py`, `plant_door_route.py`, trace comparison, RE helpers).
+> **Test build.** Expect bugs, keep your saves backed up, and send both players' logs
+> (`plugins/mgs2coop.log`) when something goes wrong.
 
-All addresses are for this one build; every hook checks the bytes it patches and refuses
-otherwise.
+- [Requirements](#requirements)
+- [Install](#install)
+- [Network](#network)
+- [Playing](#playing)
+- [Controls](#controls)
+- [Features](#features)
+- [Troubleshooting](#troubleshooting)
+- [Known gaps](#known-gaps)
+- [Building from source](#building-from-source)
 
-## Build
-Cross-compiled with MinGW-w64 (`cmake/mingw-w64-x86_64.cmake`); dependencies are expected at
-pinned commits next to this folder (`../deps/safetyhook` v0.7.0, `../deps/zydis` v4.1.1) and the
-coop-anything bridge headers at `../coop-anything/tools/bridge/include`.
+## Requirements
 
-    cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake -G Ninja
+- METAL GEAR SOLID 2 from the **Master Collection Vol.1 on Steam**, current version. The mod checks
+  the game build and switches itself off if the game was updated and no longer matches.
+- **[MGSHDFix](https://github.com/Lyall/MGSHDFix/releases) 5.0.4**: it brings the ASI loader the mod
+  needs.
+- **Both PCs must have the same game files.** Mods that change scripts, voices, cutscenes, stages
+  or models (for example bugfix compilations or audio packs) make the two games play out
+  differently. Texture-only mods are fine. The mod checks this when you connect (see
+  [Troubleshooting](#troubleshooting)).
+- **Linux / Steam Deck:** run the game with **GE-Proton** or **Proton-CachyOS**. Official Proton
+  cannot play the game's voice files (WMA): dialogue is silent and co-op is more likely to go out
+  of step. The mod warns "NO VOICE AUDIO: PROTON LACKS WMA" when it sees this.
+
+## Install
+
+1. Install MGSHDFix into the MGS2 game folder (the folder with `METAL GEAR SOLID2.exe`). It creates a
+   `plugins` folder.
+2. Download the latest release zip from the
+   [Releases page](https://github.com/kippera/mgs2-coop/releases).
+3. Copy the files into the game's `plugins` folder:
+   - the player who **hosts**: everything from `host/plugins/`;
+   - the player who **joins**: everything from `guest/plugins/`.
+
+   The two `mgs2coop.asi` files are identical; only the config differs.
+4. **Both players need the same release.** A different build is refused when joining
+   ("DIFFERENT MOD BUILD").
+
+## Network
+
+The host's game listens on **UDP port 47011**.
+
+- **Same network:** the guest joins the host's local IP (e.g. `192.168.x.x`).
+- **Over the internet, with UPnP (automatic):** when the host picks HOST GAME, the mod asks the
+  router to open UDP 47011 and shows the host's **public IP** on the co-op panel. Give that address
+  to your friend. Only the host does this.
+- **If UPnP fails** (the panel says so, or warns about CGNAT): forward UDP 47011 to the host's PC in
+  the router, **or** both players use a VPN such as **Tailscale** or ZeroTier and the guest joins the
+  host's VPN address (no port forwarding needed).
+- Both players need the same game language/region and the same confirm-button setting.
+
+## Playing
+
+Both players start the game and wait on the main menu.
+
+| Who | Steps |
+|---|---|
+| Host | Press **F8** (or **Select**) → MODE: **HOST** → **HOST GAME** |
+| Guest | Press **F8** (or **Select**) → MODE: **JOIN** → type the host's IP → **JOIN GAME** (Steam Deck: Steam + X opens the keyboard) |
+| Both | **NAME** row: Enter, type a name, Enter. It shows on your life bar and in chat |
+| Guest | **P2 LOOK** row: pick one of 63 looks (soldiers, Snake, Solidus, Olga, Otacon, Fatman, Vamp, civilians...) or RANDOM |
+
+When the host's panel shows **PLAYER 2 JOINED**, the host starts the game from the normal menu:
+
+- **NEW GAME** or **LOAD GAME**: the guest's game follows by itself. Saving happens on the host only;
+  the guest's own saves are never read or changed.
+- **SPECIAL → BOSS SURVIVAL**: fight as Raiden or Snake; the guest follows into the same fight and
+  gets each fight's weapons. Start a new lobby connection for each Boss Survival run.
+
+The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2coop_lobby.txt`).
+
+## Controls
+
+| Action | Keys |
+|---|---|
+| Open / close the co-op panel (main menu) | **F8** or **Select** |
+| Move in the panel / lists | Arrows or d-pad (one step per press, hold to repeat) |
+| Pick / back | Enter or confirm / Esc or cancel |
+| Edit IP, port or name | Type; **Backspace** deletes |
+| Change player 2's look in game (player 2 only) | Hold **Select** + press **R1**, then d-pad and confirm |
+| Change look by chat | `/LOOK` opens the list; `/LOOK sol` picks by label or name |
+| Text chat | **T** (or the key shown when you first press it), **Enter** sends, **Esc** cancels |
+| Quick chat | Hold **R3** + d-pad: **up** FOLLOW ME, **right** OK, **down** WAIT, **left** HELP |
+| Revive your partner | Stand next to them and **hold Triangle** (about 2.5 s) |
+| Stop a stuck "WAITING FOR..." screen | **F8** (keyboard) after 5 s, then rejoin |
+| Rejoin after a drop / reload the host's save on both | **F8** or **L1 + R1 + Select** |
+| Play a sound effect on both games | `/sound 53` (hex id) in chat |
+| Test only (host): move both players to an area | `/warp w12b` in chat (unreliable) |
+
+## Features
+
+- **Lockstep co-op:** both games run the same input every frame and constantly compare a
+  fingerprint of the game state. If they ever drift, both screens say "OUT OF SYNC SINCE TICK N".
+- **Player 2 everywhere player 1 can go:** doors (area exits wait for both players), lockers, boxes,
+  ladders, railings, lifts, the Tanker's mash-Triangle hatches, story triggers and codec calls,
+  pickups, weapons and items (each player has their own), quick equip, first-person aiming with mouse
+  look for both.
+- **Enemies see both players:** guards, cameras, sensors and Cyphers go after whichever player is
+  nearer. Hold-ups work on either player.
+- **Bosses target both players:** Olga, Fatman, Harrier, Vamp, the RAYs and Solidus pick the nearer
+  player when they start an attack, and never switch mid-attack.
+- **Revive (Peace Walker style):** a player whose life hits 0 goes down instead of dying. The life
+  bar shows a countdown ("DOWN 59.83", 60 s). The partner holds Triangle next to them to revive them
+  with a quarter of their life. Guards and bosses leave a downed player alone; each hit taken while
+  down costs 10 s. Both players down, or the timer running out, is the normal game over. Falls,
+  drowning and scripted deaths still kill at once.
+- **Players pass through each other;** running into your partner plays the game's own stumble.
+- **63 player 2 looks**, changeable at any time in game.
+- **Per-player screens:** each player has their own camera, radar, HUD, pickup texts and effects.
+- **Chat** with names, quick chat with sounds.
+- **Low input lag:** player 2's input delay adapts to the connection (about 4 frames / 67 ms on a
+  typical link).
+
+## Troubleshooting
+
+- **"GAME FILES DIFFER: ..."** on the panel: the two PCs have different gameplay files (scripts,
+  voices, cutscenes, stages, models). Run Steam's **Verify integrity of game files** on both PCs and
+  remove leftover mod files (a verify does not delete files a mod *added*). The log
+  (`filecheck` lines) lists what differs. `filecheck 2` in the host's `mgs2coop_net.txt` refuses a
+  mismatched player instead of warning.
+- **"OUT OF SYNC"**: send both players' `plugins/mgs2coop.log` (and any `ffdump_*.bin` /
+  `mgs2coop_olga_e*.bin` files). Reloading the host's save on both (F8) puts the games back in step.
+- **No dialogue on Linux:** switch the game to GE-Proton or Proton-CachyOS (Steam → Properties →
+  Compatibility).
+- **Stuck on "WAITING FOR PLAYER 2 / THE HOST":** press F8 after 5 s to stop waiting; the other
+  player can then rejoin.
+- **Settings** (in `plugins/mgs2coop_net.txt`, one per line): `upnp 0` turns UPnP off;
+  `revive 0` turns revive off; `bump 0` makes players block each other again.
+
+## Known gaps
+
+- Alerts ("!" and the alert phase) are still driven by player 1.
+- Some features are built but not yet tested by hand: Semtex beams for player 2, player 2 on
+  ladders and railings, the elevators, the Shell 2 Core electrified floor for player 2.
+- `/warp` is a test command and unreliable.
+
+## Building from source
+
+The mod targets this one game build (PE timestamp `0x696EFC83`); every hook checks the bytes it
+patches and refuses otherwise.
+
+- `src/coop.cpp` → `mgs2coop.asi`: the mod.
+- `src/re_bridge.cpp` + `src/bot_io.cpp` → `mgs2coop_re.asi`: a read-only reverse-engineering
+  bridge and bot input, used for testing.
+- `src/probe.cpp` → `mgs2coop_probe.asi`: the first identity probe.
+- `tools/`: Python test clients and bots that drive two local copies of the game.
+
+Cross-compiled with MinGW-w64 (`cmake/mingw-w64-x86_64.cmake`). Dependencies are expected at pinned
+commits next to this folder (`../deps/safetyhook` v0.7.0, `../deps/zydis` v4.1.1) and the
+[coop-anything](https://github.com/cranebeaker/coop-anything) bridge headers at
+`../coop-anything/tools/bridge/include`.
+
+    cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake -DCMAKE_BUILD_TYPE=Release -G Ninja
     cmake --build build
 
-The `.asi` files are loaded by Ultimate ASI Loader (as `wininet.dll`) from the game's `plugins/`.
+The `.asi` files are loaded from the game's `plugins/` folder by the Ultimate ASI Loader that
+MGSHDFix installs.
+
+Research notes live in coop-anything's `games/metal-gear-solid-2/`.
