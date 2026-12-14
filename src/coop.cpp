@@ -24114,11 +24114,14 @@ void c7_wrap() {
 // faster than F per second, on an accumulating QPC schedule (a stall longer than 4 frames restarts it).
 // Purpose: a same-PC test guest at 59.94 like the owner's friend's display, so the guest runs a little
 // slower than the host's 60.00 frame limiter as in real sessions (the delay controller's drift case).
+// Lockstep only (loads, menus and cinematics outside lockstep run at the game's own pace).
 double g_fps_cap = 0;
 int64_t g_fps_next = 0;
 uint64_t g_fps_waits = 0;
 void fps_cap_wait() {
-    if (g_fps_cap <= 1.0) return;
+    // only while lockstep runs: area loads and menus run ~500 frames a second unpaced (the real game does
+    // not hold them to the display), and capping them made a test guest's load take 20 s+ (tests timed out)
+    if (g_fps_cap <= 1.0 || !g_ls_active) { g_fps_next = 0; return; }
     const int64_t f = qpc_freq(), per = static_cast<int64_t>(static_cast<double>(f) / g_fps_cap);
     int64_t now = qpc_now();
     if (!g_fps_next || now - g_fps_next > per * 4) g_fps_next = now;
