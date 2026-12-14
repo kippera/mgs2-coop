@@ -1,4 +1,4 @@
-# mgs2coop
+# METAL GEAR SOLID 2 COOP MOD
 
 Experimental co-op mod for METAL GEAR SOLID 2 (Master Collection Vol.1, Steam, build with PE
 timestamp 0x696EFC83). Work in progress; notes and findings live in coop-anything's
