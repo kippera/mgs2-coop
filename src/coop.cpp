@@ -18618,8 +18618,11 @@ void hooked_goexit(int choice) {
 // game over running (0x6A5A0): bit 31 of [0x154004C]|[0x1540048], state [0x154008C], timer [0x1540088]
 bool gameover_running() { return ((at<uint32_t>(0x154004C) | at<uint32_t>(0x1540048)) & 0x80000000u) || at<uint32_t>(0x154008C) || at<uint32_t>(0x1540088); }
 bool p2_dying() { auto* st = p2_saved_global(0x1552098); return st && (*reinterpret_cast<uint32_t*>(st) & 0x8000); }
-// Test trigger (bridge ls.kill {who, tick}): lethal damage on the same lockstep tick on both copies.
-int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
+// Test trigger (bridge ls.kill {who, tick, hit, types}): lethal damage on the same lockstep tick on both
+// copies. hit 1: also the body target's hit-pending bit (w+0x878 bit 0) and 'types' ORed into its damage
+// types (w+0x870), the state every real combat death has at hook A (see "revive: the hit-pending bit"), so
+// the hit reaction 0x526F80 runs in that update (types 0: its small-hit branch).
+int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0; bool g_kill_hit = false; uint64_t g_kill_types = 0;
 // ---- revive: a player at life 0 goes down instead of dying (phase 1: the core state machine) -------
 // Design: scratchpad revive_design.md (sections 5, 6, 7, 9); research revive_research1/2.md. Phase 0 (the
 // prototype: down, hold, debug get-up and debug death) PASSED live for P1 and P2 (stand / crouch / prone /
@@ -18647,8 +18650,8 @@ int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
 //            so that player never goes down; this covers a ration skipped at the lethal hit, or a heal)
 //   pending --a press tick (lying flat 0x5206D0 at the pad apply; or after 600 ticks the forced get-up)--> ALIVE
 //   DOWNED --bleed reaches 0 / a lethal hit with downhits 1 or bleed <= kRvHitCost--> DEAD (life 0, vanilla)
-//   DOWNED --a lethal death kind (rv_death_kind: swim, w+0x878 bit 0, O2, falling, below the water level,
-//            a special death-list action; review)--> DEAD (life left alone, vanilla)
+//   DOWNED --a lethal death kind (rv_death_kind: swim, O2, falling, below the water level, a special
+//            death-list action; review)--> DEAD (life left alone, vanilla)
 //   DOWNED --a lethal hit otherwise--> DOWNED, bleed -= kRvHitCost (at most once per kRvHitCd ticks)
 //   DOWNED --status 0x8000 (an instant death reached it: fatal landing, water, script)--> DEAD (left alone)
 //   DOWNED --scene / scripted pad-0 input (P1) / revive off / lockstep stopped / no P2 (hook A)--> ALIVE at
@@ -18725,9 +18728,10 @@ int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
 //   both players' updates ran in tick T-1 (else the count freezes: pause, menus); no game over, no scene,
 //   no demo state; R's status [0x1552098] (P1 live here, P2 its saved copy) without 0x8000 (dying),
 //   0x8000000 (INFERRED: bit 27 menu open, see the viewfinder note), 0x2 (VERIFIED first person: 0x5355D0
-//   sets it with the first-person camera 0x57DCC0), 0x80 locker, 0x1000 swim, 0x4000 / 0x10000 (INFERRED
-//   hang / ladder), 0x2000 scripted walk, bit 41 dummy pad; P1 not on injected pad-0 input and pad 0 not
-//   locked ([0x167D734] & 0x103); R not in a box (item +0x106 16 / 22..24); and D within
+//   sets it with the first-person camera 0x57DCC0), 0x80 locker, 0x1000 swim, 0x10000 (INFERRED
+//   ladder), 0x2000 scripted walk, bit 41 dummy pad; R's stance work+0x13D0 not 4 / 5 (INFERRED hang;
+//   not status 0x4000, a per-update action bit: "revive: the hit-pending bit"); P1 not on injected pad-0
+//   input and pad 0 not locked ([0x167D734] & 0x103); R not in a box (item +0x106 16 / 22..24); and D within
 //   revivedist horizontally (x / z of work+0x60) and kRvReachY vertically. While R qualifies, Triangle
 //   (0x10, the action button: VERIFIED as the locker / hatch push bit, tools/bot.py TRIANGLE) is taken out
 //   of R's applied entry (so it never opens a locker or climbs next to the body), and it stays out while R
@@ -18751,12 +18755,10 @@ int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
 // ([0x1540048|0x154004C] & 0x78000000: damage is blocked there anyway), no scripted scene (scene_active),
 // the player's status [0x1552098] (live = this player's in its update) without 0x8000 (already dead: an
 // instant death), 0x1000 (swimming, VERIFIED: the reaction sets 0x8000 at 0x52716C), 0x80 (locker), 0x2000
-// (scripted walk), 0x4000 (INFERRED: hang stances 4 / 5, set by 0x520160 / 0x520370 and the code-0xC
-// handler at 0x5418E0), 0x10000 (INFERRED: ladder start 0x549EBB) or bit 41 (dummy pad); not w+0x878 bit 0
-// (VERIFIED: 0x5412BD skips the whole death start and goes straight to 0x8000 / GM_GameOver; INFERRED an
-// instant death); O2 (block+0xFE) > 0 (drowning goes through this path, research 1 section 5); not on a
-// ladder ([0x16E93CC] & 1, VERIFIED climb flag); not in a box (item block+0x106 16 / 22..24); stance
-// w+0x13D0 not 4 / 5 (INFERRED hang); not in the fall action 0x52BD00 (INFERRED: airborne); not in a fall
+// (scripted walk), 0x10000 (INFERRED: ladder start 0x549EBB) or bit 41 (dummy pad); O2 (block+0xFE) > 0
+// (drowning goes through this path, research 1 section 5); not on a ladder ([0x16E93CC] & 1, VERIFIED
+// climb flag); not in a box (item block+0x106 16 / 22..24); stance w+0x13D0 not 4 / 5 (INFERRED hang;
+// status 0x4000 and the hit-pending bit w+0x878 bit 0 are not refused: "revive: the hit-pending bit"); not in the fall action 0x52BD00 (INFERRED: airborne); not in a fall
 // of more than kRvFallDrop (the fatal landing height 6400.0, 0x743C20) at more than kLostSpeed per tick
 // (a per-player tracker of y = work+0x64 in hook A, sim state); not below the water level where the stage
 // has water (the vanilla sink test, VERIFIED 0x55C45B..0x55C483: [0x17B497C] > y and [0x97FC5C] != -1);
@@ -18766,6 +18768,31 @@ int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0;
 // matches (the drown entry 0x560260 -> 0x560280 and the 0x57EEF4 entry, predicate 0x2780 = always, ->
 // 0x57DF40 VERIFIED; the predicates are pure tests). Not done (design 4.6 / 6.9, phase 4): the per-stage
 // denylist for scripted life drains, and a cap on the damage of the tick (ls.kill's -1000 must down).
+// Revive: the hit-pending bit (real sessions 3 / 4: every combat death was refused by it, so no one ever went
+// down; ls.kill never sets it). w+0x878 bit 0 is the contact bit of the player's body target w+0x7D0 (+0xA8;
+// +0xA0 = w+0x870 the damage types, hit info w+0x8C0: +0x12 life w+0x8D2, +0x14 this hit's damage w+0x8D4;
+// set up by the player ctor 0x52FAE3..0x52FB8F, VERIFIED). The contact 0x79320 ORs it in for every damaging
+// contact (0x7935E / 0x79553: bullets, Olga, grenades, melee) and calls the hit callback 0x53FB60, which
+// takes the damage off life at once (0x79BE0). Only the target reset 0x79BB0 clears it, at the tail of the
+// hit reaction 0x526F80 (0x527895), which the update calls at 0x52272B, after this life pass (0x521083), so
+// at hook A every combat death has it set (VERIFIED code). Vanilla with it set at life 0 (VERIFIED
+// 0x5412BD -> 0x541461) skips only the release and the death-list action (the reaction plays the death pose
+// later in the same update: 0x520970, voice 0x1A) and still sets 0x8000 and calls GM_GameOver: an ordinary
+// death, not an instant one. With life pinned to 1 the reaction reads life > 0 (0x52700C, si) and takes its
+// alive branch (stagger 0x51B630, thrown flat 0x524150, hit while lying ...), its tail does the release
+// and clears the bit, as for any hit the player survives; then hook B forces the down (keeps 0x524150 /
+// 0x5206D0; otherwise its release helpers are guarded or idempotent: 0x534530 / 0x534490 by the hand
+// flags, 0x5357B0 and 0x57BA40 plain stores, 0x57BD00 sets +0x64C = -1 the first time, the held body
+// only while [w+0xA20]). The reaction override [0x17DF718] is set only to the ladder 0x548890 and the swim
+// 0x55FC00 actions (VERIFIED writers), both refused. The truly instant deaths are caught without the bit:
+// status 0x8000 already set (the fatal landing 0x52D340, script death mode 0x10, the sinking body),
+// swimming, O2 / the drown entry, the mode-0x11 death-list entry, a fast fall, below the water level.
+// Status 0x4000 is not refused either (it was, as "hang"): it is a per-update action bit, cleared at
+// 0x522730 every update (and [0x16E9A64] |= 0x60 at 0x5228BF while set), set again by the action that runs
+// (0x520160 / 0x520370 / 0x5248B0, the item pose 0x52E1B0 at 0x52E3C5, the code-0xC handler 0x5418E0),
+// VERIFIED code; none of them known to be a hang (INFERRED: 0x520370 is also entered from the hit callback,
+// 0x53FBF4; the hang stays refused by stance 4 / 5). Real session 3's P2 death in
+// the Olga fight was refused by it. Each down / refusal / lethal-hit line logs the hit state (rv_hit_diag).
 // P2 removed (p2_remove) or dying (the player die hook) while down: its life is raised to revivelife in its
 // work and its saved block (+0xFA, persisted by p2_persist_save right after, so the next spawn takes it)
 // and the down state is cleared (revive_p2_gone), so no state keys on a freed work pointer. A downed
@@ -18849,6 +18876,21 @@ uint32_t rv_rva(const void* p) {
     return a >= b && a < b + 0x2000000 ? static_cast<uint32_t>(a - b) : 0;
 }
 uint32_t rv_action(const unsigned char* w) { return w ? rv_rva(*reinterpret_cast<void* const*>(w + 0xC60)) : 0; }
+// log text only (never sim state): player k's hit state and pose at hook A (its globals live): the body
+// target's hit-pending bit w+0x878 bit 0, the damage types w+0x870, this hit's damage w+0x8D4 (hit info
+// +0x14), action, stance, status, equipped item w+0xBB4, y and the stage's water level (-1: none)
+struct RvDiag { char s[240]; };
+RvDiag rv_hit_diag(const unsigned char* w) {
+    RvDiag d{};
+    const float y = *reinterpret_cast<const float*>(w + 0x64);
+    const bool water = at<int32_t>(0x97FC5C) != -1;
+    std::snprintf(d.s, sizeof d.s, "hit pending %d, types %llX, hit damage %d, action %06X, stance %d, status %llX, item %d, y %.0f, water %.0f",
+                  w[0x878] & 1, static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(w + 0x870)),
+                  *reinterpret_cast<const int16_t*>(w + 0x8D4), rv_action(w), *reinterpret_cast<const int16_t*>(w + 0x13D0),
+                  static_cast<unsigned long long>(at<uint64_t>(0x1552098)), *reinterpret_cast<const int32_t*>(w + 0xBB4), y,
+                  water ? at<float>(0x17B497C) : -1.0f);
+    return d;
+}
 bool rv_down_action(uint32_t a) { return a == 0x524150 || a == 0x5206D0 || a == 0x52B4C0; }   // thrown flat, lying flat, hit while lying
 // 0 P1, 1 P2, -1 neither (in a player's update: P1's work is cached while P2's runs, p1_work)
 int rv_player(unsigned char* w) {
@@ -18899,12 +18941,12 @@ bool rv_falling_fast(int k, float y) {
 }
 // the death kinds that always kill the vanilla way, down or not (nullptr: none): player k (work w, its
 // globals live: inside its update). Used by revive_refuse (a standing player at life 0) and by hook A for
-// a downed player's lethal hit (review: water, an instant-death hit or a fatal fall must still kill a body
-// that is already down, not cost bleed time).
+// a downed player's lethal hit (review: water or a fatal fall must still kill a body that is already down,
+// not cost bleed time). Not the body target's hit-pending bit w+0x878 bit 0: every damaging contact sets it
+// (see "revive: the hit-pending bit" above), so it marks an ordinary hit, not an instant death.
 const char* rv_death_kind(unsigned char* w, int k) {
     uint64_t st = at<uint64_t>(0x1552098);
     if (st & 0x1000) return "swimming";
-    if (*reinterpret_cast<const uint8_t*>(w + 0x878) & 1) return "instant death (w+0x878 bit 0)";
     if (unsigned char* blk = state_block()) if (*reinterpret_cast<int16_t*>(blk + 0xFE) <= 0) return "no O2";
     if (rv_action(w) == 0x52BD00) return "falling";
     auto* p = reinterpret_cast<const float*>(w + 0x60);
@@ -18937,7 +18979,6 @@ const char* revive_refuse(unsigned char* w, int k) {
     if (st & 0x8000) return "dead";
     if (st & 0x80) return "locker";
     if (st & 0x2000) return "scripted walk";
-    if (st & 0x4000) return "hang (status 0x4000)";
     if (st & 0x10000) return "ladder (status 0x10000)";
     if (st & (1ULL << 41)) return "dummy pad";
     if (at<uint32_t>(0x16E93CC) & 1) return "ladder";
@@ -19191,7 +19232,7 @@ void revive_life_mid(SafetyHookContext& c) {
         if (life <= 0) {   // a lethal hit while down: the death kinds kill the vanilla way (life untouched), as for a standing player
             if (const char* dk = rv_death_kind(w, k)) {
                 rv_clear(k, dk); g_rv.getup[k] = 0; ++g_rv.death_kinds[k]; ++g_rv.kills[k];
-                logf("revive: P%d lethal %s while down (life %d) at epoch %u tick %u: vanilla", k + 1, dk, life, g_ls_epoch, g_ls_T);
+                logf("revive: P%d lethal %s while down (life %d; %s) at epoch %u tick %u: vanilla", k + 1, dk, life, rv_hit_diag(w).s, g_ls_epoch, g_ls_T);
                 return;
             }
         }
@@ -19261,7 +19302,7 @@ void revive_life_mid(SafetyHookContext& c) {
             else {
                 ++g_rv.hit_costs[k]; g_rv.hit_cd[k] = kRvHitCd;
                 if (rv_bleed_ticks() > 0) g_rv.bleed[k] -= kRvHitCost;
-                logf("revive: P%d hit while down at tick %u: %d bleed ticks left", k + 1, g_ls_T, g_rv.bleed[k]);
+                logf("revive: P%d hit while down at tick %u: %d bleed ticks left (life %d; %s)", k + 1, g_ls_T, g_rv.bleed[k], life, rv_hit_diag(w).s);
             }
         }
         if (life != 1) { ++g_rv.pins[k]; rv_set_life(w, 1); }
@@ -19271,7 +19312,9 @@ void revive_life_mid(SafetyHookContext& c) {
     if (life > 0 || !g_revive) return;
     if (const char* why = revive_refuse(w, k)) {
         ++g_rv.refusals[k]; g_rv.refuse[k] = why; g_rv.refuse_tick[k] = g_ls_T;
-        if (g_rv.logs++ < 50) logf("revive: P%d not downed (%s): the vanilla death runs, epoch %u tick %u", k + 1, why, g_ls_epoch, g_ls_T);
+        // not logged while a game over runs (every tick until the restart: it spent the budget in real sessions 3 / 4)
+        if (std::strcmp(why, "game over") != 0 && g_rv.logs++ < 50)
+            logf("revive: P%d not downed (%s; life %d; %s): the vanilla death runs, epoch %u tick %u", k + 1, why, life, rv_hit_diag(w).s, g_ls_epoch, g_ls_T);
         return;
     }
     rv_set_life(w, 1);
@@ -19282,9 +19325,9 @@ void revive_life_mid(SafetyHookContext& c) {
     g_rv.end_why[k] = ""; g_rv.up_why[k] = "";
     g_rv.down_epoch[k] = g_ls_epoch; g_rv.down_tick[k] = g_ls_T; g_rv.down_act[k] = rv_action(w); ++g_rv.downs[k];
     auto* p = reinterpret_cast<const float*>(w + 0x60);
-    logf("revive: P%d down at (%d %d %d) (pose action %06X, stance %d, status %llX, life was %d) tick %u epoch %u, bleed %d ticks", k + 1,
-         static_cast<int>(p[0]), static_cast<int>(p[1]), static_cast<int>(p[2]), g_rv.down_act[k], *reinterpret_cast<int16_t*>(w + 0x13D0),
-         static_cast<unsigned long long>(at<uint64_t>(0x1552098)), life, g_ls_T, g_ls_epoch, g_rv.bleed[k]);
+    logf("revive: P%d down at (%d %d %d) (pose action %06X, life was %d; %s) tick %u epoch %u, bleed %d ticks", k + 1,
+         static_cast<int>(p[0]), static_cast<int>(p[1]), static_cast<int>(p[2]), g_rv.down_act[k], life, rv_hit_diag(w).s,
+         g_ls_T, g_ls_epoch, g_rv.bleed[k]);
 }
 // Hook B (0x522730): see above
 void revive_act_mid(SafetyHookContext& c) {
@@ -19361,7 +19404,8 @@ const char* rv_reviver_refuse(int r, int d) {
     if (st & 0x2) return "reviver in first person";   // VERIFIED: 0x5355D0 sets 0x2 with the first-person camera on (0x57DCC0); bit 0x1 (0x535660) is not known to be first person
     if (st & 0x80) return "reviver in a locker";
     if (st & 0x1000) return "reviver swimming";
-    if (st & 0x14000) return "reviver hanging / on a ladder";
+    if (st & 0x10000) return "reviver on a ladder";
+    if (int16_t rs = *reinterpret_cast<const int16_t*>(rw + 0x13D0); rs == 4 || rs == 5) return "reviver hanging";
     if (st & 0x2000) return "reviver in a scripted walk";
     if (st & (1ULL << 41)) return "reviver on a dummy pad";
     if (r == 0 && g_pad0_injected) return "reviver on scripted input";
@@ -20202,7 +20246,9 @@ void ls_pre_tick() {
     if (g_ls_active && g_kill_who && g_ls_epoch == g_kill_epoch && g_ls_T == g_kill_tick) {
         if (g_kill_who == 1) at<int32_t>(0x16E9950) = -1000;
         else if (auto* q = p2_saved_global(0x16E9950)) { int32_t v = -1000; std::memcpy(q, &v, 4); }
-        logf("test: lethal damage to P%d at tick %u", g_kill_who, g_ls_T);
+        unsigned char* kw = g_kill_who == 1 ? p1_work() : g_p2;
+        if (g_kill_hit && kw) { *reinterpret_cast<uint64_t*>(kw + 0x878) |= 1; *reinterpret_cast<uint64_t*>(kw + 0x870) |= g_kill_types; }
+        logf("test: lethal damage to P%d at tick %u%s", g_kill_who, g_ls_T, g_kill_hit ? (kw ? " (as a hit: pending bit set)" : " (hit: no work)") : "");
         g_kill_who = 0;
     }
     if (g_bkill.have && g_bkill.epoch != g_ls_epoch) { logf("test: boss.kill for epoch %u dropped (now epoch %u)", g_bkill.epoch, g_ls_epoch); g_bkill.have = false; }
@@ -23114,9 +23160,10 @@ void register_ls_methods(coopbridge::Server& s) {
         panel_p1_look_pick(lab);
         Value v = Value::object(); v.set("p1look", g_p1_model_label); return v;
     });
-    s.Register("ls.kill", [](const Value& p) {   // test: lethal damage to P1 (who 1) or P2 (who 2) at lockstep tick 'tick' of this epoch
+    s.Register("ls.kill", [](const Value& p) {   // test: lethal damage to P1 (who 1) or P2 (who 2) at lockstep tick 'tick' of this epoch (hit 1: as a real hit, see g_kill_hit)
         g_kill_who = static_cast<int>(p.get("who").asNumber(1)); g_kill_tick = static_cast<uint32_t>(p.get("tick").asNumber(0)); g_kill_epoch = g_ls_epoch;
-        Value v = Value::object(); v.set("epoch", static_cast<double>(g_kill_epoch)); v.set("tick", static_cast<double>(g_kill_tick)); return v;
+        g_kill_hit = p.get("hit").asNumber(0) != 0; g_kill_types = static_cast<uint64_t>(p.get("types").asNumber(0));
+        Value v = Value::object(); v.set("epoch", static_cast<double>(g_kill_epoch)); v.set("tick", static_cast<double>(g_kill_tick)); v.set("hit", g_kill_hit); return v;
     });
     // Test (revive): at lockstep tick 'tick' of this epoch (send the same tick to both copies), the
     // downed player 'who' (1 / 2) gets up (ls.revive: life := 'life', default revivelife % of max; mode "press" (default):

@@ -16,7 +16,13 @@
          both copies at the same tick (bleedouts + 1). The run stops at the game over (no CONTINUE pressed);
   both   --who's first entry goes down, then the other player gets lethal damage while the partner is down:
          it is not downed (refuse "partner down"), it dies the vanilla way and GM_GameOver runs on both
-         copies at the same tick for that player. The run stops at the game over.
+         copies at the same tick for that player. The run stops at the game over;
+  downhit --who's first entry goes down from a real-hit kill (ls.kill hit 1: the body target's hit-pending
+         bit w+0x878 bit 0 set, as in every combat death; the down line must log "hit pending 1"), then a
+         second real hit while down: it costs bleed time and the victim stays down (downhits 0), or kills
+         through "hit while down" (downhits 1 / bleed under the cost; the run stops at the game over); never
+         a "lethal ... while down: vanilla" death kind. Then ls.revive.
+--hit makes every ls.kill of the other tests a real hit as well (--types: damage types ORed into w+0x870).
 
 Needs: both copies in gameplay under lockstep with P2 present (host = game, guest = game2), e.g. after
 `lobby_test.py --load --up 1 --area w14a` (the w14a save has guards). The shared setting "revive" is on
@@ -42,7 +48,7 @@ Then with --deathcheck: --deathwho (default 2) is killed again, and once down ls
 death and GM_GameOver must run on both copies (logged "gameover: GM_GameOver ... for P<who>"). The run
 stops there (the game-over screen is left to the caller; no CONTINUE is pressed).
 
-Usage: python3 -I revive_test.py [--test debug|hold|bleed|both] [--who 2,1] [--hold 180]
+Usage: python3 -I revive_test.py [--test debug|hold|bleed|both|downhit] [--hit] [--types 0] [--who 2,1] [--hold 180]
                                  [--pose none|crouch|prone|run] [--lead 120] [--life 0] [--mode press|action]
                                  [--button 10] [--deathcheck] [--deathwho 2] [--area w14a]
                                  [--offset 150] [--partial 0.4] [--bleedticks 300]
@@ -63,6 +69,11 @@ LYING = {"5206D0", "52B4C0"}              # lying flat, hit while lying (goes ba
 UP_ACTS = {"538640", "51A790", "51AFE0"}  # get-up, stand base, prone base (low ceiling)
 CROSS = 0x40
 TRIANGLE = 0x10
+KILL_EXTRA = {}   # --hit: ls.kill also sets the body target's hit-pending bit (the state of a real combat death)
+
+
+def kill_req(who, tick):
+    return dict({"who": who, "tick": tick}, **KILL_EXTRA)
 
 
 class Fail(Exception):
@@ -201,7 +212,7 @@ def run_victim(cs, who, a, mm0, logpos):
     if a.pose == "run":
         pose(victim, "run", frames_run=a.lead + 90)
     for c in cs:
-        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', {'who': who, 'tick': T})}", flush=True)
+        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', kill_req(who, T))}", flush=True)
     wait_tick(cs, T)
     seen = poll_actions(cs, who, 10.0, LYING, "down")
     for c in cs:
@@ -277,7 +288,7 @@ def deathcheck(cs, who, a, mm0, logpos):
     print(f"== deathcheck: P{who} down, then ls.reviveKill: the vanilla game over", flush=True)
     T = max(ticks(cs)) + a.lead
     for c in cs:
-        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', {'who': who, 'tick': T})}", flush=True)
+        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', kill_req(who, T))}", flush=True)
     wait_tick(cs, T)
     poll_actions(cs, who, 6.0, LYING, "down")
     check_down(cs, who, logpos, mm0)
@@ -329,7 +340,7 @@ def down_victim(cs, who, a, mm0, logpos):
             raise Fail(f"{c.game}: P{who} is already down")
     T = max(ticks(cs)) + a.lead
     for c in cs:
-        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', {'who': who, 'tick': T})}", flush=True)
+        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', kill_req(who, T))}", flush=True)
     wait_tick(cs, T)
     poll_actions(cs, who, 10.0, LYING, "down")
     check_down(cs, who, logpos, mm0)
@@ -551,7 +562,7 @@ def run_both(cs, who, a, mm0, logpos):
     pos2 = {c.game: log_size(c.game) for c in cs}
     T = max(ticks(cs)) + a.lead
     for c in cs:
-        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', {'who': other, 'tick': T})}", flush=True)
+        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', kill_req(other, T))}", flush=True)
     wait_tick(cs, T)
     tk = wait_gameover(cs, other, pos2, 20.0)
     for c in cs:
@@ -567,9 +578,64 @@ def run_both(cs, who, a, mm0, logpos):
     print(f"  both down: vanilla game over for P{other} on both copies at tick {tk}: OK (stopped here; no CONTINUE pressed)", flush=True)
 
 
+def run_downhit(cs, who, a, mm0, logpos):
+    """The victim goes down from a real-hit kill (pending bit set), then takes a second real hit while down:
+    it must cost bleed time (downhits 0) or kill through 'hit while down' (downhits 1 / bleed under the cost),
+    never the old 'lethal ... while down: vanilla' death kind."""
+    print(f"== downhit: P{who} down from a hit, then hit again while down", flush=True)
+    down_victim(cs, who, a, mm0, logpos)
+    for c in cs:
+        dl = [ln for ln in log_since(c.game, logpos[c.game]).splitlines() if f"revive: P{who} down at" in ln]
+        print(f"  {c.game}: {dl[-1].strip() if dl else 'no down line'}", flush=True)
+        if not dl or "hit pending 1" not in dl[-1]:
+            raise Fail(f"{c.game}: the down was not from a pending hit (run with --hit)")
+    time.sleep(2.0)
+    g0 = {c.game: rv(st(c), who) for c in cs}
+    pos2 = {c.game: log_size(c.game) for c in cs}
+    T = max(ticks(cs)) + a.lead
+    for c in cs:
+        print(f"  {c.game} ls.kill {c.mod.call('ls.kill', kill_req(who, T))}", flush=True)
+    wait_tick(cs, T + 10)
+    time.sleep(1.0)
+    killed = False
+    for c in cs:
+        s = st(c)
+        p = rv(s, who)
+        print("  " + line(c, s, who), flush=True)
+        for ln in log_since(c.game, pos2[c.game]).splitlines():
+            if f"revive: P{who} " in ln:
+                print(f"    {c.game}: {ln.strip()}", flush=True)
+        if p["deathKinds"] != g0[c.game]["deathKinds"]:
+            raise Fail(f"{c.game}: the hit while down was taken as a death kind (endWhy '{p['endWhy']}')")
+        if s["mismatches"] != mm0[c.game]:
+            raise Fail(f"{c.game}: mismatches {mm0[c.game]:.0f} -> {s['mismatches']:.0f}")
+        if p["hitCosts"] > g0[c.game]["hitCosts"]:
+            if not p["downed"] or int(p["bleed"]) >= int(g0[c.game]["bleed"]) and int(g0[c.game]["bleed"]) > 0:
+                raise Fail(f"{c.game}: hit cost counted but P{who} down {p['downed']} bleed {g0[c.game]['bleed']:.0f} -> {p['bleed']:.0f}")
+        elif p["hitKills"] > g0[c.game]["hitKills"]:
+            killed = True
+        else:
+            raise Fail(f"{c.game}: the hit while down was not seen (hitCosts / hitKills unchanged)")
+    if killed:
+        tk = wait_gameover(cs, who, pos2, 20.0)
+        print(f"  the hit while down killed P{who} (downhits 1 or bleed under the cost): game over at tick {tk}: OK (stopped here)", flush=True)
+        return
+    print(f"  the hit while down cost bleed time and P{who} stayed down: OK", flush=True)
+    T2 = max(ticks(cs)) + a.lead
+    send_both(cs, "ls.revive", {"who": who, "tick": T2, "mode": a.mode, "button": a.button})
+    wait_tick(cs, T2)
+    poll_actions(cs, who, 12.0, {"51A790", "51AFE0"}, "up")
+    for c in cs:
+        if rv(st(c), who)["downed"]:
+            raise Fail(f"{c.game}: P{who} still down after the revive")
+    print(f"  P{who} revived: OK", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--test", default="debug", choices=("debug", "hold", "bleed", "both"), help="which check (see the docstring)")
+    ap.add_argument("--test", default="debug", choices=("debug", "hold", "bleed", "both", "downhit"), help="which check (see the docstring)")
+    ap.add_argument("--hit", action="store_true", help="ls.kill as a real hit: also the body target's hit-pending bit (downhit implies it)")
+    ap.add_argument("--types", default="0", help="with --hit: damage types ORed into w+0x870 (hex; 0 = the reaction's small-hit branch)")
     ap.add_argument("--who", default="2,1", help="victims in order (comma list of 1 / 2; bleed / both use the first)")
     ap.add_argument("--hold", type=float, default=180.0, help="seconds to keep each victim down")
     ap.add_argument("--pose", default="none", choices=("none", "crouch", "prone", "run"))
@@ -584,6 +650,8 @@ def main():
     ap.add_argument("--partial", type=float, default=0.4, help="hold: first hold this share of the hold time and release (0: skip)")
     ap.add_argument("--bleedticks", type=int, default=300, help="bleed: the bleed-out timer set once the victim is down (ticks)")
     a = ap.parse_args()
+    if a.hit or a.test == "downhit":
+        KILL_EXTRA.update({"hit": 1, "types": int(a.types, 16)})
     if a.lead < 40:
         print("--lead must be at least 40 ticks (a request is sent only 30 ticks or more before its tick)"); return 2
     H, G = Copy("game"), Copy("game2")
@@ -620,6 +688,8 @@ def main():
                 run_hold(cs, w, a, mm0, logpos)
         elif a.test == "bleed":
             run_bleed(cs, whos[0], a, mm0, logpos)
+        elif a.test == "downhit":
+            run_downhit(cs, whos[0], a, mm0, logpos)
         else:
             run_both(cs, whos[0], a, mm0, logpos)
     except Setup as e:
