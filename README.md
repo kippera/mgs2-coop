@@ -140,8 +140,11 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 ## Known gaps
 
 - Alerts ("!" and the alert phase) are still driven by player 1.
-- Some features are built but not yet tested by hand: Semtex beams for player 2, player 2 on
-  ladders and railings, the elevators, the Shell 2 Core electrified floor for player 2.
+- Player 2's camera could stay on a short scripted shot (for example a Tanker locker's poster shot)
+  until the area changed. A safeguard now switches it back; tell us if it still sticks.
+- Some features are built but not yet tested by hand: player 2 on ladders and railings, the
+  elevators, the Shell 2 Core electrified floor for player 2. (Player 2 setting off Semtex beams is
+  confirmed in play.)
 - `/warp` is a test command and unreliable.
 
 ## Building from source

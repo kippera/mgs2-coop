@@ -4895,6 +4895,54 @@ void zone_cams_area(unsigned char* p1w) {
     g_zone_cam_work = p1w;
     g_zone_cam_ids.clear();
     g_gclcam_p2_logs.clear();
+    extern void camrel_area_reset(); camrel_area_reset();
+}
+// ---- deferred camera releases (camrel; shared settings "camrel 0|1", "camrelnet N", "camrelfar N") ----
+// A trap's camera command runs in P2's pass (hooked_gcldisp lets 0x06C4F0 through) and switches P2's
+// twin on, but its off is often deferred through the timer chara 0x5C4860:
+//   chara #743C9F <name> -t 2 -e { chara #43F718 <camera> -s -1 }
+// (about 28 areas; w01a 8BC638..8BC63B, the locker-exit cameras). The timer is blocked in P2's pass,
+// so P2's twin stayed on, zone-marked (no mirror, scene rule or retire), until the area unloaded:
+// real session 3, w01a 21:50:26..21:51:38, F4F272 (P2 left a locker; after P2's first person the slot
+// went back to that leftover camera). A hold records the trap that last switched a twin on in P2's
+// pass; a timer blocked in that trap releases the twin after the timer's -t, as the game's own timer
+// would have. A net releases a held twin of a non "-c" trap P2 left long ago and is far from.
+// Lockstep: holds are written in P2's pass and the director on both copies, from script events, twin
+// flags, P2's zone list and position and g_ls_T only (the twin flags are simulation state).
+struct CamHold { unsigned char* twin = nullptr; uint32_t id = 0; uint64_t trap = 0; uint32_t trap_hash = 0;
+                 uint32_t on_tick = 0, rel_tick = 0, rel_delay = 0, out_tick = 0; bool rel = false, zonec = false; };
+std::vector<CamHold> g_cam_holds;
+bool g_camrel = true; int g_camrel_net = 300; int g_camrel_far = 8000;
+uint64_t g_camrel_offs = 0, g_camrel_net_offs = 0, g_camrel_cancels = 0, g_camrel_arms = 0; int g_camrel_logs = 0;
+extern uint32_t g_cur_trap; extern uint64_t g_cur_trap_ptr;
+// A timer blocked earlier in the same trap run (the script may start its off-timer before its camera-on):
+// the camera ids its -e block switches off; the camera command that follows in that run arms from it.
+struct CamRelPend { uint64_t trap = 0; uint32_t tick = 0, delay = 0; std::vector<uint32_t> ids; };
+CamRelPend g_camrel_pend;
+void camrel_area_reset() { g_cam_holds.clear(); g_camrel_pend = CamRelPend{}; }
+void camrel_run_end() { g_camrel_pend.trap = 0; }   // hooked_traprun, where it restores g_cur_trap_ptr
+// hooked_gclcam, P2's pass, after the game's command (tw: P2's twin of the camera; was_on: its flag before)
+void camrel_on_cmd(unsigned char* tw, uint32_t id, int was_on) {
+    if (!g_camrel || !g_cur_trap_ptr || g_p2_self) return;
+    auto it = std::find_if(g_cam_holds.begin(), g_cam_holds.end(), [tw](const CamHold& h) { return h.twin == tw; });
+    if (!*reinterpret_cast<int*>(tw + 0x2C)) { if (it != g_cam_holds.end()) g_cam_holds.erase(it); return; }   // P2's own off ran
+    if (was_on && it != g_cam_holds.end()) return;   // a parameter command or a repeated on: the hold and any armed release stay
+    if (it == g_cam_holds.end()) {
+        if (g_cam_holds.size() >= 64) return;
+        g_cam_holds.push_back(CamHold{}); it = g_cam_holds.end() - 1; it->twin = tw; it->id = id;
+        if (g_camrel_logs < 60) { ++g_camrel_logs; logf("camrel: P2's twin %06X (layer %d) on from trap %06X at tick %u", id, *reinterpret_cast<int*>(tw + 0xA8), g_cur_trap, g_ls_T); }
+    } else if (it->rel) {
+        ++g_camrel_cancels;   // on again after a release was armed: the release waits for the next blocked timer
+        if (g_camrel_logs < 60) { ++g_camrel_logs; logf("camrel: P2's twin %06X switched on again by trap %06X at tick %u: release cancelled", id, g_cur_trap, g_ls_T); }
+    }
+    it->trap = g_cur_trap_ptr; it->trap_hash = g_cur_trap; it->on_tick = g_ls_T; it->rel = false; it->out_tick = 0;
+    it->zonec = (reinterpret_cast<const unsigned char*>(g_cur_trap_ptr)[0x10] & 1) != 0;   // a "-c" zone camera trap (as TrapInfo's test)
+    const uint32_t id24 = id & 0xFFFFFF;
+    if (g_camrel_pend.trap == g_cur_trap_ptr && g_camrel_pend.tick == g_ls_T &&
+        std::find(g_camrel_pend.ids.begin(), g_camrel_pend.ids.end(), id24) != g_camrel_pend.ids.end()) {   // its off-timer ran first in this run
+        it->rel = true; it->rel_tick = g_ls_T; it->rel_delay = g_camrel_pend.delay; ++g_camrel_arms;
+        if (g_camrel_logs < 60) { ++g_camrel_logs; logf("camrel: P2's twin %06X: trap %06X's off-timer came first in this run: released at tick %u unless switched on again", id24, g_cur_trap, g_ls_T + it->rel_delay); }
+    }
 }
 uint64_t hooked_gclcam(uint32_t id) {
     void* frames[20] = {};
@@ -4940,8 +4988,10 @@ uint64_t hooked_gclcam(uint32_t id) {
     float p[3] = {0, 0, 0}; if (w) std::memcpy(p, w + 0x60, 12);
     unsigned char* tw = g_p2_updating ? reinterpret_cast<unsigned char* (*)(uint32_t, int)>(g_base + 0x075560)(id, 1) : nullptr;
     float before[3] = {0, 0, 0}; if (tw) std::memcpy(before, tw + 0x50, 12);
+    const int was_on = tw ? *reinterpret_cast<int*>(tw + 0x2C) : 0;   // camrel: only an off -> on change takes a hold over
     uint64_t r = g_gclcam_hook.call<uint64_t>(id);
     if (tw) ls_event(EV_P2CAM, "P2 camera %06X on %d", id, *reinterpret_cast<int*>(tw + 0x2C));   // for the desync lines (ls_events_near)
+    if (tw) camrel_on_cmd(tw, id, was_on);
     if (tw) {   // the first 3 per id (at most 64 ids): what P2's command set up
         auto it = std::find_if(g_gclcam_p2_logs.begin(), g_gclcam_p2_logs.end(), [id](auto& e) { return e.first == id; });
         if (it == g_gclcam_p2_logs.end() && g_gclcam_p2_logs.size() < 64) { g_gclcam_p2_logs.emplace_back(id, 0); it = g_gclcam_p2_logs.end() - 1; }
@@ -5191,6 +5241,8 @@ bool gcl_peek_hash(const unsigned char* a, uint32_t* h) {
     return false;
 }
 bool p2_query_chara(void* fn);
+void camrel_timer_blocked(const unsigned char* args);
+void camrel_run_end();
 extern SafetyHookInline g_charaid_hook;
 int64_t gcl_noop_query(void*) { at<int64_t>(0x17DB928) = 0; return 0; }   // what chara-call leaves for a chara that returned 0
 struct { uint32_t hash, pad; void* fn; } g_noop_query_entry{0, 0, reinterpret_cast<void*>(&gcl_noop_query)};
@@ -5277,6 +5329,8 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
         // P2's camera twins / pure player-state queries; the camera not for a trap that stores a player
         // callback (selftrap phase 0: its camera's off switch is in the callback, which P2 never runs)
         if (target && (query ? p2_query_chara(target) : (target == g_base + 0x06C4F0 && !g_p2_cam_block))) return;
+        if (!query && target == g_base + 0x5C4860 && g_p2_updating)   // the timer: a deferred command P2 never gets (camrel)
+            camrel_timer_blocked(reinterpret_cast<const unsigned char*>(ctx.rcx));
         note_blocked((query ? 0x2000000 : 0x1000000) | (h & 0xFFFFFF), ctx.rsp);
         ctx.rdi = query ? reinterpret_cast<uintptr_t>(&g_noop_query_entry) : reinterpret_cast<uintptr_t>(&g_noop_entry);
         return;
@@ -5429,6 +5483,7 @@ std::string g_relay_move = "place";   // config "relaymove place|wait": scripted
 uint64_t g_team_relays = 0, g_team_kept = 0, g_team_skips = 0, g_team_dropped = 0;
 int g_trap_logs = 0;
 uint32_t g_cur_trap = 0;   // the trap whose script runs in P2's pass (note_blocked)
+uint64_t g_cur_trap_ptr = 0;   // that trap's entry, in P2's pass only (camrel; 0 in self runs: their timers run for P2)
 // ---- Area exits wait for both players (exitgate 1, default on; host's value) ------------------------
 // An area exit is a trap for the player's name (w12a's roof door: trap F2C637 -> `8B3DF5 'w12b'` (a
 // stage prefetch, handler 0x7E710), proc 14C221 (pad lock, caption, fade with -p 23ADF5 -> ED23EE ->
@@ -6763,7 +6818,11 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
         return;   // not the team's (team relay)
     }
     if (!(g_p2_updating && g_cam_twin && g_trap_sandbox)) {
+        uint64_t prev_ptr = g_cur_trap_ptr; uint32_t prev_h = g_cur_trap;
+        if (p2_pass) { g_cur_trap_ptr = trap; g_cur_trap = *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF; }
         g_traprun_hook.call<void>(trap, zs, ev, arg);
+        if (p2_pass) camrel_run_end();
+        g_cur_trap_ptr = prev_ptr; g_cur_trap = prev_h;
         if (p2_pass) team_p2_event(trap, zs, e, arg);
         return;
     }
@@ -6782,6 +6841,7 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     }
     uint32_t prev_trap = g_cur_trap;
     g_cur_trap = *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF;
+    uint64_t prev_ptr = g_cur_trap_ptr; g_cur_trap_ptr = p2_pass ? trap : 0;   // camrel
     // selftrap phase 0: a trap that stores a player callback switches its camera off in that callback,
     // which P2's pass never runs: its camera command is not run for P2 either (P2's twin stuck on)
     bool prev_block = g_p2_cam_block;
@@ -6798,6 +6858,8 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     if (act_vars) self_vars_out(g_p2_act_wr, act_live);
     g_p2_cam_block = prev_block;
     g_cur_trap = prev_trap;
+    if (p2_pass) camrel_run_end();
+    g_cur_trap_ptr = prev_ptr;
     if (wild) --g_p2_trap_wild;
     size_t changed[3] = {};
     for (int i = 0; i < 3; ++i) {
@@ -11506,11 +11568,112 @@ bool in_slot_list(unsigned char* slot, const unsigned char* cam, int layer) {
     return false;
 }
 
+// camrel (see "deferred camera releases"): the timer's -t from `chara <hash> <name> -t N -e {...}`
+// (args = the argument start, as gcl_peek_hash reads it), or -1. Stops before the -e block.
+int camrel_timer_ticks(const unsigned char* args) {
+    if (!args) return -1;
+    size_t n = readable_span(const_cast<unsigned char*>(args), 0x40);
+    GclWalker w; const unsigned char* end = args + n; const unsigned char* q = args; GclArg v;
+    for (int k = 0; k < 4 && q; ++k) {   // hash, name, then the option
+        q = w.arg(q, end, 0, false, &v);
+        if (q && v.kind == GA_OPT && v.v == static_cast<uint32_t>('t')) { GclArg x; w.arg(q, end, 0, false, &x); return x.kind == GA_INT ? static_cast<int>(x.v) : -1; }
+    }
+    return -1;
+}
+// The camera ids a timer's -e block switches off: chara <camera chara> <id> ... -s -1 (the camera chara
+// resolving to 0x06C4F0). Walks the timer's arguments up to and including the block after -e.
+struct CamOffWalker : GclWalker {
+    std::vector<uint32_t> ids;
+    void on_cmd(uint32_t h, const GclArg* a, int n) override {
+        if (h != 0x6592A7 || n < 4 || (a[0].kind != GA_STR && a[0].kind != GA_INT) || (a[1].kind != GA_STR && a[1].kind != GA_INT)) return;
+        if (chara_fn(a[0].v & 0xFFFFFF) != g_base + 0x06C4F0) return;
+        for (int k = 2; k + 1 < n; ++k)
+            if (a[k].kind == GA_OPT && a[k].v == static_cast<uint32_t>('s') && a[k + 1].kind == GA_INT && static_cast<int32_t>(a[k + 1].v) == -1) { ids.push_back(a[1].v & 0xFFFFFF); return; }
+    }
+};
+std::vector<uint32_t> camrel_timer_offs(const unsigned char* args, bool* ok) {
+    CamOffWalker w; *ok = false;
+    if (!args) return w.ids;
+    size_t n = readable_span(const_cast<unsigned char*>(args), 0x1000);
+    const unsigned char* q = args; GclArg v; bool after_e = false;
+    for (int k = 0; k < 12 && q && !w.stop; ++k) {
+        q = w.arg(q, args + n, 0, false, &v);
+        if (after_e) { *ok = q && !w.unparsed; break; }   // the -e block was just walked (on_cmd)
+        after_e = q && v.kind == GA_OPT && v.v == static_cast<uint32_t>('e');
+    }
+    return w.ids;
+}
+// hooked_gcldisp, P2's pass: the timer chara was blocked in g_cur_trap_ptr's script. Each hold of that
+// trap whose camera the timer's -e block switches off is released -t ticks later (armed once per
+// switch-on: a timer blocked every tick does not postpone it). A timer that switches no held camera
+// off arms nothing.
+void camrel_timer_blocked(const unsigned char* args) {
+    if (!g_camrel || !g_cur_trap_ptr) return;
+    bool ok = false;
+    std::vector<uint32_t> offs = camrel_timer_offs(args, &ok);
+    const int ticks = camrel_timer_ticks(args);
+    {   // once per trap and epoch: what the blocked timer would have done (diagnostic)
+        static std::vector<uint64_t> seen; static uint32_t seen_ep = ~0u;
+        if (seen_ep != g_ls_epoch) { seen.clear(); seen_ep = g_ls_epoch; }
+        if (seen.size() < 64 && std::find(seen.begin(), seen.end(), g_cur_trap_ptr) == seen.end()) {
+            seen.push_back(g_cur_trap_ptr);
+            std::string ids; for (uint32_t x : offs) { char b[12]; std::snprintf(b, sizeof b, " %06X", x); ids += b; }
+            logf("camrel: trap %06X's blocked timer (-t %d) switches off:%s%s", g_cur_trap, ticks, ids.empty() ? " no camera" : ids.c_str(), ok ? "" : " (its -e block could not be read)");
+        }
+    }
+    if (!ok || offs.empty()) return;
+    const uint32_t delay = ticks > 0 ? static_cast<uint32_t>(std::min(ticks, 600)) : 30u;
+    g_camrel_pend.trap = g_cur_trap_ptr; g_camrel_pend.tick = g_ls_T; g_camrel_pend.delay = delay; g_camrel_pend.ids = offs;
+    for (auto& h : g_cam_holds) {
+        if (h.trap != g_cur_trap_ptr || h.rel || std::find(offs.begin(), offs.end(), h.id & 0xFFFFFF) == offs.end()) continue;
+        h.rel = true; h.rel_tick = g_ls_T; h.rel_delay = delay; ++g_camrel_arms;
+        if (g_camrel_logs < 60) { ++g_camrel_logs; logf("camrel: trap %06X deferred a command for P2 (timer -t %d, not run in P2's pass) at tick %u: P2's twin %06X is released at tick %u unless switched on again",
+            h.trap_hash, ticks, g_ls_T, h.id, g_ls_T + h.rel_delay); }
+    }
+}
+// hooked_director, both copies, after both players' updates and before slot 1's pick-again test:
+// switches held twins off (as cam_twin_retire / scene_twins_apply do: +0x2C = 0, then the slot picks again)
+void camrel_apply(unsigned char* slot1) {
+    if (!g_camrel || g_cam_holds.empty()) return;
+    auto* c1 = *reinterpret_cast<unsigned char**>(slot1 + 0xBB0);
+    bool changed = false;
+    for (size_t i = 0; i < g_cam_holds.size();) {
+        CamHold& h = g_cam_holds[i];
+        if (!cam_registered(h.twin) || !*reinterpret_cast<int*>(h.twin + 0x2C)) { g_cam_holds.erase(g_cam_holds.begin() + static_cast<long>(i)); continue; }   // gone, or switched off otherwise
+        const bool inside = g_p2 && zone_has(g_p2 + 0x180, h.trap);
+        const unsigned char* src = twin_source(h.twin);
+        const bool src_off = !src || !*reinterpret_cast<const int*>(src + 0x2C);
+        float ex = *reinterpret_cast<float*>(h.twin), ez = *reinterpret_cast<float*>(h.twin + 8), px = 0, pz = 0, d = 0;
+        if (g_p2) {   // P2's distance from the shot: the nearer of its eye and its target (a wide fixed shot's eye sits far from what it frames)
+            px = *reinterpret_cast<float*>(g_p2 + 0x60); pz = *reinterpret_cast<float*>(g_p2 + 0x68);
+            const float tx = *reinterpret_cast<float*>(h.twin + 0x10), tz = *reinterpret_cast<float*>(h.twin + 0x18);
+            d = std::min(std::sqrt((ex - px) * (ex - px) + (ez - pz) * (ez - pz)), std::sqrt((tx - px) * (tx - px) + (tz - pz) * (tz - pz)));
+        }
+        const char* why = nullptr;
+        if (h.rel && g_ls_T - h.rel_tick >= h.rel_delay) { why = "its trap's timer would have switched it off"; ++g_camrel_offs; }
+        else if (inside) h.out_tick = 0;
+        else if (g_camrel_net > 0 && !h.zonec && g_p2) {   // net: P2 left the trap long ago, is far from the shot, P1 is not on it
+            if (!h.out_tick) h.out_tick = g_ls_T;
+            if (h.twin == c1 && src_off && g_ls_T - h.out_tick >= static_cast<uint32_t>(g_camrel_net) && g_camrel_far > 0 && d > static_cast<float>(g_camrel_far)) {
+                why = "net: P2 left its trap and nothing switched it off"; ++g_camrel_net_offs;
+            }
+        }
+        if (!why) { ++i; continue; }
+        *reinterpret_cast<int*>(h.twin + 0x2C) = 0; changed = true;
+        ls_event(EV_P2CAM, "P2 camera %06X released", h.id);
+        if (g_camrel_logs < 60) { ++g_camrel_logs; logf("camrel: P2's twin %06X (layer %d) switched off at tick %u: %s (trap %06X, on at %u, release at %u; P2 at %.0f %.0f, eye %.0f %.0f, %.0f apart, source %s)%s",
+            h.id, *reinterpret_cast<int*>(h.twin + 0xA8), g_ls_T, why, h.trap_hash, h.on_tick, h.rel ? h.rel_tick + h.rel_delay : 0u, px, pz, ex, ez, d, src_off ? "off" : "on",
+            h.twin == c1 ? "; slot 1's chosen camera: picks again" : ""); }
+        g_cam_holds.erase(g_cam_holds.begin() + static_cast<long>(i));
+    }
+    if (changed) *reinterpret_cast<uint32_t*>(slot1 + 0xBC4) |= 0x01u;
+}
 void hooked_director(unsigned char* actor) {
     if (!g_cam_twin || !g_p2) { g_director_hook.call<void>(actor); return; }
     cam_twin_follow_events();
     unsigned char* slot1 = actor + 0x40 + 0xBD0;
     if (g_scene_cam) { scene_share_update(); scene_twins_apply(slot1); }
+    camrel_apply(slot1);
     uint32_t old = at<uint32_t>(0x1552AD4);
     auto& fl = *reinterpret_cast<uint32_t*>(slot1 + 0xBC4);
     if (fl & 0x10) fl = (fl & ~0x10u) | 0x01u;
@@ -11767,6 +11930,8 @@ void register_methods(coopbridge::Server& s) {
         v.set("p1", pos_value(at<unsigned char*>(kPlayerWorkRva)));
         v.set("p2", pos_value(g_p2));
         v.set("p2Updates", static_cast<double>(g_p2_updates));
+        v.set("camRelOffs", static_cast<double>(g_camrel_offs)); v.set("camRelNetOffs", static_cast<double>(g_camrel_net_offs));
+        v.set("camRelArms", static_cast<double>(g_camrel_arms)); v.set("camRelCancels", static_cast<double>(g_camrel_cancels)); v.set("camHolds", static_cast<double>(g_cam_holds.size()));
         {   // P2's twins (hair / wig / accessories) by their real update
             Value tw = Value::array();
             for (auto* t : g_p2_twins) {
@@ -11995,6 +12160,9 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "spawnwait %d", &v) == 1) g_spawn_wait = v != 0;
         else if (std::sscanf(line, "traprelay %d", &v) == 1) g_trap_relay_on = v != 0;
         else if (std::sscanf(line, "selftrap %d", &v) == 1) g_selftrap = v != 0;
+        else if (std::sscanf(line, "camrelnet %d", &v) == 1) { extern int g_camrel_net; g_camrel_net = std::max(v, 0); }   // shared: camrel's net, ticks outside the trap (0 off)
+        else if (std::sscanf(line, "camrelfar %d", &v) == 1) { extern int g_camrel_far; g_camrel_far = std::max(v, 0); }   // shared: camrel's net, distance from the shot
+        else if (std::sscanf(line, "camrel %d", &v) == 1) { extern bool g_camrel; g_camrel = v != 0; }   // shared: deferred camera releases (see "deferred camera releases")
         else if (std::sscanf(line, "relaymove %63s", a) == 1) { if (!std::strcmp(a, "place") || !std::strcmp(a, "wait")) g_relay_move = a; else logf("config: relaymove %s: expected place or wait", a); }
         else if (std::sscanf(line, "viewfold %d", &v) == 1) g_view_fold = v != 0;
         else if (std::sscanf(line, "menulend %d", &v) == 1) g_menu_lend = v != 0;
@@ -15461,7 +15629,7 @@ struct SimSetting { const char* name; char kind; void* p; bool guest_owned; };
 const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
         {"delay", 'i', &g_ls_delay, false}, {"hostdelay", 'i', &g_ls_delay_host, false}, {"spawntick", 'i', &g_ls_spawn_tick, false}, {"camtwin", 'b', &g_cam_twin, false},
-        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"twinretire", 'b', &g_twin_retire, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false}, {"flashalign", 'b', &g_flash_align, false},
+        {"followhost", 'b', &g_follow_host, false}, {"trapsandbox", 'b', &g_trap_sandbox, false}, {"exitgate", 'b', &g_exit_gate, false}, {"scenecam", 'b', &g_scene_cam, false}, {"scenenear", 'i', &g_scene_near, false}, {"camguard", 'b', &g_cam_guard, false}, {"twinretire", 'b', &g_twin_retire, false}, {"spawnwait", 'b', &g_spawn_wait, false}, {"traprelay", 'b', &g_trap_relay_on, false}, {"relaymove", 's', &g_relay_move, false}, {"selftrap", 'b', &g_selftrap, false}, {"camrel", 'b', &g_camrel, false}, {"camrelnet", 'i', &g_camrel_net, false}, {"camrelfar", 'i', &g_camrel_far, false}, {"rng2reseed", 'b', &g_r2_reseed, false}, {"rng2level", 'b', &g_r2_level, false}, {"rng2actor", 'b', &g_r2_actor, false}, {"flashalign", 'b', &g_flash_align, false},
         {"rng2early", 'b', &g_r2_early, false}, {"olgaseed", 'b', &g_olga_seed, false}, {"fcstamp", 'b', &g_fc_stamp, false}, {"olgafc", 'b', &g_olga_fc, false}, {"fatsoft", 'b', &g_fat_soft, false},
         {"revive", 'b', &g_revive, false}, {"revivedown", 'i', &g_revive_down, false},   // revive (see "revive")
         {"revivebleed", 'i', &g_revive_bleed, false}, {"revivehold", 'i', &g_revive_hold, false}, {"revivelife", 'i', &g_revive_life, false},
@@ -19978,7 +20146,7 @@ void ls_epoch_begin() {
             p2_guard_reset(nullptr); g_p2ps.logs = 0; g_p1_out_seen = false;   // P2's out-of-world guard: a new epoch has no last good spot
             g_exit_pend.on = false; g_exit_stay = ExitStay{}; g_trap_info.clear(); g_gcl_names = GclNameMaps{}; team_reset(); self_epoch_reset(); g_p2_blocked_seen.clear(); g_entry_held = false; g_p1_free_ticks = 0;
             g_p2_in_scene = true;   // scenecam: with the exit gate state, on both copies
-            g_scene_logs = 0; g_guard_logs = 0; g_outrank_logs = 0; g_guard_logged.clear(); cv_net_reset(); g_twin_drift_logs = 0; g_twin_retire_logs = 0;   // logs and the display net (this copy)
+            g_scene_logs = 0; g_guard_logs = 0; g_outrank_logs = 0; g_guard_logged.clear(); cv_net_reset(); g_twin_drift_logs = 0; g_twin_retire_logs = 0; g_cam_holds.clear(); g_camrel_logs = 0; camrel_area_reset();   // logs and the display net (this copy)
             ls_diag_epoch_reset();   // the desync lines' stretch, events, pickups and the overlay's OUT OF SYNC (display / logs)
             menu_epoch_reset();      // the weapon / item menus start P1's, on both copies
             door_reset();
