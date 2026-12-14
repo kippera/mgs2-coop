@@ -24,7 +24,7 @@ import struct
 import sys
 import time
 
-TOOLS = "/home/kipper/mgs2-coop/mod/tools"
+TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
 import bot  # noqa: E402
 from bridge_client import Bridge, endpoint_from_file  # noqa: E402
