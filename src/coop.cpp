@@ -10061,6 +10061,7 @@ void hooked_squad(unsigned char* actor) {
         size_t o = 0;
         for (auto& f : kSquadFields) { std::memcpy(g_squad.f + o, cmd + f.off, f.size); o += f.size; }
         g_squad.on = true; ++g_squad_seeds;
+        const float one = 1.0f; std::memcpy(squad_field(0x4C0) + 12, &one, 4);   // w: see below
     }
     auto* pe = p2_saved_global(0x17DF7F0); auto* ps = p2_saved_global(0x1552098); auto* pc = p2_saved_global(0x1552088); auto* pp = p2_saved_global(0x16E9AE0);
     if (!pe || !ps || !pc || !pp) return;
@@ -10070,7 +10071,12 @@ void hooked_squad(unsigned char* actor) {
     if (lo == hi && lo != 0xFF && !(st & 0x2000) && c) {
         std::memcpy(squad_field(0x4B0), &e, 4);
         std::memcpy(squad_field(0x4F0), c + 0xC4, 4);
-        std::memcpy(squad_field(0x4C0), pp, 16);
+        // x, y, z only; w stays 1.0. The game's forced move (player message 0, 0x53A910) builds a vec4 on the
+        // stack without its w and copies all 16 bytes into work+0x60 (0x74100), so P2's position w was stale
+        // stack data (0x228 on the Windows guest: a heap pointer's high dword), different per PC: real
+        // session 5 showed OUT OF SYNC (guard part only) from the Tanker stairways (w01d t4259, w01f t6260)
+        // until the area changed. Nothing the game does with the record reads w.
+        std::memcpy(squad_field(0x4C0), pp, 12);
     }
     uint32_t valid = (lo != 0xFF && hi != 0xFF) ? 1 : 0;
     std::memcpy(squad_field(0x4A4), &valid, 4);
@@ -12159,6 +12165,17 @@ void register_methods(coopbridge::Server& s) {
         if (!p.get("view").isNull()) g_cam_view_p2 = p.get("view").asBool(false);
         if (!p.get("slot1").isNull()) cam_slot1_set(p.get("slot1").asBool(false));
         return cam_slots_value();
+    });
+    s.Register("diag.p2posw", [](const Value& p) {   // test: P2's saved position w (0x16E9AE0 +12) on THIS copy, as the stairway forced move leaves it (stale stack data)
+        Value v = Value::object();
+        auto* pp = p2_saved_global(0x16E9AE0);
+        if (!pp) { v.set("ok", false); return v; }
+        if (!p.get("value").isNull()) { uint32_t w = static_cast<uint32_t>(p.get("value").asNumber(0)); std::memcpy(pp + 12, &w, 4); if (g_p2) std::memcpy(g_p2 + 0x6C, &w, 4); }   // the live work+0x6C too (the player update copies it every tick)
+        uint32_t w; std::memcpy(&w, pp + 12, 4);
+        unsigned char* f = squad_field(0x4C0); uint32_t rw = 0; if (f) std::memcpy(&rw, f + 12, 4);
+        char b[48]; std::snprintf(b, sizeof b, "%08X", w); v.set("posw", std::string(b));
+        std::snprintf(b, sizeof b, "%08X", rw); v.set("recordw", std::string(b)); v.set("ok", true);
+        return v;
     });
     s.Register("diag.fpvarms", [](const Value& p) {   // fpvarms: {mode, fit, clav} switch at run time (drawing only)
         if (!p.get("mode").isNull()) g_fpv_arms = std::clamp(static_cast<int>(p.get("mode").asNumber(0)), 0, 4);
@@ -23396,7 +23413,11 @@ void ls_post_tick() {
         const unsigned char* w = k == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
         for (int j = 0; j < 3; ++j) parts.pw[k][j] = w ? *reinterpret_cast<const uint32_t*>(w + (j == 0 ? 0x514 : j == 1 ? 0x648 : 0x64C)) : 0;
     }
-    if (g_squad.on) mixg(g_squad.f, sizeof g_squad.f);   // P2's squad record: sim state, made the same way on both copies
+    if (g_squad.on) {   // P2's squad record: sim state, made the same way on both copies (its position w, +0x4CC, is left out: a stale word, see hooked_squad)
+        unsigned char sf[sizeof g_squad.f]; std::memcpy(sf, g_squad.f, sizeof sf);
+        if (unsigned char* w = squad_field(0x4C0)) std::memset(sf + (w - g_squad.f) + 12, 0, 4);
+        mixg(sf, sizeof sf);
+    }
     parts.sq_on = g_squad.on ? 1 : 0; std::memcpy(parts.sq, g_squad.f, sizeof parts.sq); parts.sqin = g_squad_in;   // squaddiag (logged with the parts)
     parts.guard = gh; parts.boss = bh;
     mix(g_base + 0x85278C, 4); mix(g_base + 0x16CB9C4, 4);   // the effect RNG [0x98AE08] is a logged part only (see sync_restart)
