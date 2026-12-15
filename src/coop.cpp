@@ -24729,15 +24729,84 @@ const char* hook_leaf(SafetyHookInline& h, uint32_t rva, const unsigned char* by
     return h ? "ok" : "failed";
 }
 
+// ---- crash log -----------------------------------------------------------------------------------------
+// A crash used to leave nothing in the log. The first few faults (access violation, illegal instruction,
+// stack overflow ...) in the game, the mod or another module are written with their module+offset,
+// registers, the game / mod return addresses found on the stack, and where play was (epoch, tick, area,
+// looks): first-chance from a vectored handler (logged only, never handled: the game may still catch it),
+// and once more from the unhandled filter if nothing does. Logging only, nothing else changes.
+LPTOP_LEVEL_EXCEPTION_FILTER g_prev_crash_filter = nullptr;
+volatile LONG g_crash_logs = 0;
+static void crash_where(uint64_t a, char* out, size_t n) {
+    HMODULE m = nullptr; wchar_t name[MAX_PATH] = {};
+    if (a && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(a), &m) && m) {
+        GetModuleFileNameW(m, name, MAX_PATH);
+        std::wstring w(name); w = w.substr(w.find_last_of(L"\\/") + 1);
+        std::string s(w.begin(), w.end());
+        std::snprintf(out, n, "%s+%llX", s.c_str(), static_cast<unsigned long long>(a - reinterpret_cast<uint64_t>(m)));
+    } else std::snprintf(out, n, "%016llX", static_cast<unsigned long long>(a));
+}
+static void crash_log(EXCEPTION_POINTERS* ep, const char* kind) {
+    auto* er = ep->ExceptionRecord; auto* c = ep->ContextRecord;
+    char where[160]; crash_where(reinterpret_cast<uint64_t>(er->ExceptionAddress), where, sizeof where);
+    char area[16] = {}; if (g_base) current_area(area);
+    logf("CRASH (%s): exception %08lX at %s, thread %lu; epoch %u tick %u frame %llu area %s; P2 %s, P2 look '%s', P1 look '%s'",
+         kind, er->ExceptionCode, where, GetCurrentThreadId(), g_ls_epoch, g_ls_T, static_cast<unsigned long long>(g_frames), area,
+         g_p2 ? "present" : "none", g_p2_model_label.c_str(), g_p1_look_label.c_str());
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
+        logf("CRASH: %s address %016llX", er->ExceptionInformation[0] == 0 ? "read of" : er->ExceptionInformation[0] == 1 ? "write to" : "execute at",
+             static_cast<unsigned long long>(er->ExceptionInformation[1]));
+    logf("CRASH: rax %llX rbx %llX rcx %llX rdx %llX rsi %llX rdi %llX rbp %llX rsp %llX", c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->Rsp);
+    logf("CRASH: r8 %llX r9 %llX r10 %llX r11 %llX r12 %llX r13 %llX r14 %llX r15 %llX", c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15);
+    std::string st; int found = 0;
+    auto* sp = reinterpret_cast<const uint64_t*>(c->Rsp);
+    const uint64_t gb = reinterpret_cast<uint64_t>(g_base), self = reinterpret_cast<uint64_t>(g_self);
+    for (int i = 0; i < 512 && found < 24; ++i) {
+        uint64_t v = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), sp + i, &v, 8, nullptr)) break;
+        const bool game = gb && v > gb && v < gb + 0x018A5000, mod = self && v > self && v < self + 0x2000000;
+        if (!game && !mod) continue;
+        char b[80]; if (game) std::snprintf(b, sizeof b, " %06llX", static_cast<unsigned long long>(v - gb)); else crash_where(v, b + 1, sizeof b - 1), b[0] = ' ';
+        st += b; ++found;
+    }
+    logf("CRASH: stack (game RVAs / mod offsets):%s", st.c_str());
+    if (g_log) std::fflush(g_log);
+}
+LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
+        code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_PRIV_INSTRUCTION && code != 0xC0000409 /* fail fast */) return EXCEPTION_CONTINUE_SEARCH;
+    if (InterlockedIncrement(&g_crash_logs) <= 3) crash_log(ep, "first chance");
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1) == 0) crash_log(ep, "unhandled: the game closes");
+    return g_prev_crash_filter ? g_prev_crash_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
+}
 DWORD WINAPI worker(LPVOID) {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(g_self, path, MAX_PATH);
     std::wstring dir(path);
     dir = dir.substr(0, dir.find_last_of(L"\\/"));
+    // Only the game's own process logs (the Master Collection launcher loads the plugins too: it used to
+    // reopen mgs2coop.log with "w", and a restart after a crash wiped the crash's log). The game keeps the
+    // previous session's log as mgs2coop_prev.log.
+    {
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring e(exe); e = e.substr(e.find_last_of(L"\\/") + 1);
+        for (auto& c : e) c = static_cast<wchar_t>(towlower(c));
+        if (e != L"metal gear solid2.exe") return 0;   // not the game: no log, no hooks
+    }
+    MoveFileExW((dir + L"\\mgs2coop.log").c_str(), (dir + L"\\mgs2coop_prev.log").c_str(), MOVEFILE_REPLACE_EXISTING);
     g_log = _wfopen((dir + L"\\mgs2coop.log").c_str(), L"w");
     g_base = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(g_base + reinterpret_cast<IMAGE_DOS_HEADER*>(g_base)->e_lfanew);
     if (nt->FileHeader.TimeDateStamp != kTimestamp) { logf("unknown game build; not hooking"); return 0; }
+    AddVectoredExceptionHandler(1, &crash_vectored);
+    g_prev_crash_filter = SetUnhandledExceptionFilter(&crash_filter);
+    logf("fault log: on (faults are written here with their module+offset and the stack)");
 
     static const unsigned char frame_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10};
     for (int i = 0; i < 600 && std::memcmp(g_base + kFrameRva, frame_bytes, sizeof frame_bytes) != 0; ++i) Sleep(100);   // SteamStub decrypts .text first
