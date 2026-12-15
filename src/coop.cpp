@@ -1111,6 +1111,7 @@ enum LookGroup : uint8_t { LG_PLAYERS, LG_SOLDIERS, LG_CHARACTERS, LG_EXTRAS, LG
 constexpr uint8_t LF_TESTED = 1;   // seen right in game: in RANDOM and the Select + R1 / L1 cycle (modelswitch 1)
 constexpr uint8_t LF_P1 = 2;       // allowed as P1's experimental look (no helmet / wig handling needed, bone scale near 1)
 constexpr uint8_t LF_RHAIR = 4;    // P2 replays P1's recorded script hair (Raiden's rai_hair_mh_mt, p2_make_hair): a Raiden head without hair of its own
+constexpr uint8_t LF_BDN = 16;     // P1 keeps the Tanker script's Snake bandana (sna_bdn1/2, hooked_swing_ctor) with this look: the bodies the game gives it (sna_def, sna_oss; sna_dive has the same head)
 constexpr uint8_t LF_WIG = 8;      // on the Tanker (r_tnk*, which has none of Raiden's hair files) P2 wears the brown wig instead (wig_load / p2_make_wig)
 // An accessory: a rigid kms ('k', the only type so far) another character's code attaches to a body
 // joint, e.g. Emma's glasses (her init 0x2521FB: ema_glasses_mt 0xAB31CA on head joint 12 through
@@ -1142,12 +1143,12 @@ const LookDef kLooks[] = {
     {"gbs", LG_PLAYERS,    "RAIDEN (GUARD DISGUISE)",   "RAIDEN",    "r_plt4",  0xC13A4E, nullptr, 0,        LF_TESTED | LF_RHAIR | LF_WIG},      // rai_gbs_mt; the wig on the Tanker
     {"nin", LG_PLAYERS,    "NINJA RAIDEN",              "NINJA",     "r_vr_b",  0xC13A4E, nullptr, 0,        LF_TESTED},          // VR missions; helmet patches
     {"rnk", LG_PLAYERS,    "RAIDEN (NAKED)",            "RAIDEN",    "a43a",    0x875C09, RCV2,              LF_P1 | LF_RHAIR | LF_WIG},          // its own cv2 (21) exists; a43a's script gives it rai_hair_mh_mt (proc B63F47)
-    {"sna", LG_PLAYERS,    "SNAKE (TANKER)",            "SNAKE",     "r_tnk0",  0x413AA8, nullptr, 0,        LF_TESTED | LF_P1},  // sna_def_stage_r_plt10_r + sna_def.cv2
+    {"sna", LG_PLAYERS,    "SNAKE (TANKER)",            "SNAKE",     "r_tnk0",  0x413AA8, nullptr, 0,        LF_TESTED | LF_P1 | LF_BDN},  // sna_def_stage_r_plt10_r + sna_def.cv2
     {"iro", LG_PLAYERS,    "PLISKIN",                   "PLISKIN",   "r_vr_p",  0x413AA8, nullptr, 0,        LF_TESTED | LF_P1},  // iro_def_mt + sna_def_stage_r_vr_p_r.cv2
     {"sn1", LG_PLAYERS,    "SNAKE (MGS1)",              "SNAKE",     "r_plt10", 0x2BDED9, RCV2,              LF_P1},              // 180-texture shared bank
     {"stx", LG_PLAYERS,    "SNAKE (TUXEDO)",            "SNAKE",     "r_plt10", 0xC4CC69, RCV2,              LF_P1},              // 7.5 MB bank (17.7 MB with the ovr_stm copies)
-    {"sdv", LG_PLAYERS,    "SNAKE (BRIDGE DIVE)",       "SNAKE",     "d00t",    0x3F6623, RCV2, LF_TESTED | LF_P1},              // sna_dive_sh_mt: the Tanker suit + rope bag (the poncho is a separate model)
-    {"spd", LG_PLAYERS,    "SNAKE (PADDED SUIT)",       "SNAKE",     "r_plt7",  0xBFA829, RCV2, LF_TESTED | LF_P1},              // sna_oss_sh_mt, select-screen costume 18; r_plt7's bank (r_plt10 / r_plt6 name noIcon, on disk noicon)
+    {"sdv", LG_PLAYERS,    "SNAKE (BRIDGE DIVE)",       "SNAKE",     "d00t",    0x3F6623, RCV2, LF_TESTED | LF_P1 | LF_BDN},     // sna_dive_sh_mt: the Tanker suit + rope bag (the poncho is a separate model)
+    {"spd", LG_PLAYERS,    "SNAKE (PADDED SUIT)",       "SNAKE",     "r_plt7",  0xBFA829, RCV2, LF_TESTED | LF_P1 | LF_BDN},     // sna_oss_sh_mt, select-screen costume 18; r_plt7's bank (r_plt10 / r_plt6 name noIcon, on disk noicon)
     {"gbm", LG_PLAYERS,    "RAIDEN (MASKED GUARD)",     "RAIDEN",    "sp03a",   0x9500D1, "r_plt4", 0xC13A4E, LF_TESTED | LF_P1},              // rai_gbs_vsg_mt: the gbs body, the soldier's balaclava head; gbs's cv2 (18 of 21 match, legs included)
     // SOLDIERS
     {"tng", LG_SOLDIERS,   "TENGU SOLDIER",             "TENGU",     "w41a",    0x296D9C, RCV2,              LF_TESTED | LF_P1},  // tng_high (22 joints)
@@ -2327,7 +2328,8 @@ void p1_probe_hair(uint32_t name, uint32_t owner) {
 // by about 0.98..1.05: the per-tick fingerprint shows it if a bone-derived position ever drifts.
 // Cinematics have no player actor (their own models); scenes that build a dummy (pl_dummy) show the
 // area's model; P1's first-person hands come from option 'R' and stay the area's (cosmetic). The
-// script's Raiden hair (hooked_hair_ctor, looks without LF_RHAIR) and its close-up body (0x547370) are
+// script's Raiden hair (hooked_hair_ctor, looks without LF_RHAIR), Snake's Tanker bandana (hooked_swing_ctor,
+// looks without LF_BDN) and its close-up body (0x547370) are
 // not built for P1 (hooked_closeup_ctor).
 // Returns the -m hash's offset in the options when it was patched (saved: the 3 bytes to put back).
 // Snake's magazine pouches: the body setup 0x5332B0 (from the player init at 0x52F7A7) builds them for
@@ -4120,6 +4122,36 @@ unsigned char* hooked_closeup_ctor(uint32_t name, uint32_t where) {
         if (p1) { logf("close-up body: P1 wears %s: not built for P1", g_p1_look_label.c_str()); return nullptr; }
     }
     return g_closeup_ctor_hook.call<unsigned char*>(name, where);
+}
+// ---- Snake's bandana (stage-script swing actors) -------------------------------------------------
+// Tanker area scripts (w00a..w04c), right after P1: chara 0x9BC670 = ctor 0x0C2B30 "-n #sna_bdn1 / #sna_bdn2
+// -y #SNAKE -z 12 -x ..": swing chains (the knot, then a tail) on the owner's head joint; the forehead band
+// is in Snake's own head mesh. 0xC2160 resolves -y once (0xA73F0('y') -> 0xA6BD0 -> 0x74250; +0x128 =
+// ctrl+0x100 = the owner's work+0x290) and keeps a pointer to joint 12's matrix in that body; the update
+// 0xC1F70 copies the body's hide bits every frame. With a P1 look the knot and tails hung on the look's
+// head (owner: Ocelot (MGS1) on the Tanker). While P1 wears a look without LF_BDN the two are not built for
+// P1 (null: 0x7E930 ignores the return value). P1 is the control whose +0x100 is g_p1_look_actor + 0x290.
+// Decided at area load from g_p1_look_on, as the hair / close-up skips: the same on both copies. P2 never
+// had them (nothing replays these script lines for P2).
+SafetyHookInline g_swing_ctor_hook;
+unsigned char* hooked_swing_ctor(uint32_t name, uint32_t where) {
+    if (!g_spawning && g_p1_look_on && g_p1_look_actor) {
+        const uint64_t keep = at<uint64_t>(0x17DB920);
+        auto opt = reinterpret_cast<void* (*)(char)>(g_base + 0x0A73F0);
+        auto val = reinterpret_cast<uint32_t (*)()>(g_base + 0x0A6BD0);
+        uint32_t kms = 0, owner = 0; unsigned char* ctrl = nullptr;
+        if (opt('n')) kms = val();
+        if (opt('y')) { owner = val(); ctrl = reinterpret_cast<unsigned char* (*)(uint32_t)>(g_base + 0x074250)(owner); }
+        at<uint64_t>(0x17DB920) = keep;
+        auto* slot = ctrl ? *reinterpret_cast<unsigned char**>(ctrl + 0x100) : nullptr;
+        const bool p1look = slot && slot == g_p1_look_actor + 0x290;
+        const bool bdn = kms == 0x265239 || kms == 0x26523A;   // sna_bdn1 / sna_bdn2
+        if (bdn && p1look && !look_flag(g_p1_look_label, LF_BDN)) {
+            logf("swing ctor (0x0C2B30): P1 wears %s: Snake's bandana %06X (name %06X, owner %06X) not built for P1", g_p1_look_label.c_str(), kms, name, owner);
+            return nullptr;
+        }
+    }
+    return g_swing_ctor_hook.call<unsigned char*>(name, where);
 }
 // The actors a twin's constructor made (not in before) become P2's twins: update / die wrapped like
 // P2's helpers (p2h_thunk / p2h_die_thunk: they run with P2's globals) and destroyed before P2 is.
@@ -25313,6 +25345,7 @@ DWORD WINAPI worker(LPVOID) {
     logf("P2 hair: script hair ctor hook (0x0C9820) %s", hook(g_hair_ctor_hook, 0x0C9820, hair_bytes, sizeof hair_bytes, &hooked_hair_ctor));
     static const unsigned char closeup_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10};   // MGSHDFix patterns: none overlap 0x547370
     logf("P1 look: script close-up body ctor hook (0x547370) %s", hook(g_closeup_ctor_hook, 0x547370, closeup_bytes, sizeof closeup_bytes, &hooked_closeup_ctor));
+    logf("P1 look: script bandana (swing) ctor hook (0x0C2B30) %s", hook(g_swing_ctor_hook, 0x0C2B30, hair_bytes, sizeof hair_bytes, &hooked_swing_ctor));   // same prologue as the hair ctor; MGSHDFix patterns: none overlap
     {
         // P2's water splash (see "P2's water splash"): push rbx; sub rsp,0x100; mov rax,[rip+0x6B95A8]
         // (the stack cookie; only the first 9 bytes are relocated). MGSHDFix patterns: none overlap 0x2D0F00..0x2D0F1F
