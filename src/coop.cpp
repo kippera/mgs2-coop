@@ -5227,7 +5227,36 @@ void cam_twin_tick() {
         if (find(id, 1)) continue;
         todo.push_back(cam);
     }
+    // The camera table [0x1540CE0] has room for 32 entries (the next game variables start at 0x1540DE0;
+    // the append 0x75500 has no bound check). A twin per stage camera doubled the area's cameras: in the
+    // Tanker engine room (w02a: 16 stage cameras, P1's and P2's own) it reached 39, the appends ran over
+    // 0x1540DE0.. and the next lookup (0x75560) read an overwritten entry: the host crashed there in real
+    // session 5 (epoch tick 82, read of 0x9C). Twins are made only while the table keeps kCamTableReserve
+    // entries free for the game's own cameras (items, scenes); area / zone cameras (layer 6, the ones
+    // P2 plays with) first, then the scene layers from the highest. Both copies have the same table, so
+    // both make the same twins. Without a twin P2's slot uses its other cameras (its own follow camera).
+    constexpr int kCamTableSize = 32, kCamTableReserve = 4;
+    std::stable_sort(todo.begin(), todo.end(), [](unsigned char* a, unsigned char* b) {
+        int la = *reinterpret_cast<int*>(a + 0xA8), lb = *reinterpret_cast<int*>(b + 0xA8);
+        return (la == 6) != (lb == 6) ? la == 6 : la > lb;
+    });
+    {
+        static std::vector<uint32_t> told; static unsigned char* told_area = nullptr;
+        if (told_area != at<unsigned char*>(kPlayerWorkRva)) { told.clear(); told_area = at<unsigned char*>(kPlayerWorkRva); }
+        const int room = kCamTableSize - kCamTableReserve - at<int>(0x1540CD8);
+        if (static_cast<int>(todo.size()) > std::max(room, 0)) {
+            for (size_t k = static_cast<size_t>(std::max(room, 0)); k < todo.size(); ++k) {
+                uint32_t id = *reinterpret_cast<uint32_t*>(todo[k] + 0x9C);
+                if (std::find(told.begin(), told.end(), id) == told.end() && told.size() < 64) {
+                    told.push_back(id);
+                    logf("camtwin: camera table %d of %d (%d kept free): no twin for %06X (layer %d)", at<int>(0x1540CD8), kCamTableSize, kCamTableReserve, id & 0xFFFFFF, *reinterpret_cast<int*>(todo[k] + 0xA8));
+                }
+            }
+            todo.resize(static_cast<size_t>(std::max(room, 0)));
+        }
+    }
     for (auto* src : todo) {
+        if (at<int>(0x1540CD8) >= kCamTableSize - kCamTableReserve) break;
         auto* sobj = src - 0x40;
         auto* obj = reinterpret_cast<unsigned char* (*)(int, uint32_t, int, int)>(g_base + 0x0A89E0)(
             7, *reinterpret_cast<uint32_t*>(sobj + 0x10), 0x150, *reinterpret_cast<uint16_t*>(sobj + 0x30));
@@ -13095,6 +13124,12 @@ void ls_refuse(const char* peer_area, uint32_t peer_world, uint8_t peer_p2tag = 
     } else {
         logf("lockstep: REFUSED at epoch %u: the peer's game (%s, world %08X) is not this one (%s, world %08X); co-op is paused",
              g_ls_epoch, g_ls_peer_area, g_ls_peer_world, g_ls_area, g_ls_world);
+        if (unsigned char* blk = state_block()) {   // the world id's input on this copy (diff the two logs: +6..+0x1B and +0x138 are left out of the id)
+            for (int r = 0; r < 0x200; r += 0x40) {
+                char hx[0x40 * 2 + 1]; for (int k = 0; k < 0x40; ++k) std::snprintf(hx + k * 2, 3, "%02X", blk[r + k]);
+                logf("lockstep: world block +%03X %s", r, hx);
+            }
+        }
         std::snprintf(b, sizeof b, "CO-OP PAUSED: %s HAS A DIFFERENT GAME (%s, HERE %s)", g_ls_role == 1 ? "PLAYER 2" : "THE HOST", g_ls_peer_area, g_ls_area);
     }
     g_sync_msg = b;
@@ -16977,7 +17012,29 @@ int hooked_savedec(unsigned char* body, int mode) {   // 0xDA8B0
 }
 // The host's live state-block fields that 0xDB1F0 may keep from before the load: +6, +8, +0x14,
 // +0x18, +0x1A (bytes 6..0x1B) and +0x158A; they travel in LP_LOADGO's text.
-struct LoadKeep { unsigned char head[0x16]; uint16_t w158a; };
+struct LoadKeep { unsigned char head[0x16]; uint16_t w158a; uint16_t tag, ck11c, ck114, ck1596; };
+// The title script's load callback (n_title proc DBC4F8 / 60F81C) runs on the host between its decode and
+// its 0xDB1F0 and commits into the checkpoint copy ([0x949328], which 0xDB1F0 restores): $SB_11C = 0 (the
+// alert phase to resume at the next area start: a LOAD GAME never resumes an alert), and, by the PC clock,
+// $SB_114 &= ~0x400 and $SB_1596 |= 0x2000. The guest's direct 0xDB1F0 skipped it: a save made during an
+// alert started the area in alert on the guest only (owner's w01f save: +0x11A / +0x11C 1 against 0,
+// "THE HOST HAS A DIFFERENT GAME"). The host sends its three checkpoint words; the guest puts them in
+// before its 0xDB1F0. Resync / rejoin (tag 0): both copies set only +0x11C = 0, the script's one
+// unconditional step.
+constexpr uint16_t kLoadFixTag = 0x4C46;
+unsigned char* ck_block() { return at<unsigned char*>(0x949328); }
+uint16_t& ck16(unsigned char* ck, uint32_t off) { return *reinterpret_cast<uint16_t*>(ck + off); }
+void load_keep_fill(LoadKeep& k) {   // host, at its 0xDB1F0 (after the title script)
+    if (auto* ck = ck_block()) { k.tag = kLoadFixTag; k.ck11c = ck16(ck, 0x11C); k.ck114 = ck16(ck, 0x114); k.ck1596 = ck16(ck, 0x1596); }
+}
+void load_fix_apply(const LoadKeep& k, const char* who) {   // before this copy's 0xDB1F0
+    auto* ck = ck_block(); if (!ck) return;
+    const uint16_t a0 = ck16(ck, 0x11C), b0 = ck16(ck, 0x114), c0 = ck16(ck, 0x1596);
+    if (k.tag == kLoadFixTag) { ck16(ck, 0x11C) = k.ck11c; ck16(ck, 0x114) = k.ck114; ck16(ck, 0x1596) = k.ck1596; }
+    else ck16(ck, 0x11C) = 0;
+    logf("%s: title load fields (%s): checkpoint +0x11C %u -> %u, +0x114 %04X -> %04X, +0x1596 %04X -> %04X", who,
+         k.tag == kLoadFixTag ? "the host's" : "alert phase reset", a0, ck16(ck, 0x11C), b0, ck16(ck, 0x114), c0, ck16(ck, 0x1596));
+}
 void p2_state_reset();
 int hooked_loadstart() {   // 0xDB1F0
     sync_reset("load start");
@@ -16988,6 +17045,8 @@ int hooked_loadstart() {   // 0xDB1F0
          blk ? *reinterpret_cast<uint16_t*>(blk + 6) : 0, blk ? *reinterpret_cast<uint32_t*>(blk + 8) : 0, blk ? *reinterpret_cast<uint16_t*>(blk + 0x158A) : 0);
     if (g_lobby_state == 3 && g_ls_role == 1 && blk && !g_lobby_blob.empty()) {
         LoadKeep k{}; std::memcpy(k.head, blk + 6, sizeof k.head); k.w158a = *reinterpret_cast<uint16_t*>(blk + 0x158A);
+        load_keep_fill(k);
+        logf("lobby: title load script result: checkpoint +0x11C %u +0x114 %04X +0x1596 %04X (sent to the guest)", k.ck11c, k.ck114, k.ck1596);
         g_lobby_newgame = LobbyPacket{}; g_lobby_newgame.type = LP_LOADGO; g_lobby_newgame.seq = ++g_lobby_seq;
         g_lobby_newgame.proc = g_lobby_blob_id; g_lobby_newgame.blk158a = g_lobby_blob_hash;
         host_pick_delay(g_lobby_newgame);
@@ -17149,6 +17208,7 @@ void lobby_apply_load() {
     if (r != 1) return fail("THE HOST'S SAVE DID NOT DECODE");
     LoadKeep k; std::memcpy(&k, n.text, sizeof k);
     std::memcpy(blk + 6, k.head, sizeof k.head); *reinterpret_cast<uint16_t*>(blk + 0x158A) = k.w158a;
+    load_fix_apply(k, "lobby");
     bgm_stop_before_load();
     reinterpret_cast<int (*)()>(g_base + 0x0DB1F0)();
     at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000;   // no save slot of this PC is in use
@@ -17228,6 +17288,7 @@ bool sync_restart(const std::vector<unsigned char>& saved, int mode, uint32_t ve
     logf("sync: decoded the %s save -> %d", guest ? "host's" : "own", r);
     if (r != 1) { g_sync_msg = "THE SAVE DID NOT DECODE"; return false; }
     std::memcpy(blk + 6, k.head, sizeof k.head); *reinterpret_cast<uint16_t*>(blk + 0x158A) = k.w158a;
+    load_fix_apply(k, "sync");
     bgm_stop_before_load();
     reinterpret_cast<int (*)()>(g_base + 0x0DB1F0)();
     if (guest) { at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000; }   // no save slot of this PC is in use
