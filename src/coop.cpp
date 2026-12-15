@@ -222,6 +222,12 @@ constexpr Global kPlayerGlobals[] = {
 
 HMODULE g_self = nullptr;
 unsigned char* g_base = nullptr;
+// The camera table (camtab, see cam_table_move): where its entries are now and how many fit.
+unsigned char** g_cam_tab = nullptr;   // null: the game's own array at 0x1540CE0 (32 entries)
+int g_cam_cap = 32;
+bool g_camtab_use = true;              // the larger table is used only when both copies have it (sim hook bit SH_CAMTAB)
+unsigned char** cam_tab() { return g_cam_tab ? g_cam_tab : reinterpret_cast<unsigned char**>(g_base + 0x1540CE0); }
+int cam_cap() { return g_cam_tab && g_camtab_use ? g_cam_cap : 32; }
 FILE* g_log = nullptr;
 SafetyHookInline g_frame_hook, g_update_hook, g_die_hook, g_ctor_hook;
 coopbridge::Server* g_server = nullptr;
@@ -5114,7 +5120,7 @@ void cam_twin_watch() {
 bool cam_registered(unsigned char* cam) {
     int n = at<int>(0x1540CD8);
     for (int i = 0; i < n && i < 256; ++i)
-        if (reinterpret_cast<unsigned char**>(g_base + 0x1540CE0)[i] == cam) return true;
+        if (cam_tab()[i] == cam) return true;
     return false;
 }
 // Every twin cam_twin_tick made (camera, id) while it stays registered: bookkeeping for the camview
@@ -5217,7 +5223,7 @@ void cam_twin_tick() {
     int n = at<int>(0x1540CD8);
     std::vector<unsigned char*> todo;
     for (int i = 0; i < n && i < 256; ++i) {
-        auto* cam = reinterpret_cast<unsigned char**>(g_base + 0x1540CE0)[i];
+        auto* cam = cam_tab()[i];
         if (!cam) continue;
         int slot = *reinterpret_cast<int*>(cam + 0xA4), layer = *reinterpret_cast<int*>(cam + 0xA8);
         uint32_t id = *reinterpret_cast<uint32_t*>(cam + 0x9C);
@@ -5235,7 +5241,7 @@ void cam_twin_tick() {
     // entries free for the game's own cameras (items, scenes); area / zone cameras (layer 6, the ones
     // P2 plays with) first, then the scene layers from the highest. Both copies have the same table, so
     // both make the same twins. Without a twin P2's slot uses its other cameras (its own follow camera).
-    constexpr int kCamTableSize = 32, kCamTableReserve = 4;
+    const int kCamTableSize = cam_cap(); constexpr int kCamTableReserve = 4;   // 256 with the moved table (cam_table_move) on both copies
     std::stable_sort(todo.begin(), todo.end(), [](unsigned char* a, unsigned char* b) {
         int la = *reinterpret_cast<int*>(a + 0xA8), lb = *reinterpret_cast<int*>(b + 0xA8);
         return (la == 6) != (lb == 6) ? la == 6 : la > lb;
@@ -12081,8 +12087,8 @@ void cw_pre_tick() {   // (re)wrap matching actors; forget actors whose pointer 
         if (!g_p2) { cw_unwrap_all(); return; }
         std::vector<unsigned char*> want;
         int n = at<int>(0x1540CD8);
-        for (int i = 0; i < n && i < 64; ++i) {
-            auto* inner = reinterpret_cast<unsigned char**>(g_base + 0x1540CE0)[i];
+        for (int i = 0; i < n && i < 256; ++i) {
+            auto* inner = cam_tab()[i];
             if (inner) want.push_back(inner - 0x40);
         }
         for (auto it = g_cw_orig.begin(); it != g_cw_orig.end();) {
@@ -15847,7 +15853,7 @@ enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, 
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
              SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_FLASHALIGN = 0x80000, SH_P2HATCH = 0x100000, SH_VOICESYNC = 0x200000,
              SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000, SH_FCSTAMP = 0x1000000, SH_FATSOFT = 0x2000000, SH_BUMP = 0x4000000,
-             SH_OLGAFC = 0x8000000, SH_REVIVE = 0x10000000, SH_P2COLD = 0x20000000 };
+             SH_OLGAFC = 0x8000000, SH_REVIVE = 0x10000000, SH_P2COLD = 0x20000000, SH_CAMTAB = 0x40000000 };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -15897,7 +15903,8 @@ int sim_hook_mask() {
     m |= SH_FLASHALIGN;   // no hook: this build has flash_align
     m |= SH_FCSTAMP;      // no hook: this build has fc_stamp_align
     if (olga_hooked()) m |= SH_OLGAFC;   // olgafc: no hook of its own; with Olga's update hook (as olgaseed), which counts her updates outside lockstep for its log
-    if (cold_hooked()) m |= SH_P2COLD;   // p2cold: the catch-cold (0x515E30) and cure (0x515DF0) hooks, both or none
+    if (cold_hooked()) m |= SH_P2COLD;
+    if (g_cam_tab) m |= SH_CAMTAB;   // camtab: the camera table was moved (room for kCamTabCap); a peer without it keeps both at 32   // p2cold: the catch-cold (0x515E30) and cure (0x515DF0) hooks, both or none
     if (revive_hooked()) m |= SH_REVIVE;   // revive: the life-decision mid hook (0x5412AF) and the action mid hook (0x522730), both or none
     if (fatman_hooked()) m |= SH_FATSOFT;   // fatsoft: Fatman's update hook (the rule runs in hooked_fatman)
     if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook) m |= SH_P2HATCH;   // see "P2 opens the hatches"
@@ -15922,7 +15929,8 @@ void sim_hooks_agree() {
                            {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false},
                            {SH_FCSTAMP, "fcstamp", &g_fc_stamp, false}, {SH_FATSOFT, "fatsoft", &g_fat_soft, false},
                            {SH_BUMP, "bump", nullptr, false, &g_bump}, {SH_OLGAFC, "olgafc", &g_olga_fc, false},
-                           {SH_REVIVE, "revive", &g_revive, false}, {SH_P2COLD, "p2cold", &g_p2_cold, false}};
+                           {SH_REVIVE, "revive", &g_revive, false}, {SH_P2COLD, "p2cold", &g_p2_cold, false},
+                           {SH_CAMTAB, "camtab", &g_camtab_use, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -18693,7 +18701,7 @@ void hooked_camunreg(unsigned char* cam) {
     if (cam && !(*reinterpret_cast<uint32_t*>(cam + 0xA0) & 0x40000000)) {
         uint32_t id = *reinterpret_cast<uint32_t*>(cam + 0x9C);
         int n = at<int>(0x1540CD8);
-        auto** tab = reinterpret_cast<unsigned char**>(g_base + 0x1540CE0);
+        auto** tab = cam_tab();
         bool self = false;
         for (int i = 0; i < n && i < 256; ++i) if (tab[i] == cam) self = true;
         for (int i = 0; self && i < n && i < 256; ++i) {
@@ -18727,7 +18735,7 @@ int p2_remove() {
     {
         int nc = at<int>(0x1540CD8);
         for (int i = 0; i < nc && i < 256; ++i) {
-            auto* cam = reinterpret_cast<unsigned char**>(g_base + 0x1540CE0)[i];
+            auto* cam = cam_tab()[i];
             if (!cam) continue;
             int slot = *reinterpret_cast<int*>(cam + 0xA4), layer = *reinterpret_cast<int*>(cam + 0xA8);
             if (slot == 1 && (layer == 2 || layer == 4)) owners.push_back(cam - 0x40);
@@ -24711,8 +24719,62 @@ void proton_watch(uint64_t now) {   // hooked_frame, once a second
     g_toast_until = GetTickCount64() + 12000;
 }
 
+// ---- camtab: a larger camera table ------------------------------------------------------------------
+// The game's camera table is 32 pointers at 0x1540CE0 (the next variables start at 0x1540DE0; the
+// count at 0x1540CD8) and its append 0x75500 has no bound check. camtwin adds a slot-1 twin per stage
+// camera, so a camera-heavy area overflowed it (Tanker engine room w02a: 16 stage cameras; the host
+// crashed). No game code compares the count with 32: it is only the array's room. Exactly four
+// instructions hold the array's address, all rip-relative leas in the table's leaf functions
+// (unregister 0x75490, append 0x75507, lookup by id 0x75526, lookup by id and slot 0x75567; a byte scan
+// of .text found no other access, MGSHDFix scans none of them). Once, on the game thread at the first
+// frame: a 64 KB block within +/-2 GB of the image, the live entries copied in, the four disp32s
+// re-pointed; the count stays at 0x1540CD8. Room for kCamTabCap (the rest of the block is slack an
+// unbounded append can only reach after kCamTabCap). Any surprise (other bytes, no block in range,
+// camfollow 3/4 whose snapshots restore .data but not the block): left as the game has it, 32.
+// Both copies use the larger cap only when both have it (SH_CAMTAB), so both make the same twins.
+constexpr int kCamTabCap = 256;
+void cam_table_move() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (g_cam_follow_mode == 3 || g_cam_follow_mode == 4) { logf("camtab: not moved (camfollow %d snapshots .data only)", g_cam_follow_mode); return; }
+    struct Site { uint32_t rva; unsigned char op[3]; };
+    static const Site sites[] = {{0x75490, {0x48, 0x8D, 0x3D}}, {0x75507, {0x4C, 0x8D, 0x05}}, {0x75526, {0x48, 0x8D, 0x15}}, {0x75567, {0x4C, 0x8D, 0x05}}};
+    for (auto& s : sites) {
+        int32_t d; std::memcpy(&d, g_base + s.rva + 3, 4);
+        if (std::memcmp(g_base + s.rva, s.op, 3) != 0 || reinterpret_cast<uint64_t>(g_base) + s.rva + 7 + d != reinterpret_cast<uint64_t>(g_base) + 0x1540CE0) {
+            logf("camtab: not moved (the instruction at %06X is not the table's lea)", s.rva); return;
+        }
+    }
+    // a free 64 KB region within reach of every site: below the image first, then above it
+    const uint64_t lo = reinterpret_cast<uint64_t>(g_base) + 0x75567 + 7 - 0x7FF00000, hi = reinterpret_cast<uint64_t>(g_base) + 0x75490 + 7 + 0x7FF00000;
+    unsigned char* blk = nullptr;
+    auto try_at = [&](uint64_t a) -> bool {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(a), &mi, sizeof mi) || mi.State != MEM_FREE) return false;
+        blk = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(a), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        return blk != nullptr;
+    };
+    for (uint64_t a = (reinterpret_cast<uint64_t>(g_base) & ~0xFFFFull) - 0x10000; a > lo && !blk; a -= 0x10000) try_at(a);
+    for (uint64_t a = (reinterpret_cast<uint64_t>(g_base) + 0x18A5000 + 0xFFFF) & ~0xFFFFull; a + 0x10000 < hi && !blk; a += 0x10000) try_at(a);
+    if (!blk) { logf("camtab: not moved (no free block within 2 GB of the game)"); return; }
+    auto** tab = reinterpret_cast<unsigned char**>(blk);
+    const int n = std::clamp(at<int>(0x1540CD8), 0, 32);
+    std::memcpy(tab, g_base + 0x1540CE0, static_cast<size_t>(n) * 8);
+    for (auto& s : sites) {
+        const int64_t d = reinterpret_cast<int64_t>(blk) - static_cast<int64_t>(reinterpret_cast<uint64_t>(g_base) + s.rva + 7);
+        const int32_t d32 = static_cast<int32_t>(d);
+        DWORD op = 0; VirtualProtect(g_base + s.rva + 3, 4, PAGE_EXECUTE_READWRITE, &op);
+        std::memcpy(g_base + s.rva + 3, &d32, 4);
+        VirtualProtect(g_base + s.rva + 3, 4, op, &op);
+        FlushInstructionCache(GetCurrentProcess(), g_base + s.rva + 3, 4);
+    }
+    g_cam_tab = tab; g_cam_cap = kCamTabCap;
+    logf("camtab: camera table moved to %p (room for %d; %d entries copied; the game's array held 32)", static_cast<void*>(blk), kCamTabCap, n);
+}
 void hooked_frame() {
     g_tick_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    cam_table_move();   // once (camtab)
     fc_flush_log();   // filecheck: the background run's log lines
     fps_cap_wait();   // test knob fpscap (off by default)   // the actor pass runs on this thread (readwait: only its polls are looked at)
     if (g_cam_follow_mode == 7) { cam6_wrap_p2(); if (g_p2) c7_wrap(); }
