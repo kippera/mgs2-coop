@@ -2330,6 +2330,27 @@ void p1_probe_hair(uint32_t name, uint32_t owner) {
 // script's Raiden hair (hooked_hair_ctor, looks without LF_RHAIR) and its close-up body (0x547370) are
 // not built for P1 (hooked_closeup_ctor).
 // Returns the -m hash's offset in the options when it was patched (saved: the 3 bytes to put back).
+// Snake's magazine pouches: the body setup 0x5332B0 (from the player init at 0x52F7A7) builds them for
+// every name but Raiden's (0x53345D: cmp r14d, 0x9B1527; je 0x5334AE) when sna_mag1 0x2BC559 is loaded:
+// a sway actor (0x116EE0, update 0x116750: physics only, no RNG) with sna_mag1..4 on body joint 2 (the
+// chest) at Snake's offsets, kept at work+0x1420 (0x533456 stores 0 first; the die at 0x52B3D2 skips a
+// null one). On the Tanker every P2 look, and P1's look, wore Snake's pouches. While a player is built
+// with a body that is not Snake's Tanker suit the je is a jmp. Both copies build with the same look and
+// the same P1, so both make the same decision (actor list, heap).
+bool snamag_keep_label(const std::string& lab) { return lab == "sna" || lab == "sdv"; }
+bool snamag_skip_begin() {
+    static const unsigned char test[] = {0x41, 0x81, 0xFE, 0x27, 0x15, 0x9B, 0x00, 0x74, 0x48};
+    if (std::memcmp(g_base + 0x53345D, test, sizeof test) != 0) { logf("snamag: the test bytes at 0x53345D differ: pouches not skipped"); return false; }
+    DWORD op = 0; VirtualProtect(g_base + 0x533464, 1, PAGE_EXECUTE_READWRITE, &op);
+    g_base[0x533464] = 0xEB;
+    VirtualProtect(g_base + 0x533464, 1, op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + 0x533464, 1);
+    return true;
+}
+void snamag_skip_end() {
+    DWORD op = 0; VirtualProtect(g_base + 0x533464, 1, PAGE_EXECUTE_READWRITE, &op);
+    g_base[0x533464] = 0x74;
+    VirtualProtect(g_base + 0x533464, 1, op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + 0x533464, 1);
+}
 size_t p1_look_begin(unsigned char* saved) {
     g_p1_look_on = false; g_p1_look_label.clear(); g_p1_look_actor = nullptr; g_p1_look_tag = 1;
     const std::string lab = g_p1_model_label;
@@ -2372,8 +2393,10 @@ unsigned char* hooked_player_ctor(uint32_t name, uint32_t where) {
         g_p1_prims.clear();
         unsigned char m_saved[3] = {0, 0, 0};
         size_t m_at = p1_look_begin(m_saved);
+        const bool mag_skip = m_at && !snamag_keep_label(g_p1_look_label) && snamag_skip_begin();   // P1's look: no Snake pouches
         auto before = group_snapshot();
         auto* w = g_ctor_hook.call<unsigned char*>(name, where);
+        if (mag_skip) { snamag_skip_end(); logf("P1 look %s: Snake's magazine pouches skipped -> work+0x1420 %p", g_p1_look_label.c_str(), w ? *reinterpret_cast<void**>(w + 0x1420) : nullptr); }
         if (m_at) {   // the script's -m bytes back as they were (g_p1_opts never changed)
             std::memcpy(g_p1_opts_ptr + m_at, m_saved, 3);
             g_p1_look_actor = w;
@@ -4536,6 +4559,12 @@ Value p2_spawn(const Value& p) {
             VirtualProtect(g_base + c.rva, c.old_.size(), op, &op); FlushInstructionCache(GetCurrentProcess(), g_base + c.rva, c.old_.size());
         }
     };
+    // Snake's magazine pouches (see snamag_skip_begin): kept for P1's own model when P1 has them, and for
+    // Snake's Tanker suit looks; every other look is built without them.
+    unsigned char* mag_p1w = at<unsigned char*>(kPlayerWorkRva);
+    const bool mag_p1 = mag_p1w && *reinterpret_cast<unsigned char**>(mag_p1w + 0x1420) != nullptr;
+    const bool mag_keep = model == p1_model ? mag_p1 : snamag_keep_label(g_p2_model_label);
+    const bool mag_skip = !mag_keep && snamag_skip_begin();
     apply(true);
     unsigned char* actor = nullptr;
     {
@@ -4546,6 +4575,9 @@ Value p2_spawn(const Value& p) {
         g_spawning = false;
     }
     apply(false);
+    if (mag_skip) snamag_skip_end();
+    logf("P2 spawn: Snake's magazine pouches %s (look %s, P1 has them %d) -> work+0x1420 %p", mag_keep ? "kept" : mag_skip ? "skipped" : "NOT skipped",
+         g_p2_model_label.empty() ? "P1's" : g_p2_model_label.c_str(), mag_p1 ? 1 : 0, actor ? *reinterpret_cast<void**>(actor + 0x1420) : nullptr);
     if (!ninja.empty()) logf("P2 spawn: built with the ninja helmet");
     if (hs_patched) {
         DWORD op = 0; VirtualProtect(g_base + 0x52FE2A, 1, PAGE_EXECUTE_READWRITE, &op);
