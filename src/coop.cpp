@@ -11299,6 +11299,181 @@ Value fx_value() {
     return v;
 }
 
+// ---- Look arms in first person (fpvarms; this copy's own setting, drawing only) ---------------------
+// In first person the game hides the whole body in that view (0x52A3F2: [body+0x58] |= 0x1000 << view;
+// 0x576620: every object's +0xC0) and draws a separate hands actor (ctor 0x57D3D0, work+0xCF8): a 55-joint
+// dummy kms ([actor+0x60]) skinned by an arm mesh evm ([actor+0x90]) that is Raiden's or Snake's whatever
+// P2's look is. fpvarms re-poses P2's own look body from the dummy for the length of the guest's draw:
+// joints 0..20 are the same skeleton in the dummy and every body (arms 3..6 right, 7..10 left), object
+// matrices are world matrices (prep 0x9A050 copies them to the world buffer as they are), so the look's
+// arm and hand objects drawn with the dummy's matrices hold the gun as the stock arms do. Only those
+// objects are shown in this view (the body pass 0x9E080 skips an object whose +0xC0 has the view mask),
+// the stock arm mesh is hidden (the evm pass 0x989B7 tests [evm+0x58] & 0x100 << view; the hands update
+// re-derives that bit from the kms every tick, 0x57DB40), and everything is put back right after the draw:
+// no allocation, no game call, nothing the simulation reads changes. Extras (+0xCE bit 14) take their
+// parent's matrix in the draw and are re-derived from the restored parents afterwards.
+// Modes: 0 off, 1 look arms posed from the dummy, 3 the body's own arms in its own pose (probe),
+// 4 the body shown with every object hidden (probe). "fpvarmsfit 1" keeps the look's bone lengths
+// (the hands stay on the gun, the elbows and shoulders move); "fpvarmsclav 1" shows the clavicles too.
+int g_fpv_arms = 1; bool g_fpv_arms_fit = true, g_fpv_arms_clav = false;
+uint64_t g_fpv_arms_frames = 0; const char* g_fpv_arms_why = "not yet drawn";
+struct FpvArmsHold {
+    unsigned char* body = nullptr; unsigned char* evm = nullptr; uint32_t bf = 0, ef = 0; int n = 0; bool posed = false;
+    unsigned char m[64][0x40]; uint32_t f[64];
+};
+static unsigned char* fpv_obj(unsigned char* model, int i) { return model + 0x110 + i * 0x180; }
+static bool fpv_shown(unsigned char* body, int i) {
+    if (i == 3 || i == 7) return g_fpv_arms_clav;
+    if (i >= 4 && i <= 10) return true;
+    if (i < 21 || !(*reinterpret_cast<int16_t*>(fpv_obj(body, i) + 0xCE) & 0x4000)) return false;
+    const int p = *reinterpret_cast<int16_t*>(fpv_obj(body, i) + 0xCA);
+    return p >= 3 && p <= 10 && ((p != 3 && p != 7) || g_fpv_arms_clav);
+}
+// row vector v (3 floats) times the 3x3 rotation rows of a 4x4 row-major matrix
+static void fpv_vr(const float* v, const float* M, float* out) {
+    for (int c = 0; c < 3; ++c) out[c] = v[0] * M[c] + v[1] * M[4 + c] + v[2] * M[8 + c];
+}
+// The game ships proper first-person arm sets only for Raiden and Snake, and the hands actor draws the
+// chapter player's (Snake's on the Tanker, status bit 37; Raiden's elsewhere). A look of that same family
+// keeps the stock arms; P1's own model ("same as P1") too. Every other look gets its own model's arms.
+// "fpvarmsall 1": every look (the test mode).
+bool g_fpv_arms_all = false;
+float g_fpv_arms_scale = 0.9f;   // "fpvarmsscale F": the look's arm objects drawn at F of their size (the hand stays on the gun)
+// Per-look arm size, measured from each look's kms against the dummy (= rai_def joints 0..20): thick = upper-arm +
+// forearm mesh radius (90th percentile of fully weighted vertices) / Raiden's; hand = wrist-to-fingertip reach
+// (90th percentile) / Raiden's. Only looks bigger than Raiden are listed (and hfa, whose arms do not draw in first
+// person yet: it keeps the stock arms). On top of fpvarmsscale: thinner across the bone by 1/thick, hands up to
+// 1.1x Raiden's kept, and a look whose arm bones are more than 5% longer than the dummy's brought to its length.
+enum : uint8_t { FPV_STOCK = 1 };
+struct FpvLookArms { const char* label; float thick, hand; uint8_t flags; float extra = 1.0f; };   // extra: on top, owner's taste
+const FpvLookArms kFpvLookArms[] = {
+    {"fat", 1.68f, 1.23f, 0, 0.7f}, {"tng", 1.32f, 1.10f, 0}, {"hts", 1.18f, 1.11f, 0}, {"stx", 1.16f, 1.12f, 0},
+    {"sol", 1.15f, 1.12f, 0}, {"gta", 1.13f, 1.10f, 0}, {"sel", 1.12f, 1.14f, 0}, {"ptr", 1.12f, 1.01f, 0},
+    {"oc1", 1.09f, 1.27f, 0, 0.8f}, {"tnc", 1.09f, 1.16f, 0}, {"iro", 1.08f, 1.11f, 0}, {"mrx", 1.06f, 1.13f, 0},
+    {"sna", 1.04f, 1.12f, 0}, {"sdv", 1.04f, 1.12f, 0}, {"sco", 0.95f, 1.32f, 0}, {"mer", 0.66f, 1.18f, 0},
+    {"hfa", 0.90f, 0.79f, FPV_STOCK},   // hos_femalea_def_mt: draws nothing in first person (cause open)
+};
+static const FpvLookArms* fpv_look_arms(const std::string& l) { for (const auto& e : kFpvLookArms) if (l == e.label) return &e; return nullptr; }
+bool g_fpv_arms_bulk = true;   // "fpvarmsbulk 0": every look at fpvarmsscale only (comparison)
+struct FpvArmSize { float len = 1, thick = 1, hand = 1; };
+FpvArmSize g_fpv_arms_last;
+static float fpv_len3(const float* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+static unsigned char* fpv_obj(unsigned char* model, int i);
+static float fpv_arm_len(unsigned char* m) { float s = 0; for (int i : {5, 6, 9, 10}) s += fpv_len3(reinterpret_cast<const float*>(fpv_obj(m, i) + 0x150)); return s; }
+static FpvArmSize fpv_arm_size(unsigned char* body, unsigned char* hk, const FpvLookArms* la) {
+    FpvArmSize z;
+    if (!g_fpv_arms_bulk) return z;
+    float lh = fpv_arm_len(hk); if (lh < 500.0f || lh > 2000.0f) lh = 1072.0f;   // rah_def_dummy = rai_def: 2 x (290 + 246)
+    const float lb = fpv_arm_len(body);
+    if (lb > 1.05f * lh) z.len = lh / lb;
+    if (la) { z.thick = 1.0f / std::max(1.0f, la->thick); z.hand = std::min(1.0f, 1.1f / la->hand); }
+    return z;
+}
+// an object's local axes scaled kt across the bone and kl along it (u: unit bone direction, object frame): M' = (kt I + (kl - kt) u u^T) M
+static void fpv_scale_bone(float* M, const float* u, float kt, float kl) {
+    float R[9]; for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) R[r * 3 + c] = M[r * 4 + c];
+    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
+        float a = 0; for (int q = 0; q < 3; ++q) a += ((r == q ? kt : 0.0f) + (kl - kt) * u[r] * u[q]) * R[q * 3 + c];
+        M[r * 4 + c] = a;
+    }
+}
+const char* const kFpvRaiden[] = {"dvr", "gbs", "nin", "rnk", "gbm"};
+const char* const kFpvSnake[] = {"sna", "iro", "sn1", "stx", "sdv", "spd"};
+static bool fpv_in(const char* const* set, size_t n, const std::string& l) { for (size_t i = 0; i < n; ++i) if (l == set[i]) return true; return false; }
+bool fpv_look_has_proper_arms() {   // the stock arms are this look's own family (or P2 is built as P1)
+    const std::string& l = g_p2_model_label;
+    if (l.empty()) return true;
+    const bool snake_arms = (at<uint64_t>(0x1552098) & 0x2000000000ull) != 0;
+    return snake_arms ? fpv_in(kFpvSnake, std::size(kFpvSnake), l) : fpv_in(kFpvRaiden, std::size(kFpvRaiden), l);
+}
+static void fpv_arms_note(const char* why) {
+    if (why == g_fpv_arms_why) return;
+    if (g_fpv_arms_frames || std::strcmp(why, "on")) logf("fpvarms: P2's look arms %s (after %llu frames on)", why, static_cast<unsigned long long>(g_fpv_arms_frames));
+    g_fpv_arms_why = why;
+}
+// guest's P2 draw (render_inner), view v: gate, save, hide / show, pose. False: nothing changed.
+bool fpv_arms_enter(FpvArmsHold& h, unsigned char* work, int v) {
+    h.body = nullptr;
+    if (!g_fpv_arms || !work) { fpv_arms_note("off"); return false; }
+    const uint32_t mask = 0x1000u << v, emask = 0x100u << v;
+    auto* body = *reinterpret_cast<unsigned char**>(work + 0x290);
+    auto* ha = *reinterpret_cast<unsigned char**>(work + 0xCF8);
+    if (!body || !ha) { fpv_arms_note("off: no body or hands actor"); return false; }
+    if (!g_fpv_arms_all && fpv_look_has_proper_arms()) { fpv_arms_note("off: the look has a proper arm set (the stock arms)"); return false; }
+    const FpvLookArms* la = fpv_look_arms(g_p2_model_label);
+    if (!g_fpv_arms_all && la && (la->flags & FPV_STOCK)) { fpv_arms_note("off: the stock arms for this look (kFpvLookArms)"); return false; }
+    auto o = g_p2h_orig.find(ha);   // P2's live hands are a P2 helper with the hands update (inert old hands are not)
+    if (o == g_p2h_orig.end() || o->second != reinterpret_cast<uint64_t>(g_base + 0x57C440)) { fpv_arms_note("off: no live hands actor"); return false; }
+    auto* hk = *reinterpret_cast<unsigned char**>(ha + 0x60);
+    auto* evm = *reinterpret_cast<unsigned char**>(ha + 0x90);
+    if (!hk || !evm) { fpv_arms_note("off: hands not built"); return false; }
+    if (!(*reinterpret_cast<uint32_t*>(body + 0x58) & mask)) { fpv_arms_note("off: not first person"); return false; }
+    if (*reinterpret_cast<uint32_t*>(evm + 0x58) & emask) { fpv_arms_note("off: stock arms hidden here (BDU, scope, item)"); return false; }
+    const int n = *reinterpret_cast<int16_t*>(body + 0x64), nh = *reinterpret_cast<int16_t*>(hk + 0x64);
+    if (n < 21 || n > 64 || nh < 21) { fpv_arms_note("off: model has fewer than 21 objects"); return false; }
+    if (!(*reinterpret_cast<uint32_t*>(body + 0x58) & 0x20)) { fpv_arms_note("off: body is not a skinned model"); return false; }
+    h.body = body; h.evm = evm; h.n = n;
+    h.bf = *reinterpret_cast<uint32_t*>(body + 0x58); h.ef = *reinterpret_cast<uint32_t*>(evm + 0x58);
+    for (int i = 0; i < n; ++i) { std::memcpy(h.m[i], fpv_obj(body, i), 0x40); h.f[i] = *reinterpret_cast<uint32_t*>(fpv_obj(body, i) + 0xC0); }
+    *reinterpret_cast<uint32_t*>(evm + 0x58) |= emask;                                   // the stock arm mesh off in this view
+    *reinterpret_cast<uint32_t*>(body + 0x58) &= ~(mask | 0x1000000u);                   // the body drawn in this view, no shadow caster
+    for (int i = 0; i < n; ++i) {
+        auto& f = *reinterpret_cast<uint32_t*>(fpv_obj(body, i) + 0xC0);
+        if (g_fpv_arms != 4 && fpv_shown(body, i)) f &= ~mask; else f |= mask;
+    }
+    h.posed = g_fpv_arms == 1;
+    if (h.posed) {
+        for (int i = 0; i < 21; ++i) std::memcpy(fpv_obj(body, i), fpv_obj(hk, i), 0x40);   // the dummy's world matrices
+        // size: fpvarmsscale times the look's factors; upper arm / forearm thinner across and shorter along the bone
+        // to the next joint, clavicle and hand uniform (the fit below rebuilds the elbow and shoulder from the scaled rows)
+        const FpvArmSize z = fpv_arm_size(body, hk, la);
+        g_fpv_arms_last = z;
+        const float s = (g_fpv_arms_scale > 0.1f ? g_fpv_arms_scale : 1.0f) * (la && g_fpv_arms_bulk ? la->extra : 1.0f);
+        for (int side = 0; side < 2; ++side) {
+            const int b = side ? 7 : 3;   // clavicle, upper arm, forearm, hand
+            for (int j = 0; j < 4; ++j) {
+                auto* M = reinterpret_cast<float*>(fpv_obj(body, b + j));
+                if (j == 1 || j == 2) {
+                    const float* off = reinterpret_cast<const float*>(fpv_obj(body, b + j + 1) + 0x150);
+                    if (const float L = fpv_len3(off); L > 1.0f) {
+                        const float u[3] = {off[0] / L, off[1] / L, off[2] / L};
+                        fpv_scale_bone(M, u, s * z.thick, s * z.len);
+                        continue;
+                    }
+                }
+                const float k = s * (j == 3 ? z.hand : z.len);
+                if (k != 1.0f) for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) M[r * 4 + c] *= k;
+            }
+        }
+        if (g_fpv_arms_fit) {   // the look's bone lengths: the hand stays, its parents move (T(parent) = T(child) - off(child) * R(parent))
+            for (int s = 0; s < 2; ++s) {
+                const int hand = s ? 10 : 6;
+                for (int c = hand; c > hand - 3; --c) {
+                    auto* M = reinterpret_cast<float*>(fpv_obj(body, c - 1)); auto* C = reinterpret_cast<float*>(fpv_obj(body, c));
+                    const float* off = reinterpret_cast<const float*>(fpv_obj(body, c) + 0x150);   // obj+0x150: the kms local offset (def+0x20)
+                    float d[3]; fpv_vr(off, M, d);
+                    for (int k = 0; k < 3; ++k) M[12 + k] = C[12 + k] - d[k];
+                }
+            }
+        }
+    }
+    ++g_fpv_arms_frames;
+    fpv_arms_note("on");
+    return true;
+}
+void fpv_arms_leave(FpvArmsHold& h) {
+    if (!h.body) return;
+    for (int i = 0; i < h.n; ++i) { std::memcpy(fpv_obj(h.body, i), h.m[i], 0x40); *reinterpret_cast<uint32_t*>(fpv_obj(h.body, i) + 0xC0) = h.f[i]; }
+    if (h.posed)   // extras took the posed parents' matrices in the draw: from the restored parents, as the draw would
+        for (int i = 21; i < h.n; ++i) {
+            if (!(*reinterpret_cast<int16_t*>(fpv_obj(h.body, i) + 0xCE) & 0x4000)) continue;
+            const int p = *reinterpret_cast<int16_t*>(fpv_obj(h.body, i) + 0xCA);
+            if (p >= 0 && p < h.n && p != i) std::memcpy(fpv_obj(h.body, i), fpv_obj(h.body, p), 0x40);
+        }
+    *reinterpret_cast<uint32_t*>(h.body + 0x58) = h.bf;
+    *reinterpret_cast<uint32_t*>(h.evm + 0x58) = h.ef;
+    h.body = nullptr;
+}
 uint64_t render_inner(void* a);
 uint64_t hooked_render(void* a) {
     uint32_t r2 = at<uint32_t>(0x98AE08);
@@ -11447,7 +11622,9 @@ uint64_t render_inner(void* a) {
     fx_screen_fix(g_view_fold ? 1 : 0);                   // view-0-only world effects on P2's screen too (never Senser.c)
     RadarHold rh = radar_enter(true, true);   // the radar's draw centred on P2, P1 and P2 listed
     if (rh.linked) ++g_radar.draw_links;
+    static FpvArmsHold fah; fpv_arms_enter(fah, g_p2, view_idx);   // P2's look arms in P2's first person (drawing only)
     uint64_t r = g_render_hook.call<uint64_t>(a);
+    fpv_arms_leave(fah);
     radar_leave(rh);
     fx_put_back();
     for (auto it = irb.rbegin(); it != irb.rend(); ++it) *it->first = it->second;
@@ -11983,6 +12160,27 @@ void register_methods(coopbridge::Server& s) {
         if (!p.get("slot1").isNull()) cam_slot1_set(p.get("slot1").asBool(false));
         return cam_slots_value();
     });
+    s.Register("diag.fpvarms", [](const Value& p) {   // fpvarms: {mode, fit, clav} switch at run time (drawing only)
+        if (!p.get("mode").isNull()) g_fpv_arms = std::clamp(static_cast<int>(p.get("mode").asNumber(0)), 0, 4);
+        if (!p.get("fit").isNull()) g_fpv_arms_fit = p.get("fit").asBool(true);
+        if (!p.get("clav").isNull()) g_fpv_arms_clav = p.get("clav").asBool(false);
+        if (!p.get("all").isNull()) g_fpv_arms_all = p.get("all").asBool(false);
+        if (!p.get("bulk").isNull()) g_fpv_arms_bulk = p.get("bulk").asBool(true);
+        if (!p.get("scale").isNull()) g_fpv_arms_scale = std::clamp(static_cast<float>(p.get("scale").asNumber(0.9)), 0.2f, 2.0f);
+        Value v = Value::object();
+        v.set("mode", static_cast<double>(g_fpv_arms)); v.set("fit", g_fpv_arms_fit); v.set("clav", g_fpv_arms_clav); v.set("all", g_fpv_arms_all); v.set("scale", static_cast<double>(g_fpv_arms_scale));
+        v.set("bulk", g_fpv_arms_bulk); v.set("len", static_cast<double>(g_fpv_arms_last.len)); v.set("thick", static_cast<double>(g_fpv_arms_last.thick)); v.set("hand", static_cast<double>(g_fpv_arms_last.hand));
+        v.set("frames", static_cast<double>(g_fpv_arms_frames)); v.set("state", std::string(g_fpv_arms_why));
+        if (g_p2) {   // P2's body / hands flags now (game-update time, not draw time)
+            char b[160]; auto* body = *reinterpret_cast<unsigned char**>(g_p2 + 0x290); auto* ha = *reinterpret_cast<unsigned char**>(g_p2 + 0xCF8);
+            auto* hk = ha ? *reinterpret_cast<unsigned char**>(ha + 0x60) : nullptr; auto* evm = ha ? *reinterpret_cast<unsigned char**>(ha + 0x90) : nullptr;
+            std::snprintf(b, sizeof b, "body %08X hands kms %08X evm %08X cf4 %08X view238 %X", body ? *reinterpret_cast<uint32_t*>(body + 0x58) : 0,
+                          hk ? *reinterpret_cast<uint32_t*>(hk + 0x58) : 0, evm ? *reinterpret_cast<uint32_t*>(evm + 0x58) : 0,
+                          *reinterpret_cast<uint32_t*>(g_p2 + 0xCF4), ha ? *reinterpret_cast<uint32_t*>(ha + 0x238) : 0xFFu);
+            v.set("p2flags", std::string(b));
+        }
+        return v;
+    });
     s.Register("cam.list", [](const Value&) {
         Value v = Value::array();
         for (auto& [actor, orig] : g_cw_orig) { char b[48]; std::snprintf(b, sizeof b, "%p %08llX", static_cast<void*>(actor), static_cast<unsigned long long>(orig - reinterpret_cast<uint64_t>(g_base))); v.push(Value(std::string(b))); }
@@ -12224,6 +12422,12 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "spawnwait %d", &v) == 1) g_spawn_wait = v != 0;
         else if (std::sscanf(line, "traprelay %d", &v) == 1) g_trap_relay_on = v != 0;
         else if (std::sscanf(line, "selftrap %d", &v) == 1) g_selftrap = v != 0;
+        else if (std::sscanf(line, "fpvarmsfit %d", &v) == 1) { extern bool g_fpv_arms_fit; g_fpv_arms_fit = v != 0; }   // this copy (drawing only): fpvarms keeps the look's bone lengths
+        else if (float fs = 0; std::sscanf(line, "fpvarmsscale %f", &fs) == 1) { extern float g_fpv_arms_scale; g_fpv_arms_scale = std::clamp(fs, 0.2f, 2.0f); }   // this copy: fpvarms arm size
+        else if (std::sscanf(line, "fpvarmsbulk %d", &v) == 1) { extern bool g_fpv_arms_bulk; g_fpv_arms_bulk = v != 0; }   // this copy: per-look arm size (fpvarms)
+        else if (std::sscanf(line, "fpvarmsall %d", &v) == 1) { extern bool g_fpv_arms_all; g_fpv_arms_all = v != 0; }   // this copy: fpvarms for every look, also those with a proper arm set
+        else if (std::sscanf(line, "fpvarmsclav %d", &v) == 1) { extern bool g_fpv_arms_clav; g_fpv_arms_clav = v != 0; }   // this copy: fpvarms shows the clavicles too
+        else if (std::sscanf(line, "fpvarms %d", &v) == 1) { extern int g_fpv_arms; g_fpv_arms = std::clamp(v, 0, 4); }   // this copy (drawing only): P2's look arms in first person (see "Look arms in first person")
         else if (std::sscanf(line, "camrelnet %d", &v) == 1) { extern int g_camrel_net; g_camrel_net = std::max(v, 0); }   // shared: camrel's net, ticks outside the trap (0 off)
         else if (std::sscanf(line, "camrelfar %d", &v) == 1) { extern int g_camrel_far; g_camrel_far = std::max(v, 0); }   // shared: camrel's net, distance from the shot
         else if (std::sscanf(line, "camrel %d", &v) == 1) { extern bool g_camrel; g_camrel = v != 0; }   // shared: deferred camera releases (see "deferred camera releases")

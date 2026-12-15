@@ -115,7 +115,11 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   down costs 10 s. Both players down, or the timer running out, is the normal game over. Falls,
   drowning and scripted deaths still kill at once.
 - **Players pass through each other;** running into your partner plays the game's own stumble.
-- **63 player 2 looks**, changeable at any time in game.
+- **63 player 2 looks**, changeable at any time in game. Pieces that belong to Snake's sneaking suit
+  (the chest pouches, and on player 1's look the bandana) only show on Snake looks.
+- **First-person arms that match the look:** aiming in first person, player 2 sees their own look's
+  sleeves and hands holding the gun, sized to the look. Looks that have a proper first-person arm set
+  in the game (Snake's on the Tanker, Raiden's on the Plant) keep the game's own arms.
 - **Per-player screens:** each player has their own camera, radar, HUD, pickup texts and effects.
 - **Chat** with names, quick chat with sounds.
 - **Low input lag:** player 2's input delay adapts to the connection (about 4 frames / 67 ms on a
@@ -135,11 +139,14 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 - **Stuck on "WAITING FOR PLAYER 2 / THE HOST":** press F8 after 5 s to stop waiting; the other
   player can then rejoin.
 - **Settings** (in `plugins/mgs2coop_net.txt`, one per line): `upnp 0` turns UPnP off;
-  `revive 0` turns revive off; `bump 0` makes players block each other again.
+  `revive 0` turns revive off; `bump 0` makes players block each other again; `fpvarms 0` (guest)
+  goes back to the game's own first-person arms for every look.
 
 ## Known gaps
 
 - Alerts ("!" and the alert phase) are still driven by player 1.
+- First-person look arms: Hostage (Woman 1) shows the game's arms (its own do not draw yet); up close
+  some sleeves look blocky.
 - Player 2's camera could stay on a short scripted shot (for example a Tanker locker's poster shot)
   until the area changed. A safeguard now switches it back; tell us if it still sticks.
 - Some features are built but not yet tested by hand: player 2 on ladders and railings, the
