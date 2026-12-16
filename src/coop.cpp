@@ -15703,6 +15703,38 @@ const std::string& look_bar_name(const std::string& label) {   // the catalogue'
     int i = look_find(label);
     return i > 0 ? bars[i] : none;
 }
+// Grip bars: the player's second gauge (work +0x400, kind 2, set up by the player init 0x532FE0 at
+// 0x53322B) reads "GRIP Lv1"; the level-up 0x52D640 writes "GRIP Lv2" / "GRIP Lv3" into the same label.
+// In a session each player's grip bar reads "NAME GRIP" with the name its life bar shows (the label
+// holds 15 characters: a name is cut to 10; the level is left out, by request). The level is still taken
+// from the game's own label each time the game writes one, so with no name "GRIP LvN" is put back.
+// Display only, like the life bar names.
+struct GripSlot { unsigned char* g = nullptr; char lv[8] = "Lv1"; char mine[16] = {}; bool own = false; };
+GripSlot g_grip_slot[2];
+void grip_name_apply(int k, unsigned char* gauge, const std::string& name) {
+    if (!gauge || *reinterpret_cast<uint16_t*>(gauge + 0x24) != 2 || !std::memchr(gauge, 0, 16)) return;   // kind 2 = GRIP
+    GripSlot& sl = g_grip_slot[k];
+    auto* w = reinterpret_cast<int*>(gauge + 0x5C);
+    const char* cur = reinterpret_cast<const char*>(gauge);
+    if (sl.g != gauge) { sl.g = gauge; sl.own = false; }
+    if (std::strncmp(cur, "GRIP ", 5) == 0) {   // the game's label (set up, or a level-up wrote it): take its level
+        std::snprintf(sl.lv, sizeof sl.lv, "%.7s", cur + 5);
+        sl.own = false;
+    } else if (!sl.own) return;   // neither ours nor the game's GRIP label: leave it
+    char want[16] = {};
+    if (name.empty()) std::snprintf(want, sizeof want, "GRIP %s", sl.lv);
+    else {
+        std::string nm = name.substr(0, 10);   // "NAME GRIP": 10 + 5 fills the 15 the label holds
+        while (!nm.empty() && nm.back() == ' ') nm.pop_back();
+        std::snprintf(want, sizeof want, "%s GRIP", nm.c_str());
+    }
+    if (std::memcmp(gauge, want, 16) == 0) { sl.own = !name.empty(); return; }
+    std::memcpy(gauge, want, 16);
+    *w = reinterpret_cast<int (*)(const char*)>(g_base + 0x577630)(want);
+    std::memcpy(sl.mine, want, 16);
+    sl.own = !name.empty();
+    ++g_name_writes;
+}
 bool revive_label(int k, const unsigned char* actor, std::string& out);   // revive HUD: a downed player's bar reads "DOWN 42" (see "revive: the HUD")
 void names_apply_player(unsigned char* actor) {
     if (!actor) return;
@@ -15714,6 +15746,10 @@ void names_apply_player(unsigned char* actor) {
     const std::string& want = !g_session ? none : !g_name[i].empty() ? g_name[i] : i == 1 ? look_bar_name(g_p2_model_label)
                             : g_p1_look_on ? look_bar_name(g_p1_look_label) : none;
     name_apply(g_name_slot[i], actor + 0x390, want);
+    // the grip bar takes the name the life bar shows (with no name of the mod's: the game's label there)
+    std::string life_label;
+    if (g_session) { char lb[16]; std::memcpy(lb, actor + 0x390, 16); lb[15] = 0; life_label = lb; }
+    grip_name_apply(i, actor + 0x400, !g_session ? none : !want.empty() ? want : life_label);
 }
 uint64_t g_lobby_last_rx = 0, g_lobby_last_tx = 0;
 int g_lobby_seq = 0, g_lobby_acked = -1;
