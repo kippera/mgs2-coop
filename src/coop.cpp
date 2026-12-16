@@ -19277,8 +19277,8 @@ int g_kill_who = 0; uint32_t g_kill_tick = 0, g_kill_epoch = 0; bool g_kill_hit 
 // ([0x1540048|0x154004C] & 0x78000000: damage is blocked there anyway), no scripted scene (scene_active),
 // the player's status [0x1552098] (live = this player's in its update) without 0x8000 (already dead: an
 // instant death), 0x1000 (swimming, VERIFIED: the reaction sets 0x8000 at 0x52716C), 0x80 (locker), 0x2000
-// (scripted walk), 0x10000 (INFERRED: ladder start 0x549EBB) or bit 41 (dummy pad); O2 (block+0xFE) > 0
-// (drowning goes through this path, research 1 section 5); not on a ladder ([0x16E93CC] & 1, VERIFIED
+// (scripted walk), 0x10000 (INFERRED: ladder start 0x549EBB) or bit 41 (dummy pad); O2 (block+0xFE) > 0 where
+// the stage has water ([0x97FC5C] != -1; the Tanker keeps +0xFE at 0) (drowning goes through this path, research 1 section 5); not on a ladder ([0x16E93CC] & 1, VERIFIED
 // climb flag); not in a box (item block+0x106 16 / 22..24); stance w+0x13D0 not 4 / 5 (INFERRED hang;
 // status 0x4000 and the hit-pending bit w+0x878 bit 0 are not refused: "revive: the hit-pending bit"); not in the fall action 0x52BD00 (INFERRED: airborne); not in a fall
 // of more than kRvFallDrop (the fatal landing height 6400.0, 0x743C20) at more than kLostSpeed per tick
@@ -19469,7 +19469,9 @@ bool rv_falling_fast(int k, float y) {
 const char* rv_death_kind(unsigned char* w, int k) {
     uint64_t st = at<uint64_t>(0x1552098);
     if (st & 0x1000) return "swimming";
-    if (unsigned char* blk = state_block()) if (*reinterpret_cast<int16_t*>(blk + 0xFE) <= 0) return "no O2";
+    // O2 only where the stage has water ([0x97FC5C] != -1): the Tanker leaves block+0xFE at 0 all game, so
+    // the bare test refused every Tanker death as "no O2" (real session 6)
+    if (at<int32_t>(0x97FC5C) != -1) if (unsigned char* blk = state_block()) if (*reinterpret_cast<int16_t*>(blk + 0xFE) <= 0) return "no O2";
     if (rv_action(w) == 0x52BD00) return "falling";
     auto* p = reinterpret_cast<const float*>(w + 0x60);
     if (rv_falling_fast(k, p[1])) return "falling fast";
