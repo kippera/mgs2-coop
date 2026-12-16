@@ -35,6 +35,7 @@
 #include <deque>
 #include <iterator>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <string>
 #include <utility>
@@ -2699,6 +2700,9 @@ void p2h_thunk(unsigned char* actor) {
     auto fn = reinterpret_cast<void (*)(unsigned char*)>(it->second);
     uint64_t orig = it->second;
     if (self_helper_update(actor, fn)) return;   // selftrap: a self-effect trap's timer / effect
+    if (g_p2 && orig == reinterpret_cast<uint64_t>(g_base + 0x57C440) && actor == *reinterpret_cast<unsigned char**>(g_p2 + 0xCF8)) {
+        extern void fpp_before_hands(); fpp_before_hands();   // P2's stock arm mesh: its pose arrays turned for the last draw put back (first-person look prediction)
+    }
     if (!g_p2 || g_p2_updating || g_p2h_active) { fn(actor); p2_visor_force(actor, orig); return; }
     auto pb = prim_snapshot();
     swap_in();
@@ -11548,6 +11552,8 @@ void fpv_arms_leave(FpvArmsHold& h) {
     *reinterpret_cast<uint32_t*>(h.evm + 0x58) = h.ef;
     h.body = nullptr;
 }
+void fpp_view(unsigned char* vb);   // first-person look prediction (see below)
+extern bool g_fpp_on; extern int g_fpp_models, g_fpp_lag, g_fpp_probe_run; extern double g_fpp_probe_deg; Value fpp_state(); void fpp_reset_stats(); void fpp_models_enter(); void fpp_models_leave();
 uint64_t render_inner(void* a);
 uint64_t hooked_render(void* a) {
     uint32_t r2 = at<uint32_t>(0x98AE08);
@@ -11608,6 +11614,7 @@ uint64_t render_inner(void* a) {
     unsigned char* sblk = state_block();
     unsigned char camblk[0x20];
     if (sblk) std::memcpy(camblk, sblk + 0x4A4, sizeof camblk);
+    if (!pk.view && !sother) fpp_view(b1 + 0x990);   // first-person look prediction (the block is put back from dsave)
     g_slotview_hook.call<uint64_t>(0, b1 + 0x990, shown, b1 + 0xAA0, *reinterpret_cast<uint64_t*>(b1 + 0xBC8));
     pickup_capture();   // pickup text per screen: block 0 now shows P2's camera
     // changed granules: (offset in .data, saved bytes)
@@ -11696,9 +11703,11 @@ uint64_t render_inner(void* a) {
     fx_screen_fix(g_view_fold ? 1 : 0);                   // view-0-only world effects on P2's screen too (never Senser.c)
     RadarHold rh = radar_enter(true, true);   // the radar's draw centred on P2, P1 and P2 listed
     if (rh.linked) ++g_radar.draw_links;
+    fpp_models_enter();   // P2's first-person hands and gun turned with the predicted view (before fpvarms poses the arms from them)
     static FpvArmsHold fah; fpv_arms_enter(fah, g_p2, view_idx);   // P2's look arms in P2's first person (drawing only)
     uint64_t r = g_render_hook.call<uint64_t>(a);
     fpv_arms_leave(fah);
+    fpp_models_leave();
     radar_leave(rh);
     fx_put_back();
     for (auto it = irb.rbegin(); it != irb.rend(); ++it) *it->first = it->second;
@@ -12245,6 +12254,20 @@ void register_methods(coopbridge::Server& s) {
         std::snprintf(b, sizeof b, "%08X", rw); v.set("recordw", std::string(b)); v.set("ok", true);
         return v;
     });
+    s.Register("fpv.predict", [](const Value& p) {   // first-person look prediction: {on, lag, models, reset, samples} (drawing only, this copy)
+        if (!p.get("on").isNull()) g_fpp_on = p.get("on").asBool(true);
+        if (!p.get("lag").isNull()) g_fpp_lag = std::clamp(static_cast<int>(p.get("lag").asNumber(0)), 0, 2);
+        if (!p.get("models").isNull()) g_fpp_models = p.get("models").isBool() ? (p.get("models").asBool(true) ? 11 : 0) : std::clamp(static_cast<int>(p.get("models").asNumber(3)), 0, 31);
+        if (p.get("reset").asBool(false)) fpp_reset_stats();
+        if (!p.get("probeDeg").isNull()) g_fpp_probe_deg = p.get("probeDeg").asNumber(0);
+        if (!p.get("probeRun").isNull()) g_fpp_probe_run = static_cast<int>(p.get("probeRun").asNumber(-1));
+        Value o = fpp_state();
+        if (p.get("scan").asBool(false)) { extern Value fpp_scan(); o.set("runs", fpp_scan()); }
+        if (p.get("samples").asBool(false)) {   // the last 512 first-person ticks: "tick src x y dyaw dpitch" (deg)
+            extern std::string fpp_samples(); o.set("samples", fpp_samples());
+        }
+        return o;
+    });
     s.Register("diag.fpvarms", [](const Value& p) {   // fpvarms: {mode, fit, clav} switch at run time (drawing only)
         if (!p.get("mode").isNull()) g_fpv_arms = std::clamp(static_cast<int>(p.get("mode").asNumber(0)), 0, 4);
         if (!p.get("fit").isNull()) g_fpv_arms_fit = p.get("fit").asBool(true);
@@ -12507,6 +12530,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "spawnwait %d", &v) == 1) g_spawn_wait = v != 0;
         else if (std::sscanf(line, "traprelay %d", &v) == 1) g_trap_relay_on = v != 0;
         else if (std::sscanf(line, "selftrap %d", &v) == 1) g_selftrap = v != 0;
+        else if (std::sscanf(line, "hangms %d", &v) == 1) { extern ULONGLONG g_hang_ms; g_hang_ms = static_cast<ULONGLONG>(std::max(500, v)); }   // this copy: the hang log's threshold (default 4000)
+        else if (std::sscanf(line, "fpvpredict %d", &v) == 1) { extern bool g_fpp_on; g_fpp_on = v != 0; }   // this copy (drawing only): the guest's first-person view turns with its not yet applied input (see "first-person look prediction")
         else if (std::sscanf(line, "fpvarmsfit %d", &v) == 1) { extern bool g_fpv_arms_fit; g_fpv_arms_fit = v != 0; }   // this copy (drawing only): fpvarms keeps the look's bone lengths
         else if (float fs = 0; std::sscanf(line, "fpvarmsscale %f", &fs) == 1) { extern float g_fpv_arms_scale; g_fpv_arms_scale = std::clamp(fs, 0.2f, 2.0f); }   // this copy: fpvarms arm size
         else if (std::sscanf(line, "fpvarmsbulk %d", &v) == 1) { extern bool g_fpv_arms_bulk; g_fpv_arms_bulk = v != 0; }   // this copy: per-look arm size (fpvarms)
@@ -15411,6 +15436,407 @@ void ls_pads() {
     uint32_t own_mode = analog_mode_agree();   // after the pad update's 0x01F7F0: [0x17DF840] from the host's [0x85293C] (see analogmode)
     ls_input_diag(T, own_mode);   // diagnostic: what the players' updates read this tick (logged with the parts)
 }
+
+// ---- first-person look prediction (guest, drawing only; config "fpvpredict 0|1", bridge fpv.predict) ----
+// The guest's own input reaches the simulation guest_delay() ticks after it is captured (the host's
+// delay is 0, so the guest's covers the round trip: 3..4 ticks, 50..67 ms, on a 33 ms link). In P2's
+// first person that delay is felt as a view that trails the stick or mouse. While the guest draws P2's
+// view (render_inner, slot 1's view block +0x990: eye +0..+8, target +0x10..+0x18, floats; read by the
+// slot view setup 0x0759C0), the view is drawn where it will be once this copy's captured but not yet
+// applied inputs have run: the block is put back from dsave after the draw, so the simulation never
+// sees it, and the view the game builds catches up as the inputs apply.
+// How the view moves, measured on the Tanker (fpv.predict samples, 2026-12-16): the look (0x53E180 and
+// the other first-person looks) steps the look angles each tick by a rate u that starts small and
+// grows while the stick is held (look: 0.35 deg the first tick, about +0.26 a tick, up to 3.34 at full
+// tilt; aiming with Square: 0.08 the first tick, growing to 3.34 over about 90 ticks), and drops to 0 on
+// release; the camera follows the look one tick later with smoothing: the drawn view's change per tick
+// v = r v' + (1 - r) u, r = 0.75 (a released turn coasts on, x0.75 a tick). So each tick P2 spends in
+// first person the drawn view's yaw / pitch change v gives u = (v - r v') / (1 - r); per axis and input
+// kind (stick / mouse; Square held or not; tilt in 8 steps) the first tick's |u|, the growth per tick
+// and the top rate are learned, the mouse's u as a gain on its motion, and r from released coasts.
+// The prediction runs that model over the pending inputs (ticks T + 1 - lag .. T + delay; lag 1: the
+// camera shows tick T - 1's look). The input as the look reads it: the mouse (entry 0xA..0xF, ids 3 - 2
+// = x, 1 - 0 = y, unless the gate bit) replaces the stick; a stick counts when either axis leaves
+// [0x7385E0, 0x737B00] (both sticks add, x = +0x14 / +0x16, y = +0x15 / +0x17, minus 0x730450); with
+// neither stick, the D-pad bits 13 / 15 (x) and 14 / 12 (y) give the constants 0x737A88 / 0x74307C (as
+// 0x53E352..0x53E37A).
+// P2's first-person hands and gun are turned about the eye with the view. What is drawn (probed on the
+// Strut A roof with the M9, 2026-12-16, by a fixed 25 deg turn of each matrix set while standing still):
+// the arms follow the hands actor work+0xCF8's skeleton +0x60 (55 objects); the gun is the hands' +0x2D0
+// = the weapon actor work+0xB98's +0xA0, whose objects are copies of skeleton bone 6 (the weapon's +0x60
+// is its third-person model). A look with its own arm set (the guard disguise, gbs) draws the stock arm
+// mesh +0x90 instead, from its pose arrays read early in the next tick (g_fpp_carry). Turned together
+// the hand stays on the grip through long sweeps; any one alone parts them. Skin and world matrices take the same turn (rows: R row;
+// position: eye + R (p - eye)). The turn is for the draw only (fpp_models_enter / leave around the draw in render_inner, before fpvarms poses
+// P2's body arms from the hands), so hands and gun stay on the turned view instead of trailing it.
+// (The big tilted gun seen close to a wall is the game's own raised-gun pose, not this turn.)
+// Measured accuracy (fpv.predict): each prediction is kept for the tick whose view should show it
+// (T + delay + lag) and compared with that view when it is drawn, next to the error of drawing no
+// prediction (the view as the game had it).
+bool g_fpp_on = true;
+int g_fpp_models = 11;  // all three (on since the owner checked the arms in sweeps, 2026-12-16). Bits: 1 the posed arms
+                        // (hands actor +0x60 skeleton: fpvarms and looks without their own arm set), 2 the first-person gun
+                        // (hands +0x2D0 = weapon +0xA0), 8 the stock arm mesh's pose arrays (carried, see g_fpp_carry);
+                        // probe only: 4 the weapon's +0x60 (its third-person model)
+uint64_t g_fpp_partial = 0;   // draws where the arms or the gun was turned without the other (should stay 0)
+int g_fpp_lag = 1;                 // the view drawn in pass T shows the look of tick T - lag
+constexpr int kFppBuckets = 2 * 8;   // [Square held][tilt / 16]
+struct FppRate { double first = 0, acc = 0, top = 0; int nf = 0, na = 0; };
+struct FppAxis {
+    FppRate stick[kFppBuckets];
+    double mnum = 0, mden = 0; int mn = 0;   // mouse: u = gain * motion
+    double sgn = 0;                          // sign of u against the stick (EMA of sign(u x))
+    double r = 0.75; int nr = 0;             // camera smoothing (the share of last tick's change kept)
+    double v = 0, u = 0, x = 0; int key = -1, src = -1;   // the last tick's view change, look rate, input
+};
+FppAxis g_fpp_ax[2];               // yaw, pitch
+struct FppLast { bool have = false; uint32_t ep = 0, tick = 0; double yaw = 0, pitch = 0; };
+FppLast g_fpp_last;
+int g_fpp_fp_ticks = 0;            // ticks in a row P2 has been in first person (with a steady view)
+struct FppPred { bool have = false; uint32_t ep = 0, tick = 0; double yaw = 0, pitch = 0, yaw0 = 0, pitch0 = 0; };
+FppPred g_fpp_pred[64];
+struct FppSample { uint32_t tick; int8_t src; int16_t x, y; float dy, dp; };
+FppSample g_fpp_samp[512]; uint32_t g_fpp_nsamp = 0;   // per tick in first person (fpv.predict samples)
+uint64_t g_fpp_frames = 0, g_fpp_turned = 0, g_fpp_cuts = 0, g_fpp_n = 0, g_fpp_logged = 0, g_fpp_model_draws = 0;
+double g_fpp_err = 0, g_fpp_err0 = 0, g_fpp_errmax = 0, g_fpp_last_dy = 0, g_fpp_last_dp = 0;
+struct FppTurn { bool on = false; float eye[3]; double M[9]; };   // this draw's turn (fpp_view -> fpp_models_enter)
+FppTurn g_fpp_turn;
+constexpr double kFppPi = 3.14159265358979323846;
+double fpp_wrap(double a) { while (a > kFppPi) a -= 2 * kFppPi; while (a < -kFppPi) a += 2 * kFppPi; return a; }
+struct FppIn { int src = -1; double x = 0, y = 0; bool sq = false; };
+FppIn fpp_input(const unsigned char* e) {
+    FppIn r;
+    uint32_t b; std::memcpy(&b, e + 4, 4);
+    r.sq = (b & 0x80u) != 0;
+    if (!(e[0xA] & 4) && (e[0xC] | e[0xD] | e[0xE] | e[0xF])) { r.src = 1; r.x = double(e[0xF]) - e[0xE]; r.y = double(e[0xD]) - e[0xC]; return r; }
+    const float lo = at<float>(0x7385E0), hi = at<float>(0x737B00), mid = at<float>(0x730450);
+    auto out = [&](int i) { const float a = e[i], c = e[i + 1]; return a < lo || a > hi || c < lo || c > hi; };
+    for (int i : {0x14, 0x16}) if (out(i)) { r.src = 0; r.x += e[i] - mid; r.y += e[i + 1] - mid; }
+    if (r.src < 0) {
+        const float c1 = at<float>(0x737A88), c2 = at<float>(0x74307C);
+        if (b & (1u << 13)) r.x = c1; else if (b & (1u << 15)) r.x = c2;
+        if (b & (1u << 14)) r.y = c1; else if (b & (1u << 12)) r.y = c2;
+        if (r.x != 0 || r.y != 0) r.src = 0;
+    }
+    return r;
+}
+const unsigned char* fpp_local(uint32_t t) {
+    const InSlot& l = g_ls_local[t % kRing];
+    return l.have && l.epoch == g_ls_epoch && l.tick == t ? l.e : nullptr;
+}
+int fpp_key(bool sq, double x) { return (sq ? 8 : 0) + std::min(7, static_cast<int>(std::fabs(x) / 16.0)); }
+double fpp_sign(double a) { return a > 0 ? 1.0 : a < 0 ? -1.0 : 0.0; }
+// one tick of the look rate for input x (src, key) after a tick with rate u and input (xp, kp, sp)
+double fpp_step_u(const FppAxis& A, double u, int src, double x, int key, int sp, double xp, int kp) {
+    if (src == 1) return A.mn >= 2 && A.mden > 1e-9 ? A.mnum / A.mden * x : 0.0;
+    if (src != 0 || x == 0) return 0.0;
+    const FppRate& R = A.stick[key];
+    const double s = (A.sgn != 0 ? fpp_sign(A.sgn) : -1.0) * fpp_sign(x);
+    if (sp != 0 || xp == 0 || fpp_sign(xp) != fpp_sign(x) || kp != key || u == 0)
+        return R.nf ? s * R.first : 0.0;                                 // a new push: the first tick's rate
+    double m = std::max(0.0, std::fabs(u) + (R.na ? R.acc : 0.0));
+    if (R.top > 0) m = std::min(m, R.top);
+    return s * m;
+}
+void fpp_learn_axis(FppAxis& A, double v, const FppIn& in, double x) {
+    const double u = (v - A.r * A.v) / (1.0 - A.r);
+    const int key = in.src == 0 ? fpp_key(in.sq, x) : -1;
+    if (in.src < 0 || x == 0) {   // released: the view coasts, v = r v'
+        if (std::fabs(A.v) > 0.15 && fpp_sign(v) == fpp_sign(A.v)) { const double q = std::clamp(v / A.v, 0.3, 0.95); A.r = A.nr ? A.r * 0.9 + q * 0.1 : q; ++A.nr; }
+    } else if (in.src == 1) {
+        A.mnum = A.mnum * 0.9 + u * x; A.mden = A.mden * 0.9 + x * x; ++A.mn;
+    } else {
+        if (std::fabs(u) > 0.03) A.sgn = A.sgn * 0.9 + fpp_sign(u * x) * 0.1;
+        FppRate& R = A.stick[key];
+        const bool fresh = A.src != 0 || A.x == 0 || fpp_sign(A.x) != fpp_sign(x) || A.key != key;
+        if (fresh) { R.first = R.nf ? R.first * 0.7 + std::fabs(u) * 0.3 : std::fabs(u); ++R.nf; }
+        else {
+            const double d = std::fabs(u) - std::fabs(A.u);
+            if (std::fabs(u) < 0.9 * R.top || R.top == 0) { R.acc = R.na ? R.acc * 0.8 + d * 0.2 : d; ++R.na; }
+            R.top = std::max(R.top * 0.995, std::fabs(u));
+        }
+    }
+    A.v = v; A.u = in.src < 0 || x == 0 ? 0.0 : u; A.x = x; A.key = key; A.src = in.src;
+}
+void fpp_axes_reset() { for (auto& A : g_fpp_ax) { A.v = A.u = A.x = 0; A.key = A.src = -1; } }
+// the turn as a rotation about the eye (old view frame -> new): M = B1 B0^T, B = [right, up, forward]
+static void fpp_frame(double y, double p, double* B) {
+    const double f[3] = {std::sin(y) * std::cos(p), std::sin(p), std::cos(y) * std::cos(p)};
+    const double r[3] = {std::cos(y), 0, -std::sin(y)};
+    const double u[3] = {f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0]};
+    for (int i = 0; i < 3; ++i) { B[i * 3 + 0] = r[i]; B[i * 3 + 1] = u[i]; B[i * 3 + 2] = f[i]; }
+}
+static void fpp_set_turn(const float* eye, double yaw, double pitch, double ny, double np) {
+    double B0[9], B1[9];
+    fpp_frame(yaw, pitch, B0); fpp_frame(ny, np, B1);
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { double s = 0; for (int k = 0; k < 3; ++k) s += B1[i * 3 + k] * B0[j * 3 + k]; g_fpp_turn.M[i * 3 + j] = s; }
+    std::memcpy(g_fpp_turn.eye, eye, 12);
+    g_fpp_turn.on = true;
+}
+// probes (fpv.predict {scan, probeDeg, probeRun}): find what P2's first-person models are drawn from
+float g_fpp_eye[3] = {}; bool g_fpp_eye_ok = false;   // the last first-person draw's eye
+double g_fpp_probe_deg = 0; int g_fpp_probe_run = -1;  // a fixed yaw turn for the models only (the view as drawn): run index, or -1 the models bits
+struct FppRun { unsigned char* base; int n; size_t stride; std::string path; };
+std::vector<FppRun> g_fpp_runs;
+void fpp_view(unsigned char* vb) {
+    ++g_fpp_frames;
+    g_fpp_turn.on = false;
+    if (!g_fpp_on || g_ls_role != 2 || !g_ls_active || !g_p2 || g_pads_ep != g_ls_epoch) { g_fpp_last.have = false; g_fpp_fp_ticks = 0; return; }
+    auto* body = *reinterpret_cast<unsigned char**>(g_p2 + 0x290);
+    bool fp = body && (*reinterpret_cast<uint32_t*>(body + 0x58) & 0x2000u);   // P2's first person (0x1000 << pad index)
+    if (auto* m = p2_missile(); fp && m && is_upd(m, 0x4EA050)) {   // steering a Nikita missile: the stick turns the missile, not the look
+        auto* cam = *reinterpret_cast<unsigned char**>(m + 0x5C8);
+        if (cam && *reinterpret_cast<int32_t*>(cam + 0x2C)) fp = false;
+    }
+    auto* v = reinterpret_cast<float*>(vb);
+    const double dx = double(v[4]) - v[0], dy = double(v[5]) - v[1], dz = double(v[6]) - v[2];
+    const double h = std::sqrt(dx * dx + dz * dz), len = std::sqrt(h * h + dy * dy);
+    if (!fp || len < 1.0 || !std::isfinite(len)) { g_fpp_last.have = false; g_fpp_fp_ticks = 0; return; }
+    const double yaw = std::atan2(dx, dz), pitch = std::atan2(dy, h);
+    const uint32_t T = g_pads_T, L = static_cast<uint32_t>(std::clamp(g_fpp_lag, 0, 2));
+    // 1. a new tick since the last draw: learn from its view change, score the prediction made for it
+    if (!g_fpp_last.have || g_fpp_last.ep != g_ls_epoch || g_fpp_last.tick != T) {
+        if (g_fpp_last.have && g_fpp_last.ep == g_ls_epoch && g_fpp_last.tick + 1 == T) {
+            const double d_y = fpp_wrap(yaw - g_fpp_last.yaw) * 180 / kFppPi, d_p = (pitch - g_fpp_last.pitch) * 180 / kFppPi;
+            if (std::fabs(d_y) > 20 || std::fabs(d_p) > 20) { ++g_fpp_cuts; g_fpp_fp_ticks = 0; fpp_axes_reset(); }   // a camera cut, not a look
+            else {
+                ++g_fpp_fp_ticks;
+                const unsigned char* e = T >= L ? fpp_local(T - L) : nullptr;
+                const FppIn in = e ? fpp_input(e) : FppIn{};
+                if (g_fpp_fp_ticks >= 3) {   // not while the camera still moves in
+                    fpp_learn_axis(g_fpp_ax[0], d_y, in, in.x);
+                    fpp_learn_axis(g_fpp_ax[1], d_p, in, in.y);
+                    g_fpp_samp[g_fpp_nsamp++ % 512] = {T, static_cast<int8_t>(in.src), static_cast<int16_t>(in.x), static_cast<int16_t>(in.y), static_cast<float>(d_y), static_cast<float>(d_p)};
+                } else { fpp_axes_reset(); g_fpp_ax[0].v = d_y; g_fpp_ax[1].v = d_p; }
+            }
+        } else { g_fpp_fp_ticks = 0; fpp_axes_reset(); }
+        FppPred& pr = g_fpp_pred[T % 64];
+        if (pr.have && pr.ep == g_ls_epoch && pr.tick == T && g_fpp_fp_ticks > 0) {
+            const double e1 = std::hypot(fpp_wrap(yaw - pr.yaw), pitch - pr.pitch), e0 = std::hypot(fpp_wrap(yaw - pr.yaw0), pitch - pr.pitch0);
+            g_fpp_err += e1; g_fpp_err0 += e0; g_fpp_errmax = std::max(g_fpp_errmax, e1); ++g_fpp_n;
+            if (g_fpp_n >= g_fpp_logged + 1800) {
+                g_fpp_logged = g_fpp_n;
+                logf("fpvpredict: %llu ticks scored: view error %.2f deg with the prediction, %.2f deg without (max %.1f)", static_cast<unsigned long long>(g_fpp_n),
+                     g_fpp_err / double(g_fpp_n) * 180 / kFppPi, g_fpp_err0 / double(g_fpp_n) * 180 / kFppPi, g_fpp_errmax * 180 / kFppPi);
+            }
+        }
+        pr.have = false;
+        g_fpp_last = {true, g_ls_epoch, T, yaw, pitch};
+    }
+    std::memcpy(g_fpp_eye, v, 12); g_fpp_eye_ok = true;
+    if (g_fpp_probe_deg != 0) { fpp_set_turn(v, yaw, pitch, yaw + g_fpp_probe_deg * kFppPi / 180, pitch); return; }
+    // 2. the view after the pending inputs: the model run over them from the last tick's state
+    if (g_fpp_fp_ticks < 4) return;   // first person entered just now (the camera still moves in)
+    double tot[2] = {0, 0};
+    const uint32_t D = static_cast<uint32_t>(guest_delay());
+    for (int a = 0; a < 2; ++a) {
+        const FppAxis& A = g_fpp_ax[a];
+        double vv = A.v, u = A.u, xp = A.x; int kp = A.key, sp = A.src;
+        for (uint32_t t = T + 1 - std::min(L, T + 1); t <= T + D; ++t) {
+            const unsigned char* e = fpp_local(t);
+            const FppIn in = e ? fpp_input(e) : FppIn{};
+            const double x = a ? in.y : in.x;
+            const int key = in.src == 0 ? fpp_key(in.sq, x) : -1;
+            u = in.src < 0 ? 0.0 : fpp_step_u(A, u, in.src, x, key, sp, xp, kp);
+            vv = A.r * vv + (1.0 - A.r) * u;
+            tot[a] += vv;
+            xp = in.src < 0 ? 0.0 : x; kp = key; sp = in.src;
+        }
+    }
+    double ty = std::clamp(tot[0], -45.0, 45.0) * kFppPi / 180, tp = std::clamp(tot[1], -30.0, 30.0) * kFppPi / 180;
+    const double np = std::clamp(pitch + tp, -1.45, 1.45);
+    tp = np - pitch;
+    FppPred& fut = g_fpp_pred[(T + D + L) % 64];
+    fut = {true, g_ls_epoch, T + D + L, fpp_wrap(yaw + ty), np, yaw, pitch};
+    g_fpp_last_dy = ty; g_fpp_last_dp = tp;
+    if (std::fabs(ty) < 1e-5 && std::fabs(tp) < 1e-5) return;
+    const double ny = yaw + ty, nh = len * std::cos(np);
+    v[4] = static_cast<float>(v[0] + nh * std::sin(ny));
+    v[5] = static_cast<float>(v[1] + len * std::sin(np));
+    v[6] = static_cast<float>(v[2] + nh * std::cos(ny));
+    ++g_fpp_turned;
+    fpp_set_turn(v, yaw, pitch, ny, np);
+}
+// P2's first-person hands and gun turned with the view for this draw (row-vector world matrices: rows
+// 0..2 the axes, 12..14 the position; objects at model +0x110, 0x180 apart, count +0x64).
+// The stock arm mesh (hands +0x90, the look's own arm set) reads its pose arrays after the P2 draw call
+// returns (later in the frame), so turned matrices are put back at the next frame start (hooked_frame,
+// before any actor runs: the draw actor is the last in the tick) or the next draw, whichever is first.
+// A matrix is put back only while it still holds the turned value (nothing rewrote it meanwhile).
+struct FppSaved { float* at; std::array<float, 16> orig, turned; };
+struct FppModelHold { std::vector<FppSaved> saved; };
+FppModelHold g_fpp_hold;   // put back right after the draw
+// The stock arm mesh (hands +0x90: the look's own arm set, e.g. the guard disguise) is not drawn from its
+// pose arrays at draw time: they are read early in the next tick, before P2's hands update rewrites them
+// (turned only for the draw, or put back at the frame start, they changed nothing on screen). So they are
+// turned at the draw and kept turned until right before P2's next hands update (or the next draw if no
+// tick ran), then put back where they still hold the turned values. Models bit 8.
+FppModelHold g_fpp_carry;
+uint64_t g_fpp_carry_back = 0, g_fpp_carry_changed = 0;
+void fpp_restore_carry() {
+    for (auto it = g_fpp_carry.saved.rbegin(); it != g_fpp_carry.saved.rend(); ++it) {
+        if (readable_span(reinterpret_cast<unsigned char*>(it->at), 64) < 64 || std::memcmp(it->at, it->turned.data(), 64)) { ++g_fpp_carry_changed; continue; }
+        std::memcpy(it->at, it->orig.data(), 64); ++g_fpp_carry_back;
+    }
+    g_fpp_carry.saved.clear();
+}   // probe "restoreAt": 0 the next frame start, 1 after P2's hands update, 2 the next draw
+unsigned char* fpp_model_of(unsigned char* actor, uint32_t off) {
+    if (!actor) return nullptr;
+    auto* m = *reinterpret_cast<unsigned char**>(actor + off);
+    if (reinterpret_cast<uintptr_t>(m) < 0x10000 || readable_span(m, 0x110) < 0x110) return nullptr;
+    const int n = *reinterpret_cast<int16_t*>(m + 0x64);
+    if (n < 1 || n > 64 || readable_span(m, 0x110 + static_cast<size_t>(n) * 0x180) < 0x110 + static_cast<size_t>(n) * 0x180) return nullptr;
+    return m;
+}
+void fpp_restore_carry();
+void fpp_models_enter() {
+    fpp_restore_carry();   // no hands update since the last draw (paused, held tick): the arm mesh's arrays back before they are turned again
+    g_fpp_hold.saved.clear();
+    if (!g_fpp_turn.on || (!g_fpp_models && !(g_fpp_probe_deg != 0 && g_fpp_probe_run >= 0)) || !g_p2) return;
+    struct Mats { unsigned char* base; int n; size_t stride; bool carry = false; };   // matrices to turn: first at base, n of them (carry: kept turned until P2's next hands update)
+    std::vector<Mats> sets;
+    auto model_set = [&](unsigned char* m) { if (m) sets.push_back({m + 0x110, *reinterpret_cast<int16_t*>(m + 0x64), 0x180}); };
+    auto* ha = *reinterpret_cast<unsigned char**>(g_p2 + 0xCF8);
+    auto o = g_p2h_orig.find(ha);   // P2's live hands (a P2 helper with the hands update)
+    if (ha && o != g_p2h_orig.end() && o->second == reinterpret_cast<uint64_t>(g_base + 0x57C440)) {
+        if (g_fpp_models & 1) model_set(fpp_model_of(ha, 0x60));
+        if (g_fpp_models & 8) {   // the stock arm mesh's two pose arrays, read early in the next tick (see FppCarry)
+            auto* evm = *reinterpret_cast<unsigned char**>(ha + 0x90);
+            if (reinterpret_cast<uintptr_t>(evm) > 0x10000 && readable_span(evm, 0x80) >= 0x80) {
+                const int n = *reinterpret_cast<int32_t*>(evm + 0x78);
+                for (uint32_t po : {0x88u, 0x90u}) {   // its two pose arrays (+0x88 -> +0xF0, +0x90 -> the next)
+                    auto* a = *reinterpret_cast<unsigned char**>(evm + po);
+                    if (n > 0 && n <= 64 && reinterpret_cast<uintptr_t>(a) > 0x10000 && readable_span(a, static_cast<size_t>(n) * 0x40) >= static_cast<size_t>(n) * 0x40) sets.push_back({a, n, 0x40, true});
+                }
+            }
+        }
+        if (g_fpp_models & 2) model_set(fpp_model_of(ha, 0x2D0));
+    }
+    if (auto* wp = *reinterpret_cast<unsigned char**>(g_p2 + 0xB98); wp && g_p2h_orig.count(wp)) {
+        if (g_fpp_models & 2) model_set(fpp_model_of(wp, 0xA0));
+        if (g_fpp_models & 4) model_set(fpp_model_of(wp, 0x60));
+    }
+    if (g_fpp_probe_deg != 0 && g_fpp_probe_run >= 0) {   // probe: one scanned run only
+        sets.clear();
+        if (g_fpp_probe_run < static_cast<int>(g_fpp_runs.size())) { const FppRun& r = g_fpp_runs[g_fpp_probe_run]; sets.push_back({r.base, r.n, r.stride}); }
+    }
+    static unsigned char* seen[4] = {};
+    for (size_t i = 0; i < sets.size() && i < 4; ++i) if (sets[i].base != seen[i]) {
+        seen[i] = sets[i].base;
+        logf("fpvpredict: turning %d matrices at %p (stride %zX) with the view", sets[i].n, sets[i].base, sets[i].stride);
+    }
+    const double* M = g_fpp_turn.M; const float* eye = g_fpp_turn.eye;
+    for (const Mats& s : sets) {
+        const float* w0 = reinterpret_cast<const float*>(s.base);   // near the eye, or not a first-person model
+        if (!(g_fpp_probe_deg != 0 && g_fpp_probe_run >= 0) && (std::fabs(w0[12] - eye[0]) > 3000 || std::fabs(w0[13] - eye[1]) > 3000 || std::fabs(w0[14] - eye[2]) > 3000)) continue;
+        if (std::find_if(g_fpp_hold.saved.begin(), g_fpp_hold.saved.end(), [&](auto& x) { return x.at == reinterpret_cast<const float*>(s.base); }) != g_fpp_hold.saved.end()) continue;
+        if (std::find_if(g_fpp_carry.saved.begin(), g_fpp_carry.saved.end(), [&](auto& x) { return x.at == reinterpret_cast<const float*>(s.base); }) != g_fpp_carry.saved.end()) continue;
+        for (int i = 0; i < s.n; ++i) {
+            auto* W = reinterpret_cast<float*>(s.base + i * s.stride);
+            FppSaved sv; sv.at = W; std::memcpy(sv.orig.data(), W, 64);
+            for (int r = 0; r < 3; ++r) {   // axes: w' = M w
+                const double a[3] = {W[r * 4], W[r * 4 + 1], W[r * 4 + 2]};
+                for (int k = 0; k < 3; ++k) W[r * 4 + k] = static_cast<float>(M[k * 3] * a[0] + M[k * 3 + 1] * a[1] + M[k * 3 + 2] * a[2]);
+            }
+            const double p[3] = {W[12] - eye[0], W[13] - eye[1], W[14] - eye[2]};
+            for (int k = 0; k < 3; ++k) W[12 + k] = static_cast<float>(eye[k] + M[k * 3] * p[0] + M[k * 3 + 1] * p[1] + M[k * 3 + 2] * p[2]);
+            std::memcpy(sv.turned.data(), W, 64);
+            (s.carry ? g_fpp_carry.saved : g_fpp_hold.saved).push_back(sv);
+        }
+    }
+    if (!g_fpp_hold.saved.empty() || !g_fpp_carry.saved.empty()) ++g_fpp_model_draws;
+    if ((g_fpp_models & 3) == 3 && !(g_fpp_probe_deg != 0 && g_fpp_probe_run >= 0)) {   // both asked: both turned, or neither
+        int turned = 0;
+        for (const Mats& m : sets) if (std::find_if(g_fpp_hold.saved.begin(), g_fpp_hold.saved.end(), [&](auto& x) { return x.at == reinterpret_cast<const float*>(m.base); }) != g_fpp_hold.saved.end()) ++turned;
+        if (turned == 1) ++g_fpp_partial;
+    }
+}
+void fpp_models_leave() {
+    for (auto it = g_fpp_hold.saved.rbegin(); it != g_fpp_hold.saved.rend(); ++it) std::memcpy(it->at, it->orig.data(), 64);
+    g_fpp_hold.saved.clear();
+}
+// matrices (row-major 4x4: axes rows of length 0.2..5, column 3 = 0 0 0 1, position within 4000 of the eye) in
+// P2's hands actor, weapon actor, body and the blocks they point to (two pointers deep), grouped in runs of one stride
+static bool fpp_is_mat(const float* W, const float* eye) {
+    if (W[3] != 0 || W[7] != 0 || W[11] != 0 || W[15] != 1.0f) return false;
+    for (int r = 0; r < 3; ++r) { const float l = W[r * 4] * W[r * 4] + W[r * 4 + 1] * W[r * 4 + 1] + W[r * 4 + 2] * W[r * 4 + 2]; if (!(l > 0.04f && l < 25.0f)) return false; }
+    for (int k = 0; k < 3; ++k) if (!(std::fabs(W[12 + k] - eye[k]) < 4000)) return false;
+    return true;
+}
+Value fpp_scan() {
+    g_fpp_runs.clear();
+    Value out = Value::array();
+    if (!g_p2 || !g_fpp_eye_ok) return out;
+    const float* eye = g_fpp_eye;
+    std::vector<std::pair<unsigned char*, std::string>> q;
+    std::set<unsigned char*> seen;
+    auto add = [&](unsigned char* p, const std::string& path) { if (reinterpret_cast<uintptr_t>(p) > 0x10000 && reinterpret_cast<uintptr_t>(p) < 0x7FFFFFFF0000ull && seen.insert(p).second) q.push_back({p, path}); };
+    for (uint32_t off : {0xCF8u, 0xB98u, 0x290u}) { char b[16]; std::snprintf(b, sizeof b, "w+%X", off); add(*reinterpret_cast<unsigned char**>(g_p2 + off), b); }
+    for (size_t qi = 0; qi < q.size() && qi < 600; ++qi) {
+        unsigned char* blk = q[qi].first; const std::string path = q[qi].second;
+        const size_t span = std::min<size_t>(readable_span(blk, 0x8000), 0x8000);
+        if (span < 0x40) continue;
+        std::vector<unsigned char*> hits;
+        for (size_t o = 0; o + 64 <= span; o += 4) if (fpp_is_mat(reinterpret_cast<const float*>(blk + o), eye)) hits.push_back(blk + o);
+        for (size_t i = 0; i < hits.size();) {   // runs of one stride
+            size_t j = i + 1; const size_t st = j < hits.size() ? static_cast<size_t>(hits[j] - hits[i]) : 0x40;
+            while (j < hits.size() && static_cast<size_t>(hits[j] - hits[j - 1]) == st) ++j;
+            char b[200]; std::snprintf(b, sizeof b, "%s+%zX", path.c_str(), static_cast<size_t>(hits[i] - blk));
+            g_fpp_runs.push_back({hits[i], static_cast<int>(j - i), st, b});
+            i = j;
+        }
+        if (std::count(path.begin(), path.end(), '>') < 2)
+            for (size_t o = 0; o + 8 <= std::min<size_t>(span, 0x1000); o += 8) {
+                char b[200]; std::snprintf(b, sizeof b, "%s>%zX", path.c_str(), o);
+                add(*reinterpret_cast<unsigned char**>(blk + o), b);
+            }
+    }
+    for (size_t i = 0; i < g_fpp_runs.size(); ++i) {
+        const FppRun& r = g_fpp_runs[i];
+        char b[260]; std::snprintf(b, sizeof b, "%zu: %p x%d stride %zX  %s", i, r.base, r.n, r.stride, r.path.c_str());
+        out.push(Value(std::string(b)));
+    }
+    return out;
+}
+uint64_t g_fpp_hh_calls = 0;
+void fpp_before_hands() { ++g_fpp_hh_calls; fpp_restore_carry(); }   // right before P2's hands update
+Value fpp_state() {
+    Value o = Value::object();
+    o.set("on", g_fpp_on); o.set("models", static_cast<double>(g_fpp_models)); o.set("lag", static_cast<double>(g_fpp_lag));
+    o.set("frames", static_cast<double>(g_fpp_frames)); o.set("turned", static_cast<double>(g_fpp_turned)); o.set("modelDraws", static_cast<double>(g_fpp_model_draws));
+    o.set("cuts", static_cast<double>(g_fpp_cuts)); o.set("partial", static_cast<double>(g_fpp_partial));
+    { char b[200]; std::snprintf(b, sizeof b, "hands updates %llu, matrices put back %llu, changed meanwhile %llu", (unsigned long long)g_fpp_hh_calls, (unsigned long long)g_fpp_carry_back, (unsigned long long)g_fpp_carry_changed); o.set("armMesh", std::string(b)); } o.set("fpTicks", static_cast<double>(g_fpp_fp_ticks));
+    o.set("n", static_cast<double>(g_fpp_n));
+    const double r2d = 180 / kFppPi;
+    if (g_fpp_n) { o.set("errDeg", g_fpp_err / double(g_fpp_n) * r2d); o.set("err0Deg", g_fpp_err0 / double(g_fpp_n) * r2d); o.set("errMaxDeg", g_fpp_errmax * r2d); }
+    o.set("lastYawDeg", g_fpp_last_dy * r2d); o.set("lastPitchDeg", g_fpp_last_dp * r2d);
+    if (g_p2) {   // for probes: P2's work and its weapon / item / hands actors
+        char b[40];
+        std::snprintf(b, sizeof b, "%llX", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_p2))); o.set("p2work", std::string(b));
+    }
+    Value g = Value::array();
+    for (int a = 0; a < 2; ++a) {
+        const FppAxis& A = g_fpp_ax[a];
+        char b[160]; std::snprintf(b, sizeof b, "%s: r %.3f (n %d), sign %.2f, mouse %.4f (n %d)", a ? "pitch" : "yaw", A.r, A.nr, A.sgn, A.mden > 1e-9 ? A.mnum / A.mden : 0.0, A.mn);
+        g.push(Value(std::string(b)));
+        for (int k = 0; k < kFppBuckets; ++k) {
+            const FppRate& R = A.stick[k];
+            if (!R.nf && !R.na) continue;
+            std::snprintf(b, sizeof b, "  %s %s tilt %d: first %.3f (n %d) growth %.3f (n %d) top %.2f", a ? "pitch" : "yaw", k >= 8 ? "aim" : "look", (k % 8) * 16, R.first, R.nf, R.acc, R.na, R.top);
+            g.push(Value(std::string(b)));
+        }
+    }
+    o.set("model", g);
+    return o;
+}
+std::string fpp_samples() {
+    std::string s; char b[80];
+    uint32_t n = std::min<uint32_t>(g_fpp_nsamp, 512);
+    for (uint32_t i = g_fpp_nsamp - n; i < g_fpp_nsamp; ++i) { const FppSample& x = g_fpp_samp[i % 512]; std::snprintf(b, sizeof b, "%u %d %d %d %.3f %.3f\n", x.tick, x.src, x.x, x.y, x.dy, x.dp); s += b; }
+    return s;
+}
+extern uint64_t g_fpp_hh_calls, g_fpp_carry_back, g_fpp_carry_changed;
+void fpp_reset_stats() { g_fpp_hh_calls = g_fpp_carry_back = g_fpp_carry_changed = 0; g_fpp_nsamp = 0; g_fpp_n = 0; g_fpp_partial = 0; g_fpp_model_draws = 0; g_fpp_err = g_fpp_err0 = g_fpp_errmax = 0; g_fpp_logged = 0; }
 
 // ---- the sound sample and the agreed sound state, once per tick before the pass (soundsync) ---------
 // Real session 4 (2026-12-13, story Olga's defeat, w00b epoch 4): the host's sample for tick T was
@@ -25004,11 +25430,11 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
 // ---- hang log ------------------------------------------------------------------------------------------
 // A frozen game left nothing in the log (real session 6: the host stopped in its first frame of d10t at
 // 100% CPU; an outside debugger could not read the stuck thread). A watchdog thread checks that the game
-// thread finishes frames; when one takes over kHangMs it writes, a few times, where the game thread is:
+// thread finishes frames; when one takes over g_hang_ms it writes, a few times, where the game thread is:
 // its instruction pointer and the game / mod return addresses on its stack (module+offset), read from a
 // suspended context taken by a helper thread with a timeout (a suspend that never completes is reported,
 // not waited on), plus the stack's changing region read without suspending. Logging only, nothing else.
-constexpr ULONGLONG kHangMs = 4000;
+ULONGLONG g_hang_ms = 4000;   // config "hangms N" (>= 500; a test copy may look at short stalls)
 struct HangCtx { HANDLE th; CONTEXT c; bool ok; };
 static DWORD WINAPI hang_grab(LPVOID p) {
     auto* h = static_cast<HangCtx*>(p);
@@ -25127,12 +25553,12 @@ static void hang_report(DWORD tid, ULONGLONG stalled) {
 static DWORD WINAPI hang_watch(LPVOID) {
     int reports = 0; ULONGLONG reported_at = 0;
     for (;;) {
-        Sleep(500);
+        Sleep(g_hang_ms < 2000 ? 100 : 500);
         const DWORD tid = g_game_tid; const ULONGLONG last = g_hang_frame_ms;
         if (!tid || !last) continue;
         const ULONGLONG now = GetTickCount64();
-        if (now - last < kHangMs) { reported_at = 0; continue; }
-        if (reported_at == last || reports >= 3) continue;   // one report per stall, three per run
+        if (now - last < g_hang_ms) { reported_at = 0; continue; }
+        if (reported_at == last || reports >= (g_hang_ms < 4000 ? 12 : 3)) continue;   // one report per stall, three per run (twelve with a short hangms)
         reported_at = last; ++reports;
         hang_report(tid, now - last);
     }
@@ -25160,7 +25586,7 @@ DWORD WINAPI worker(LPVOID) {
     AddVectoredExceptionHandler(1, &crash_vectored);
     g_prev_crash_filter = SetUnhandledExceptionFilter(&crash_filter);
     logf("fault log: on (faults are written here with their module+offset and the stack)");
-    if (HANDLE hw = CreateThread(nullptr, 0, hang_watch, nullptr, 0, nullptr)) { CloseHandle(hw); logf("hang log: on (a frame that takes over %llu ms writes where the game thread is)", static_cast<unsigned long long>(kHangMs)); }
+    if (HANDLE hw = CreateThread(nullptr, 0, hang_watch, nullptr, 0, nullptr)) { CloseHandle(hw); logf("hang log: on (a frame that takes over %llu ms writes where the game thread is)", static_cast<unsigned long long>(g_hang_ms)); }
 
     static const unsigned char frame_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10};
     for (int i = 0; i < 600 && std::memcmp(g_base + kFrameRva, frame_bytes, sizeof frame_bytes) != 0; ++i) Sleep(100);   // SteamStub decrypts .text first

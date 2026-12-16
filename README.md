@@ -124,6 +124,9 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 - **Chat** with names, quick chat with sounds.
 - **Low input lag:** player 2's input delay adapts to the connection (about 4 frames / 67 ms on a
   typical link).
+- **First-person look prediction (player 2):** in first person, player 2's view, arms and gun turn
+  with their input at once instead of waiting out the input delay, so looking and aiming feel direct.
+  Only player 2's picture changes; the game itself still runs the input in step on both PCs.
 
 ## Troubleshooting
 
@@ -140,7 +143,8 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   player can then rejoin.
 - **Settings** (in `plugins/mgs2coop_net.txt`, one per line): `upnp 0` turns UPnP off;
   `revive 0` turns revive off; `bump 0` makes players block each other again; `fpvarms 0` (guest)
-  goes back to the game's own first-person arms for every look.
+  goes back to the game's own first-person arms for every look; `fpvpredict 0` (guest) turns the
+  first-person look prediction off.
 
 ## Known gaps
 
