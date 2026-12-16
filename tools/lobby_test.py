@@ -279,6 +279,7 @@ def main():
     ap.add_argument("--p2look", default="any", help="look label the guest picks in the P2 LOOK row's list (see the bridge's lobby.looks, e.g. dvr sna tng gtk; "
                     "empty: P1's look; random: the panel's RANDOM; any (default): this test picks one of the tested looks at random, for coverage)")
     ap.add_argument("--load", action="store_true", help="the host loads its newest save (LOAD GAME) instead of NEW GAME")
+    ap.add_argument("--pick", action="store_true", help="with --load: stop on the open load list so a person picks the save")
     ap.add_argument("--up", type=int, default=0, help="with --load: press UP N times in the load list before the confirm (unverified direction; see the loadlist_cursor shot)")
     ap.add_argument("--area", default="", help="with --load: the area the host's save must load (e.g. w14a); fail otherwise")
     ap.add_argument("--p1look", default=None, help="P1 LOOK (TEST): the label the host picks in its P1 LOOK list (lobby.looks with p1; 'area': the area's model). "
@@ -328,6 +329,8 @@ def main():
     host.key(0x77)
     if a.load:   # the menu opens on LOAD GAME when a save exists; the load list opens on the newest save (--up N: N presses of UP)
         host.pad("CONFIRM"); time.sleep(3)
+        if a.pick:
+            host.shot("loadlist_pick"); print("load list open on the host: pick the save there", flush=True); return 0
         # unverified: assumes older saves are UP from the newest (goto_plant.py: the list is a grid,
         # the cursor starts top-right); the screenshot shows which slot the cursor is on
         for _ in range(max(0, a.up)): host.pad("UP"); time.sleep(0.4)

@@ -516,8 +516,14 @@ std::string init(coopbridge::Server& s, unsigned char* base, const std::vector<s
         v.set("config", g_x_info);
         v.set("reads", static_cast<double>(g_x_reads.load())); v.set("liveReads", static_cast<double>(g_x_live.load()));
         Value c = Value::array();
-        if (g_xget) for (DWORD i = 0; i < 4; ++i) { XState st{}; c.push(Value(g_xget(i, &st) == 0)); }
+        Value bt = Value::array();
+        if (g_xget) for (DWORD i = 0; i < 4; ++i) {
+            XState st{}; const bool on = g_xget(i, &st) == 0; c.push(Value(on));
+            char b[64]; std::snprintf(b, sizeof b, "%04X lt%u rt%u lx%d ly%d", on ? st.Gamepad.wButtons : 0, on ? st.Gamepad.bLeftTrigger : 0, on ? st.Gamepad.bRightTrigger : 0, on ? st.Gamepad.sThumbLX : 0, on ? st.Gamepad.sThumbLY : 0);
+            bt.push(Value(std::string(b)));
+        }
         v.set("connected", c);
+        v.set("state", bt);   // each slot's buttons / triggers / left stick now (which slot is which controller)
         return v;
     }, false);
 
