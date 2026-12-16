@@ -12691,6 +12691,7 @@ int g_last_net_err = 0;
 // epochs, in cutscenes, loads, menus and codec calls), from its STATUS, and its lockstep tick.
 uint32_t g_session_nonce = 0;
 uint64_t g_peer_progress_ms = 0, g_self_progress_ms = 0;
+volatile ULONGLONG g_hang_frame_ms = 0; volatile DWORD g_game_tid = 0;   // hang log: the game thread and its last finished frame
 struct PeerStatus { uint32_t epoch = 0, tick = 0, frames = 0; uint16_t flags = 0, reason = 0, lobby = 0; char area[16] = {}; uint64_t ms = 0; bool have = false; };
 PeerStatus g_peer_status;
 uint32_t g_peer_ls_epoch = 0, g_peer_ls_T = 0;   // the newest (epoch, tick) seen in the peer's live lockstep packets
@@ -24846,6 +24847,7 @@ void hooked_frame() {
     ++g_frames;
     ULONGLONG now = GetTickCount64();
     g_self_progress_ms = now;
+    g_game_tid = GetCurrentThreadId(); g_hang_frame_ms = now;   // hang log
     session_quit_check();   // the loop exits right after its quit check: BYE now
     upnp_exit_check();      // and the router port (after the BYE: it may wait up to 1.5 s)
     bool second = now - g_last_ms >= 1000;
@@ -24930,6 +24932,142 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     if (InterlockedExchange(&once, 1) == 0) crash_log(ep, "unhandled: the game closes");
     return g_prev_crash_filter ? g_prev_crash_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
+// ---- hang log ------------------------------------------------------------------------------------------
+// A frozen game left nothing in the log (real session 6: the host stopped in its first frame of d10t at
+// 100% CPU; an outside debugger could not read the stuck thread). A watchdog thread checks that the game
+// thread finishes frames; when one takes over kHangMs it writes, a few times, where the game thread is:
+// its instruction pointer and the game / mod return addresses on its stack (module+offset), read from a
+// suspended context taken by a helper thread with a timeout (a suspend that never completes is reported,
+// not waited on), plus the stack's changing region read without suspending. Logging only, nothing else.
+constexpr ULONGLONG kHangMs = 4000;
+struct HangCtx { HANDLE th; CONTEXT c; bool ok; };
+static DWORD WINAPI hang_grab(LPVOID p) {
+    auto* h = static_cast<HangCtx*>(p);
+    if (SuspendThread(h->th) == static_cast<DWORD>(-1)) return 0;
+    h->c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    h->ok = GetThreadContext(h->th, &h->c) != 0;
+    ResumeThread(h->th);
+    return 0;
+}
+static std::string hang_stack(uint64_t rsp, int max) {
+    std::string st; int found = 0;
+    const uint64_t gb = reinterpret_cast<uint64_t>(g_base), self = reinterpret_cast<uint64_t>(g_self);
+    for (int i = 0; i < 4096 && found < max; ++i) {
+        uint64_t v = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const uint64_t*>(rsp) + i, &v, 8, nullptr)) break;
+        const bool game = gb && v > gb && v < gb + 0x018A5000, mod = self && v > self && v < self + 0x2000000;
+        if (!game && !mod) continue;
+        char b[80]; if (game) std::snprintf(b, sizeof b, " %06llX", static_cast<unsigned long long>(v - gb)); else crash_where(v, b + 1, sizeof b - 1), b[0] = ' ';
+        st += b; ++found;
+    }
+    return st;
+}
+// A return address: v is inside a loaded module and the bytes before it end a call (E8 rel32; FF /2 with
+// its ModRM forms: 2, 3, 6 or 7 bytes long). Filters the stale values a raw stack scan finds.
+static bool hang_is_ret(uint64_t v) {
+    HMODULE m = nullptr;
+    if (v < 0x10000 || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(v), &m) || !m) return false;
+    unsigned char b[8] = {};
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(v - 8), b, 8, nullptr)) return false;
+    if (b[3] == 0xE8) return true;                                                    // call rel32
+    if (b[6] == 0xFF && (b[7] & 0x38) == 0x10 && (b[7] >> 6) == 3) return true;       // call reg
+    if (b[5] == 0xFF && (b[6] & 0x38) == 0x10 && (b[6] >> 6) == 0 && (b[6] & 7) != 4 && (b[6] & 7) != 5) return true;   // call [reg]... (3 with REX)
+    if (b[6] == 0xFF && (b[7] & 0x38) == 0x10 && (b[7] >> 6) == 0 && (b[7] & 7) != 4 && (b[7] & 7) != 5) return true;   // call [reg]
+    if (b[5] == 0xFF && (b[6] & 0x38) == 0x10 && (b[6] >> 6) == 1) return true;       // call [reg+d8]
+    if (b[4] == 0xFF && (b[5] & 0x38) == 0x10 && (b[5] >> 6) == 1) return true;       // call [reg+sib+d8]
+    if (b[2] == 0xFF && (b[3] & 0x38) == 0x10 && ((b[3] >> 6) == 2 || (b[3] & 0xC7) == 0x05)) return true;   // call [reg+d32] / [rip+d32]
+    if (b[1] == 0xFF && (b[2] & 0x38) == 0x10 && (b[2] >> 6) == 2) return true;       // call [reg+sib+d32]
+    return false;
+}
+// The game thread's stack read without stopping it (a thread blocked in the kernel cannot be suspended):
+// its bounds from its TEB (NtQueryInformationThread), every return address on it from the lowest address
+// up (the live frames are the lowest valid chain; values below the real stack pointer are stale, so the
+// list is read from where it stops looking stale), and the raw stack in mgs2coop_hang_stack.bin.
+static void hang_stack_scan(HANDLE th) {
+    struct TBI { LONG ExitStatus; PVOID TebBaseAddress; PVOID UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; };
+    using QIT = LONG(WINAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
+    static auto qit = reinterpret_cast<QIT>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+    TBI tbi{};
+    if (!qit || qit(th, 0, &tbi, sizeof tbi, nullptr) != 0 || !tbi.TebBaseAddress) { logf("HANG: no TEB for the game thread"); return; }
+    uint64_t lim = 0, base = 0;
+    auto* teb = static_cast<unsigned char*>(tbi.TebBaseAddress);
+    if (!ReadProcessMemory(GetCurrentProcess(), teb + 8, &base, 8, nullptr) || !ReadProcessMemory(GetCurrentProcess(), teb + 0x10, &lim, 8, nullptr) || base <= lim || base - lim > (64u << 20)) {
+        logf("HANG: stack bounds unreadable (TEB %p)", tbi.TebBaseAddress); return;
+    }
+    std::vector<uint64_t> st((base - lim) / 8);
+    SIZE_T got = 0;
+    // the committed part may start above StackLimit's page: read page by page from the top down
+    size_t first = st.size();
+    for (size_t pg = st.size(); pg > 0;) {
+        size_t n = std::min<size_t>(pg, 512); pg -= n;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(lim + pg * 8), &st[pg], n * 8, &got) || got != n * 8) break;
+        first = pg;
+    }
+    logf("HANG: stack %llX..%llX (TEB %p), readable from %llX", lim, base, tbi.TebBaseAddress, lim + first * 8);
+    std::string line; int found = 0, lines = 0;
+    for (size_t i = first; i < st.size() && lines < 12; ++i) {
+        const uint64_t v = st[i];
+        if (!hang_is_ret(v)) continue;
+        char w[160]; crash_where(v, w, sizeof w);
+        const uint64_t gb = reinterpret_cast<uint64_t>(g_base);
+        if (gb && v > gb && v < gb + 0x018A5000) std::snprintf(w, sizeof w, "game %06llX", static_cast<unsigned long long>(v - gb));
+        char b[200]; std::snprintf(b, sizeof b, " [+%llX] %s", static_cast<unsigned long long>(base - (lim + i * 8)), w);
+        line += b;
+        if (++found % 8 == 0) { logf("HANG: return addresses (stack top offset, lowest first):%s", line.c_str()); line.clear(); ++lines; }
+    }
+    if (!line.empty()) logf("HANG: return addresses (stack top offset, lowest first):%s", line.c_str());
+    wchar_t path[MAX_PATH]; GetModuleFileNameW(g_self, path, MAX_PATH);
+    std::wstring dir(path); dir = dir.substr(0, dir.find_last_of(L"\\/"));
+    if (FILE* f = _wfopen((dir + L"\\mgs2coop_hang_stack.bin").c_str(), L"wb")) {
+        std::fwrite(&lim, 8, 1, f); std::fwrite(&base, 8, 1, f);
+        const uint64_t gb = reinterpret_cast<uint64_t>(g_base), self = reinterpret_cast<uint64_t>(g_self);
+        std::fwrite(&gb, 8, 1, f); std::fwrite(&self, 8, 1, f);
+        std::fwrite(st.data() + first, 8, st.size() - first, f); std::fclose(f);
+        logf("HANG: raw stack written to mgs2coop_hang_stack.bin (%llu bytes from %llX; header: limit, base, game base, mod base)", static_cast<unsigned long long>((st.size() - first) * 8), lim + first * 8);
+    }
+}
+static void hang_report(DWORD tid, ULONGLONG stalled) {
+    char area[16] = {}; if (g_base) current_area(area);
+    logf("HANG: the game thread %lu has not finished a frame for %llu ms (epoch %u tick %u frame %llu area %s, lockstep %d, session %d)",
+         tid, static_cast<unsigned long long>(stalled), g_ls_epoch, g_ls_T, static_cast<unsigned long long>(g_frames), area, g_ls_active ? 1 : 0, g_session ? 1 : 0);
+    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (!th) { logf("HANG: cannot open the game thread (%lu)", GetLastError()); return; }
+    hang_stack_scan(th);   // first: it needs no suspend
+    for (int k = 0; k < 6; ++k) {
+        HangCtx h{}; h.th = th;
+        HANDLE g = CreateThread(nullptr, 0, hang_grab, &h, 0, nullptr);
+        if (!g) break;
+        if (WaitForSingleObject(g, 2000) != WAIT_OBJECT_0) {   // the helper is left behind (h must outlive it: leak it)
+            logf("HANG: sample %d: suspending the game thread did not complete in 2 s (it may be inside a system call)", k);
+            auto* leak = new HangCtx(h); (void)leak;
+            CloseHandle(g); break;
+        }
+        CloseHandle(g);
+        if (!h.ok) { logf("HANG: sample %d: no context", k); continue; }
+        char rip[160]; crash_where(h.c.Rip, rip, sizeof rip);
+        const uint64_t gb = reinterpret_cast<uint64_t>(g_base);
+        if (gb && h.c.Rip > gb && h.c.Rip < gb + 0x018A5000) std::snprintf(rip, sizeof rip, "game %06llX", static_cast<unsigned long long>(h.c.Rip - gb));
+        logf("HANG: sample %d: rip %s rsp %llX rax %llX rbx %llX rcx %llX rdx %llX rsi %llX rdi %llX", k, rip, h.c.Rsp, h.c.Rax, h.c.Rbx, h.c.Rcx, h.c.Rdx, h.c.Rsi, h.c.Rdi);
+        logf("HANG: sample %d: r8 %llX r9 %llX r10 %llX r11 %llX r12 %llX r13 %llX r14 %llX r15 %llX", k, h.c.R8, h.c.R9, h.c.R10, h.c.R11, h.c.R12, h.c.R13, h.c.R14, h.c.R15);
+        if (k == 0 || k == 5) logf("HANG: sample %d: stack (game RVAs / mod offsets):%s", k, hang_stack(h.c.Rsp, 32).c_str());
+        Sleep(150);
+    }
+    CloseHandle(th);
+    if (g_log) std::fflush(g_log);
+}
+static DWORD WINAPI hang_watch(LPVOID) {
+    int reports = 0; ULONGLONG reported_at = 0;
+    for (;;) {
+        Sleep(500);
+        const DWORD tid = g_game_tid; const ULONGLONG last = g_hang_frame_ms;
+        if (!tid || !last) continue;
+        const ULONGLONG now = GetTickCount64();
+        if (now - last < kHangMs) { reported_at = 0; continue; }
+        if (reported_at == last || reports >= 3) continue;   // one report per stall, three per run
+        reported_at = last; ++reports;
+        hang_report(tid, now - last);
+    }
+}
 DWORD WINAPI worker(LPVOID) {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(g_self, path, MAX_PATH);
@@ -24953,6 +25091,7 @@ DWORD WINAPI worker(LPVOID) {
     AddVectoredExceptionHandler(1, &crash_vectored);
     g_prev_crash_filter = SetUnhandledExceptionFilter(&crash_filter);
     logf("fault log: on (faults are written here with their module+offset and the stack)");
+    if (HANDLE hw = CreateThread(nullptr, 0, hang_watch, nullptr, 0, nullptr)) { CloseHandle(hw); logf("hang log: on (a frame that takes over %llu ms writes where the game thread is)", static_cast<unsigned long long>(kHangMs)); }
 
     static const unsigned char frame_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10};
     for (int i = 0; i < 600 && std::memcmp(g_base + kFrameRva, frame_bytes, sizeof frame_bytes) != 0; ++i) Sleep(100);   // SteamStub decrypts .text first
