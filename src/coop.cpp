@@ -15473,7 +15473,7 @@ void ls_pads() {
 // Measured accuracy (fpv.predict): each prediction is kept for the tick whose view should show it
 // (T + delay + lag) and compared with that view when it is drawn, next to the error of drawing no
 // prediction (the view as the game had it).
-bool g_fpp_on = true;
+bool g_fpp_on = false;   // default off (2026-12-16: the owner's friend found it stuttery over the internet); config "fpvpredict 1" turns it on
 int g_fpp_models = 11;  // all three (on since the owner checked the arms in sweeps, 2026-12-16). Bits: 1 the posed arms
                         // (hands actor +0x60 skeleton: fpvarms and looks without their own arm set), 2 the first-person gun
                         // (hands +0x2D0 = weapon +0xA0), 8 the stock arm mesh's pose arrays (carried, see g_fpp_carry);
