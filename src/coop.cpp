@@ -92,6 +92,13 @@ constexpr Global kPlayerGlobals[] = {
     // 0x17DF7C0 (flag), 0x17DF7F0 (0x5151 / 0x5454: INFERENCE, an action or animation state code),
     // 0x17B4950 (flags).
     {0x17DF788, 8}, {0x17DF790, 8}, {0x17DF7C0, 4}, {0x17DF7F0, 4}, {0x17B4950, 8},
+    // The player's map id [0x17DF7EC] (work+0x120 = control+0xC0; written by the player update at 0x522F6A,
+    // 0x521C10, and the init 0x52FCB4; read by the guards' same-map gates 0x477210 / 0x4777D0 / 0x4886C0,
+    // their vision struct +0x18 (0x457AC8 ..), the sensors and alert origins) and the bone mask [0x17DF7F4]
+    // (cleared at 0x521ED7, bits set by 0x57B040 in player actions; read by the enemy sight 0x16CA4B with the
+    // body's bones). Shared, they held P2's values after P2's update, so guards judged P1 with P2's map: with
+    // P2 on another deck the Tanker marines did not react to P1 running through them (real session 6, w04a).
+    {0x17DF7EC, 4}, {0x17DF7F4, 4},
     // Matrix stack (0x1675398..) and what looks like the current character's bone/world matrices
     // (0x1676390..0x16769A0, positions next to each player). Swapping them around P2's update makes
     // it invisible to everything after it, as if P2 had not run. With them shared, P1 vaulted a
@@ -7691,8 +7698,9 @@ void* hooked_charaid(uint32_t h) {
 // the tick on both copies), so lockstep-safe; the fingerprint mixes every guard's position.
 // With guardview 1 (default on) the rest of "the player" the enemy code reads is exchanged too
 // (kGuardViewFull: control, body, work, gun flag, 0x17DF7CC, nav address), so the "!" reaction
-// 0x19AA84 turns toward P2's control and a hold-up judges P2's facing and weapon. Still shared: the
-// nav word 0x17DF7EC (vision struct +0x18, 0x457AC8) and 0x17DF7F4, which have no per-player copy.
+// 0x19AA84 turns toward P2's control and a hold-up judges P2's facing and weapon. The map id 0x17DF7EC
+// (vision struct +0x18, 0x457AC8) and the bone mask 0x17DF7F4 are per player too (kPlayerGlobals): the
+// map id goes with the position (kGuardView), the mask with the body (kGuardViewFull).
 bool g_guard_near = true;
 uint64_t g_guard_calls = 0, g_guard_p2 = 0;
 size_t saved_offset(uint32_t rva) {
@@ -7746,7 +7754,8 @@ constexpr Global kGuardViewFull[] = {
     {0x17DF780, 8},                  // work: weapon / item getters 0x576260 / 0x576240 (0x19D7B0, 0x19D8F0)
     {0x16E8454, 8},                  // gun type + aim flag 0x16E8458 (getter 0x4B1AD0, read at 0x16C64F)
     {0x17DF7CC, 1},                  // the byte 0x19D8F0 tests at 0x19D96A (mask 0xC80FC)
-    {0x17DF7F0, 4}};                 // nav address (vision struct +8, 0x457ADE; squad record)
+    {0x17DF7F0, 4},                  // nav address (vision struct +8, 0x457ADE; squad record)
+    {0x17DF7F4, 4}};                 // bone mask (cleared at 0x521ED7, bits from 0x57B040): 0x16CA4B picks the body's bones by it
 bool g_guard_view = true;
 void xchg_bytes(unsigned char* a, unsigned char* b, size_t n) { for (size_t i = 0; i < n; ++i) std::swap(a[i], b[i]); }
 void guard_view_xchg(bool full) {
@@ -9378,7 +9387,7 @@ uint64_t hooked_hrtouch(uint64_t a, uint64_t b, uint64_t c) {   // 0x3C68A0(A, B
 // route distances record+0x28, the ranks and leader chain, the contact bits block+0x374 and the Tengus'
 // alert origin (0x45EADE), so a guard fighting P2 may be steered toward P1's area. The vote rule of the
 // design would also need a per-guard choice stored by guard_update_inner (the guardnear code), a 60-tick
-// streak, the engaging hold, and the shared 0x17DF7EC patched around the Tengu update; every flip of the
+// streak, the engaging hold, and the map id 0x17DF7EC exchanged around the Tengu update; every flip of the
 // squad target reads as a nav change (block+0x3A4 at 0x454174: bit 0x40 cleared, ranks and the chain
 // rebuilt), and the command actor's alert origin (0x136D88, the existing "left P1-based" item) would keep
 // the squad's no-contact target on P1 anyway. Not needed for the fights to work, and not risk-free in fights
