@@ -7737,12 +7737,24 @@ constexpr GuardType kGuardTypes[] = {
     {0x46A540, 0x3560, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20}, 15},   // 0x46AA00
 };
 constexpr int kGuardTypeCount = sizeof kGuardTypes / sizeof kGuardTypes[0];
+// A guard's position: [[W+8]], the control the enemy chain itself uses (0x15DED0 and the sight read it).
+// Most guards point it at their own actor+0x60, but the Tanker crowd's marines (0x177450 made by the
+// crowd 0x13F240 -> 0x178EF0, and 0x1751A0 from 0x140938 -> 0x1768E0) keep their control inside the crowd
+// actor's work (marine record +0x170) and never write actor+0x60: it stayed (0 0 0), so guardnear picked
+// the player nearer the world origin. In w04a that was P2 up on the deck, the converted marine looked at
+// P2 and P1 walked through the Commandant's crowd unseen (real session 6; P2 alone was not seen either,
+// with P1 nearer the origin). actor+0x60 stays the fallback for an unreadable control.
+void guard_pos(unsigned char* actor, unsigned char* w, float* out) {
+    auto* ctl = *reinterpret_cast<unsigned char**>(w + 8);
+    if (reinterpret_cast<uintptr_t>(ctl) > 0x10000 && readable_span(ctl, 12) >= 12) std::memcpy(out, ctl, 12);
+    else std::memcpy(out, actor + 0x60, 12);
+}
 SafetyHookInline g_guard_hooks[kGuardTypeCount];
 uint64_t g_guard_t_calls[kGuardTypeCount], g_guard_t_p2[kGuardTypeCount], g_guard_t_squad[kGuardTypeCount];
 bool g_guard_t_logged[kGuardTypeCount];
 int guard_type(uint32_t upd) { for (int i = 0; i < kGuardTypeCount; ++i) if (kGuardTypes[i].rva == upd) return i; return -1; }
 // The ranges a guard reads as "the player" (see above), exchanged between live and P2's copy.
-constexpr Global kGuardView[] = {{0x16E9AE0, 0x30}, {0x1552098, 8}, {0x15520A0, 0x10}};
+constexpr Global kGuardView[] = {{0x16E9AE0, 0x30}, {0x1552098, 8}, {0x15520A0, 0x10}, {0x17DF7EC, 4}};   // + the map id: it pairs with the position (also with guardview 0)
 // guardview 1: the rest of "the player" the enemy code reads. Before, a guard aimed at P2 judged P2's
 // position and status with P1's facing, weapon and body. Every range has a P2 copy in kPlayerGlobals.
 // Enemy code (0x130000..0x1B0000, 0x450000..0x470000) never stores to these globals, only reads them
@@ -7801,7 +7813,7 @@ int missile_pick(unsigned char* actor, unsigned char* w) {
     if (!f2) return 1;
     if (!f1) return 2;
     float g[3], a[3], b[3];
-    std::memcpy(g, actor + 0x60, 12); std::memcpy(a, g_base + 0x16E9990, 12); std::memcpy(b, pp, 12);
+    guard_pos(actor, w, g); std::memcpy(a, g_base + 0x16E9990, 12); std::memcpy(b, pp, 12);
     auto d2 = [&](const float* q) { float x = q[0] - g[0], y = q[1] - g[1], z = q[2] - g[2]; return x * x + y * y + z * z; };
     return d2(b) < d2(a) ? 2 : 1;
 }
@@ -9999,7 +10011,7 @@ int hold_score(unsigned char* w, const unsigned char* pos /* the player's 0x16E9
 void hold_log(int i, unsigned char* actor, unsigned char* w, const char* what, int who, int s1, int s2) {
     if (g_hold_logs >= 300) return;
     ++g_hold_logs;
-    float p[3]; std::memcpy(p, actor + 0x60, 12);
+    float p[3]; guard_pos(actor, w, p);
     logf("guards: hold %s type %06X at (%d %d %d) P%d sub %d aim %d/%d tick %u", what, kGuardTypes[i].rva, static_cast<int>(p[0]), static_cast<int>(p[1]),
          static_cast<int>(p[2]), who, *reinterpret_cast<int32_t*>(w + 0x3F8), s1, s2, g_ls_T);
 }
@@ -10152,7 +10164,7 @@ void guard_update_inner(int i, unsigned char* actor) {
     float g[3], a[3], b[3];
     auto* p2pos = p2_saved_global(0x16E9AE0);
     if (!p2pos) { h.call<void>(actor); return; }
-    std::memcpy(g, actor + 0x60, 12);
+    guard_pos(actor, w, g);
     std::memcpy(a, g_base + 0x16E9AE0, 12);
     std::memcpy(b, p2pos, 12);
     auto d2 = [&](const float* q) { float x = q[0] - g[0], y = q[1] - g[1], z = q[2] - g[2]; return x * x + y * y + z * z; };
@@ -10190,10 +10202,21 @@ void guard_update_inner(int i, unsigned char* actor) {
         }
     }
     bool x = who == 2, full = x && g_guard_view;
+    unsigned char** vm_slot = nullptr; unsigned char* vm_old = nullptr;   // the vision struct's map pointer, repointed while viewing P2
     bool sq = x && g_guard_squad && g_squad.on && *reinterpret_cast<unsigned char**>(w + 0x490) == g_base + kSquadBlockRva;
     if (x) {
         ++g_guard_p2; ++g_guard_t_p2[i];
         g_guard_p1w = at<unsigned char*>(kPlayerWorkRva);
+        // The vision struct W+0x1F0 holds at +0x18 a pointer to "the player's" map id: most guards point it
+        // at 0x17DF7EC (exchanged above), the crowd-made Tanker guards (init 0x178590 via 0x160690) at the
+        // control of the player live at their spawn, [0x1552088]+0xC4 (P1's). Viewing P2, it points at
+        // P2's control's map id for the update.
+        if (full) {
+            auto** vm = reinterpret_cast<unsigned char**>(w + 0x1F0 + 0x18);
+            unsigned char* c1 = at<unsigned char*>(0x1552088); unsigned char* c2 = nullptr;
+            if (auto* q = p2_saved_global(0x1552088)) std::memcpy(&c2, q, 8);
+            if (c1 && c2 && *vm == c1 + 0xC4) { vm_slot = vm; vm_old = *vm; *vm = c2 + 0xC4; }
+        }
         guard_view_xchg(full); g_guard_x = true; g_guard_x_full = full;
         if (sq) { squad_xchg(g_base + kSquadBlockRva); ++g_squad_swaps; ++g_guard_t_squad[i]; }
     }
@@ -10201,6 +10224,7 @@ void guard_update_inner(int i, unsigned char* actor) {
     if (x) {
         if (sq) { squad_xchg(g_base + kSquadBlockRva); squad_watch("guard"); }   // squaddiag: what the guard wrote to P2's copy
         g_guard_x = false; guard_view_xchg(full); g_guard_x_full = false;
+        if (vm_slot) *vm_slot = vm_old;
     }
     if (g_guard_hold) {   // INFERRED: an actor is not freed inside its own update (they die through the manager)
         bool now = (*reinterpret_cast<uint32_t*>(w + 0x334) & 0x200) != 0;
