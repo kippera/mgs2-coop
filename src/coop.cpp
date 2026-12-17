@@ -233,6 +233,7 @@ unsigned char* g_base = nullptr;
 // The camera table (camtab, see cam_table_move): where its entries are now and how many fit.
 unsigned char** g_cam_tab = nullptr;   // null: the game's own array at 0x1540CE0 (32 entries)
 int g_cam_cap = 32;
+bool g_camtab_cfg = true;              // config "camtab 0" (this copy): leave the game's 32-entry camera table (the peer then keeps 32 too, SH_CAMTAB)
 bool g_camtab_use = true;              // the larger table is used only when both copies have it (sim hook bit SH_CAMTAB)
 unsigned char** cam_tab() { return g_cam_tab ? g_cam_tab : reinterpret_cast<unsigned char**>(g_base + 0x1540CE0); }
 int cam_cap() { return g_cam_tab && g_camtab_use ? g_cam_cap : 32; }
@@ -244,8 +245,10 @@ uint64_t g_frames = 0;
 ULONGLONG g_last_ms = 0;
 char g_last_area[17] = {};
 
+std::atomic<uint64_t> g_log_lines{0};   // lines written (slowpass: how much one slow frame logged)
 void logf(const char* fmt, ...) {
     if (!g_log) return;
+    g_log_lines.fetch_add(1, std::memory_order_relaxed);
     SYSTEMTIME t; GetLocalTime(&t);
     std::fprintf(g_log, "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
     va_list ap; va_start(ap, fmt); std::vfprintf(g_log, fmt, ap); va_end(ap);
@@ -2464,6 +2467,24 @@ int g_desync_show = 10;          // config "desyncshow N": OUT OF SYNC shows onc
 int g_read_wait = 1;             // sim setting "readwait": 0 off, 1 the codec's read waits and a stream's first fill block until the read is done, 2 log only (see hooked_readwait)
 bool g_cam_twin = false;         // config "camtwin 1": slot-1 copies of the zone cameras, switched by P2's zone checks
 bool g_p2_updating = false;     // true while P2's update runs (globals swapped to P2)
+// rumble per player (see there): the owner of the rumble requests made inside a wrapper that knows it
+// (a trap run, a vibration actor's update, the Harrier's jet wash); this copy's output only
+bool g_p1_updating = false;     // true while P1's update runs (hooked_player_update)
+uint8_t g_rum_force = 0;        // 0x80 | owner (0 shared / world, 1 P1, 2 P2) while a RumScope decides
+struct RumScope {               // o < 0: keep the surrounding owner
+    uint8_t prev;
+    explicit RumScope(int o) : prev(g_rum_force) { if (o >= 0) g_rum_force = static_cast<uint8_t>(0x80 | (o & 3)); }
+    ~RumScope() { g_rum_force = prev; }
+    RumScope(const RumScope&) = delete;
+    RumScope& operator=(const RumScope&) = delete;
+};
+struct P1UpdScope {             // g_p1_updating around a P1 update call (nests)
+    bool prev;
+    explicit P1UpdScope(bool on) : prev(g_p1_updating) { if (on) g_p1_updating = true; }
+    ~P1UpdScope() { g_p1_updating = prev; }
+    P1UpdScope(const P1UpdScope&) = delete;
+    P1UpdScope& operator=(const P1UpdScope&) = delete;
+};
 // selftrap (see "Self-effect traps" by hooked_traprun): a classified trap's commands run in P2's pass
 struct SelfClass;
 extern const SelfClass* g_p2_self;   // set while a self-effect trap / callback / helper runs for P2
@@ -2568,10 +2589,11 @@ void hooked_player_update(unsigned char* actor) {
     // epoch 4).
     const bool sh = g_sh_ticks > 0 && g_p2 && !g_view_active;
     if (g_view_active) {
-        if (actor && actor == g_p2) { as_p2_in_view([&] { g_update_hook.call<void>(actor); }); ++g_p2_updates; }
+        if (actor && actor == g_p2) { RumScope rs(2); as_p2_in_view([&] { g_update_hook.call<void>(actor); }); ++g_p2_updates; }   // rumble: P2's requests
         else as_p1_in_view([&] {
             bool p1 = actor && actor == at<unsigned char*>(kPlayerWorkRva);
             if (p1) zone_cams_area(actor);   // P1's globals are live here
+            P1UpdScope pu(p1);   // rumble: P1's requests
             g_update_hook.call<void>(actor);
             if (p1) hatch_after_p1_update(actor);   // p2hatch (view mode is not covered: P2's trap pass does not run here)
         });
@@ -2629,13 +2651,14 @@ void hooked_player_update(unsigned char* actor) {
     const bool p1diag = g_p1_diag_updates > 0 && actor && actor == at<unsigned char*>(kPlayerWorkRva);
     if (p1diag) snap_data();   // diag (g_snap; sh_snap uses g_sh_before)
     if (sh) sh_snap();         // diag
+    const bool p1upd = actor && actor == at<unsigned char*>(kPlayerWorkRva);   // rumble: P1's requests (its stored callbacks included)
     if (g_p1_prim_watch > 0 && actor && actor == g_p1_prims_actor) {   // P1's first updates (see P1's leftover drawables)
         auto before = group_snapshot();
-        g_update_hook.call<void>(actor);
+        { P1UpdScope pu(p1upd); g_update_hook.call<void>(actor); }
         size_t n0 = g_p1_prims.size();
         p1_prims_note(before);
         if (--g_p1_prim_watch == 0 || g_p1_prims.size() != n0) logf("P1 drawables: %zu so far", g_p1_prims.size());
-    } else g_update_hook.call<void>(actor);
+    } else { P1UpdScope pu(p1upd); g_update_hook.call<void>(actor); }
     if (sh) sh_collect(g_sh_p1);   // diag
     if (p1diag) { --g_p1_diag_updates; logf("P1 update diff:"); log_data_diff("p1upd", 120); }
     if (actor && actor == at<unsigned char*>(kPlayerWorkRva)) { hatch_after_p1_update(actor); cold_watch(0); }   // p2hatch (sim state only); cold: diag (logs only)
@@ -4004,6 +4027,7 @@ void p2_team_release();
 void p2_hatch_release(const char* why);   // p2hatch: a P2 removed mid-push lets go of the hatch (see "P2 opens the hatches")
 void boss_p2_gone();   // bossnear: Olga's cached pointers into P2's objects move to P1's (see "bosses target either player")
 void revive_p2_gone(const char* why);   // revive: P2's down state and request go with its work (see "revive")
+void rum_reset(bool epoch);   // rumble per player: pending shares (and P2's actor tags) go with P2
 void hooked_player_die(unsigned char* actor) {
     if (g_view_active) {
         if (actor && actor == g_p2) {
@@ -4012,6 +4036,7 @@ void hooked_player_die(unsigned char* actor) {
             p2_ladder_release("died");   // before as_p2_in_view and the die (see p2_ladder_release)
             p2_hatch_release("died");    // reads only P2's work
             revive_p2_gone("died");
+            rum_reset(false);
             // The twins first (p2_remove's order): the attach twins' die (0x2766A0) needs the body alive;
             // g_p2h_active makes p2h_die_thunk call each twin's die directly (in view the globals are
             // already P2's). Also clears g_p2_twins. P2's shadow slots are dropped before it is freed.
@@ -4043,6 +4068,7 @@ void hooked_player_die(unsigned char* actor) {
         p2_ladder_release("died");   // P1's globals live, P2's in its saved copy (see p2_ladder_release)
         p2_hatch_release("died");    // a hatch P2 was pushing goes back to idle (see "P2 opens the hatches")
         revive_p2_gone("died");      // its down state goes with its work (see "revive")
+        rum_reset(false);            // rumble per player: this copy's pending shares, P2's vibration actor tags
         swap_in();
         g_p2h_active = true;   // helpers destroyed from inside run without a second swap
         self_p2_removed();     // selftrap: P2's script values and callback go, its self helpers are removed
@@ -5410,7 +5436,7 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
             void* target = peeked ? g_charaid_hook.call<void*>(h) : nullptr;
             ++g_p2_chara_checked;
             if (peeked && !target) { ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_miss_entry); return; }
-            if (target == g_base + 0x06F120) {   // vibration: its update always drives pad 0 (the host's controller)
+            if (target == g_base + 0x06F120) {   // vibration: its update requests rumble on pad 0, each copy's own controller (left out of P2's self runs: they never made one)
                 ++g_self_dropped;
                 ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry);
                 return;
@@ -5830,19 +5856,43 @@ bool team_strong_mark(void* f, const GclArg* a, int n, const char** what) {
 // argument (`chara #F91B9F arg1`, w12b proc 4600F1) and a proc call passes it as a literal.
 // Also (selftrap) the names of cosmetic followers: `chara <ctor 0x0C9820> <name>` (#2A9DD5, the light
 // that follows the player in w31a); a self-effect trap's messages to them are dropped for P2.
-struct GclNameMaps { uintptr_t img[3] = {}; std::vector<uint32_t> wall, lbox, cosm; };
+// p2floorhatch: also the names of animated objects (`chara <ctor 0x456870> <name>`, #72F23C: the Tanker
+// hold's floor-hatch lids 09DC51 / D7DC51) and the box of each doorway wall's literal segments
+// (`-p x1 y1 z1 h1 x2 y2 z2 h2`; the hatch walls EFB703 / F2EF03 line two sides of the hatch hole).
+struct WallBox { uint32_t name; float x0, x1, z0, z1, y0, y1; };
+struct GclNameMaps { uintptr_t img[3] = {}; std::vector<uint32_t> wall, lbox, cosm, anim; std::vector<WallBox> wbox; };
 GclNameMaps g_gcl_names;
 struct NameScan : GclWalker {
     int pass = 0; uint32_t cur = 0;
     std::vector<std::pair<uint32_t, int>> wall_args, lbox_args;   // (proc, argument number) holding a name
+    // p2floorhatch: a wall segment with literal points (-p x1 y1 z1 h1 x2 y2 z2 h2) widens its name's box
+    static void wall_box(uint32_t name, const GclArg* a, int n) {
+        int k = 2;
+        while (k < n && !(a[k].kind == GA_OPT && a[k].v == static_cast<uint32_t>('p'))) ++k;
+        if (k + 8 >= n) return;
+        float v[8];
+        for (int i = 0; i < 8; ++i) { if (a[k + 1 + i].kind != GA_INT) return; v[i] = static_cast<float>(static_cast<int32_t>(a[k + 1 + i].v)); }
+        WallBox b{name, std::min(v[0], v[4]), std::max(v[0], v[4]), std::min(v[2], v[6]), std::max(v[2], v[6]),
+                  std::min(v[1], v[5]), std::max(v[1] + v[3], v[5] + v[7])};
+        for (auto& w : g_gcl_names.wbox)
+            if (w.name == name) {
+                w.x0 = std::min(w.x0, b.x0); w.x1 = std::max(w.x1, b.x1); w.z0 = std::min(w.z0, b.z0); w.z1 = std::max(w.z1, b.z1);
+                w.y0 = std::min(w.y0, b.y0); w.y1 = std::max(w.y1, b.y1);
+                return;
+            }
+        g_gcl_names.wbox.push_back(b);
+    }
     void on_cmd(uint32_t h, const GclArg* a, int n) override {
         if (pass != 0 || h != 0x6592A7 || n < 2 || (a[0].kind != GA_STR && a[0].kind != GA_INT)) return;
         void* f = chara_fn(a[0].v & 0xFFFFFF);
         bool wall = f == g_base + 0x547C50 || f == g_base + 0x547BC0, lbox = f == g_base + 0x3D8190;
         if (f == g_base + 0x0C9820 && (a[1].kind == GA_STR || a[1].kind == GA_INT)) g_gcl_names.cosm.push_back(a[1].v & 0xFFFFFF);
+        if (f == g_base + 0x456870 && (a[1].kind == GA_STR || a[1].kind == GA_INT)) g_gcl_names.anim.push_back(a[1].v & 0xFFFFFF);   // p2floorhatch: the lids
         if (!wall && !lbox) return;
-        if (a[1].kind == GA_STR || a[1].kind == GA_INT) (wall ? g_gcl_names.wall : g_gcl_names.lbox).push_back(a[1].v & 0xFFFFFF);
-        else if (a[1].kind == GA_ARGREF && a[1].v > 0) (wall ? wall_args : lbox_args).emplace_back(cur, static_cast<int>(a[1].v));
+        if (a[1].kind == GA_STR || a[1].kind == GA_INT) {
+            (wall ? g_gcl_names.wall : g_gcl_names.lbox).push_back(a[1].v & 0xFFFFFF);
+            if (wall) wall_box(a[1].v & 0xFFFFFF, a, n);
+        } else if (a[1].kind == GA_ARGREF && a[1].v > 0) (wall ? wall_args : lbox_args).emplace_back(cur, static_cast<int>(a[1].v));
     }
     void on_call(uint32_t h, const GclArg* a, int n) override {
         if (pass != 1) return;
@@ -5865,12 +5915,19 @@ void gcl_name_maps() {
             ns.seen.clear(); ns.steps = 0; ns.stop = false;
             if (const unsigned char* b = gcl_proc_body(ns.cur)) ns.body(b, 0);
         }
-    for (auto* v : { &g_gcl_names.wall, &g_gcl_names.lbox, &g_gcl_names.cosm }) { std::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
-    logf("traprelay: script names: %zu doorway walls, %zu letterboxes, %zu cosmetic followers", g_gcl_names.wall.size(), g_gcl_names.lbox.size(), g_gcl_names.cosm.size());
+    for (auto* v : { &g_gcl_names.wall, &g_gcl_names.lbox, &g_gcl_names.cosm, &g_gcl_names.anim }) { std::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
+    logf("traprelay: script names: %zu doorway walls (%zu with a literal box), %zu letterboxes, %zu cosmetic followers, %zu animated objects", g_gcl_names.wall.size(),
+         g_gcl_names.wbox.size(), g_gcl_names.lbox.size(), g_gcl_names.cosm.size(), g_gcl_names.anim.size());
 }
 bool gcl_wall_name(uint32_t n) { gcl_name_maps(); return std::binary_search(g_gcl_names.wall.begin(), g_gcl_names.wall.end(), n & 0xFFFFFF); }
 bool gcl_lbox_name(uint32_t n) { gcl_name_maps(); return std::binary_search(g_gcl_names.lbox.begin(), g_gcl_names.lbox.end(), n & 0xFFFFFF); }
 bool gcl_cosm_name(uint32_t n) { gcl_name_maps(); return std::binary_search(g_gcl_names.cosm.begin(), g_gcl_names.cosm.end(), n & 0xFFFFFF); }
+bool gcl_anim_name(uint32_t n) { gcl_name_maps(); return std::binary_search(g_gcl_names.anim.begin(), g_gcl_names.anim.end(), n & 0xFFFFFF); }
+const WallBox* gcl_wall_box(uint32_t n) {
+    gcl_name_maps();
+    for (auto& w : g_gcl_names.wbox) if (w.name == (n & 0xFFFFFF)) return &w;
+    return nullptr;
+}
 // Finds exits (lenient: the exit gate's reach as before) or classifies a trap (strict, full closure).
 struct TrapScan : GclWalker {
     uint32_t player = 0;   // the trap's name (R1: P1's lent name)
@@ -5980,10 +6037,44 @@ struct TrapScan : GclWalker {
 // 0x54954B), so whatever its bits 1 / 2 block (INFERRED: the weapon / item menus) is blocked for P1
 // too while P2 climbs (the same on both copies). A P2 removed or killed mid-climb never ran those
 // exits: p2_ladder_release clears the bits then (unless P1 climbs too).
+// P2 uses the floor hatches (p2floorhatch 1, default on; host's value; acts with p2hang; SH_P2FLOORHATCH).
+// The Tanker hold's floor hatches with a ladder under them (w04a west / east, the same layout in w04b)
+// are button traps on the player's name (w04a E80BC3 / 2CAC83 from above, 2A478A from below, and a
+// stay trap 2A478A that opens the lid for a player climbing up; east 7C3086 / 2CB483 / 2A47AA; w04b
+// 7C3046 / 2CAC83 / 2A478A, E813C3 / 2CB483 / 2A47AA). Their closure: `mesg <wall> 1` (the switchable
+// wall EFB703 / F2EF03, #F91B9F: 1 clears bit 0x8 of its record [actor+0x38], 2 sets it), if the hatch
+// flag ($14050D90 / $14060D90, w04b $14010E00 / $14020E00; a bit of [0x949330]+0xD90 / +0xE00) is 0:
+// a forced move `mesg <player> 0 <motion> ..`, `mesg <lid> 6 <motion>` (the lid 09DC51 / D7DC51,
+// #72F23C 0x456870: plays the lid motion and clears its model's collision bits), flag = 1 and the
+// chara-calls 0xB1210 / 0xB1260 (#57A485 / #5CAA88: clear / set bit 0x40000000 >> a of the collision
+// alias table 0x16883A0 + h * 4, which the collision code reads; the hatch floor's group "closed" ->
+// "open"); then the descent `mesg <player> 0 40 ..` / `0 30 ..` (w04b east 2A47AA also `mesg <player>
+// 1 x y z`, set the own position). The lid and the wall handle their messages in their own updates
+// and read no player globals; the alias table is world state. P2's pass ran only their cameras (the
+// mesg and the chara-calls were blocked). Now such a trap is a player-action trap of its own kind
+// (a "floor hatch": a lid mesg 6, a wall mesg 1 and an alias chara-call in one closure, nothing else
+// but the action rule's commands): P2 runs it for itself, its player messages go to P2's control name,
+// the lid / wall messages are forwarded as they are (its SelfClass names) and the alias chara-calls
+// run (self_fn_ok). Its write-set (the hatch flag) is NOT copied per player: it is one world value
+// (the zone cameras 614E3B / 2A478A -c choose the hold camera by it), kept as P2's run leaves it.
+// Not floor hatches: w04c's 8BC637 / 8BC638 / 2A5746 (alias -h 1 edits with a forced move and no lid:
+// the per-player collision level the w04c stage proc 06A457 also picks by the player's height; P2
+// running them would change P1's collision) and w04b 8BC656 (alias only): they stay sandboxed.
+// Guards (deterministic: lockstep ticks, P1's update before P2's in a tick, P1's position):
+// - busy: P1 sent a hatch's lid (6) or wall (1) message in the last floorhatchbusy ticks (default 300,
+//   about P1's 4 s descent; at least the same tick): P2's run of that hatch's traps is refused, so the
+//   two bodies are not forced onto one ladder (both pressing in one tick: P1's runs first, P2's is refused).
+// - lid: P2's run would open the lid (its flag is 0) while P1 stands on it (P1's x / z inside the
+//   hatch walls' box widened by 400 (about a reach: a wrong refusal costs P2 a press, a miss drops P1), and y between the walls' base and 500 above their top): refused, so P1
+//   does not lose the floor (INFERRED hazard). P1's vanilla runs are never refused (P2 on the lid when
+//   P1 opens falls as before this change); P1 using a hatch within the window after P2 is only logged.
 bool g_selftrap = true;
 bool g_p2_hang = true;                       // sim setting "p2hang"
 bool g_p2_ladder = true;                     // sim setting "p2ladder"
-struct SelfClass { uint64_t trap, key; uint32_t hash, player; std::vector<uint32_t> wr, names; bool action = false; };
+bool g_p2_floor_hatch = true;                // sim setting "p2floorhatch"
+int g_fh_busy = 300;                         // sim setting "floorhatchbusy": ticks P2's floor-hatch runs wait after P1's use (0: the same tick only)
+// floor: a p2floorhatch class (shared: its write-set, kept as one world value; lid: its lid's name)
+struct SelfClass { uint64_t trap, key; uint32_t hash, player; std::vector<uint32_t> wr, names; bool action = false; bool floor = false; std::vector<uint32_t> shared; uint32_t lid = 0; };
 std::deque<SelfClass> g_self_cls;            // enabled self-effect traps of this epoch (stable addresses)
 const SelfClass* g_p2_self = nullptr;
 std::map<uint32_t, uint32_t> g_p2_vars;      // P2's values of the write-set variables, by variable code
@@ -5996,6 +6087,8 @@ uint64_t g_self_runs = 0, g_self_cbs = 0, g_self_helper_runs = 0, g_self_cands =
 uint64_t g_act_runs = 0, g_act_sandbox = 0;  // p2hang: action-trap runs for P2; P2 sandboxed traps run with P2's action values
 size_t g_act_classes = 0;                    // p2hang: action traps classified this epoch
 size_t g_act_ladders = 0;                    // p2ladder: those of them that set up a ladder (0x549AA0 / mesg 7, 8)
+size_t g_fh_classes = 0;                     // p2floorhatch: those of them that are floor hatches
+int g_fh_cls_logs = 0, g_fh_logs = 0;        // p2floorhatch: log budgets (classification; P2's uses and refusals)
 std::vector<uint32_t> g_p2_act_wr;           // p2hang: the union of this epoch's action write-sets
 int g_self_logs = 0, g_act_logs = 0;
 struct SelfAllow { uint32_t hash; const char* areas[3]; };
@@ -6018,7 +6111,11 @@ bool act_ccall_ok(void* f) {
 }
 // p2ladder: player mesg codes of the ladder traps (7 start the climb, 8 the ladder-top flag bit 42)
 bool act_ladder_code(uint32_t c) { return g_p2_ladder && (c == 7 || c == 8); }
-bool self_fn_ok(void* f) { return f && (self_chara_ok(f) || self_ccall_ok(f) || (g_p2_self && g_p2_self->action && act_ccall_ok(f))); }
+// p2floorhatch: the collision alias-table edits 0xB1210 (#57A485, clear) / 0xB1260 (#5CAA88, set)
+bool fh_alias_ccall(void* f) { return f == g_base + 0x0B1210 || f == g_base + 0x0B1260; }
+bool self_fn_ok(void* f) {
+    return f && (self_chara_ok(f) || self_ccall_ok(f) || (g_p2_self && g_p2_self->action && act_ccall_ok(f)) || (g_p2_self && g_p2_self->floor && fh_alias_ccall(f)));
+}
 // GCL command table (dispatcher 0xA8090): list [0x1674998] of {+0 next, +8 count, +0x10 entries {u32 hash, fn at +8}}
 void* gcl_cmd_fn(uint32_t h) {
     auto* node = at<unsigned char*>(0x1674998);
@@ -6131,6 +6228,8 @@ constexpr size_t kSelfMax = 128;   // self-effect and player-action traps per ep
 // p2hang: the player-action rule (see "Player-action traps"); the write-set as for self-effect traps
 struct ActScan : SelfScan {
     bool mark = false, ladder = false;
+    bool lid = false, wallmsg = false, alias = false, pos1 = false;   // p2floorhatch: a lid mesg 6, a wall mesg 1 / 2, an alias chara-call, a player mesg 1
+    std::vector<uint32_t> wn;                                         // p2floorhatch: the lid / wall names it sends to
     void on_cmd(uint32_t h, const GclArg* a, int n) override {
         auto lit = [&](int k) { return k < n && (a[k].kind == GA_STR || a[k].kind == GA_INT); };
         if (h == 0x37C884 || h == 0x8B3DF5) { no("load / prefetch", h); return; }
@@ -6140,6 +6239,7 @@ struct ActScan : SelfScan {
             void* f = chara_fn(ch);
             if (!f) return;   // not in the stage: the vanilla command does nothing
             if (h == 0x6592A7) { if (f != g_base + 0x06C4F0) no("chara", ch); return; }
+            if (g_p2_floor_hatch && fh_alias_ccall(f)) { alias = true; return; }   // p2floorhatch: world state (only with a lid, act_classify)
             if (!act_ccall_ok(f)) { no("chara-call", ch); return; }
             if (f == g_base + 0x516670) cbstore = true;
             if (f == g_base + 0x516830 || f == g_base + 0x516930 || f == g_base + 0x549AA0) mark = true;
@@ -6148,8 +6248,13 @@ struct ActScan : SelfScan {
         }
         if (h == 0x3822C7) {   // mesg <name> <code> ...
             if (!lit(0) || !lit(1)) { no("mesg with a computed name or code", h); return; }
-            if ((a[0].v & 0xFFFFFF) != player) { no("mesg not to the player", a[0].v); return; }
-            uint32_t c = a[1].v;
+            uint32_t to = a[0].v & 0xFFFFFF, c = a[1].v;
+            if (to != player) {   // p2floorhatch: the hatch lid (6: play its motion) and wall (1 on / 2 off)
+                if (g_p2_floor_hatch && c == 6 && gcl_anim_name(to)) { lid = true; mark = true; wn.push_back(to); return; }
+                if (g_p2_floor_hatch && (c == 1 || c == 2) && gcl_wall_name(to)) { wallmsg = true; wn.push_back(to); return; }
+                no("mesg not to the player", to); return;
+            }
+            if (g_p2_floor_hatch && c == 1) { pos1 = true; return; }   // p2floorhatch: set the own position (w04b 2A47AA; only with a lid)
             if (c != 0 && c != 2 && c != 4 && c != 0xE && !act_ladder_code(c)) { no("player mesg code", c); return; }
             if (act_ladder_code(c)) ladder = true;
             if (c) mark = true;
@@ -6176,7 +6281,18 @@ void current_area(char* out);
 void act_classify(const unsigned char* t, TrapInfo* e, uint32_t hash, uint32_t name, const char* area) {
     ActScan s; s.follow_literals = true; s.descend_expr = true; s.player = name;
     s.trap_script(t, kActDepth);
-    if (s.unparsed || s.missed || s.fail || !s.mark) return;
+    if (s.unparsed || s.missed || s.fail) return;
+    // p2floorhatch: a lid, its wall and the alias-table edits together, or none of them
+    bool floor = s.lid && s.wallmsg && s.alias;
+    if (!floor && (s.lid || s.wallmsg || s.alias || s.pos1)) {
+        if ((s.lid || s.alias) && g_fh_cls_logs < 40) {   // w04c 8BC637 / 8BC638 / 2A5746, w04b 8BC656
+            ++g_fh_cls_logs;
+            logf("p2floorhatch: trap %06X (name %06X) in %s: %s%s%s%s without the rest of a floor hatch: not run for P2", hash, name, area,
+                 s.lid ? "lid mesg 6 " : "", s.wallmsg ? "wall mesg " : "", s.alias ? "alias-table edits " : "", s.pos1 ? "player mesg 1 " : "");
+        }
+        return;
+    }
+    if (!s.mark) return;
     uint64_t key = trap_key(t);
     const SelfClass* sc = nullptr;
     for (auto& c : g_self_cls) if (c.trap == reinterpret_cast<uint64_t>(t) && c.key == key) sc = &c;
@@ -6184,10 +6300,24 @@ void act_classify(const unsigned char* t, TrapInfo* e, uint32_t hash, uint32_t n
         if (g_self_cls.size() >= kSelfMax) { logf("p2hang: trap %06X: too many self-effect / action traps this epoch: not enabled", hash); return; }
         SelfClass c{reinterpret_cast<uint64_t>(t), key, hash, name, s.wr, {}};
         c.action = true;
+        if (floor) {   // p2floorhatch: the hatch flag stays one world value; the lid / wall messages go on as they are
+            c.floor = true; c.shared = c.wr; c.wr.clear();
+            c.names = s.wn; std::sort(c.names.begin(), c.names.end()); c.names.erase(std::unique(c.names.begin(), c.names.end()), c.names.end());
+            for (uint32_t m : s.wn) if (gcl_anim_name(m)) { c.lid = m; break; }
+        }
         g_self_cls.push_back(std::move(c));
         sc = &g_self_cls.back();
         ++g_act_classes;
         if (s.ladder) ++g_act_ladders;
+        if (sc->floor) ++g_fh_classes;
+        if (sc->floor && g_fh_cls_logs < 40) {
+            ++g_fh_cls_logs;
+            char ns[96] = {}, ws[96] = {}; size_t nl = 0, wl = 0;
+            for (uint32_t m : sc->names) if (nl + 8 < sizeof ns) nl += std::snprintf(ns + nl, sizeof ns - nl, " %06X", m);
+            for (uint32_t c2 : sc->shared) if (wl + 10 < sizeof ws) wl += std::snprintf(ws + wl, sizeof ws - wl, " %08X", c2);
+            logf("p2floorhatch: trap %06X (name %06X) in %s is a floor hatch (lid %06X; names:%s; shared:%s): P2 runs it for itself", hash, name, area,
+                 sc->lid, ns[0] ? ns : " none", ws[0] ? ws : " none");
+        }
         for (uint32_t v : sc->wr) if (std::find(g_p2_act_wr.begin(), g_p2_act_wr.end(), v) == g_p2_act_wr.end()) g_p2_act_wr.push_back(v);
         if (g_act_logs < 60) {
             ++g_act_logs;
@@ -6680,6 +6810,7 @@ const SelfClass* self_for_p2(uint64_t trap, uint64_t zs) {
     if (name == 0x14C9 || !trap_for(trap, *reinterpret_cast<uint32_t*>(zs + 0x10))) return nullptr;
     TrapInfo* i = trap_info(trap);
     if (!i || i->self != 2 || !i->sc) return nullptr;
+    if (i->sc->floor && !g_p2_floor_hatch) return nullptr;
     return (i->sc->action ? g_p2_hang : g_selftrap) ? i->sc : nullptr;
 }
 // P2's values of the write-set variables in / out of the live areas (P2's first values: the epoch start's)
@@ -6695,6 +6826,95 @@ void self_vars_in(const std::vector<uint32_t>& wr, const VarBases& live) {
 }
 void self_vars_out(const std::vector<uint32_t>& wr, const VarBases& live) {
     for (uint32_t c : wr) { uint32_t v; if (var_get(live, c, &v)) g_p2_vars[c] = v; }
+}
+// ---- p2floorhatch: the guards (see "P2 uses the floor hatches") -------------------------------------
+// The uses ledger: a lid (mesg 6) or wall (mesg 1) message of a script run by P1 (P1's update, not a
+// relay) or forwarded from P2's floor-hatch run, by name, with its tick. Mod state from simulation
+// events only (the same on both copies); cleared at each epoch start.
+struct FhUse { uint32_t name, tick; uint8_t who; };   // who: 1 P1, 2 P2
+std::vector<FhUse> g_fh_uses;
+uint64_t g_fh_runs = 0, g_fh_used = 0, g_fh_opens = 0, g_fh_busy_drops = 0, g_fh_lid_drops = 0, g_fh_p1_msgs = 0, g_fh_p1_after = 0, g_fh_fwd = 0;
+uint64_t g_fh_ref_trap = 0; uint32_t g_fh_ref_tick = 0;   // the last refused trap and tick (one count and log per streak)
+uint32_t g_fh_last_trap = 0, g_fh_last_tick = 0;          // P2's last use (bridge)
+uint32_t g_fh_after_tick = 0xFFFFFFFFu;                   // the tick of the last P1-after-P2 count (once per tick)
+uint32_t fh_now() { return g_ls_active ? g_ls_T : static_cast<uint32_t>(g_frames); }
+uint32_t fh_window() { return static_cast<uint32_t>(std::max(g_fh_busy, 1)); }
+void fh_note(uint32_t name, uint8_t who) {
+    uint32_t now = fh_now(), win = fh_window();
+    g_fh_uses.erase(std::remove_if(g_fh_uses.begin(), g_fh_uses.end(), [&](const FhUse& u) { return u.tick > now || now - u.tick >= win; }), g_fh_uses.end());
+    for (auto& u : g_fh_uses) if (u.name == name && u.who == who) { u.tick = now; return; }
+    if (g_fh_uses.size() < 64) g_fh_uses.push_back({name, now, who});
+}
+// ticks since `who` last used one of the names within the window (*name: which), or -1
+int64_t fh_since(const std::vector<uint32_t>& names, uint8_t who, uint32_t* name) {
+    uint32_t now = fh_now(), win = fh_window();
+    int64_t best = -1;
+    for (auto& u : g_fh_uses) {
+        if (u.who != who || u.tick > now || now - u.tick >= win || !std::binary_search(names.begin(), names.end(), u.name)) continue;
+        if (best < 0 || now - u.tick < best) { best = now - u.tick; if (name) *name = u.name; }
+    }
+    return best;
+}
+// the hatch flag (the class's first shared variable), or -1
+int64_t fh_flag(const SelfClass* sc) {
+    uint32_t v;
+    if (sc->shared.empty() || !var_get(var_live(), sc->shared[0], &v)) return -1;
+    return v;
+}
+// P1's message from a script run in P1's update (hooked_msgsend): a hatch lid / wall message is a use
+void fh_p1_msg(unsigned char* m) {
+    auto* w = *reinterpret_cast<int32_t**>(m + 8);
+    int n = *reinterpret_cast<int*>(m + 0x3C);
+    if (!w || n < 1 || (w[0] != 6 && w[0] != 1)) return;
+    uint32_t to = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
+    if (!(w[0] == 6 ? gcl_anim_name(to) : gcl_wall_name(to))) return;
+    ++g_fh_p1_msgs;
+    std::vector<uint32_t> one{to};
+    int64_t ago = fh_since(one, 2, nullptr);
+    if (ago >= 0) {   // P1's vanilla run is never refused: logged only (P1 may be forced onto P2's ladder)
+        uint32_t now = fh_now();
+        if (g_fh_after_tick != now) {
+            ++g_fh_p1_after;
+            if (g_fh_logs < 80) { ++g_fh_logs; logf("p2floorhatch: P1 uses the hatch of %06X %lld ticks after P2 (P1's run is not refused; tick %u)", to, static_cast<long long>(ago), now); }
+        }
+        g_fh_after_tick = now;
+    }
+    fh_note(to, 1);
+}
+// P2's floor-hatch run of trap (class sc, event e; P2's update, P2's globals loaded): refused?
+bool fh_refused(const SelfClass* sc, uint64_t trap, uint32_t e) {
+    int64_t flag = fh_flag(sc);
+    bool opens = flag != 1;   // the run would open the lid (flag 0, or not readable)
+    if (e == kEvStay && !opens) return false;   // the stay trap (from below) acts only on a closed lid
+    const char* why = nullptr; uint32_t name = 0; int64_t ago = fh_since(sc->names, 1, &name);
+    char pos[64] = {};
+    if (ago >= 0) why = "busy";
+    else if (opens) if (unsigned char* p1w = p1_work()) {
+        const float* p = reinterpret_cast<const float*>(p1w + 0x60);   // x +0, y +4, z +8
+        for (uint32_t m : sc->names) {
+            const WallBox* b = gcl_wall_box(m);
+            if (!b) continue;
+            // the hole's box widened by about a player's reach (a wrong refusal costs P2 one press; a miss drops P1)
+            constexpr float kOut = 400;
+            if (p[0] > b->x0 - kOut && p[0] < b->x1 + kOut && p[2] > b->z0 - kOut && p[2] < b->z1 + kOut && p[1] >= b->y0 && p[1] <= b->y1 + 500) {
+                why = "lid"; name = m;
+                std::snprintf(pos, sizeof pos, " at %.0f %.0f %.0f", p[0], p[1], p[2]);
+                break;
+            }
+        }
+    }
+    if (!why) return false;
+    uint32_t now = fh_now();
+    if (g_fh_ref_trap != trap || now - g_fh_ref_tick > 1) {   // a new streak (a press; a stay trap's ticks count once)
+        if (why[0] == 'b') ++g_fh_busy_drops; else ++g_fh_lid_drops;
+        if (g_fh_logs < 80) {
+            ++g_fh_logs;
+            if (why[0] == 'b') logf("p2floorhatch: P2's %06X (%s) refused: P1 used the hatch (%06X) %lld ticks ago (window %u; tick %u)", sc->hash, ev_name(e), name, static_cast<long long>(ago), fh_window(), now);
+            else logf("p2floorhatch: P2's %06X (%s) refused: it opens lid %06X while P1 stands on it (inside wall %06X's box%s; tick %u)", sc->hash, ev_name(e), sc->lid, name, pos, now);
+        }
+    }
+    g_fh_ref_trap = trap; g_fh_ref_tick = now;
+    return true;
 }
 // Runs fn (a trap, a callback, a self helper's update) as P2's self-effect run: P2's globals are
 // already loaded (P2's update or swap_in); the write-set variables hold P2's values meanwhile, the
@@ -6712,7 +6932,10 @@ template <class F> void self_run(const SelfClass* sc, F&& fn) {
     fn();
     g_p2_self = nullptr;
     self_vars_out(sc->wr, live);
+    std::vector<std::pair<uint32_t, uint32_t>> keep;   // p2floorhatch: the shared variables (the hatch flag) stay as the run left them
+    for (uint32_t c : sc->shared) { uint32_t v; if (var_get(live, c, &v)) keep.emplace_back(c, v); }
     for (int i = 0; i < 3; ++i) if (!save[i].empty()) std::memcpy(live.p[i] + from[i], save[i].data(), save[i].size());
+    for (auto& [c, v] : keep) var_set(live, c, v);   // a bit variable: only its bit (the ladder flag in its byte keeps its value)
     for (auto* a : all_actors()) {
         if (a == g_p2 || std::binary_search(before.begin(), before.end(), a) || g_p2h_orig.count(a)) continue;
         uint64_t upd; std::memcpy(&upd, a + 8, 8);
@@ -6775,6 +6998,7 @@ void self_epoch_reset() {
     }
     g_p2_vars.clear(); g_p2_self_cb = {}; g_p2_self_helpers.clear(); g_self_cls.clear();
     g_p2_act_wr.clear(); g_act_classes = 0; g_act_ladders = 0;
+    g_fh_classes = 0; g_fh_uses.clear(); g_fh_ref_trap = 0; g_fh_ref_tick = 0; g_fh_after_tick = 0xFFFFFFFFu;
     VarBases b = var_live();
     g_self_a0_have = b.n[0] && b.n[2];
     for (int i = 0; i < 3; ++i) g_self_a0[i].assign(b.p[i], b.p[i] + b.n[i]);
@@ -6796,6 +7020,14 @@ Value hang_value() {   // p2hang (ls.state "hang")
     v.set("ladderReleases", static_cast<double>(g_ladder_releases));   // P2 removed / killed mid-climb (p2_ladder_release)
     if (auto* q = g_p2 && !g_p2_swapped ? p2_saved_global(0x16E93CC) : nullptr)   // P2's ladder flag (bit 0: climbing, set by 0x549E04)
         v.set("p2LadderFlags", static_cast<double>(*reinterpret_cast<uint32_t*>(q)));
+    Value fh = Value::object();   // p2floorhatch (see "P2 uses the floor hatches")
+    fh.set("on", g_p2_floor_hatch); fh.set("busy", static_cast<double>(g_fh_busy)); fh.set("traps", static_cast<double>(g_fh_classes));
+    fh.set("runs", static_cast<double>(g_fh_runs)); fh.set("uses", static_cast<double>(g_fh_used)); fh.set("opens", static_cast<double>(g_fh_opens));
+    fh.set("forwarded", static_cast<double>(g_fh_fwd)); fh.set("busyDrops", static_cast<double>(g_fh_busy_drops)); fh.set("lidDrops", static_cast<double>(g_fh_lid_drops));
+    fh.set("p1Msgs", static_cast<double>(g_fh_p1_msgs)); fh.set("p1AfterP2", static_cast<double>(g_fh_p1_after));
+    char lt[16]; std::snprintf(lt, sizeof lt, "%06X", g_fh_last_trap);
+    fh.set("lastTrap", std::string(lt)); fh.set("lastTick", static_cast<double>(g_fh_last_tick)); fh.set("ledger", static_cast<double>(g_fh_uses.size()));
+    v.set("floorHatch", fh);
     return v;
 }
 // P2's action callback: 0x535220 (the player's action code, inside P2's update) clears the slot
@@ -6862,6 +7094,11 @@ void hooked_sparks(unsigned char* a) {
     swap_out();
 }
 void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
+    // rumble per player: a trap run for a player's zone state is that player's (its procs' vibration
+    // actors are tagged with it); a relayed trap is the team's (shared); other zone states keep the context
+    const unsigned char* rum_p1w = p1_work();
+    RumScope rum_scope(g_trap_relaying ? 0 : rum_p1w && zs == reinterpret_cast<uint64_t>(rum_p1w + 0x180) ? 1
+                       : g_p2 && zs == reinterpret_cast<uint64_t>(g_p2 + 0x180) ? 2 : -1);
     uint32_t e = static_cast<uint32_t>(ev & 0xFFFFFF);
     bool stay = e == kEvStay;
     if (!stay && g_trap_logs < 200 && !g_trap_relaying) {
@@ -6919,12 +7156,26 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     bool p2_pass = g_p2_updating && g_cam_twin && g_p2 && zs == reinterpret_cast<uint64_t>(g_p2 + 0x180);
     // selftrap: a self-effect trap P2 sets off runs for P2, with P2's globals and script values
     if (p2_pass) if (const SelfClass* sc = self_for_p2(trap, zs)) {
+        if (sc->floor && fh_refused(sc, trap, e)) return;   // p2floorhatch: P1 uses the hatch / stands on the lid (P2's press does nothing, as before)
         ++g_self_runs;
         if (sc->action) ++g_act_runs;
         if (g_self_logs < 80) { ++g_self_logs; logf("selftrap: P2 runs %06X (%s, tick %u)", sc->hash, ev_name(e), g_ls_T); }
         uint32_t prev = g_cur_trap; g_cur_trap = sc->hash;
+        uint64_t fwd0 = g_fh_fwd; int64_t flag0 = sc->floor ? fh_flag(sc) : -1;
         self_run(sc, [&] { g_traprun_hook.call<void>(trap, zs, ev, arg); });
         g_cur_trap = prev;
+        if (sc->floor) {   // p2floorhatch: one line per use (a run that sent something)
+            ++g_fh_runs;
+            if (g_fh_fwd != fwd0) {
+                int64_t flag1 = fh_flag(sc);
+                ++g_fh_used; g_fh_last_trap = sc->hash; g_fh_last_tick = fh_now();
+                if (flag0 == 0 && flag1 == 1) ++g_fh_opens;
+                const float* p = reinterpret_cast<const float*>(g_p2 + 0x60);
+                if (g_fh_logs < 80) { ++g_fh_logs; logf("p2floorhatch: P2 uses %06X (%s): lid %06X %s, flag %lld -> %lld, %llu messages, P2 at %.0f %.0f %.0f (tick %u)", sc->hash, ev_name(e), sc->lid,
+                                                         flag0 == 0 && flag1 == 1 ? "opened" : "already open", static_cast<long long>(flag0), static_cast<long long>(flag1),
+                                                         static_cast<unsigned long long>(g_fh_fwd - fwd0), p[0], p[1], p[2], g_ls_T); }
+            }
+        }
         return;   // not the team's (team relay)
     }
     if (!(g_p2_updating && g_cam_twin && g_trap_sandbox)) {
@@ -7335,11 +7586,30 @@ bool g_hatch_snapped = false;
 unsigned char* hatch_rec() { return g_base + 0x16E9270; }
 int32_t hatch_rec_door(const unsigned char* r) { int32_t d; std::memcpy(&d, r + 0x1C, 4); return d; }
 uint32_t hatch_rec_word(const unsigned char* r, int off) { uint32_t v; std::memcpy(&v, r + off, 4); return v; }
+int g_hatch_pend_logs = 0;   // the "queued behind a pending record" lines (a log budget: no decision reads it)
+bool hatch_rec_pending(const unsigned char* r);
 // Epoch start and session end (next to door_reset): the stamps, the queue and the counts start over on both copies.
-void hatch_reset() {
+// At the epoch start (epoch_start, both copies at the same point) the record's door field gets -1, whatever
+// it holds: the record is a .data static in the virtual-only tail (raw data ends at 0x98E000), so it is all
+// zeros from the launch (door name 0) and no stage load resets it, while a copy that already played a hatch
+// holds -1 there (the door that took it wrote it). An epoch begins on a load (the work pointer changes;
+// g_ls_work is null at the session start), so any record then comes from the old world or from one copy's own
+// history: left as it is, a record naming a door of the new stage (B8BD1B is in Tanker w02a and in Plant w11a)
+// is taken on tick 0 by that copy's door only (a proc or a cancel the other copy never runs: a desync). With
+// -1 no door takes it and the bytes agree between a fresh copy and a played one. The log line says whether a
+// live door would have taken it (hatch_rec_pending): a diagnostic, no decision reads it.
+void hatch_reset(bool epoch_start = false) {
     g_hatch_sent[0] = g_hatch_sent[1] = HatchSent{};
     g_hatch_qn = 0; g_hatch_snapped = false;
     g_hatch_ticks = 0; g_hatch_upd[0] = g_hatch_upd[1] = 0;
+    if (epoch_start && g_p2_hatch) {
+        const unsigned char* rec = hatch_rec();
+        int32_t d = hatch_rec_door(rec);
+        if (d != -1)
+            logf("p2hatch: epoch %u start: record %X for hatch %06X cleared (%s): door field -> -1", g_ls_epoch, hatch_rec_word(rec, 0), d & 0xFFFFFF,
+                 hatch_rec_pending(rec) ? "a live door has that name" : "no live door has that name");
+        at<int32_t>(0x16E928C) = -1;
+    }
 }
 // The stage setup #ABFD5F is alive (an actor in the level-8 list with die 0x545AB0): the door table is
 // this stage's (its die frees the table and leaves the pointer and count behind).
@@ -7360,6 +7630,12 @@ unsigned char* hatch_by_name(int32_t name) {   // as 0x545EC0 looks it up
         if (t[i] && readable_span(t[i] + 0x1B8, 0x28) == 0x28 && *reinterpret_cast<int32_t*>(t[i] + 0x1B8) == name) return t[i];
     return nullptr;
 }
+// A record a door will still take: its door name is not -1 (a door that took it wrote -1) and a door of
+// this stage's live table has that name. A name no live door has is never taken: the launch-zero record
+// (door name 0), or one left by a stage that is gone. Only such a record holds the slot (P2's overwrite is
+// queued behind it, the queue waits for it); reads simulation state only (the level-8 list, the door
+// table, the record), so both copies decide alike.
+bool hatch_rec_pending(const unsigned char* r) { int32_t d = hatch_rec_door(r); return d != -1 && hatch_by_name(d) != nullptr; }
 // The door this player's push action works on, or -1 (the callback 0x5465E0 is set by the handler and
 // cleared by the action's end 0x544AE0).
 int32_t hatch_pushing(const unsigned char* w) {
@@ -7394,8 +7670,9 @@ void hatch_queue_push(const unsigned char* r, const char* why) {
     current_area(e.area);
     if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X record %X queued: %s (tick %u)", hatch_rec_door(r) & 0xFFFFFF, hatch_rec_word(r, 0), why, g_ls_T); }
 }
-// A free record slot takes the oldest queued record; one whose area changed or door is gone is dropped,
-// and one that waited 120 ticks for a busy slot too.
+// A free record slot (not hatch_rec_pending) takes the oldest queued record; one whose area changed or door
+// is gone is dropped, and one that waited 120 ticks for a busy slot too. Called after every update of P1
+// and of P2 (busy slot or not), so the 120-tick limit runs.
 void hatch_queue_drain() {
     while (g_hatch_qn > 0) {
         HatchRec& e = g_hatch_q[0];
@@ -7406,10 +7683,11 @@ void hatch_queue_drain() {
             hatch_queue_pop();
             continue;
         }
-        if (hatch_rec_door(hatch_rec()) != -1) {
+        if (hatch_rec_pending(hatch_rec())) {
             if (g_hatch_ticks - e.since > 120) {
                 ++g_hatch_lost;
-                logf("p2hatch: queued record %X for hatch %06X dropped: the record stayed busy (tick %u)", hatch_rec_word(e.r, 0), door & 0xFFFFFF, g_ls_T);
+                logf("p2hatch: queued record %X for hatch %06X dropped: the record stayed busy (record %X for hatch %06X, sender %06X, tick %u)", hatch_rec_word(e.r, 0), door & 0xFFFFFF,
+                     hatch_rec_word(hatch_rec(), 0), hatch_rec_door(hatch_rec()) & 0xFFFFFF, hatch_rec_word(hatch_rec(), 4) & 0xFFFFFF, g_ls_T);
                 hatch_queue_pop();
             }
             return;
@@ -7499,14 +7777,21 @@ void hatch_after_p2_update(unsigned char* p1w) {
                 ++g_hatch_renames;
                 if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X event %X from P2 (sender -> P1's %06X, tick %u)", door & 0xFFFFFF, type, *reinterpret_cast<uint32_t*>(p1w + 0xB0) & 0xFFFFFF, g_ls_T); }
             }
-            if (hatch_rec_door(g_hatch_snap) != -1) {
+            if (hatch_rec_pending(g_hatch_snap)) {
+                if (g_hatch_pend_logs < 40) {
+                    ++g_hatch_pend_logs;
+                    const unsigned char* pd = hatch_by_name(hatch_rec_door(g_hatch_snap));
+                    logf("p2hatch: P2's record %X for hatch %06X queued behind a pending record %X for hatch %06X (sender %06X, that door's state %X, queue %d, tick %u)",
+                         type, door & 0xFFFFFF, hatch_rec_word(g_hatch_snap, 0), hatch_rec_door(g_hatch_snap) & 0xFFFFFF, hatch_rec_word(g_hatch_snap, 4) & 0xFFFFFF,
+                         pd ? *reinterpret_cast<const uint32_t*>(pd + 0x1BC) : 0xFFFFFFFFu, g_hatch_qn, g_ls_T);
+                }
                 hatch_queue_push(rec, "P2's update overwrote a pending record");
                 std::memcpy(rec, g_hatch_snap, 32);
                 ++g_hatch_requeued;
             }
         }
     }
-    if (hatch_rec_door(rec) == -1) hatch_queue_drain();
+    hatch_queue_drain();   // tests the slot itself (hatch_rec_pending)
 }
 // P2 removed or killed mid-push (next to p2_ladder_release): the cancel its interrupt callback 0x5465E0
 // sends (type 3, 0xB for the locked wheel 0x546D80, sender P2's control name, +0x18 1 for 0xB), queued:
@@ -7542,7 +7827,7 @@ void hatch_after_p1_update(unsigned char* p1w) {
         ++g_hatch_strays;
         if (g_hatch_logs < 60) { ++g_hatch_logs; logf("p2hatch: hatch %06X cancel from P1 dropped: P2 pushes it (tick %u)", door & 0xFFFFFF, g_ls_T); }
     }
-    if (hatch_rec_door(rec) == -1) hatch_queue_drain();
+    hatch_queue_drain();   // tests the slot itself (hatch_rec_pending)
 }
 // ls.state "hatch": the setting, counters, each player's pushed door and the stage's door table.
 Value hatch_value() {
@@ -7560,6 +7845,8 @@ Value hatch_value() {
     v.set("p1Pushing", door_str(hatch_pushing(g_p2_swapped ? nullptr : p1_work())));
     v.set("p2Pushing", door_str(hatch_pushing(g_p2)));
     v.set("record", door_str(at<int32_t>(0x16E928C)));
+    v.set("recordType", static_cast<double>(hatch_rec_word(hatch_rec(), 0)));
+    v.set("recordPending", hatch_rec_pending(hatch_rec()));   // a live door will still take it (else the slot is free)
     Value list = Value::array();
     if (hatch_stage_live()) {
         int n = at<int32_t>(0x16E9260);
@@ -7589,12 +7876,18 @@ int64_t hooked_msgsend(unsigned char* m) {
             auto* w = *reinterpret_cast<int32_t**>(m + 8);
             int n = *reinterpret_cast<int*>(m + 0x3C);
             if (g_self_logs < 80) { ++g_self_logs; logf("selftrap: %06X: mesg to the player -> P2's %06X (words %X %X, tick %u)", g_p2_self->hash, g_p2_ctrl_name & 0xFFFFFF, w && n > 0 ? w[0] : -1, w && n > 1 ? w[1] : -1, g_ls_T); }
+            if (g_p2_self->floor) ++g_fh_fwd;
         } else if (!std::binary_search(g_p2_self->names.begin(), g_p2_self->names.end(), to)) {
             ++g_self_dropped;
             note_blocked(0x3000000 | to, 0);
             return 0;
+        } else if (g_p2_self->floor) {   // p2floorhatch: the lid / wall message goes to the world as it is
+            ++g_fh_fwd; fh_note(to, 2);
         }
     }
+    // p2floorhatch: P1's lid / wall messages (any script of P1's update) are uses of that hatch (the busy guard)
+    if (g_p2_floor_hatch && g_p2 && !g_p2_updating && !g_p2_self && !g_trap_relaying && !g_p2h_active && __builtin_return_address(0) == g_base + 0x07EA6D)
+        fh_p1_msg(m);
     if (g_p2_trap_wild && g_p2_updating && __builtin_return_address(0) == g_base + 0x07EA6D) {
         int64_t r = door_msg_filter(m);
         if (r != -2) return r;
@@ -9317,12 +9610,202 @@ uint64_t hooked_hrwash(uint64_t a, uint64_t b, uint64_t c) {   // 0x3B1780(A, B,
         auto* bb = reinterpret_cast<unsigned char*>(b);
         p2 = hr_toucher(bb == w + 0x250 || bb == w + 0x340 ? reinterpret_cast<unsigned char*>(a) : bb) == 2;
     }
-    if (!p2) return g_hrwash_hook.call<uint64_t>(a, b, c);
+    if (!p2) { RumScope rs(1); return g_hrwash_hook.call<uint64_t>(a, b, c); }   // rumble per player: the wash's 0x60 (0x3B1845) acts on P1's globals here: P1's
+    RumScope rs(2);   // rumble: P2's (g_boss_x says so too)
     ++g_bn_hr_wash;
     boss_view_in(false, BX_LIFE);
     uint64_t r = g_hrwash_hook.call<uint64_t>(a, b, c);
     boss_view_out(false);
     return r;
+}
+// ---- rumble per player (config "rumble 0|1", default 1; this copy, output only) -----------------------
+// Pad rumble reached both players: each PC's controller vibrated for the other player's events too. The
+// device output is Steam Input: 0xB0F50(cl = small on/off, dl = big 0..255) ends in ISteamInput
+// TriggerVibration (vtable +0xF0) for the one controller handle [0x16882C8]; its only caller 0xACC92
+// is in the pad device read 0xAC760 (port 0 only, cmp ebx,1 at 0xACCD0), which turns the per-port
+// output bytes into motor values: [0x167D880+port] the small motor's countdown, [0x167D884+port] the big
+// level (cleared each frame); the last values sent are [0x167D888 + 2*port] / [0x167D889 + 2*port]. Pad 0
+// is each copy's own controller. Those bytes are written only by 0xAC0F0 / 0xAC100, from the consumer
+// 0x6A160 (game-control update, once a tick at 0x69E74): per port it sums the request arrays, set A
+// 0x1540060 (small) / 0x1540070 (big) unless bit 12 of [0x154004C]|[0x1540048], set B 0x1540090 /
+// 0x15400A0 unless bit 13, hands the sums on (0x6A207 / 0x6A214) and clears the arrays (0x6A219..). The
+// requests come through the adders 0x6AF00 (A small), 0x6AF10 (A big), 0x6AEE0 (B small), 0x6AEF0
+// (B big), every caller with port 0 (the vibration actor update 0x6E960, demo code 0x1C28BD, the rumble
+// actor 0x26B910, the explosions 0x2AAE50 / 0x6F3A10 / 0x6F635E), and four direct port-0 stores:
+// 0x1D2412 and 0x1E0B26 (small = 1), 0x1E0B36 (big = [actor+0x58], the 0x1E0B20 actor) and 0x3B1845
+// (big = 0x60, the Harrier's jet wash 0x3B1780). Lockstep runs the same simulation on both copies, so
+// every request went to both controllers. Nothing in the simulation reads the arrays or the output
+// bytes (every reference is in 0x6A160, 0xAC0F0, 0xAC100, 0xAC760, the adders, the stores above and the
+// clear at 0x69F06), and the desync hash covers neither.
+// Fix: the adders and the stores are mirrored per owner (0 shared / world, 1 P1, 2 P2) in mod state;
+// at 0x6A1FC (ecx = small sum, esi = big sum, eax = the gate bits, ebp = port) the other player's share
+// is taken off before the sums become the output bytes. The host keeps P1's and the world's, the guest
+// P2's and the world's. The game's arrays are untouched: only ecx / esi at 0x6A1FC differ per copy, and
+// so 0x167D880..0x167D88D (whitelist them in raw .data compares). The owner of a request: a RumScope
+// (a trap run for a player's zone state, a vibration actor's update by the context it was made in, the
+// jet wash), else P2's globals live (P2's update, helpers, exchanges, self runs, boss exchanges) = 2,
+// P1's update = 1, else shared. Vibration actors (update 0x6E960; made by 0x6F120 (script chara
+// #68CB9C), 0x6EC60, 0x6EDB0 / 0x6EDA0 and 0x6EFB0) are tagged with their creator's owner at the
+// generic actor init 0xA9460 (rdx = 0x6E960); past 256 tags the ones whose actor is no longer a live
+// vibration actor go (a live one's tag never does before an epoch start). A store overwrites the slot:
+// the value is its owner's, or shared once two owners stored it in one consumption (both players in
+// the jet wash keep it). A store missed or a mirror left stale only overstates the other player's
+// share (output drops); a reset (rum_reset: an epoch start, P2 gone) while the game's arrays still
+// hold this tick's requests lets the other player's share through for that one consumption. Not
+// covered (stay shared, as before):
+// P2's script vibration (0x6F120 is dropped from P2's self runs, sandboxed in P2's pass), explosion
+// distance per player (the game scales by the main camera eye [0x1552350], P1's view).
+bool g_rumble_split = true;                  // config "rumble" (this copy): 0 = every request rumbles here, as before
+struct RumAcc { int64_t as = 0, ab = 0, bs = 0, bb = 0; };   // set A small / big, set B small / big (port 0)
+RumAcc g_rum[3];                             // per owner: requests since 0x6A160 last consumed them
+int8_t g_rum_st[2] = {-1, -1};               // the stored fields (A small, A big): who stored them since then (-1 none)
+std::unordered_map<unsigned char*, uint8_t> g_rum_actor;   // vibration actor -> owner at its creation
+bool g_rum_hooked = false;                   // the adders, stores and the consumer are all hooked
+bool g_rum_tagging = false;                  // the vibration actor init / update hooks too
+uint64_t g_rum_n[3] = {}, g_rum_cut = 0, g_rum_consumed = 0, g_rum_tagged[3] = {}, g_rum_test_n = 0;
+uint64_t g_rum_ep_n[3] = {}, g_rum_ep_cut = 0;   // this epoch (logged at the next epoch start)
+int g_rum_logs = 0, g_rum_cut_logs = 0;
+struct RumOut { int32_t in_s = 0, in_b = 0, out_s = 0, out_b = 0; uint32_t tick = 0; };
+RumOut g_rum_last, g_rum_last_nz;            // the last consumption at port 0, and the last one with any input
+struct RumTest { int owner = 0, big = 0, small = 0, ticks = 0; };
+RumTest g_rum_test;                          // bridge rumble.test (test knob)
+SafetyHookMid g_rum_add_mid[4], g_rum_set_mid[4], g_rum_out_mid, g_rum_init_mid;
+SafetyHookInline g_vibact_hook;
+const char* const kRumOwner[3] = {"shared", "P1", "P2"};
+uint8_t rum_owner() {
+    if (g_rum_force & 0x80) return g_rum_force & 3;
+    if (g_p2_updating || g_p2h_active || g_p2_swapped || g_p2_self || g_boss_x) return 2;   // P2's globals are live
+    if (g_p1_updating) return 1;
+    return 0;
+}
+bool rum_split_now() { return g_rumble_split && g_rum_hooked && g_ls_role && g_ls_active && g_p2; }
+void rum_note(const char* what, uint8_t o, int64_t v) {
+    ++g_rum_n[o]; ++g_rum_ep_n[o];
+    if (g_rum_logs < 12) {
+        ++g_rum_logs;
+        logf("rumble: request %s %lld owner %s (epoch %u tick %u)", what, static_cast<long long>(v), kRumOwner[o], g_ls_epoch, g_ls_T);
+    }
+}
+// 0x6AF00 (F 0) / 0x6AF10 (1) / 0x6AEE0 (2) / 0x6AEF0 (3) entries: ecx = port, edx = value
+template <int F> void rum_add_mid(SafetyHookContext& c) {
+    if (static_cast<int32_t>(c.rcx) != 0) return;   // port 1: never requested on PC, never output
+    uint8_t o = rum_owner();
+    int64_t v = static_cast<int32_t>(c.rdx);
+    RumAcc& r = g_rum[o];
+    (F == 0 ? r.as : F == 1 ? r.ab : F == 2 ? r.bs : r.bb) += v;
+    rum_note(F == 0 ? "A small" : F == 1 ? "A big" : F == 2 ? "B small" : "B big", o, v);
+}
+// the direct stores overwrite port 0's slot: every owner's share of it goes, the value is the storing
+// owner's; stored by a second owner since the last consumption (both players in the jet wash in one
+// tick, in either order), it is shared until consumed
+void rum_store(int64_t RumAcc::*f, int64_t v, const char* what) {
+    uint8_t o = rum_owner();
+    int8_t& st = g_rum_st[f == &RumAcc::as ? 0 : 1];
+    if (st >= 0 && st != o) o = 0;
+    st = static_cast<int8_t>(o);
+    for (auto& r : g_rum) r.*f = 0;
+    g_rum[o].*f = v;
+    rum_note(what, o, v);
+}
+void rum_set_small_mid(SafetyHookContext&) { rum_store(&RumAcc::as, 1, "A small = 1"); }                                   // 0x1D2412, 0x1E0B26
+void rum_set_big_mid(SafetyHookContext&) { rum_store(&RumAcc::ab, 0x60, "A big = 0x60"); }                                  // 0x3B1845
+void rum_set_big_eax_mid(SafetyHookContext& c) { rum_store(&RumAcc::ab, static_cast<int32_t>(c.rax), "A big = eax"); }    // 0x1E0B36
+// 0x6A1FC in 0x6A160's port loop: test ecx,ecx; jle; mov edx,1. ecx = small sum, esi = big sum (both gated),
+// eax = [0x154004C]|[0x1540048], ebp = port. Only ecx / esi change (this copy's motor values).
+void rum_out_mid(SafetyHookContext& c) {
+    if (static_cast<uint32_t>(c.rbp) != 0) return;   // port 1 (its arrays are never written on PC)
+    ++g_rum_consumed;
+    const int32_t s0 = static_cast<int32_t>(c.rcx), b0 = static_cast<int32_t>(c.rsi);
+    int32_t s = s0, b = b0;
+    if (rum_split_now()) {
+        const RumAcc& x = g_rum[g_ls_role == 1 ? 2 : 1];   // the other player's requests
+        const uint32_t bits = static_cast<uint32_t>(c.rax);
+        const bool a_on = !(bits & 0x1000), b_on = !(bits & 0x2000);
+        int64_t os = std::max<int64_t>(0, (a_on ? x.as : 0) + (b_on ? x.bs : 0));
+        int64_t ob = std::max<int64_t>(0, (a_on ? x.ab : 0) + (b_on ? x.bb : 0));
+        if (s0 > 0 && os > 0) s = static_cast<int32_t>(std::max<int64_t>(0, s0 - os));
+        if (b0 > 0 && ob > 0) b = static_cast<int32_t>(std::max<int64_t>(0, b0 - ob));
+        if (s != s0 || b != b0) {
+            ++g_rum_cut; ++g_rum_ep_cut;
+            if (g_rum_cut_logs < 12) {
+                ++g_rum_cut_logs;
+                logf("rumble: the other player's share left out here: small %d -> %d, big %d -> %d (epoch %u tick %u)", s0, s, b0, b, g_ls_epoch, g_ls_T);
+            }
+            c.rcx = static_cast<uint32_t>(s);
+            c.rsi = static_cast<uint32_t>(b);
+        }
+    }
+    g_rum_last = RumOut{s0, b0, s, b, g_ls_T};
+    if (s0 > 0 || b0 > 0) g_rum_last_nz = g_rum_last;
+    for (auto& r : g_rum) r = {};   // the game clears its arrays right after (0x6A219..0x6A233)
+    g_rum_st[0] = g_rum_st[1] = -1;
+}
+// 0xA9460 (generic actor init, leaf): mov [rcx+8],rdx (update); mov [rcx+0x20],r8 (die); ret
+void rum_init_mid(SafetyHookContext& c) {
+    if (c.rdx != reinterpret_cast<uintptr_t>(g_base + 0x06E960) || !c.rcx) return;   // vibration actors only
+    if (g_rum_actor.size() > 256) {   // at most 16 live ([0x1540790]); only dead ones go, a live one keeps its tag
+        std::vector<unsigned char*> live = all_actors();
+        std::sort(live.begin(), live.end());
+        for (auto it = g_rum_actor.begin(); it != g_rum_actor.end();) {
+            unsigned char* a = it->first;
+            bool keep = std::binary_search(live.begin(), live.end(), a) &&
+                        *reinterpret_cast<uint64_t*>(a + 8) == reinterpret_cast<uint64_t>(g_base + 0x06E960);   // still a vibration actor
+            it = keep ? std::next(it) : g_rum_actor.erase(it);
+        }
+    }
+    uint8_t o = rum_owner();
+    g_rum_actor[reinterpret_cast<unsigned char*>(c.rcx)] = o;
+    ++g_rum_tagged[o];
+}
+void hooked_vibact(unsigned char* a) {   // 0x6E960, the vibration actor's update
+    auto it = g_rum_actor.find(a);
+    RumScope rs(it == g_rum_actor.end() ? 0 : it->second);   // untagged: shared
+    g_vibact_hook.call<void>(a);
+}
+// test knob (bridge rumble.test): requests through the game's own adders at the start of the next ticks,
+// as the given owner. The arrays are output only, so this copy alone may run it.
+void rum_test_tick() {
+    if (g_rum_test.ticks <= 0 || !g_rum_hooked) return;
+    --g_rum_test.ticks; ++g_rum_test_n;
+    RumScope rs(std::clamp(g_rum_test.owner, 0, 2));
+    using AddFn = void (*)(int, int);
+    if (g_rum_test.small) reinterpret_cast<AddFn>(g_base + 0x06AF00)(0, g_rum_test.small);
+    if (g_rum_test.big) reinterpret_cast<AddFn>(g_base + 0x06AF10)(0, g_rum_test.big);
+}
+void rum_reset(bool epoch) {   // pending shares; at an epoch start also the actor tags and the logs
+    for (auto& r : g_rum) r = {};   // the game's arrays may still hold this tick's: see "rumble per player"
+    // g_rum_st stays: it follows the game's slots, which only the consumption clears
+    if (!epoch) {   // P2 removed: its actors' tags go (the split is off without P2)
+        for (auto it = g_rum_actor.begin(); it != g_rum_actor.end();) it = it->second == 2 ? g_rum_actor.erase(it) : std::next(it);
+        return;
+    }
+    if (g_rum_ep_n[0] || g_rum_ep_n[1] || g_rum_ep_n[2])
+        logf("rumble: last epoch's requests shared %llu, P1 %llu, P2 %llu; the other player's share left out %llu times (split %s)",
+             static_cast<unsigned long long>(g_rum_ep_n[0]), static_cast<unsigned long long>(g_rum_ep_n[1]), static_cast<unsigned long long>(g_rum_ep_n[2]),
+             static_cast<unsigned long long>(g_rum_ep_cut), g_rumble_split && g_rum_hooked ? "on" : "off");
+    for (auto& n : g_rum_ep_n) n = 0;
+    g_rum_ep_cut = 0; g_rum_logs = 0; g_rum_cut_logs = 0;
+    g_rum_actor.clear();
+    g_rum_test = RumTest{};
+}
+Value rumble_value() {   // ls.state "rumble"
+    Value v = Value::object();
+    auto arr3 = [](const uint64_t (&a)[3]) { Value x = Value::array(); for (uint64_t n : a) x.push(Value(static_cast<double>(n))); return x; };
+    v.set("on", g_rumble_split); v.set("hooked", g_rum_hooked); v.set("tagging", g_rum_tagging); v.set("split", rum_split_now());
+    v.set("requests", arr3(g_rum_n)); v.set("tagged", arr3(g_rum_tagged));   // [shared, P1, P2]
+    v.set("cut", static_cast<double>(g_rum_cut)); v.set("consumed", static_cast<double>(g_rum_consumed)); v.set("actors", static_cast<double>(g_rum_actor.size()));
+    auto out = [](const RumOut& o) {
+        Value x = Value::object();
+        x.set("smallIn", static_cast<double>(o.in_s)); x.set("bigIn", static_cast<double>(o.in_b));
+        x.set("small", static_cast<double>(o.out_s)); x.set("big", static_cast<double>(o.out_b)); x.set("tick", static_cast<double>(o.tick));
+        return x;
+    };
+    v.set("last", out(g_rum_last)); v.set("lastActive", out(g_rum_last_nz));
+    Value m = Value::array();   // the last motor values 0xAC760 sent to 0xB0F50 (small on/off, big 0..255)
+    m.push(Value(static_cast<double>(at<uint8_t>(0x167D888)))); m.push(Value(static_cast<double>(at<uint8_t>(0x167D889))));
+    v.set("motor", m);
+    v.set("testTicks", static_cast<double>(g_rum_test.ticks)); v.set("testRuns", static_cast<double>(g_rum_test_n));
+    return v;
 }
 // The rocket impact gates (see "Harrier"): G 1 = 0x3C4C97 (the ray to the foot position), 2 = 0x3C4EBA (that
 // ray, then the one to the bone)
@@ -12215,6 +12698,14 @@ void register_methods(coopbridge::Server& s) {
         g_cam_follow_p2 = p.get("p2").asBool(true);
         Value v = Value::object(); v.set("followP2", g_cam_follow_p2); return v;
     });
+    s.Register("rumble.test", [](const Value& p) {   // test knob {owner 0|1|2, big, small, ticks}: rumble requests through the game's adders on this copy (output only)
+        g_rum_test.owner = std::clamp(static_cast<int>(p.get("owner").asNumber(0)), 0, 2);
+        g_rum_test.big = std::clamp(static_cast<int>(p.get("big").asNumber(0)), 0, 255);
+        g_rum_test.small = std::clamp(static_cast<int>(p.get("small").asNumber(0)), 0, 1);
+        g_rum_test.ticks = g_rum_hooked ? std::clamp(static_cast<int>(p.get("ticks").asNumber(60)), 0, 3600) : 0;
+        logf("rumble: test %d ticks as %s, big %d, small %d%s", g_rum_test.ticks, kRumOwner[g_rum_test.owner], g_rum_test.big, g_rum_test.small, g_rum_hooked ? "" : " (not hooked: nothing)");
+        Value v = Value::object(); v.set("ticks", static_cast<double>(g_rum_test.ticks)); v.set("hooked", g_rum_hooked); return v;
+    });
     s.Register("ls.holdtest", [](const Value& p) {   // {pct, max}: hold random ticks for 1..max frames
         extern int g_holdtest_pct, g_holdtest_max;
         g_holdtest_pct = std::clamp(static_cast<int>(p.get("pct").asNumber(0)), 0, 100);
@@ -12531,6 +13022,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "traprelay %d", &v) == 1) g_trap_relay_on = v != 0;
         else if (std::sscanf(line, "selftrap %d", &v) == 1) g_selftrap = v != 0;
         else if (std::sscanf(line, "hangms %d", &v) == 1) { extern ULONGLONG g_hang_ms; g_hang_ms = static_cast<ULONGLONG>(std::max(500, v)); }   // this copy: the hang log's threshold (default 4000)
+        else if (std::sscanf(line, "camtab %d", &v) == 1) g_camtab_cfg = v != 0;   // this copy: 0 = the game's own 32-entry camera table (see "camtab")
+        else if (std::sscanf(line, "rumble %d", &v) == 1) g_rumble_split = v != 0;   // this copy (output only): 0 = the other player's rumble too, as before (see "rumble per player")
         else if (std::sscanf(line, "fpvpredict %d", &v) == 1) { extern bool g_fpp_on; g_fpp_on = v != 0; }   // this copy (drawing only): the guest's first-person view turns with its not yet applied input (see "first-person look prediction")
         else if (std::sscanf(line, "fpvarmsfit %d", &v) == 1) { extern bool g_fpv_arms_fit; g_fpv_arms_fit = v != 0; }   // this copy (drawing only): fpvarms keeps the look's bone lengths
         else if (float fs = 0; std::sscanf(line, "fpvarmsscale %f", &fs) == 1) { extern float g_fpv_arms_scale; g_fpv_arms_scale = std::clamp(fs, 0.2f, 2.0f); }   // this copy: fpvarms arm size
@@ -12551,6 +13044,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "padgate %d", &v) == 1) { extern bool g_pad_gate; g_pad_gate = v != 0; }   // shared setting (the host's wins): the pad update runs on every lockstep tick, an unfocused copy sends neutral input (see padgate; default 1)
         else if (std::sscanf(line, "analogagree %d", &v) == 1) { extern bool g_analog_agree; g_analog_agree = v != 0; }   // shared setting: [0x17DF840] from the host's [0x85293C] under lockstep (see analogmode; default 1)
         else if (std::sscanf(line, "voicesync %d", &v) == 1) { extern bool g_voice_sync; g_voice_sync = v != 0; }   // shared setting: the voice child's audio reads from the host's sample (see voicesync; default 1)
+        else if (std::sscanf(line, "videosync %d", &v) == 1) { extern bool g_video_sync; g_video_sync = v != 0; }   // shared setting: the voice stream's video child acts on the host's video status (see videosync; default 1)
+        else if (std::sscanf(line, "videoeos %d", &v) == 1) { extern int g_video_eos; g_video_eos = std::max(v, 0); }   // per copy, test only (NOT shared): this copy's own video status reads 7 from N ticks after a child's first 5 (see videosync; default 0 = off)
         else if (std::sscanf(line, "optagree %d", &v) == 1) { extern bool g_opt_agree; g_opt_agree = v != 0; }   // shared setting: the guest takes the host's state block +8 bit 0x8000 (see optagree; default 1)
         else if (std::sscanf(line, "voicewma %d", &v) == 1) { extern bool g_voice_wma; g_voice_wma = v != 0; }   // shared setting: an xWMA voice line's queue position from each copy's own engine (see voicesync; default 1)
         else if (std::sscanf(line, "voiceown %d", &v) == 1) { extern bool g_voice_own; g_voice_own = v != 0; }   // shared setting: with different voice data on the two PCs (voicefmt) the voice child reads this copy's own engine (default 1)
@@ -12631,9 +13126,12 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "doorledger %d", &v) == 1) g_door_ledger = v != 0;       // shared (sim setting): card doors keep P2's enters and leaves paired by the door's own count
         else if (std::sscanf(line, "p2hang %d", &v) == 1) g_p2_hang = v != 0;               // shared (sim setting): P2 runs the player-action traps (railings, ledges, pipes) for itself
         else if (std::sscanf(line, "p2ladder %d", &v) == 1) g_p2_ladder = v != 0;           // shared (sim setting): P2 climbs the Tanker ladders (acts with p2hang)
+        else if (std::sscanf(line, "p2floorhatch %d", &v) == 1) g_p2_floor_hatch = v != 0;  // shared (sim setting): P2 opens and uses the Tanker hold floor hatches (acts with p2hang; see "P2 uses the floor hatches")
+        else if (std::sscanf(line, "floorhatchbusy %d", &v) == 1) g_fh_busy = std::clamp(v, 0, 3600);   // shared (sim setting): ticks P2's floor-hatch runs are refused after P1 used that hatch (0: the same tick only)
         else if (std::sscanf(line, "p2lift %d", &v) == 1) g_p2_lift = v != 0;               // shared (sim setting): elevators and the Strut lift wait for P2 / stay open for P2
         else if (std::sscanf(line, "irbeamp2 %d", &v) == 1) g_irbeam_p2 = std::clamp(v, 0, 2);   // shared (sim setting): P2 trips the IR beams (2: count and log only)
         else if (std::sscanf(line, "readwait %d", &v) == 1) g_read_wait = std::clamp(v, 0, 2);   // shared (sim setting): the codec's file-read waits finish on the same tick on both copies (2: log only)
+        else if (std::sscanf(line, "slotdelay %d", &v) == 1) { extern int g_slot_delay_ms; g_slot_delay_ms = std::clamp(v, 0, 10000); }   // this copy only (not shared), a test knob: the codec's load-slot polls answer busy for MS ms per wait (a slow disk; see hooked_slotwait)
         else if (std::sscanf(line, "nikmouse %d", &v) == 1) g_nik_mouse_on = v != 0;        // shared (sim setting): the Nikita mouse throttle goes through lockstep
         else if (std::sscanf(line, "mouselook %d", &v) == 1) g_ml_on = v != 0;              // shared (sim setting): each player's PC mouse look goes through lockstep (0: no mouse look in a session)
         else if (std::sscanf(line, "p2helpers %d", &v) == 1) g_p2_helpers = v != 0;
@@ -13045,7 +13543,7 @@ void autostart_pre_tick() {
 // own pad flags at +0x24 are kept). If the peer's input for T has not arrived, the game thread
 // waits for it. P2 is spawned on the same tick in both copies. After each tick both copies hash
 // all actors (minus the two clock actors) and compare hashes: the first mismatch is a desync.
-constexpr uint32_t kLsMagic = 0x374C324D;   // 'M2L7' (2: need fields; 3: need_in as tick + 1, delay1; 4: gd0_1, dl_*; 5: entry bytes 0xA..0xF = mouse block; 6: p2look; 7: voicesync vpos / vq in snd[], ch[] as bytes)
+constexpr uint32_t kLsMagic = 0x384C324D;   // 'M2L8' (2: need fields; 3: need_in as tick + 1, delay1; 4: gd0_1, dl_*; 5: entry bytes 0xA..0xF = mouse block; 6: p2look; 7: voicesync vpos / vq in snd[], ch[] as bytes; 8: videosync vid in snd[], the host's save count / stamp)
 constexpr int kRing = 512;
 constexpr size_t kIn = 0x24;                // pad entry input fields
 #pragma pack(push, 1)
@@ -13068,7 +13566,7 @@ struct LsPacket {
     unsigned char e[8][kIn];
     uint32_t snd_first;       // host: agreed sound state for ticks snd_first .. snd_first + snd_count - 1
     uint8_t snd_count, spad_[3];
-    struct SndWire { uint32_t block[16]; uint8_t ch[8]; uint32_t stream; int32_t vpos[2], vq[2]; } snd[8];   // SndSample on the wire (snd_pack / snd_unpack): ch[] as bytes; vpos / vq: voicesync (INT32_MIN in vq: not sampled)
+    struct SndWire { uint32_t block[16]; uint8_t ch[8]; uint32_t stream; int32_t vpos[2], vq[2]; int32_t vid; } snd[8];   // SndSample on the wire (snd_pack / snd_unpack): ch[] as bytes; vpos / vq: voicesync (INT32_MIN in vq: not sampled); vid: videosync (INT32_MIN: no video child)
     uint32_t my_T;            // the sender's current tick
     uint32_t need_in;         // the sender's first tick (>= max(T, this copy's delay)) without this copy's input, + 1 (0: none / not in an epoch; + 1 as tick 0 can be needed: host delay 0)
     uint32_t need_snd;        // guest: its first tick without the host's sound sample, + 1 (0: none / host)
@@ -13081,6 +13579,9 @@ struct LsPacket {
     uint8_t gpass1;           // guest: the mean cost of its last 60 passes in ms + 1 (dl_guest_pass1; 0: not sent), for the host's controller
     uint8_t p2look;           // the sender's g_ls_p2tag: P2's look this epoch builds P2 with (1 + look index; 0: not fixed yet; host: the guest adopts it before its tick 0)
     uint8_t dlpad_[1];
+    uint32_t sv_stamp;        // host: state block save stamp (+0x13C) at the start of this epoch (valid when sv_have; see g_ls_svcount)
+    uint16_t sv_count;        // host: state block save count (+0x136) at the start of this epoch
+    uint8_t sv_have, svpad_[1];
 };
 #pragma pack(pop)
 struct InSlot { uint32_t epoch, tick; bool have; unsigned char e[kIn]; };
@@ -13097,7 +13598,9 @@ struct FpSlot { uint32_t epoch, tick; bool have; uint32_t fp; };
 // tick (except the status word); the bits 0x05D740 sets when a sound starts are mirrored at once.
 // vpos / vq (voicesync, see there): the voice channels' play position 0x646450(ch) and queue position
 // 0x646480(ch) at the start of the tick, ch 0 and 1; vq[ch] = INT32_MIN: not sampled (channel not flagged).
-struct SndSample { uint32_t block[16]; uint32_t ch[8]; uint32_t stream; int32_t vpos[2], vq[2]; };
+// vid (videosync, see there): the status 0x230C0 answers for the current voice stream video child
+// [0x1541020] at the start of the tick; INT32_MIN: no child.
+struct SndSample { uint32_t block[16]; uint32_t ch[8]; uint32_t stream; int32_t vpos[2], vq[2]; int32_t vid; };
 // On the wire the channel states travel as bytes: the game writes only 0, 3, 4 and 6 to +0x24
 // (0x646413, 0x646624, 0x6466C3, 0x6468F3: every reference to 0x16EB030 in text.asm; VERIFIED). The host
 // keeps the byte it sends in its own sample too (ls_sound_tick), so the copies agree even if that ever changed.
@@ -13106,16 +13609,18 @@ inline void snd_pack(LsPacket::SndWire& w, const SndSample& s) {
     for (int i = 0; i < 8; ++i) w.ch[i] = static_cast<uint8_t>(s.ch[i]);
     w.stream = s.stream;
     for (int i = 0; i < 2; ++i) { w.vpos[i] = s.vpos[i]; w.vq[i] = s.vq[i]; }
+    w.vid = s.vid;
 }
 inline void snd_unpack(SndSample& s, const LsPacket::SndWire& w) {
     std::memcpy(s.block, w.block, sizeof s.block);
     for (int i = 0; i < 8; ++i) s.ch[i] = w.ch[i];
     s.stream = w.stream;
     for (int i = 0; i < 2; ++i) { s.vpos[i] = w.vpos[i]; s.vq[i] = w.vq[i]; }
+    s.vid = w.vid;
 }
 // 1232 = 1280 (the IPv6 minimum MTU, and the MTU of overlay VPNs such as Tailscale, which the friend's
 // 100.105.x.x address suggests) - 40 (IPv6) - 8 (UDP): a larger packet is sent as IP fragments, and
-// losing either fragment loses the packet (1184 bytes now; 1248 before voicesync).
+// losing either fragment loses the packet (1224 bytes now: +8 the host's save fields, +32 videosync's vid; 1184 before them, 1248 before voicesync).
 static_assert(sizeof(LsPacket) <= 1232, "lockstep packet must fit one datagram on a 1280-byte MTU link");
 struct SndSlot { uint32_t epoch, tick; bool have; SndSample s; };
 SndSlot g_snd_local[kRing], g_snd_remote[kRing];
@@ -13248,6 +13753,22 @@ int g_ls_stretch_lines = 0, g_ls_ev_logs = 0; bool g_ls_show = false;
 uint32_t g_ls_last_checked = 0; bool g_ls_checked_any = false;
 uint32_t g_ls_starts[kShowStarts] = {}; int g_ls_starts_n = 0; bool g_ls_recur_told = false;
 uint32_t g_ls_clock0 = 0; bool g_ls_have_clock0 = false;
+// The state block's save count +0x136 (word: the save actor 0xCF5D0 keeps the old value, then
+// increments it, 0xCF71F..0xCF750, and puts it back when the write fails, 0xCF870..0xCF87E) and save
+// stamp +0x13C (the card manager's epilogue sets it to the clock +0x138 on a save's result 1,
+// 0xF58AC..0xF58B9). Both lie in the 0x200 bytes the world id hashes. A save made between epochs
+// (the end-of-chapter prompt in the demo areas between the Tanker and the Plant, which run no
+// lockstep) wrote them on the host only: the next epoch was REFUSED (world D5B360C9 vs 86DA613F,
+// +0x136 4 vs 3, +0x13C 0x54C6C vs 0) and both players replayed the Plant intro after a resync.
+// Like clock0, the host captures them at its epoch start and sends them; the guest takes them in
+// ls_guest_apply before its tick 0 and before its world id. A save inside lockstep runs on both
+// copies at the same tick (save_handler), so there they are already equal and the adoption is a no-op.
+uint16_t g_ls_svcount = 0; uint32_t g_ls_svstamp = 0; bool g_ls_sv_have = false;
+uint64_t g_ls_sv_adopted = 0;   // guest: epochs whose start took a different save count / stamp from the host (ls.state svAdopted)
+// ls.svtest (bridge, test only): host: bump its own save count by this and set its stamp at its next
+// epoch start, before the capture (an out-of-lockstep save on the host only); guest: skip the adoption
+// (the old behaviour, to see the REFUSED it prevents).
+int g_svtest_bump = 0; uint32_t g_svtest_stamp = 0; bool g_svtest_armed = false, g_svtest_noadopt = false;
 // The engine's frame counter [0x17DBC78] (incremented once per tick by the pad actor 0x0AAA20; 325
 // readers: timers, alternations, hit timestamps such as work+0x14B0 in the hit callback 0x53FC76)
 // counts from boot, so the copies differed by however long each took to load. A landed punch then
@@ -13318,6 +13839,7 @@ int g_olga_dump = 450;
 struct SaveRes { uint32_t seq = 0, epoch = 0, tick = 0, op = 0; int32_t res = 0; bool have = false; };
 SaveRes g_sv_host, g_sv_guest;
 uint32_t g_sv_seq = 0, g_sv_guest_done = 0;
+uint64_t g_sv_between = 0;   // guest: op 8 calls between epochs answered 1 without a write (save_handler; ls.state saveBetween)
 // ---- Test warp: "/warp <area>" in the host's chat box, or bridge ls.warp ---------------------------
 // Does what the stage script's `load '<area>'` command (37C884, handler 0x7E730) does with no options:
 // the previous-area history in the state block (+0xC4..+0xD3 moved up, +0xC4 / +0xD4 = the current
@@ -13418,6 +13940,15 @@ constexpr uint32_t kDlObsN = 600;
 DlObs g_dl_obs[kDlObsN]; uint32_t g_dl_obs_n = 0;
 uint32_t g_dl_settle = 0, g_dl_settle_epoch = 0;
 ULONGLONG g_dl_outage_ms = 0, g_dl_last_raise_ms = 0, g_dl_last_lower_ms = 0;
+// The host's own long pass (kDlOwnStallMs or more: on Proton the game thread blocked 1.2-1.65 s in the
+// game's audio path) is an outage too (dl_own_stall): the guest's inputs pile up during it, the INPUT
+// holds right after it and a PONG handled after it are this copy's stall, not the link. The pass's own
+// time leaves out its in-pass input waits (ls_pads with hold 0: the link, not this copy), and a PONG
+// read later in that same pass (ls_pads' reads) sets the outage at once (rtt_take_pong, dl_own_ms).
+constexpr double kDlOwnStallMs = 300.0;   // far above a normal pass (p90 4-9 ms) and the 6.5 ms late limit
+uint64_t g_dl_own_stalls = 0; double g_dl_own_stall_max = 0; ULONGLONG g_dl_own_stall_at = 0;
+int64_t g_pass_q0 = 0;   // the lockstep pass running now (hooked_frame): its start (QPC), 0 outside it
+int64_t g_pass_wait_q = 0, g_pass_wait_q0 = 0;   // its in-pass input waits so far (QPC ticks) and the one under way (its start, or 0)
 ULONGLONG g_dl_frozen_until = 0;   // no raise before this (an undone raise: kDlFreezeMs)
 int g_dl_raise_run = 0, g_dl_noimp = 0;   // raises in the current run; windows after the last raise that showed no gain
 int g_dl_raise_from = 0;     // the delay before the last raise (a raise without gain goes back to it)
@@ -13638,8 +14169,8 @@ DlWin dl_window(uint32_t last) {
 //   it, by at most kDlWalkStep. The slack cannot show that headroom when the host lives off the
 //   guest's inputs as they arrive (a faster host: the slack sits near 0 at any delay); a needless tick
 //   costs P2 16.7 ms on every input, and a step down costs at most a held host frame per tick.
-// Outage (no packet for 150 ms, or one INPUT hold past 750 ms): silence, not latency; the window is
-// cleared until 3 s after it.
+// Outage (no packet for 150 ms, one INPUT hold past 750 ms, or the host's own pass of kDlOwnStallMs or
+// more: dl_own_stall): silence or a local stall, not latency; the window is cleared until 3 s after it.
 void dl_control() {
     if (g_ls_role != 1 || !g_ls_active || g_ls_dead || g_ls_off || !g_ls_remote_any || !dl_adapt_on()) return;
     uint32_t T = g_ls_T;
@@ -13827,6 +14358,8 @@ Value dl_value() {
         o.set("settleTick", static_cast<double>(g_dl_settle));
         o.set("frozenMs", static_cast<double>(g_dl_frozen_until > now ? g_dl_frozen_until - now : 0));   // no raise for this long (an undone raise)
         o.set("outageAgoMs", g_dl_outage_ms ? static_cast<double>(now - g_dl_outage_ms) : -1.0);
+        o.set("ownStalls", static_cast<double>(g_dl_own_stalls)); o.set("ownStallMaxMs", g_dl_own_stall_max);   // this copy's own passes of kDlOwnStallMs or more (host)
+        o.set("ownStallAgoMs", g_dl_own_stall_at ? static_cast<double>(now - g_dl_own_stall_at) : -1.0);
         o.set("lastRaiseAgoMs", g_dl_last_raise_ms ? static_cast<double>(now - g_dl_last_raise_ms) : -1.0);
         o.set("raiseRun", static_cast<double>(g_dl_raise_run)); o.set("noGain", static_cast<double>(g_dl_noimp));
         o.set("guestPassMs", g_dl_gpass_ms ? static_cast<double>(g_dl_gpass) : -1.0); o.set("slowGuest", dl_guest_slow(now, w60.rate_t));
@@ -14043,6 +14576,15 @@ void ls_log_parts(uint32_t tick) {
         const FpParts& f = g_fp_parts[t % kRing];
         if (f.tick != t) continue;
         logf("lockstep: parts tick %u: actors %08X rng %08X %08X %08X block %08X p1 %08X p2 %08X guard %08X status %08X %08X boss %08X", t, f.actors, f.rng0, f.rng1, f.rng2, f.block, f.p1, f.p2, f.guard, f.status[0], f.status[1], f.boss);
+        if (t >= 1) {   // rng0 draws since the tick before: the game RNG's LCG x' = x * 0x0F25A00D + 0x12A9F (0x1CA15C / 0x1CA168), walked forward
+            const FpParts& g = g_fp_parts[(t - 1) % kRing];
+            if (g.tick == t - 1) {
+                uint32_t x = g.rng0, k = 0;
+                while (x != f.rng0 && k < 100000) { x = x * 0x0F25A00Du + 0x12A9Fu; ++k; }
+                if (x == f.rng0) logf("lockstep:   rng0 tick %u: %u draws since tick %u", t, k, t - 1);
+                else logf("lockstep:   rng0 tick %u: not reached from tick %u's value in %u draws (reseeded or written)", t, t - 1, k);
+            }
+        }
         char lv[400] = {}; size_t n = 0;
         for (int i = 0; i < 12 && n < sizeof lv - 24; ++i) n += std::snprintf(lv + n, sizeof lv - n, " L%d:%u/%08X", i, f.cnt[i], f.lv[i]);
         logf("lockstep:   levels tick %u:%s", t, lv);
@@ -14365,6 +14907,7 @@ ULONGLONG g_last_reply = 0;
 struct PrevEpoch {
     uint32_t epoch = 0, clock0 = 0, frame0 = 0, rng2 = 0, world = 0, rng2k = 0, newest_in = 0, newest_snd = 0;
     bool rng2k_have = false; char area[16] = {};
+    uint32_t svstamp = 0; uint16_t svcount = 0; bool sv_have = false;
 };
 PrevEpoch g_prev[2];          // [0] the epoch just left, [1] the one before (a very short epoch must not
 InSlot g_prev_in[2][kRing];   //  push out the one the peer is still finishing)
@@ -14402,6 +14945,7 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
         pk.rng2k = g_ls_rng2k; pk.rng2k_have = g_ls_rng2k_have && g_ls_role == 1;
         pk.p1look = g_p1_look_tag;
         pk.p2look = g_ls_p2tag;
+        if (g_ls_role == 1 && g_ls_sv_have) { pk.sv_count = g_ls_svcount; pk.sv_stamp = g_ls_svstamp; pk.sv_have = 1; }   // with clock0
         if (g_ls_role == 1 && g_wp_tx.seq) { pk.wp_seq = g_wp_tx.seq; pk.wp_epoch = g_wp_tx.epoch; pk.wp_tick = g_wp_tx.tick; std::memcpy(pk.wp_area, g_wp_tx.area, sizeof pk.wp_area); pk.wp_has_pos = g_wp_tx.has_pos; std::memcpy(pk.wp_pos, g_wp_tx.pos, sizeof pk.wp_pos); }
         if (g_ls_role == 1) {   // the guest delay this epoch started with, and the latest guest delay change
             pk.gd0_1 = static_cast<uint8_t>(std::clamp(g_ls_gd0, 1, 30) + 1);
@@ -14412,6 +14956,7 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
     } else {
         pk.clock0 = pv.clock0; pk.frame0 = pv.frame0; pk.rng2 = pv.rng2; pk.world = pv.world; std::memcpy(pk.area, pv.area, 16);
         pk.rng2k = pv.rng2k; pk.rng2k_have = pv.rng2k_have && g_ls_role == 1;
+        if (g_ls_role == 1 && pv.sv_have) { pk.sv_count = pv.svcount; pk.sv_stamp = pv.svstamp; pk.sv_have = 1; }
     }
     uint32_t first = newest >= 7 ? newest - 7 : 0;
     if (fill && peer_in && peer_in - 1 < first) first = peer_in - 1;
@@ -14493,6 +15038,7 @@ void ls_keep_prev() {
     v.epoch = g_ls_epoch; v.clock0 = g_ls_clock0; v.frame0 = g_ls_frame0; v.rng2 = g_ls_rng2;
     v.world = g_ls_world; std::memcpy(v.area, g_ls_area, 16); v.rng2k = g_ls_rng2k; v.rng2k_have = g_ls_rng2k_have;
     v.newest_in = g_ls_newest_in; v.newest_snd = g_ls_T;
+    v.svcount = g_ls_svcount; v.svstamp = g_ls_svstamp; v.sv_have = g_ls_sv_have;
     std::memcpy(g_prev_in[0], g_ls_local, sizeof g_prev_in[0]);
     std::memcpy(g_prev_snd[0], g_snd_local, sizeof g_prev_snd[0]);
     g_tail_q.clear();
@@ -14580,7 +15126,10 @@ void ls_receive() {
             g_dl = DelayChange{pk.dl_seq, pk.dl_epoch, pk.dl_tick, pk.dl_value, true}; g_dl_seen = pk.dl_seq;
             logf("delay: the host's guest delay change %d -> %d at epoch %u tick %u (now %u)", guest_delay(), g_dl.value, g_dl.epoch, g_dl.tick, g_ls_T);
         }
-        if (g_ls_role == 2 && !g_ls_have_clock0) { g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_peer_world = pk.world; std::memcpy(g_ls_peer_area, pk.area, 16); g_ls_peer_area[15] = 0; g_ls_have_clock0 = true; }
+        if (g_ls_role == 2 && !g_ls_have_clock0) {
+            g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_peer_world = pk.world; std::memcpy(g_ls_peer_area, pk.area, 16); g_ls_peer_area[15] = 0; g_ls_have_clock0 = true;
+            g_ls_sv_have = pk.sv_have != 0; g_ls_svcount = pk.sv_count; g_ls_svstamp = pk.sv_stamp;   // the host's save count / stamp (adopted in ls_guest_apply)
+        }
         if (g_ls_role == 2 && pk.p2look && !g_ls_peer_p2tag) g_ls_peer_p2tag = pk.p2look;   // the host's P2 look for this epoch (adopted in ls_guest_apply)
         if (g_ls_role == 2 && pk.rng2k_have && !g_ls_rng2k_have) { g_ls_rng2k = pk.rng2k; g_ls_rng2k_have = true; }
         if (g_ls_role == 2 && pk.wp_seq && pk.wp_seq != g_wp.seq && pk.wp_seq != g_wp_done && pk.wp_tick) {
@@ -14727,6 +15276,175 @@ uint32_t hooked_stream() {
     if (g_snd_active && g_ls_active) return g_snd_cur.stream;
     return g_stream_hook.call<uint32_t>();
 }
+// ---- videosync: the voice stream's video child ends on the host's decoder status (sim setting "videosync", default 1) ----
+// Real session 2026-12-16, Tanker hold (w04a / w04b): the Commandant's speech ran in a different order on
+// the two PCs. Each voice line there also streams a video track: the stream actor makes a video child
+// (ctor 0x760A0, update 0x76160; the ctor stores itself in [0x1541020] (0x76131) and the engine video id
+// [0x1541030] in [+0x78]). Its state 1 (0x761B3) asks 0x230C0(id) for the engine video object's status
+// ([obj+0x50] of the object in the vector [0xCD4B38]..[0xCD4B40] whose dword [obj] is the id; 1 answered
+// as 2, no object -1): 5 sets the target time (0x231D0) and goes on to state 2, 7 makes the child die
+// (0x76224); anything else waits in state 1. The object is updated in the render path (0xFA80 -> 0xFB29
+// -> 0x231C0 -> 0x22360), which reads samples from Media Foundation (vtable +0x48 with edx = -4: ReadSample
+// of the first video stream; flags & 2, end of stream -> [obj+0x66], status 7 at 0x22520): Windows' own
+// Media Foundation on one PC, Proton's on the other, and they end the same file at different points (the
+// 276768-byte first line: the Windows guest's child died 652 ticks after the line started, the Proton
+// host's 798, every epoch; line 576 ended alike on both, so it is per file, not a fixed rate). The stream
+// actor's last state 0x7DD50 dies only once it has no child left, and the script waits for that stream
+// end before its timers (0x5C46D0) and the next line: from there the speech parted (host A B C D, guest
+// A D C B) and carried into w04b.
+// Under lockstep the status the child acts on is the host's: each copy samples its own answer for the
+// current child [0x1541020] at the start of each tick with the sound sample (SndSample::vid, ls_sound_tick;
+// INT32_MIN: no child), and a mid hook right after the call (0x761BC, cmp eax,5) replaces eax with the
+// agreed sample (the host's own; the guest's only once the host is gone, as the rest of the sample). The
+// host never acts on its live value either. A call for a child other than the one sampled at the tick
+// start ([0x1541020] then; an older child still alive: not seen. A child built earlier in the same pass
+// moves [0x1541020] but cannot reach state 1 in its birth tick) keeps this copy's own answer and is
+// counted / logged once per epoch. The other
+// readers of 0x230C0 (0x5C697D, 0x5C7B53: a GCL movie actor, not in the hold) are not covered. The video's
+// picture itself stays this copy's (agreed 5 on a copy whose own object ended shows the last frame;
+// agreed 7 first ends that copy's video early): cosmetic only.
+// Diagnostics (both copies): per child the tick this copy's own status first became 5 and 7 (with the
+// engine object's frames read [obj+0x58], fps [obj+0x60] and time [obj+0x5C]) and the tick the agreed
+// status became 7; per epoch the counts (videosync: lines). The per-child record ends when the status the
+// child acts on is 7 (it is marked dead: update 0x0A8800; the next pass runs its die 0x76320, which
+// clears [0x1541020]) or when [0x1541020] is empty at a tick start, so a next line's child at the same
+// block with the same id ([0x1541030]: a slot index) starts a new record. soundsync 0 leaves videosync
+// inactive (no sample: each copy's own status), as voicesync; the epoch line says so.
+// videoeos N (mgs2coop_net.txt, per copy, NOT shared; test only, default 0 = off): on this copy, from N
+// ticks after a child's first own status 5, its own status (at 0x761BC before the agreed value is applied,
+// and in the sample this copy takes, which is the agreed one if it is the host) reads 7, as the Windows
+// decoder that ends the video early. Lets two local Proton copies show (videosync 0) and fix (videosync 1)
+// the split.
+// A copy without the hook turns videosync off on both (sim hook mask bit SH_VIDEOSYNC).
+bool g_video_sync = true;
+int g_video_eos = 0;   // videoeos (per copy, test only)
+SafetyHookMid g_vid_mid;
+struct VidChild { unsigned char* child; uint64_t id; uint32_t ep, seen_T, own5_T, own7_T, agr7_T; bool own5, own7, agr7, forced, dead; };
+VidChild g_vid{};   // the child this copy last looked at (sample or hook)
+struct VidSampled { unsigned char* child; uint32_t ep, T; };
+VidSampled g_vid_smp{nullptr, 0, 0xFFFFFFFFu};   // [0x1541020] at the tick start (ls_sound_tick; nullptr: none): the child the sample is for
+struct VidStats { uint64_t children, reads, agreed, differ, not_cur, unsampled, forced; int logs; bool said_not_cur, said_unsampled; };
+VidStats g_vidst{};
+int32_t g_vid_last_own = INT32_MIN, g_vid_last_use = INT32_MIN;   // ls.state "video": this copy's own and the answered status at the last hooked call
+// the engine video object for id, as 0x230C0 finds it (nullptr: none, or not readable)
+unsigned char* video_obj(uint64_t id) {
+    if (!id) return nullptr;
+    auto* b = at<unsigned char**>(0xCD4B38); auto* e = at<unsigned char**>(0xCD4B40);
+    if (!b || e <= b) return nullptr;
+    size_t n = static_cast<size_t>(e - b);
+    if (n > 1024 || readable_span(reinterpret_cast<unsigned char*>(b), n * 8) < n * 8) return nullptr;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char* o = b[i];
+        if (!o || readable_span(o, 0x68) < 0x68) return nullptr;   // the game's loop reads [o] unchecked: never null in practice
+        if (*reinterpret_cast<int32_t*>(o) == static_cast<int32_t>(id)) return o;
+    }
+    return nullptr;
+}
+int32_t video_status(uint64_t id) {   // what 0x230C0(id) answers (read only, no call into the game)
+    unsigned char* o = video_obj(id);
+    if (!o) return -1;
+    int32_t st = *reinterpret_cast<int32_t*>(o + 0x50);
+    return st == 1 ? 2 : st;
+}
+std::string video_obj_text(uint64_t id) {
+    unsigned char* o = video_obj(id);
+    if (!o) return "engine object not found";
+    char b[160];
+    std::snprintf(b, sizeof b, "engine object status %d, frames read [+0x58] %d, fps [+0x60] %.3f, time [+0x5C] %.3f, end flag [+0x66] %u",
+                  *reinterpret_cast<int32_t*>(o + 0x50), *reinterpret_cast<int32_t*>(o + 0x58), *reinterpret_cast<float*>(o + 0x60),
+                  *reinterpret_cast<float*>(o + 0x5C), static_cast<unsigned>(o[0x66]));
+    return b;
+}
+std::string video_t5(const VidChild& k) { char b[16]; if (k.own5) std::snprintf(b, sizeof b, "t%u", k.own5_T); else std::snprintf(b, sizeof b, "never"); return b; }
+// this copy's own answer for child / id at tick g_ls_T, with the videoeos test knob; tracks the child's first 5 and 7
+int32_t video_own(unsigned char* child, uint64_t id, int32_t raw) {
+    VidChild& k = g_vid;
+    bool same = k.child == child && k.id == id && k.ep == g_ls_epoch;
+    if (same && k.dead) {   // it acted on 7: still [0x1541020] until the next pass runs its die (the sample), or a new child at the same block
+        if (node_update(child) == reinterpret_cast<uint64_t>(g_base + 0x0A8800)) return raw;   // the ended child: no new record
+        same = false;
+    }
+    if (!same) {
+        k = VidChild{}; k.child = child; k.id = id; k.ep = g_ls_epoch; k.seen_T = g_ls_T;
+        ++g_vidst.children;
+    }
+    if (raw == 5 && !k.own5) { k.own5 = true; k.own5_T = g_ls_T; }
+    if (g_video_eos > 0 && k.own5 && g_ls_T - k.own5_T >= static_cast<uint32_t>(g_video_eos)) {
+        if (!k.forced) {
+            k.forced = true;
+            logf("videosync: videoeos %d (test): epoch %u tick %u: this copy's own video status %d forced to 7 from here (child first seen t%u, own 5 first at t%u)",
+                 g_video_eos, g_ls_epoch, g_ls_T, raw, k.seen_T, k.own5_T);
+        }
+        raw = 7;
+    }
+    if (raw == 7 && !k.own7) {
+        k.own7 = true; k.own7_T = g_ls_T;
+        if (g_vidst.logs++ < 40)
+            logf("videosync: epoch %u tick %u: own status 7 (child first seen t%u, own 5 first at %s; %s)", g_ls_epoch, g_ls_T, k.seen_T,
+                 video_t5(k).c_str(), video_obj_text(id).c_str());
+    }
+    return raw;
+}
+// the sample (ls_sound_tick): this copy's own answer for the current child at the start of the tick
+int32_t video_status_real() {
+    auto* a = at<unsigned char*>(0x1541020);
+    g_vid_smp = {a, g_ls_epoch, g_ls_T};
+    if (!a) { g_vid.child = nullptr; return INT32_MIN; }   // no child (its die ran): the record ends
+    if (readable_span(a, 0x80) < 0x80) { g_vid_smp.child = nullptr; return INT32_MIN; }
+    uint64_t id = *reinterpret_cast<uint64_t*>(a + 0x78);
+    return video_own(a, id, video_status(id));
+}
+// 0x761BC (cmp eax,5 right after 'call 0x230C0' in 0x76160 state 1): rbx = the child, eax = this copy's answer
+void vid_mid(SafetyHookContext& c) {
+    if (!g_ls_active || !g_ls_role) return;   // outside lockstep: the game's own answer, untouched
+    auto* a = reinterpret_cast<unsigned char*>(c.rbx);
+    uint64_t id = *reinterpret_cast<uint64_t*>(a + 0x78);   // the call just read it
+    int32_t raw = static_cast<int32_t>(c.rax), own = video_own(a, id, raw), use = own;
+    ++g_vidst.reads;
+    if (own != raw) ++g_vidst.forced;   // videoeos (counted here only, once per status call)
+    if (g_video_sync && !g_snd_active) ++g_vidst.unsampled;   // soundsync 0: no sample at all (the epoch line says videosync is inactive)
+    if (g_video_sync && g_snd_active) {
+        // the child the tick-start sample is for (same logical actor on both copies; a child built earlier in this pass moved [0x1541020] but is not in state 1 yet)
+        unsigned char* smp = g_vid_smp.ep == g_ls_epoch && g_vid_smp.T == g_ls_T ? g_vid_smp.child : nullptr;
+        if (smp && a == smp && g_snd_cur.vid != INT32_MIN) {
+            use = g_snd_cur.vid; ++g_vidst.agreed;
+            if (use != own) ++g_vidst.differ;
+        } else {
+            bool not_cur = smp && a != smp;
+            if (not_cur) ++g_vidst.not_cur; else ++g_vidst.unsampled;
+            bool& said = not_cur ? g_vidst.said_not_cur : g_vidst.said_unsampled;
+            if (!said) {
+                said = true;
+                logf("videosync: epoch %u tick %u: a video child %s; this copy's own status %d used", g_ls_epoch, g_ls_T,
+                     not_cur ? "that is not the one sampled at the tick start ([0x1541020] then) asked for its status" : "asked for its status without the host's sample (no child at the tick start)", own);
+            }
+        }
+        VidChild& k = g_vid;
+        if (use == 7 && !k.agr7) {
+            k.agr7 = true; k.agr7_T = g_ls_T;
+            if (g_vidst.logs++ < 40) {
+                char ownb[48];
+                if (k.own7) std::snprintf(ownb, sizeof ownb, "t%u (own - agreed %+d ticks)", k.own7_T, static_cast<int>(k.own7_T - k.agr7_T));
+                else std::snprintf(ownb, sizeof ownb, "not yet (own %d now)", own);
+                logf("videosync: epoch %u tick %u: agreed status 7, the child ends (child first seen t%u, own 5 first at %s, own 7 first at %s; %s)", g_ls_epoch, g_ls_T,
+                     k.seen_T, video_t5(k).c_str(), ownb, video_obj_text(id).c_str());
+            }
+        }
+    }
+    if (use == 7 && g_vid.child == a) g_vid.dead = true;   // the child dies on it (0x76213 -> 0x76224): its record ends (video_own)
+    g_vid_last_own = own; g_vid_last_use = use;
+    if (use != raw) c.rax = (c.rax & ~0xFFFFFFFFull) | static_cast<uint32_t>(use);
+}
+void video_log_epoch(uint32_t ep) {   // the ended epoch's counts (both copies)
+    if (g_vidst.children || g_vidst.reads)
+        logf("videosync: epoch %u: %llu video children, %llu status reads at 0x761BC (%llu answered with the host's sample, %llu of them differing from this copy's own; "
+             "%llu not the sampled child, %llu without a sample); %llu own answers forced to 7 (videoeos %d); videosync %d%s",
+             ep, (unsigned long long)g_vidst.children, (unsigned long long)g_vidst.reads, (unsigned long long)g_vidst.agreed, (unsigned long long)g_vidst.differ,
+             (unsigned long long)g_vidst.not_cur, (unsigned long long)g_vidst.unsampled, (unsigned long long)g_vidst.forced, g_video_eos, g_video_sync ? 1 : 0,
+             g_video_sync && !g_snd_sync ? " (inactive: soundsync 0, each copy's own status)" : "");
+    g_vidst = VidStats{};
+}
+void video_forget() { g_vid = VidChild{}; g_vid_smp = {nullptr, 0, 0xFFFFFFFFu}; g_vidst = VidStats{}; g_vid_last_own = g_vid_last_use = INT32_MIN; }   // epochs restart (ls_forget_prev)
 // ---- voicesync: the voice child's two real-time audio reads (sim setting "voicesync", default 1) --------
 // A voice line's child (ctor 0x82160, update 0x081CB0 -> 0x081DD0, die 0x081D50; made by the stream
 // actor 0x7DA00) writes [0x15520B8 + ch*4] for every line (0x8228A; ch 0 or 1 = header +0x1A): 1 for
@@ -14894,6 +15612,34 @@ void voice_drift(int f, int ch, int32_t own, int32_t agreed, bool first = false)
              static_cast<long long>(d), why);
     }
 }
+// Audio call timing (stall diagnosis; timing and log lines only, no simulation effect). On Proton the
+// host's game thread stalled 1.2-1.65 s mid xWMA voice line (playlog 2026-12-16), most likely inside
+// the audio engine's voice state query (GetState) through 0x646450 / 0x646480 -> 0x6463B0, or the packet write 0x6466D0.
+// Every original call these hooks make is timed: one of 100 ms or more logs an 'audio:' line (at most
+// 300 a run), and the pass thread's slowest call of the current pass goes into the 'slowpass:' line
+// (hooked_frame). Calls from another thread are logged but not kept for the pass.
+struct ASlow { double ms = 0; const char* site = "none"; int ch = -1; };
+ASlow g_aslow;           // the slowest audio call of the current pass (pass thread only; reset at its start)
+ASlow g_aslow_max;       // the slowest of the run (bridge ls.lat stallDiag)
+uint32_t g_aslow_logs = 0; uint64_t g_aslow_slow = 0;   // 'audio:' lines written; calls of 100 ms or more
+uint64_t g_slowpass_n = 0; double g_slowpass_max = 0;   // slowpass (hooked_frame): passes of 250 ms or more, the longest
+int g_block_ms = 0;   // test knob ls.block {ms}: one Sleep on the game thread inside the next pass (a local stall that sends nothing)
+void aslow(int64_t t0, const char* site, int ch) {
+    const double ms = qpc_ms(qpc_now() - t0);
+    const bool pass = GetCurrentThreadId() == g_tick_tid.load(std::memory_order_relaxed);
+    if (pass) {
+        if (ms > g_aslow.ms) g_aslow = ASlow{ms, site, ch};
+        if (ms > g_aslow_max.ms) g_aslow_max = ASlow{ms, site, ch};
+    }
+    if (ms >= 100.0) {
+        ++g_aslow_slow;
+        if (g_aslow_logs < 300) {
+            ++g_aslow_logs;
+            logf("audio: %s ch%d took %.1f ms (epoch %u tick %u, lockstep %d%s)%s", site, ch, ms, g_ls_epoch, g_ls_T, g_ls_active ? 1 : 0,
+                 pass ? "" : ", not the pass thread", g_aslow_logs == 300 ? "; no more 'audio:' lines this run" : "");
+        }
+    }
+}
 void hooked_vput(int ch, const void* pkt, int size) {   // 0x6466D0 (only caller 0x826FC): the ring guard
     if (voice_agreed(ch) && size > 0) {
         const unsigned char* st = g_base + 0x16EB030 + ch * 0x74;
@@ -14906,10 +15652,14 @@ void hooked_vput(int ch, const void* pkt, int size) {   // 0x6466D0 (only caller
             return;
         }
     }
+    const int64_t t0 = qpc_now();
     g_vput_hook.call<void>(ch, pkt, size);
+    aslow(t0, "0x6466D0 write", ch);
 }
 int32_t hooked_vpos(int ch, void*, void*, const unsigned char* hdr) {   // 0x646450 (only caller 0x827DF: r9 = the line's header)
+    const int64_t t0 = qpc_now();
     int32_t r = g_vpos_hook.call<int32_t>(ch);
+    aslow(t0, "0x646450 game", ch);
     if (!voice_agreed(ch)) return r;
     if (g_voice_born_ep == g_ls_epoch && g_voice_born_T == g_ls_T && hdr && readable_span(const_cast<unsigned char*>(hdr), 0x20) >= 0x20 &&
         *reinterpret_cast<const int16_t*>(hdr + 0x1A) == ch && *reinterpret_cast<const int32_t*>(hdr + 8) < 0) {
@@ -14924,7 +15674,9 @@ int32_t hooked_vpos(int ch, void*, void*, const unsigned char* hdr) {   // 0x646
     return g_snd_cur.vpos[ch];
 }
 int32_t hooked_vq(int ch) {   // 0x646480 (only caller 0x82633)
+    const int64_t t0 = qpc_now();
     int32_t r = g_vq_hook.call<int32_t>(ch);
+    aslow(t0, "0x646480 game", ch);
     if (!voice_agreed(ch)) return r;
     if (g_snd_cur.vq[ch] == INT32_MIN) {
         if (g_voice_own && voice_fmt_mismatch(ch)) { ++g_vstat.own; return r; }   // voicefmt (see there)
@@ -14955,9 +15707,13 @@ void voice_sample(SndSample& s) {
             if (e4 && !g_voice_e4[ch]) g_voice_end_now[ch] = true;
             g_voice_e4[ch] = e4;
         }
+        int64_t t0 = qpc_now();
         s.vq[ch] = g_vq_hook.call<int32_t>(ch);
+        aslow(t0, "sample vq", ch);
         if (s.vq[ch] == INT32_MIN) s.vq[ch] = INT32_MIN + 1;
+        t0 = qpc_now();
         s.vpos[ch] = g_vpos_hook.call<int32_t>(ch);
+        aslow(t0, "sample vpos", ch);
     }
 }
 void voice_log_epoch(uint32_t ep) {   // the ended epoch's drift (this copy's own values - the host's), per function and channel
@@ -14973,7 +15729,7 @@ void voice_log_epoch(uint32_t ep) {   // the ended epoch's drift (this copy's ow
     g_vstat.q_seen[0] = q0; g_vstat.q_seen[1] = q1;
 }
 extern uint32_t g_snd_T;
-void voice_forget() { g_vstat = VoiceStats{}; g_voice_born_T = 0xFFFFFFFFu; g_snd_T = 0xFFFFFFFFu; g_voice_e4[0] = g_voice_e4[1] = 0; g_voice_end_now[0] = g_voice_end_now[1] = false; }   // epochs restart (ls_forget_prev): nothing of the old numbering
+void voice_forget() { video_forget(); g_vstat = VoiceStats{}; g_voice_born_T = 0xFFFFFFFFu; g_snd_T = 0xFFFFFFFFu; g_voice_e4[0] = g_voice_e4[1] = 0; g_voice_end_now[0] = g_voice_end_now[1] = false; }   // epochs restart (ls_forget_prev): nothing of the old numbering
 // ---- readwait: the codec's file-read waits (sim setting "readwait", default 1) ----------------------
 // The game reads files through one channel (globals 0x165A220..0x165A29F: +0 busy, +0x70 the chunk
 // request in flight). 0xA3190 -> 0xA41C0 starts a read (busy = 1, first chunk handed to the I/O
@@ -15023,11 +15779,16 @@ void voice_forget() { g_vstat = VoiceStats{}; g_voice_born_T = 0xFFFFFFFFu; g_sn
 // bookkeeping entry per struct), so the copies' "done at" lines can be compared even when one copy's
 // read finished before the pump polled and the other's had to be waited on. Both
 // copies start the read on T and run the first pump on T+1 at the same place in the actor pass; with
-// the wait that poll answers <= 0 on both, so [s] leaves -1 on T+1 on both. The ring bytes are the
-// same file read whole, so the dispatch and the switch to 0x7DD50 fall on the same ticks too. If the
-// channel is still busy with another read while [s] is -1, the game also keeps [s] at -1 until that
-// read ends, so waiting for it is what makes the copies agree. Refills after the first fill (0xA3C07,
-// a callback per chunk) are not waited on: state 1 never dispatches packets again.
+// the wait that poll answers <= 0 on both, so [s] leaves -1 on T+1 on both, and the first dispatch
+// falls on the same tick. If the channel is still busy with another read while [s] is -1, the game also
+// keeps [s] at -1 until that read ends, so waiting for it is what makes the copies agree. Refills after
+// the first fill (0xA3C07, a callback per chunk) are not waited on, and a long line does not fit in the
+// first fill: real session 2026-12-16, Tanker hold, the 276768-byte first line: the pump 0xA3AE0 (0x7DA59)
+// answered 0 (read complete: [+0x5C] = 2, switch to 0x7DD50) on different ticks (epoch 9 tick 540: the
+// guest already in 0x7DD50, the host still in 0x7DA00), and with it the subtitle child 0x829C0 and the
+// face child 0x67E0B0 (they die only once the read is complete) and the voice child's switch 0x081CB0 ->
+// 0x081DD0 (last packet) parted for 50 to 300 ticks. Those heal (state 1 never dispatches packets again),
+// but they log DESYNC lines; the lasting split there was the video child (see videosync).
 // The stream end (0xA3A6E, blocking): the stream actor's last state 0x7DD50 dies (0x7DDC7) once it has
 // no child left ([+0x38] == 0), 0xA3A60(s) answers 0 (0x7DDA9, its only caller; rcx = s = [actor+0x68])
 // and [s+0x68] is 0. 0xA3A60 polls 0xA4080 at 0xA3A69 (return 0xA3A6E): busy -> it answers [s+0x58]
@@ -15055,8 +15816,18 @@ void voice_forget() { g_vstat = VoiceStats{}; g_voice_born_T = 0xFFFFFFFFu; g_sn
 //   the channel, which may be a voice or music stream chunk (started by the sound stream module
 //   0x7Dxxx -> 0xA3820 / 0xA3AF0 -> 0xA4030 at real-time ticks), so no local wait makes them agree.
 //   The load-slot poll after command 4 (0xA4840 through the thunk 0x1D5280 at 0x1C4CED, return
-//   0x1C4CF2) has loads started right after that gate (0x1C4968), so it is not hooked: if desyncs
-//   remain there, the answer would have to come from the host (as hooked_stream does for 0x7DEF0).
+//   0x1C4CF2) has its loads started right after that gate (0x1C4968). It was left unhooked on the
+//   reasoning that the gate before it is itself real time. But the gate agreed in the Plant dive
+//   desync (2026-12-16, epoch 1001: 1C6857 done at tick 3554 and 1C495D at 3557 on both copies,
+//   "on its first poll"), and the host's codec still ran 12 ticks behind the guest's from there:
+//   the voice start 0A3AF9 came at 3647 on the host and 3635 on the guest (90 vs 78 ticks after
+//   command 4; 78-80 on both in every call that stayed in step), and the first hashed effect was
+//   the codec's game-RNG draws (rng0 [0x85278C] only, 2 draws at tick 3621 on the guest, a gap of
+//   168 = 12 x 14 draws by tick 4200). Epoch 4 tick 3959 was the same with a 10-tick shift. So the
+//   state-6 load-slot poll is now blocked too (hooked_slotwait, below), and so is the same pattern
+//   at 0x1CB547 (return 0x1CB54C, after the 0x1CB50F gate: the epoch-start desyncs at w11a ticks
+//   39/40, where one copy's 0x1CAD70 created its UI actors a tick early). If the gates themselves
+//   ever disagree, the answer would have to come from the host (as hooked_stream does for 0x7DEF0).
 // - 0x0A3AF9: the stream channel-idle check 0xA3AF0 (callers: the stream ctor at 0x7E454, which takes
 //   the busy path 0x7DB60 instead of 0x7DA00 when the channel is busy, and that path's retry at
 //   0x7DB84). Logged to see whether a stream start ever parts there; if it does, blocking it makes
@@ -15107,33 +15878,27 @@ bool rw_log_ok() {   // rate limit per epoch (the "gave up" lines are not limite
     ++g_rw_logs; ++n;
     return n <= 200 || n % 100 == 0;
 }
-int hooked_readwait(void* a1) {   // a1: rcx at entry (0xA4080 does not read it: it loads rcx at +4), passed on as is
-    int r = g_readwait_hook.call<int>(a1);
-    if (!g_read_wait || !g_ls_active || g_ls_dead) return r;
-    uint32_t ra = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(g_base));
-    ReadWaitSite* s = nullptr;
-    for (auto& x : g_rw_sites) if (x.ret == ra) { s = &x; break; }
-    if (!s) return r;   // the L0 daemon, the other stream readers and every other caller: untouched
-    if (GetCurrentThreadId() != g_tick_tid.load(std::memory_order_relaxed)) return r;   // not the actor pass's thread (e.g. the callback 0x76620): untouched, no bookkeeping
-    bool ff = s->ret == 0x0A3B58, se = s->ret == 0x0A3A6E;
-    if (ff && !rw_stream_first_fill(a1)) return r;   // polled every tick for every playing stream: only the first fill counts
-    if (se && !rw_stream_struct(a1)) return r;
-    if ((ff || se) && a1 == g_base + 0x165A1B0) ++s;   // one bookkeeping entry per stream struct (two first fills / ends can run in the same ticks)
-    int real = r;   // the poll's own answer, returned to the game as is; r below is the answer the caller acts on
-    if (ff) r = rw_stream_answer(a1, r);
-    if (se) r = rw_stream_end_answer(a1, r);
+// a new wait at site s: no poll from it on this tick or the one before in this epoch
+bool rw_fresh(const ReadWaitSite* s, uint32_t T) { return !s->seen || s->ep != g_ls_epoch || (s->tick != T && s->tick + 1 != T); }
+// The shared body of the read-wait hooks (hooked_readwait for 0xA4080, hooked_slotwait for 0xA4840),
+// for a poll from a listed site on the tick thread: the give-up and busy-stretch bookkeeping, the
+// blocking re-poll loop (readwait 1, blocking sites, up to max_ms), the EV_READ event and the
+// "readwait: ... done at epoch E tick T" / "gave up" lines. real: the poll's own answer (returned to
+// the game); r: the answer the caller acts on; repoll(real) polls again, stores the poll's own answer
+// in real and returns the acted-on one; ff: the stream first fill (each one ends once, see there);
+// spin: re-polls before the loop starts to Sleep(1) between them (0: sleep before every re-poll).
+template <class Repoll>
+int rw_site_wait(ReadWaitSite* s, int real, int r, bool ff, double max_ms, uint32_t spin, Repoll&& repoll) {
     uint32_t T = g_ls_T;
-    // a new wait: no poll from this site on this tick or the one before in this epoch
-    bool fresh = !s->seen || s->ep != g_ls_epoch || (s->tick != T && s->tick + 1 != T);
+    bool fresh = rw_fresh(s, T);
     if (fresh || r <= 0) s->gave_up = false;   // a give-up lasts only while the same wait's poll stays busy
     double waited = -1; uint32_t extra = 0;
     if (r > 0 && s->block && g_read_wait == 1 && !s->gave_up) {
         int64_t t0 = qpc_now();
         double ms = 0;
-        while (r > 0 && ms < kReadWaitMaxMs) {
-            Sleep(1);
-            real = g_readwait_hook.call<int>(a1);
-            r = ff ? rw_stream_answer(a1, real) : se ? rw_stream_end_answer(a1, real) : real;
+        while (r > 0 && ms < max_ms) {
+            if (extra < spin) YieldProcessor(); else Sleep(1);
+            r = repoll(real);
             ++extra;
             ms = qpc_ms(qpc_now() - t0);
         }
@@ -15167,6 +15932,96 @@ int hooked_readwait(void* a1) {   // a1: rcx at entry (0xA4080 does not read it:
     }
     s->seen = true; s->ep = g_ls_epoch; s->tick = T; s->last = r;
     return real;
+}
+int hooked_readwait(void* a1) {   // a1: rcx at entry (0xA4080 does not read it: it loads rcx at +4), passed on as is
+    int r = g_readwait_hook.call<int>(a1);
+    if (!g_read_wait || !g_ls_active || g_ls_dead) return r;
+    uint32_t ra = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(g_base));
+    ReadWaitSite* s = nullptr;
+    for (auto& x : g_rw_sites) if (x.ret == ra) { s = &x; break; }
+    if (!s) return r;   // the L0 daemon, the other stream readers and every other caller: untouched
+    if (GetCurrentThreadId() != g_tick_tid.load(std::memory_order_relaxed)) return r;   // not the actor pass's thread (e.g. the callback 0x76620): untouched, no bookkeeping
+    bool ff = s->ret == 0x0A3B58, se = s->ret == 0x0A3A6E;
+    if (ff && !rw_stream_first_fill(a1)) return r;   // polled every tick for every playing stream: only the first fill counts
+    if (se && !rw_stream_struct(a1)) return r;
+    if ((ff || se) && a1 == g_base + 0x165A1B0) ++s;   // one bookkeeping entry per stream struct (two first fills / ends can run in the same ticks)
+    int real = r;   // the poll's own answer, returned to the game as is; r below is the answer the caller acts on
+    if (ff) r = rw_stream_answer(a1, r);
+    if (se) r = rw_stream_end_answer(a1, r);
+    return rw_site_wait(s, real, r, ff, kReadWaitMaxMs, 0, [a1, ff, se](int& rl) {
+        rl = g_readwait_hook.call<int>(a1);
+        return ff ? rw_stream_answer(a1, rl) : se ? rw_stream_end_answer(a1, rl) : rl;
+    });
+}
+// ---- readwait, load slots: the codec's load-slot polls (0xA4840, same setting) ------------------------
+// 0xA4840 (no arguments; reached through the jmp thunk 0x1D5280, so the return address is the
+// caller's next instruction) walks the 0x40 load slots of 0x580 bytes at 0x165A2A0: for each one in
+// use it runs the slot's state machine 0xA5510 (callbacks 0xA4210 / 0xA44B0), which polls the slot's
+// async request on the I/O worker queue (0x24D80, like the channel poll), and frees the slot once it
+// answers 0; it returns at the first busy slot (nonzero) or 0 once every slot is done. So the tick a
+// poll first answers 0 is real time per copy. The loads are started by 0x1D51B0 right after a
+// channel-idle gate (watched in g_rw_sites), on the same tick on both copies whenever that gate
+// agreed. Blocking sites: the codec handler 0x1C4730 state 6 (0x1C4CED, return 0x1C4CF2: stays while
+// busy, then 0x1D5140 and state 0xC) and the handler at 0x1CB4xx (0x1CB547, return 0x1CB54C: state 3
+// -> 5); with readwait 1 both copies leave the wait on the tick after the loads started. Watch only
+// (logged): 0x1CA7DB (0x1CA600) and 0x1D2DA9 (0x1D2AF0 state 7). Never looked at: the loader's own
+// poll 0xA37CD and any poll off the tick thread. While blocked, 0xA5510 may step a slot through
+// several states inside the one poll and run its callbacks there: the same place in the actor pass
+// on both copies. A slot needs several polls even when its data is already cached: 0xA5510 returns
+// busy after every state step (0xA55E2, 0xA5795, 0xA587E), and 0xA5040 works through a slot's 16
+// sub-entries only for a time budget per call (its own Engine.dll CStopWatch: GetElapsedMilliseconds
+// at 0xA5093 / 0xA5105, Reset at 0xA50E1; 1-5 ms chosen from the time since its last call, 10 ms
+// while [0x852468] is set). So in the unmodded game the tick a slot finishes is real time even with
+// a warm page cache, and slotdelay is not the only way to see the race on one PC. That is also why
+// the first kSlotWaitSpin re-polls do not sleep (a poll that is only stepping a cached load would
+// otherwise cost a Sleep(1) each: ~1 ms under Proton, up to ~15.6 ms on Windows at the default
+// timer resolution, which the mod does not raise); after that, Sleep(1) between re-polls.
+// The cap is kSlotWaitMaxMs, under the 4 s HANG watchdog; a timeout logs "gave up"
+// and passes the site through until that wait ends, as for the channel poll. (Not verified: that a
+// slot load never waits on a channel chunk only 0xA4080 books. If one did, the wait would time out,
+// not deadlock; the channel poll is deliberately not polled here, that would move stream timing.)
+// slotdelay MS (mgs2coop_net.txt, this copy only, a test knob, default 0): the polls from the two
+// blocking sites answer busy until MS ms after the first poll of a new wait, to stand in for a slow
+// disk on one copy (two copies on one PC share the page cache, so the race rarely happens there).
+// It acts only while the hook looks at the site (readwait 1 or 2 under lockstep); with readwait 2 the
+// game sees the wait end later on this copy, with readwait 1 the blocking loop waits it out.
+SafetyHookInline g_slotwait_hook;
+constexpr double kSlotWaitMaxMs = 3000.0;
+constexpr uint32_t kSlotWaitSpin = 64;   // re-polls without a Sleep(1) before each (see above)
+int g_slot_delay_ms = 0;   // "slotdelay": test knob, this copy only (not shared)
+ReadWaitSite g_sw_sites[] = {
+    {0x1C4CF2, true, "codec load slots (0x1C4730 state 6, after command 4)", 0, 0, 0, false, 0, 0, false},
+    {0x1CB54C, true, "load slots at 0x1CB547 (after the 0x1CB50F gate)", 0, 0, 0, false, 0, 0, false},
+    {0x1CA7DB, false, "watch: 0x1CA600 load slots", 0, 0, 0, false, 0, 0, false},
+    {0x1D2DA9, false, "watch: 0x1D2AF0 state 7 load slots", 0, 0, 0, false, 0, 0, false},
+};
+int64_t g_sw_delay_t0[sizeof g_sw_sites / sizeof g_sw_sites[0]] = {};   // slotdelay: when the site's current wait started (qpc)
+uint64_t g_sw_delays = 0;   // slotdelay: waits delayed (this copy)
+// slotdelay: the poll's answer as this copy reports it (busy until the wait's delay has passed)
+int sw_delayed(size_t i, int real) {
+    if (real != 0 || g_slot_delay_ms <= 0 || !g_sw_sites[i].block) return real;
+    return qpc_ms(qpc_now() - g_sw_delay_t0[i]) < static_cast<double>(g_slot_delay_ms) ? 1 : 0;
+}
+int hooked_slotwait() {   // 0xA4840: no arguments; nonzero while a load slot is busy
+    int r = g_slotwait_hook.call<int>();
+    if (!g_read_wait || !g_ls_active || g_ls_dead) return r;
+    uint32_t ra = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(g_base));
+    size_t i = 0, n = sizeof g_sw_sites / sizeof g_sw_sites[0];
+    while (i < n && g_sw_sites[i].ret != ra) ++i;
+    if (i == n) return r;   // the loader's poll 0xA37CD and every other caller: untouched
+    if (GetCurrentThreadId() != g_tick_tid.load(std::memory_order_relaxed)) return r;   // not the actor pass's thread: untouched, no bookkeeping
+    ReadWaitSite* s = &g_sw_sites[i];
+    if (g_slot_delay_ms > 0 && s->block && rw_fresh(s, g_ls_T)) {   // a new wait (no poll from the site on this tick or the one before): its delay starts here
+        g_sw_delay_t0[i] = qpc_now(); ++g_sw_delays;
+        if (g_sw_delays <= 50 || g_sw_delays % 100 == 0)   // rate limit: a site polled on ticks that are not consecutive would start a wait on each poll
+            logf("readwait: slotdelay: %06X (%s) reports busy for %d ms from epoch %u tick %u (test knob, this copy only)",
+                 s->ret, s->what, g_slot_delay_ms, g_ls_epoch, g_ls_T);
+    }
+    r = sw_delayed(i, r);
+    return rw_site_wait(s, r, r, false, kSlotWaitMaxMs, kSlotWaitSpin, [i](int& rl) {
+        rl = sw_delayed(i, g_slotwait_hook.call<int>());
+        return rl;
+    });
 }
 void chat_filter_input(unsigned char* e);
 void look_stamp_input(unsigned char* e); void look_take_request(const unsigned char* guest);
@@ -15391,6 +16246,7 @@ void ls_pads() {
     if (T >= static_cast<uint32_t>(peer_first()) && !g_ls_dead) {
         ULONGLONG t0 = GetTickCount64(), last_send = t0;
         bool waited = false;
+        if (g_pass_q0) g_pass_wait_q0 = qpc_now();   // dl_own_ms: this wait is the link's, not this copy's own pass time
         g_ls_flags |= kFlHeld;
         for (;;) {
             ls_receive();
@@ -15407,6 +16263,7 @@ void ls_pads() {
             Sleep(1);
         }
         g_ls_flags &= static_cast<uint8_t>(~kFlHeld);
+        if (g_pass_wait_q0) { if (waited) g_pass_wait_q += qpc_now() - g_pass_wait_q0; g_pass_wait_q0 = 0; }
         if (waited) { ++g_ls_stalls; g_ls_stall_ms += GetTickCount64() - t0; static int bugs = 0; if (g_hold_on && bugs++ < 5) logf("hold: BUG: tick %u waited for input inside the pass", T); }
     }
     // 2b. (the agreed sound state for T was installed by ls_sound_tick before the pass)
@@ -15874,6 +16731,7 @@ void ls_sound_tick() {
             x.s.ch[ch] = v & 0xFF;
         }
         x.s.stream = stream_state_real();
+        x.s.vid = g_vid_mid ? video_status_real() : INT32_MIN;   // videosync: the current video child's status (with this copy's videoeos test knob)
     }
     // the agreed sound state for T: the host's own sample; the guest waits for the host's
     const SndSample* agreed = &g_snd_local[T % kRing].s;
@@ -15982,6 +16840,9 @@ unsigned char g_idle_e[kIn];
 ULONGLONG g_idle_time = 0;
 uint64_t g_idle_rx = 0, g_idle_applied = 0;
 bool g_idle_was = false;
+// chat_neutral_pads (the box open between epochs) wrote this frame's pads before idle_follow: the
+// buttons the game saw last frame (g_ls_prev_buttons before that write), for the host's pad's edges
+bool g_chat_np_pending = false; uint32_t g_chat_np_saved[2] = {};
 bool idle_take(const char* data, int n) {
     if (n != static_cast<int>(sizeof(IdlePacket))) return false;
     IdlePacket p; std::memcpy(&p, data, sizeof p);
@@ -16013,6 +16874,7 @@ void idle_follow() {
     uint32_t b, own; std::memcpy(&b, e + 4, 4); std::memcpy(&own, g_base + 0x167D7B0 + 4, 4);
     b |= g_idle_latched | own; g_idle_latched = 0;
     std::memcpy(e + 4, &b, 4);
+    if (g_chat_np_pending) { g_ls_prev_buttons[0] = g_chat_np_saved[0]; g_ls_prev_buttons[1] = g_chat_np_saved[1]; }   // edges against what the game saw, not the neutral write this replaces
     ls_apply(g_base + 0x167D7B0, e, false, 0);
     if (g_pad0_injected) std::memcpy(&g_ls_prev_buttons[1], g_base + 0x167D710 + 4, 4);
     else ls_apply(g_base + 0x167D710, e, true, 1);
@@ -16050,7 +16912,7 @@ constexpr uint32_t kLobbyMagic = 0x4C43324D;   // 'M2CL'
 //    as bytes); LP_FPPARTS (21, diagnostic desync parts to the peer)
 // 12: game file check (see "game file check"): HELLO's settings text may be followed by a NUL and the
 //    guest's fingerprint text; LP_FILES (22) carries each copy's; REJECT may carry the host's after the header
-constexpr uint32_t kLobbyProto = 12;
+constexpr uint32_t kLobbyProto = 13;   // 13: the simhooks mask is 64-bit (videosync is bit 31)
 constexpr uint8_t kNgStory = 0, kNgBoss = 1;   // LP_NEWGAME pad_[1]
 enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, LP_NEWGAME, LP_ACK, LP_BLOB, LP_BLOBACK, LP_LOADGO, LP_SYNCREQ, LP_SYNCNO, LP_REFUSED, LP_STATUS, LP_CHAT, LP_CHATACK,
                  LP_RJPROBE, LP_RJSTATE, LP_RJGO,   // 18..20: rejoin after a drop (rejoin_handle)
@@ -16274,10 +17136,17 @@ int auto_delay() {
 // A PING sent before the end of an outage the host's lockstep saw (g_dl_outage_ms, + 3 s as the
 // controller's own window) is not a sample: a link that buffered through the stall answers it seconds
 // late, and two such samples set the p90 (the controller's need, ceiling and walk-down floor) to 15.
+// The host's own long pass (dl_own_stall) is set at the pass's end, so a PONG read later in that same
+// pass (ls_pads' reads, after a stall in voice_sample, ls.block or the game's frame) checks the pass's
+// own time so far and sets the outage itself; dl_own_stall still counts and logs the pass at its end.
+double dl_own_ms(int64_t q) {   // the running pass's own time at q: from g_pass_q0, less its in-pass input waits
+    return qpc_ms(q - g_pass_q0 - g_pass_wait_q - (g_pass_wait_q0 ? q - g_pass_wait_q0 : 0));
+}
 void rtt_take_pong(int seq) {
     if (seq > 0 && g_ping_sent_seq[seq & 7] == seq) {
         uint64_t sent = g_ping_sent[seq & 7];
         g_ping_sent_seq[seq & 7] = 0;
+        if (g_ls_role == 1 && g_pass_q0 && dl_own_ms(qpc_now()) >= kDlOwnStallMs) g_dl_outage_ms = GetTickCount64();   // this pass already stalled (see above)
         if (g_dl_outage_ms && sent < g_dl_outage_ms + 3000) return;
         g_rtt.push_back(static_cast<int>(GetTickCount64() - sent));
         if (g_rtt.size() > 16) g_rtt.erase(g_rtt.begin());
@@ -16345,11 +17214,17 @@ int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722
 // mesg goes on from the dispatch, is readdressed in the send, and P2's Triangle is seen in the zone check).
 // voicesync (0x200000) needs the play / queue position hooks (0x646450, 0x646480), the ring guard hook
 // (0x6466D0) and the allocator hook (a voice line started in the tick); see voicesync.
-enum : int { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
+// videosync (0x80000000) needs the video status mid hook (0x0761BC); see videosync. The mask is 64-bit
+// (int64_t: sim_hook_mask, g_guest_hooks, the "simhooks" setting as kind 'L') since bit 31 is in use: as
+// an int it would read negative, which g_guest_hooks uses for "not sent".
+// p2floorhatch (0x100000000) needs the script dispatch, message send, zone check and trap runner hooks
+// (see "P2 uses the floor hatches").
+enum : int64_t { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD = 8, SH_DOORBRAKE = 16, SH_CAMMISSILE = 32, SH_SENSORNEAR = 64, SH_CLAYP2 = 128, SH_BOXP2 = 256,
              SH_P2CKPT = 512, SH_P2SPLASH = 1024, SH_DOORLEDGER = 2048, SH_P2LIFT = 4096, SH_IRBEAMP2 = 8192, SH_READWAIT = 16384, SH_MOUSELOOK = 32768,
              SH_RNG2LEVEL = 65536, SH_RNG2ACTOR = 0x20000, SH_BOSSNEAR = 0x40000, SH_FLASHALIGN = 0x80000, SH_P2HATCH = 0x100000, SH_VOICESYNC = 0x200000,
              SH_RNG2EARLY = 0x400000, SH_OLGASEED = 0x800000, SH_FCSTAMP = 0x1000000, SH_FATSOFT = 0x2000000, SH_BUMP = 0x4000000,
-             SH_OLGAFC = 0x8000000, SH_REVIVE = 0x10000000, SH_P2COLD = 0x20000000, SH_CAMTAB = 0x40000000 };
+             SH_OLGAFC = 0x8000000, SH_REVIVE = 0x10000000, SH_P2COLD = 0x20000000, SH_CAMTAB = 0x40000000, SH_VIDEOSYNC = 0x80000000LL,
+             SH_P2FLOORHATCH = 0x100000000LL };
 // the mouse look hooks present: 1 0xAB850, 2 0xAB800, 4 0xAD1C0, 8 0xAB750, 0x10 0xAB7C0, 0x20 0xAB6D0, 0x40 0xAB9C0, 0x80 slot follow
 int ml_hooks() {
     return (g_ml_held_mid ? 1 : 0) | (g_ml_edge_mid ? 2 : 0) | (g_ml_gate_mid ? 4 : 0) | (g_ml_750_hook ? 8 : 0) | (g_ml_7c0_hook ? 0x10 : 0) |
@@ -16366,15 +17241,15 @@ Value ml_state_value() {   // ls.state "mouse" (counters; [P1, P2] pairs)
     v.set("blanked", static_cast<double>(g_ml_blanked));
     return v;
 }
-int g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: not sent)
+int64_t g_guest_hooks = -1;   // host: the guest's mask from its settings text (-1: not sent)
 // this copy updates camera objects with P2's player values (cw_thunk): every camfollow mode but 3
 // (cw_pre_tick wraps the table cameras for any mode but 3 / 6 / 7, cam6_wrap_p2 P2's object for 6 / 7)
 // and cam.wrap (g_cw_level)
 bool cam_wraps_objects() { return (g_cam_follow_p2 && g_cam_follow_mode != 3) || g_cw_level >= 0; }
 extern SafetyHookMid g_r2_mid;
 bool revive_hooked(); extern bool g_revive, g_revive_crouch; extern int g_revive_down, g_revive_bleed, g_revive_hold, g_revive_life, g_revive_dist, g_revive_downhits;
-int sim_hook_mask() {
-    int m = 0;
+int64_t sim_hook_mask() {
+    int64_t m = 0;
     if (g_radarupd_hook && g_radarmark_hook && g_radarchild_hook && g_radarflags_hook) m |= SH_RADAR;
     if (g_lockin_hook && g_lkclose_mid && g_msgsend_hook) m |= SH_LOCKERS;
     bool guards = true;
@@ -16391,7 +17266,7 @@ int sim_hook_mask() {
     if (g_doorupd_hook && g_msgsend_hook) m |= SH_DOORLEDGER;
     if (lift_hooked()) m |= SH_P2LIFT;
     if (g_irbeam_hook) m |= SH_IRBEAMP2;
-    if (g_readwait_hook) m |= SH_READWAIT;
+    if (g_readwait_hook && g_slotwait_hook) m |= SH_READWAIT;   // both halves (channel poll and load slots), or readwait is off on both copies
     if (ml_hooks() == 0xFF && g_ml_tables_ok) m |= SH_MOUSELOOK;
     if (g_r2_mid) m |= SH_RNG2LEVEL | SH_RNG2ACTOR | SH_RNG2EARLY;   // rng2early: the same mid hook, no hook of its own
     if (olga_hooked()) m |= SH_OLGASEED;   // olgaseed: Olga's update hook (seeds only outside lockstep ticks)
@@ -16406,10 +17281,12 @@ int sim_hook_mask() {
     if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook) m |= SH_P2HATCH;   // see "P2 opens the hatches"
     if (bossnear_hooked() && !cam_wraps_objects()) m |= SH_BOSSNEAR;   // all or nothing: one bit cannot describe a partial set; no per-copy camera wrap (see "bosses target either player")
     if (g_vpos_hook && g_vq_hook && g_vput_hook && g_alloc_hook) m |= SH_VOICESYNC;   // the allocator hook: a line started in the tick; the ring guard (see voicesync)
+    if (g_vid_mid) m |= SH_VIDEOSYNC;   // the video status mid hook (0x0761BC; see videosync)
+    if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook && g_traprun_hook) m |= SH_P2FLOORHATCH;   // see "P2 uses the floor hatches"
     return m;
 }
 void sim_hooks_agree() {
-    struct Feat { int bit; const char* name; bool* on; bool cfg; int* ion = nullptr; int icfg = 0; };   // ion: an int setting (on when != 0)
+    struct Feat { int64_t bit; const char* name; bool* on; bool cfg; int* ion = nullptr; int icfg = 0; };   // ion: an int setting (on when != 0)
     static Feat feats[] = {{SH_RADAR, "radarscreens", &g_radar_screens, false}, {SH_LOCKERS, "p2lockers", &g_p2_lockers, false},
                            {SH_GUARDNEAR, "guardnear", &g_guard_near, false}, {SH_GUARDSQUAD, "guardsquad", &g_guard_squad, false},
                            {SH_DOORBRAKE, "doorbrake", &g_door_brake, false}, {SH_CAMMISSILE, "cammissile", &g_cam_missile, false},
@@ -16421,20 +17298,20 @@ void sim_hooks_agree() {
                            {SH_RNG2LEVEL, "rng2level", &g_r2_level, false}, {SH_RNG2ACTOR, "rng2actor", &g_r2_actor, false},
                            {SH_BOSSNEAR, "bossnear", &g_boss_near, false}, {SH_FLASHALIGN, "flashalign", &g_flash_align, false},
                            {SH_P2HATCH, "p2hatch", &g_p2_hatch, false},
-                           {SH_VOICESYNC, "voicesync", &g_voice_sync, false},
+                           {SH_VOICESYNC, "voicesync", &g_voice_sync, false}, {SH_VIDEOSYNC, "videosync", &g_video_sync, false},
                            {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false},
                            {SH_FCSTAMP, "fcstamp", &g_fc_stamp, false}, {SH_FATSOFT, "fatsoft", &g_fat_soft, false},
                            {SH_BUMP, "bump", nullptr, false, &g_bump}, {SH_OLGAFC, "olgafc", &g_olga_fc, false},
                            {SH_REVIVE, "revive", &g_revive, false}, {SH_P2COLD, "p2cold", &g_p2_cold, false},
-                           {SH_CAMTAB, "camtab", &g_camtab_use, false}};
+                           {SH_CAMTAB, "camtab", &g_camtab_use, false}, {SH_P2FLOORHATCH, "p2floorhatch", &g_p2_floor_hatch, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
         else { if (!have_cfg) f.icfg = *f.ion; else *f.ion = f.icfg; }
     }
     have_cfg = true;
-    int mine = sim_hook_mask();
-    int theirs = g_guest_hooks;
+    int64_t mine = sim_hook_mask();
+    int64_t theirs = g_guest_hooks;
     if (theirs < 0) { theirs = 0; logf("sim hooks: the guest sent no hook mask: its hooked features count as missing"); }
     for (auto& f : feats) {
         if (!(f.on ? *f.on : *f.ion != 0) || ((mine & theirs) & f.bit)) continue;
@@ -16442,9 +17319,9 @@ void sim_hooks_agree() {
         logf("sim hooks: %s turned off for this session: its hooks are missing on %s", f.name,
              !(mine & f.bit) && !(theirs & f.bit) ? "both copies" : !(mine & f.bit) ? "the host" : "the guest");
     }
-    logf("sim hooks: host mask %X, guest mask %X; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d, fcstamp %d, fatsoft %d, bump %d, olgafc %d, revive %d, p2cold %d", mine, g_guest_hooks,
+    logf("sim hooks: host mask %llX, guest mask %llX; radarscreens %d, p2lockers %d, guardnear %d, guardsquad %d, doorbrake %d, cammissile %d, sensornear %d, claymorep2 %d, boxp2 %d, p2ckpt %d, p2splash %d, doorledger %d, p2lift %d, irbeamp2 %d, readwait %d, mouselook %d, rng2level %d, rng2actor %d, bossnear %d, flashalign %d, p2hatch %d, voicesync %d, rng2early %d, olgaseed %d, fcstamp %d, fatsoft %d, bump %d, olgafc %d, revive %d, p2cold %d, videosync %d, p2floorhatch %d", static_cast<unsigned long long>(mine), static_cast<unsigned long long>(g_guest_hooks),
          g_radar_screens ? 1 : 0, g_p2_lockers ? 1 : 0, g_guard_near ? 1 : 0, g_guard_squad ? 1 : 0, g_door_brake ? 1 : 0, g_cam_missile ? 1 : 0,
-         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0, g_fc_stamp ? 1 : 0, g_fat_soft ? 1 : 0, g_bump, g_olga_fc ? 1 : 0, g_revive ? 1 : 0, g_p2_cold ? 1 : 0);
+         g_sensor_near ? 1 : 0, g_clay_p2 ? 1 : 0, g_box_p2 ? 1 : 0, g_p2_ckpt_on ? 1 : 0, g_p2_splash ? 1 : 0, g_door_ledger ? 1 : 0, g_p2_lift ? 1 : 0, g_irbeam_p2, g_read_wait, g_ml_on ? 1 : 0, g_r2_level ? 1 : 0, g_r2_actor ? 1 : 0, g_boss_near ? 1 : 0, g_flash_align ? 1 : 0, g_p2_hatch ? 1 : 0, g_voice_sync ? 1 : 0, g_r2_early ? 1 : 0, g_olga_seed ? 1 : 0, g_fc_stamp ? 1 : 0, g_fat_soft ? 1 : 0, g_bump, g_olga_fc ? 1 : 0, g_revive ? 1 : 0, g_p2_cold ? 1 : 0, g_video_sync ? 1 : 0, g_p2_floor_hatch ? 1 : 0);
 }
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
@@ -16474,13 +17351,13 @@ const std::vector<SimSetting>& sim_settings() {
         {"boxp2", 'b', &g_box_p2, false}, {"p2unlink", 'b', &g_p2_unlink, false},
         {"pickupbox", 'b', &g_pickup_box, false}, {"p2ckpt", 'b', &g_p2_ckpt_on, false},
         {"p2splash", 'b', &g_p2_splash, false}, {"doorledger", 'b', &g_door_ledger, false}, {"p2hang", 'b', &g_p2_hang, false},
-        {"p2ladder", 'b', &g_p2_ladder, false}, {"p2lift", 'b', &g_p2_lift, false}, {"irbeamp2", 'i', &g_irbeam_p2, false},
+        {"p2ladder", 'b', &g_p2_ladder, false}, {"p2floorhatch", 'b', &g_p2_floor_hatch, false}, {"floorhatchbusy", 'i', &g_fh_busy, false}, {"p2lift", 'b', &g_p2_lift, false}, {"irbeamp2", 'i', &g_irbeam_p2, false},
         {"readwait", 'i', &g_read_wait, false}, {"p2guard", 'b', &g_p2_guard, false}, {"spawnplace", 'b', &g_spawn_place, false},
         {"doorbrake", 'b', &g_door_brake, false}, {"p2lockers", 'b', &g_p2_lockers, false}, {"p2hatch", 'b', &g_p2_hatch, false},
-        {"padgate", 'b', &g_pad_gate, false}, {"analogagree", 'b', &g_analog_agree, false}, {"analogsrc", 'i', &g_analog_src, false}, {"voicesync", 'b', &g_voice_sync, false}, {"voiceown", 'b', &g_voice_own, false}, {"voicewma", 'b', &g_voice_wma, false}, {"optagree", 'b', &g_opt_agree, false},
+        {"padgate", 'b', &g_pad_gate, false}, {"analogagree", 'b', &g_analog_agree, false}, {"analogsrc", 'i', &g_analog_src, false}, {"voicesync", 'b', &g_voice_sync, false}, {"videosync", 'b', &g_video_sync, false}, {"voiceown", 'b', &g_voice_own, false}, {"voicewma", 'b', &g_voice_wma, false}, {"optagree", 'b', &g_opt_agree, false},
         {"p1modellabel", 's', &g_p1_model_label, false},   // P1's look (experimental): the host's pick
         {"p2modellabel", 's', &g_p2_model_label, true}, {"p2model", 's', &g_p2_model, true},
-        {"simhooks", 'i', &g_guest_hooks, true},   // the guest's sim_hook_mask (see sim_hooks_agree)
+        {"simhooks", 'L', &g_guest_hooks, true},   // the guest's sim_hook_mask (see sim_hooks_agree; 'L': 64-bit, bit 31 is videosync)
         {"p1name", 's', &g_name[0], false}, {"p2name", 's', &g_name[1], true},   // display only (life bar labels)
     };
     return v;
@@ -16492,6 +17369,7 @@ std::string sim_settings_text(bool guest_owned) {
         switch (st.kind) {
         case 'b': std::snprintf(b, sizeof b, "%s %d\n", st.name, *static_cast<bool*>(st.p) ? 1 : 0); break;
         case 'i': std::snprintf(b, sizeof b, "%s %d\n", st.name, *static_cast<int*>(st.p)); break;
+        case 'L': std::snprintf(b, sizeof b, "%s %lld\n", st.name, static_cast<long long>(*static_cast<int64_t*>(st.p))); break;
         case 'f': std::snprintf(b, sizeof b, "%s %g\n", st.name, *static_cast<float*>(st.p)); break;
         default: std::snprintf(b, sizeof b, "%s =%s\n", st.name, static_cast<std::string*>(st.p)->c_str()); break;
         }
@@ -16513,6 +17391,7 @@ void sim_settings_apply(const char* text, size_t n, bool guest_owned) {
             switch (st.kind) {
             case 'b': { bool v = std::atoi(val.c_str()) != 0; diff = *static_cast<bool*>(st.p) != v; *static_cast<bool*>(st.p) = v; break; }
             case 'i': { int v = std::atoi(val.c_str()); diff = *static_cast<int*>(st.p) != v; *static_cast<int*>(st.p) = v; break; }
+            case 'L': { int64_t v = std::strtoll(val.c_str(), nullptr, 10); diff = *static_cast<int64_t*>(st.p) != v; *static_cast<int64_t*>(st.p) = v; break; }
             case 'f': { float v = static_cast<float>(std::atof(val.c_str())); diff = *static_cast<float*>(st.p) != v; *static_cast<float*>(st.p) = v; break; }
             default: { std::string v = val.size() && val[0] == '=' ? val.substr(1) : val; diff = *static_cast<std::string*>(st.p) != v; *static_cast<std::string*>(st.p) = v; break; }
             }
@@ -17112,6 +17991,7 @@ void lobby_connected(int role) {
     g_session = true; g_peer_last_rx = g_lobby_last_rx; g_refused_since = 0;
     g_peer_progress_ms = g_self_progress_ms = g_lobby_last_rx; g_peer_status = PeerStatus{}; g_peer_ls_epoch = g_peer_ls_T = 0;
     g_session_played = false; g_end_pending = SE_NONE; g_nosave = false; g_bye_left = 0;
+    g_svtest_armed = g_svtest_noadopt = false;   // ls.svtest: an earlier session's test must not bump or refuse in this one
     { void chat_reset(); chat_reset(); }   // sequence numbers, the outbox and the chat log are per session
     { extern bool g_ft_restore; g_ft_restore = false; }   // an earlier session's pending fixedtime restore must not turn it off in this one
     if (role == 1) session_connect();
@@ -17596,6 +18476,19 @@ int save_handler(uint32_t op, SafetyHookInline& h, unsigned char* mgr) {
     }
     if (g_ls_role == 2) {
         if (!g_ls_active) {   // paused / between epochs: the guest never writes
+            // The end-of-chapter save prompt runs between epochs (demo areas have no player, so no lockstep):
+            // the host's game saves for real there (the !g_ls_active branch below). -1 made the guest's game
+            // say "save failed" and ask again until the player answered NO (about 20 s behind the host).
+            // Result 1 without calling the real handler: nothing is written on this PC; hooked_sv8 keeps
+            // nothing (role 2) and arms last_slot_guard (result 1, no write). The game's own epilogue sets
+            // this copy's save count / stamp, which the next epoch's start replaces with the host's
+            // (ls_guest_apply). Other ops, and a paused session (ls_refuse: different games), still refuse.
+            if (op == 8 && g_session && !g_ls_off && !g_ls_dead && g_ls_epoch > 0) {
+                ++g_sv_between;
+                if (g_saves_blocked++ < 20) logf("save: guest op 8 between epochs: result 1, nothing written (saving is the host's; its save count / stamp come with the next epoch)");
+                toast("SAVING IS DONE ON THE HOST'S GAME (NOT THIS PC)");
+                return 1;
+            }
             if (g_saves_blocked++ < 20) logf("save: guest op %u refused (no lockstep)", op);
             toast("SAVING HAPPENS ON THE HOST'S GAME");
             return -1;
@@ -18294,7 +19187,19 @@ void lobby_tick() {   // pad post hook, every frame
     lobby_apply_load();
     lobby_input();
 }
+// The glyph writer (0x77AF0) has no bounds check and takes 0x20 bytes a glyph: a line that would leave
+// the game's own text drawn after ours less than 0x100 bytes of the buffer (end [0x1541140]) is skipped
+// (chat_text's check), for every lobby_text line; lobby_draw's gate already wants 0x1000 bytes free.
+// With no lockstep work and off the title (cutscenes, demos, codec between epochs: the screens with the
+// most game text, drawn after ours in the frame, and [0x1541140] is read by no game code) 0x2000 bytes
+// (256 glyphs) are kept free instead.
+uint64_t g_lobby_line_skips = 0;
+bool lobby_fits(const char* t) {
+    uint64_t keep = !g_ls_work && !main_menu_idle() ? 0x2000 : 0x100;
+    return at<uint64_t>(0x15410D8) + (std::strlen(t) + 4) * 0x20 + keep <= at<uint64_t>(0x1541140);
+}
 void lobby_text(int x, int y, int r, int g, int b, const char* s, int align = 0) {
+    if (!lobby_fits(s)) { ++g_lobby_line_skips; return; }
     reinterpret_cast<void (*)(int, int, int, int)>(g_base + 0x77970)(1, x, y, align);   // flags & 3: 0 left, 1 right, 2 centred (the game's own text is 512 wide: 0x5C7380 centres at x 0x100)
     reinterpret_cast<void (*)(int, int, int, int, int)>(g_base + 0x77940)(1, r, g, b, 0x80);
     reinterpret_cast<void (*)(const char*, ...)>(g_base + 0x777A0)("%s", s);
@@ -18323,12 +19228,38 @@ bool chat_draw_wanted(uint64_t now); void chat_draw(uint64_t now); void look_dra
 bool rejoin_text(uint64_t now, const char** l1, const char** l2);
 bool upnp_panel_lines(std::string& l1, std::string& l2, bool& bad);   // UPnP (the host's panel)
 bool revive_notice(const char** l1, const char** l2, bool* urgent);   // revive HUD (see "revive: the HUD")
+// Draw skips (the codec / cutscene diagnostic): something wanted to show, but the font gate (the 2D
+// font's update [0x1541068] is not 0x769C0 or it has no descriptor table [0x15410C8]) or the text
+// buffer check (cursor [0x15410D8] outside 0x15411B0.. or less than 0x1000 bytes before the end
+// [0x1541140]) stopped the whole draw; logged once per area and kind (the first skip of each kind
+// always, also with no area: "" before any state block). g_lobby_calls counts every lobby_draw,
+// g_lobby_wanted the ones where something wanted to show (so "the render hook did not run" and
+// "nothing wanted to draw" differ).
+uint64_t g_lobby_skip_font = 0, g_lobby_skip_buf = 0, g_chat_draws = 0, g_lobby_calls = 0, g_lobby_wanted = 0;
+void lobby_draw_skipped(int kind, bool chat, uint64_t cur, uint64_t hi) {
+    static char last[2][16] = {}; static bool logged[2] = {};
+    ++(kind ? g_lobby_skip_buf : g_lobby_skip_font);
+    char area[16]; current_area(area);
+    if (logged[kind] && std::strncmp(last[kind], area, 15) == 0) return;
+    std::memcpy(last[kind], area, 16); logged[kind] = true;
+    uint64_t font = at<uint64_t>(0x1541068);
+    logf("lobby: draw skipped by the %s in area %s (font update RVA %llX (0: none), font table %llX, buffer cursor %llX end %llX, base %llX; chat %s, lockstep %d, epoch %u; %llu font / %llu buffer skips so far)",
+         kind ? "text buffer check" : "font gate", area[0] ? area : "-",
+         static_cast<unsigned long long>(font ? font - reinterpret_cast<uint64_t>(g_base) : 0), static_cast<unsigned long long>(at<uint64_t>(0x15410C8)),
+         static_cast<unsigned long long>(cur), static_cast<unsigned long long>(hi), static_cast<unsigned long long>(reinterpret_cast<uint64_t>(g_base)),
+         chat ? "wanted" : "not wanted", g_ls_active ? 1 : 0, g_ls_epoch,
+         static_cast<unsigned long long>(g_lobby_skip_font), static_cast<unsigned long long>(g_lobby_skip_buf));
+}
 void lobby_draw() {
     uint64_t now = GetTickCount64();
-    bool ingame = !main_menu_idle() && (g_ls_work || at<unsigned char*>(kPlayerWorkRva));
+    ++g_lobby_calls;
+    // a session between epochs (cutscenes and demo areas have no player work: g_ls_work and the player
+    // pointer are null) counts as in game, so chat lines, the box and toasts show there too
+    bool sess_game = g_session && (g_ls_epoch > 0 || g_lobby_state == 4) && !main_menu_idle();
+    bool ingame = !main_menu_idle() && (g_ls_work || at<unsigned char*>(kPlayerWorkRva) || sess_game);
     bool syncmsg = (g_ls_off || g_sync) && !g_sync_msg.empty() && g_ls_work;
     // (after a session ended g_ls_work is no longer kept: the player work counts then)
-    bool toastmsg = !syncmsg && (g_ls_work || (g_session_ends && ingame)) && now < g_toast_until;
+    bool toastmsg = !syncmsg && (g_ls_work || sess_game || (g_session_ends && ingame)) && now < g_toast_until;
     bool endmsg = ingame && now < g_end_until && !g_end_msg.empty();   // the session-end message (session_end), 8 s
     const char* menumsg = menu_notice_text();
     bool hint = !g_lobby_open && main_menu_idle() && !g_ls_active;
@@ -18350,15 +19281,16 @@ void lobby_draw() {
     desync_was = desync_on;
     bool desyncmsg = ingame && !g_lobby_open && (desync_on || now < insync_until);
     if (!g_lobby_open && !hint && !status && !syncmsg && !toastmsg && !endmsg && !menumsg && !chatmsg && !rjmsg && !lookmsg && !desyncmsg && !rvmsg) return;
-    if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8)) return;
+    ++g_lobby_wanted;
     // text buffer: 0x15411B0..0x15491B0 (0x8000 bytes), [0x1541140] is its end (set at 0x76FB0),
     // [0x15410D8] the write cursor ([0x15410C8] is the font-descriptor table, 0x77B77)
     auto cur = at<uint64_t>(0x15410D8), lo = reinterpret_cast<uint64_t>(g_base + 0x15411B0), hi = at<uint64_t>(0x1541140);
-    if (cur < lo || cur + 0x1000 > hi) return;
+    if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8)) { lobby_draw_skipped(0, chatmsg, cur, hi); return; }
+    if (cur < lo || cur + 0x1000 > hi) { lobby_draw_skipped(1, chatmsg, cur, hi); return; }
     float inset = at<float>(0x15410EC); unsigned char slots[0x30]; std::memcpy(slots, g_base + 0x15410F0, sizeof slots);
     reinterpret_cast<void (*)(float)>(g_base + 0x77840)(0.0f);
     ++g_lobby_draws;
-    if (chatmsg) chat_draw(now);
+    if (chatmsg) { ++g_chat_draws; chat_draw(now); }
     if (lookmsg) look_draw();
     if (desyncmsg) {   // y 186: the rejoin lines use it only outside a session
         char b[64];
@@ -18367,9 +19299,8 @@ void lobby_draw() {
         lobby_text(20, 186, desync_on ? 0x80 : 0x60, desync_on ? 0x50 : 0x80, desync_on ? 0x40 : 0x60, b);
     }
     if (rvmsg) {   // centred near the bottom, y 352 / 368, above the item / weapon boxes (owner: not mid-screen, 2026-12-13)
-        auto fits = [](const char* t) { return at<uint64_t>(0x15410D8) + (std::strlen(t) + 4) * 0x20 + 0x100 <= at<uint64_t>(0x1541140); };   // chat_text's buffer check (lobby_text has none)
-        if (rv1 && fits(rv1)) lobby_text(256, 352, 0x80, rv_urgent ? 0x48 : 0x70, rv_urgent ? 0x40 : 0x40, rv1, 2);
-        if (rv2 && fits(rv2)) lobby_text(256, 368, 0x60, 0x80, 0x60, rv2, 2);
+        if (rv1) lobby_text(256, 352, 0x80, rv_urgent ? 0x48 : 0x70, rv_urgent ? 0x40 : 0x40, rv1, 2);   // (lobby_text checks the buffer: lobby_fits)
+        if (rv2) lobby_text(256, 368, 0x60, 0x80, 0x60, rv2, 2);
     }
     if (endmsg || menumsg || toastmsg || syncmsg || rjmsg) {   // in game: each kind on its own line
         if (rjmsg) {   // above the end message, so both can show
@@ -18464,9 +19395,10 @@ void lobby_draw() {
 // sender's at once: the last 4 lines in the top-left corner under the life bar, "P1:" (host) /
 // "P2:" (guest), 8 s each, fading over the last 2 s. The log is per session (chat_reset).
 // Free text: the chat key (chat_pick_key: T unless the game binds it, config "chatkey") opens a box
-// while lockstep runs. Typed: A-Z, 0-9, space and . , ! ? ' - : / + ( ) (shown in uppercase: the
-// 2D font has cells for 0x20..0x7F (0x77AF0: (c - 0x20) in a 32-wide grid, widths from a table) and
-// the mod has only ever drawn uppercase); at most kChatMax. Backspace deletes, Enter sends, Esc
+// while lockstep runs and between epochs in a session (see "Between epochs" below). Typed: A-Z,
+// 0-9, space and . , ! ? ' - : / + ( ) (shown in uppercase: the 2D font has cells for 0x20..0x7F
+// (0x77AF0: (c - 0x20) in a 32-wide grid, widths from a table) and the mod has only ever drawn
+// uppercase); at most kChatMax. Backspace deletes, Enter sends, Esc
 // cancels. Typing is read every frame (chat_type, from session_tick too, so held frames lose no
 // letters). While the box is open, and after it closes until no key is held (10 s at most), this
 // copy's input is made neutral where lockstep captures it (chat_filter_input, from ls_pads), so
@@ -18481,9 +19413,20 @@ void lobby_draw() {
 // 0x0AE72A, read outside the pad code by 0xAD1B0 from 0x522250); chat_input puts bits 0, 1, 4 back
 // as they were at open while the box is open or releasing, so typed keys leave none of them
 // changed. This is the local handler's state before capture, so both copies still see the same
-// input. Outside lockstep (cutscenes) nothing is captured, so the box cannot open there; a gap
-// between epochs (a load) keeps it open, and it closes (keeping the draft, with a toast) only when
-// co-op stops for this session.
+// input. A gap between epochs (a load) keeps the box open, and it closes (keeping the draft, with
+// a toast) only when co-op stops for this session.
+// Between epochs (cutscenes and demo areas with no player, area loads; a session's epoch > 0 or a
+// lobby NEW GAME starting) the box opens too. Nothing is captured there (each copy runs its own
+// cutscene; the guest's pads follow the host's through idle_follow), so while it is open or
+// releasing chat_input writes neutral pads into this copy's direct pad and pad 0 (chat_neutral_pads:
+// no buttons, no direction, centred sticks, no pressure), the same way idle_follow writes the host's
+// pad, and before idle_follow runs (hooked_padpost). So on the host the follow packet carries no
+// typed key (Enter / Space / letters would skip the guest's cutscene) and its own cutscene does not
+// skip either; on the guest its own keys are not OR-ed into the host's pad, while the host's pad
+// (its skips) is still applied after it. A copy that is not typing is unchanged. Buttons held when
+// the box opens are not kept there (g_chat_hold 0: the game sees them released, with no edge), so no
+// stale lockstep button is held into the next epoch. Display: lobby_draw counts a session between
+// epochs as in game (chat lines, the box, toasts).
 // Quick chat (controllers): hold the modifier (R3, 0x400; config "chatmod") and press a d-pad
 // direction: up FOLLOW ME, right OK, down WAIT, left HELP (config "chatpreset"). While the
 // modifier is held, it and the d-pad bits are removed from the captured input, and a direction
@@ -18527,6 +19470,8 @@ std::vector<int32_t> g_chat_seen;     // the peer's latest message numbers (repe
 int32_t g_chat_tx_seq = 0;
 uint64_t g_chat_tx = 0, g_chat_rx = 0, g_chat_acked = 0, g_chat_resends = 0, g_chat_lost = 0, g_chat_dups = 0;
 uint64_t g_chat_neutral_ticks = 0, g_chat_strip_ticks = 0, g_chat_quick = 0;
+uint64_t g_chat_idle_neutral = 0, g_chat_idle_opens = 0;   // frames with neutral pads between epochs (chat_neutral_pads); boxes opened between epochs
+bool g_chat_idle_neutral_was = false; uint64_t g_chat_idle_run = 0;   // the last frame was neutral between epochs; frames in this run
 int g_chat_key_cfg = 0, g_chat_key = 0;   // config "chatkey VK" (0 = pick); the key in use
 bool g_chat_key_picked = false;           // chat_pick_key ran this session (g_chat_key may still be 0: none free)
 uint32_t g_chat_mod = 0x400;              // config "chatmod MASK": the quick-chat modifier (R3); 0 = no quick chat
@@ -18767,10 +19712,15 @@ bool fpparts_handle(const LobbyPacket& p, const char* extra, size_t extra_n, boo
     uint64_t key = (static_cast<uint64_t>(ep) << 32) ^ (static_cast<uint64_t>(tick) << 2) ^ static_cast<uint64_t>(kind & 3);
     for (auto s : seen) if (s == key) return true;
     seen.push_back(key); if (seen.size() > 64) seen.erase(seen.begin());
-    static int logged = 0;
+    // log cap: per epoch of the packet, plus a large total. (It was 600 per process: in the 2026-12-16 run
+    // both copies reached it in epoch 18, so no later desync had the peer's parts.) One fp_peer_send is 6
+    // packets, and the sender's per-epoch caps allow about 59 dumps (1 + 10 relogs + 20 stretches + 20 mm
+    // relogs + 8 event dumps), so about 350 packets before the dedup above: 400 covers a noisy epoch.
+    static uint32_t cap_ep = 0xFFFFFFFFu; static int logged = 0, total = 0;
     ++g_fpw_rx;
-    if (logged >= 600) return true;   // per process: the sender's caps keep it far below this
-    ++logged;
+    if (cap_ep != ep) { cap_ep = ep; logged = 0; }
+    if (logged >= 400 || total >= 6000) return true;
+    ++logged; ++total;
     const char* who = p.arg[1] == 1 ? "P1 (host)" : "P2 (guest)";
     // this copy's ring entry for the tick: same epoch, already run this epoch, still in the ring
     const bool mine_ok = ep == g_ls_epoch && tick < g_ls_T && g_ls_T - tick < static_cast<uint32_t>(kRing) && g_fp_parts[tick % kRing].tick == tick;
@@ -18910,13 +19860,47 @@ void chat_type(uint64_t now) {
     }
     for (int vk = 0; vk < 0x100; ++vk) g_chat_prevkey[vk] = keys[vk];
 }
+// Between epochs, while the box is open or releasing (chat_input, before idle_follow): this copy's
+// direct pad (0x167D7B0) and pad 0 (0x167D710) get a neutral entry through ls_apply, as idle_follow
+// applies the host's. Edges: on the first frame of a run the previous buttons count as none, so the
+// buttons the game saw before give no release edge (a release can act: Square fires on release; on
+// the host g_ls_prev_buttons is the last lockstep tick's, not what its game saw); pad 0's demo
+// buttons (flags 0x20) stay the game's. On the guest idle_follow then writes the host's pad over
+// it, with its edges against the buttons it last applied (g_chat_np_saved), not against this write.
+// Pad 0 is left alone while it takes scripted input (g_pad0_injected), as idle_follow does. Local
+// input only: nothing is captured here.
+void chat_neutral_pads() {
+    unsigned char e[kIn]; std::memcpy(e, g_base + 0x167D7B0, kIn);   // the pad's own type word
+    std::memset(e + 4, 0, 12);                       // buttons (press / release are recomputed by ls_apply)
+    uint16_t dir = 0xFFFF, fl = 0; std::memcpy(e + 0x10, &dir, 2); std::memcpy(e + 0x12, &fl, 2);
+    std::memset(e + 0x14, 0x80, 4);                  // sticks centred
+    std::memset(e + 0x18, 0, kIn - 0x18);            // pressure bytes
+    g_chat_np_saved[0] = g_ls_prev_buttons[0]; g_chat_np_saved[1] = g_ls_prev_buttons[1]; g_chat_np_pending = true;   // idle_follow (the guest) restores them before applying the host's pad
+    if (!g_chat_idle_neutral_was) {
+        g_ls_prev_buttons[0] = g_ls_prev_buttons[1] = 0;
+        g_chat_idle_run = 0;
+        logf("chat: pads neutral between epochs (%s, epoch %u, %s): this copy's typed keys reach neither its game nor %s",
+             g_chat_open ? "box open" : g_chat_release ? "box releasing" : "look list", g_ls_epoch, g_ls_role == 1 ? "host" : "guest", g_ls_role == 1 ? "the guest's follow input" : "the host's pad it follows");
+    }
+    g_chat_idle_neutral_was = true;
+    ls_apply(g_base + 0x167D7B0, e, false, 0);
+    if (g_pad0_injected) std::memcpy(&g_ls_prev_buttons[1], g_base + 0x167D710 + 4, 4);
+    else ls_apply(g_base + 0x167D710, e, true, 1);
+    g_chat_hold = 0;   // nothing held into the next epoch (the game saw it released)
+    ++g_chat_idle_neutral; ++g_chat_idle_run;
+}
 // The open key, the end of the release, the keyboard handler's state (pad post hook, before ls_pads
-// captures this tick's input).
+// captures this tick's input, and before idle_follow between epochs).
 void chat_input() {
     auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
     auto* kbstate = reinterpret_cast<uint32_t*>(g_base + 0x167D8B0);
     uint64_t now = GetTickCount64();
-    bool can = g_session && g_ls_active && !g_ls_off && !g_ls_dead && (g_ls_role == 1 || g_ls_role == 2);
+    g_chat_np_pending = false;   // this frame's neutral write (if any) is below
+    bool role = g_ls_role == 1 || g_ls_role == 2;
+    // between epochs in a session (see "Between epochs" above): not on the title / the lobby panel, not while co-op is paused or a resync loads
+    bool between = g_session && role && !g_ls_active && !g_ls_off && !g_ls_dead && g_sock != INVALID_SOCKET && (g_ls_epoch > 0 || g_lobby_state == 4)
+                   && (g_sync == 0 || g_sync == 4) && !g_lobby_open && !main_menu_idle();
+    bool can = (g_session && g_ls_active && !g_ls_off && !g_ls_dead && role) || between;
     bool keep = g_session && !g_ls_off && !g_ls_dead && (g_ls_role == 1 || g_ls_role == 2);   // a load between epochs does not close the box
     if (can && !g_chat_key_picked) chat_pick_key();
     if (g_chat_open && !keep) {
@@ -18925,12 +19909,13 @@ void chat_input() {
     } else if (!g_chat_open && can && g_chat_key && keys[g_chat_key] && !g_chat_prevpad[g_chat_key] && !keys[0x12] && !look_blocks_input()) {
         g_chat_open = true;
         if (!g_chat_release) {   // a new box: keep the buttons lockstep holds now (no release edge), no d-pad
-            g_chat_hold = g_qc_out & ~0xF000u;
+            g_chat_hold = g_ls_active ? (g_qc_out & ~0xF000u) : 0;   // between epochs g_qc_out is stale (the last lockstep tick's)
             g_chat_kbtoggle = *kbstate & kKbStateBits;
         }
         g_chat_release = false;
         for (int vk = 0; vk < 0x100; ++vk) g_chat_prevkey[vk] = keys[vk];   // the open key is not typed
-        logf("chat: box opened");
+        if (g_ls_active) logf("chat: box opened");
+        else { ++g_chat_idle_opens; logf("chat: box opened between epochs (epoch %u, lobby state %d, %s)", g_ls_epoch, g_lobby_state, g_ls_role == 1 ? "host" : "guest"); }
     } else chat_type(now);
     if (g_chat_release) {   // after closing: neutral until no key at all is held (at most 10 s)
         bool held = false;
@@ -18940,6 +19925,13 @@ void chat_input() {
     if (g_chat_open || g_chat_release || look_blocks_input()) {   // typed keys flip no toggle (bits 0 / 1: 0x0AE6AB / 0x0AE419) and set no held bit (4: 0x0AE72A)
         g_chat_kbtoggle &= *kbstate | 0x3u;   // a held bit that dropped stays dropped
         *kbstate = (*kbstate & ~kKbStateBits) | g_chat_kbtoggle;
+    }
+    // between epochs nothing is captured: the pads themselves are made neutral (before idle_follow sends / applies)
+    // (not on an idle title menu: the box is hidden there, so it must not block the menu either)
+    if ((g_chat_open || g_chat_release || look_blocks_input()) && g_session && role && !g_ls_active && !g_ls_off && !g_ls_dead && !main_menu_idle()) chat_neutral_pads();
+    else if (g_chat_idle_neutral_was) {
+        g_chat_idle_neutral_was = false;
+        logf("chat: pads back to this copy's own input after %llu neutral frames between epochs (%s)", static_cast<unsigned long long>(g_chat_idle_run), g_ls_active ? "lockstep runs" : main_menu_idle() ? "the title menu is idle" : (g_chat_open || g_chat_release || look_blocks_input()) ? "co-op paused or the session ended" : "box or look list closed and released");
     }
     for (int vk = 0; vk < 0x100; ++vk) g_chat_prevpad[vk] = keys[vk];
 }
@@ -19009,8 +20001,8 @@ bool chat_draw_wanted(uint64_t now) {
 }
 void chat_text(int x, int y, int r, int g, int b, int a, const char* s) {
     // 0x20 bytes a glyph (0x95020), no bounds check in 0x77AF0: skip a line that would leave the
-    // game's own text drawn after ours less than 0x100 bytes of the buffer (end [0x1541140])
-    if (at<uint64_t>(0x15410D8) + (std::strlen(s) + 4) * 0x20 + 0x100 > at<uint64_t>(0x1541140)) return;
+    // game's own text drawn after ours too little of the buffer (end [0x1541140]; lobby_fits)
+    if (!lobby_fits(s)) { ++g_lobby_line_skips; return; }
     reinterpret_cast<void (*)(int, int, int, int)>(g_base + 0x77970)(1, x, y, 0);
     reinterpret_cast<void (*)(int, int, int, int, int)>(g_base + 0x77940)(1, r, g, b, a);
     reinterpret_cast<void (*)(const char*, ...)>(g_base + 0x777A0)("%s", s);
@@ -19222,6 +20214,7 @@ int p2_remove() {
     p2_ladder_release("removed");   // P1's menu bits a climb set (see p2_ladder_release)
     p2_hatch_release("removed");    // a hatch P2 was pushing (see "P2 opens the hatches")
     revive_p2_gone("removed");      // its down state goes with its work (see "revive")
+    rum_reset(false);               // rumble per player: this copy's pending shares, P2's vibration actor tags
     std::vector<unsigned char*> owners{g_p2};
     for (auto& kv : g_p2h_orig) owners.push_back(kv.first);
     for (auto* t : g_p2_twins) owners.push_back(t);
@@ -20914,7 +21907,7 @@ void ls_diag_epoch_reset() {
     g_fpw_seen.clear();
 }
 // Each epoch start (both copies): the analog mode's raw values ([0x85293C] here and the host's, [0x17DF840]
-// now), the window state (padgate), and the ended epoch's voicesync drift.
+// now), the window state (padgate), and the ended epoch's voicesync drift and videosync counts.
 void input_epoch_log() {
     extern bool g_pad_gate;
     uint32_t raw = at<uint32_t>(0x85293C);
@@ -20923,6 +21916,7 @@ void input_epoch_log() {
          g_analog_src >= 0 && static_cast<uint32_t>(g_analog_src) != raw ? " (DIFFERS from this copy's)" : "",
          g_analog_agree ? 1 : 0, static_cast<unsigned long long>(g_analog_fixes), g_pad_gate ? 1 : 0, window_active() ? "active" : "NOT active");
     voice_log_epoch(g_ls_epoch - 1);
+    video_log_epoch(g_ls_epoch - 1);
 }
 // fcstamp (see g_fc_stamp): Solidus' two load-time frame-counter stamps W+0x176C / W+0x1778 set to the
 // epoch's shared base g_ls_frame0, on both copies before tick 0 (host: at its epoch start, right after it
@@ -21002,11 +21996,12 @@ void ls_epoch_begin() {
             ls_diag_epoch_reset();   // the desync lines' stretch, events, pickups and the overlay's OUT OF SYNC (display / logs)
             menu_epoch_reset();      // the weapon / item menus start P1's, on both copies
             door_reset();
-            hatch_reset();   // p2hatch: the push stamps, the record queue, the update counts
+            hatch_reset(true);   // p2hatch: the push stamps, the record queue, the update counts; the record's door field gets -1
             irb_reset();   // IR beam line test: epoch numbers repeat across lobby sessions
             g_p2_door_net.clear();   // doorledger: the doors of the last load are gone (an area reload keeps its name)
             squad_reset();
             revive_reset("epoch start");   // revive: nobody starts an epoch held down
+            rum_reset(true);   // rumble per player (this copy): pending shares, actor tags, the last epoch's totals logged
             std::memset(g_nik_mouse, 0, sizeof g_nik_mouse); std::memset(g_nik_moved, 0, sizeof g_nik_moved);
             std::memset(g_ml, 0, sizeof g_ml); std::memset(g_ml_prev, 0, sizeof g_ml_prev); std::memset(g_ml_raw, 0, sizeof g_ml_raw); g_ml_zoom_owner = 0;
             std::memset(g_ls_local, 0, sizeof g_ls_local); std::memset(g_ls_remote, 0, sizeof g_ls_remote);
@@ -21021,7 +22016,7 @@ void ls_epoch_begin() {
             if (g_session) g_session_played = true;
             // The state block clock drifted while loading (a different number of ticks in each
             // copy); the guest takes the host's value before running tick 0.
-            g_ls_have_clock0 = false;
+            g_ls_have_clock0 = false; g_ls_sv_have = false;
             g_ls_world = 0; g_ls_area[0] = 0; g_ls_rng2k_have = false;
             if (g_sync == 4) g_sync = 0;   // the restart from the host's save is done
             g_rng2k_gaveup = false; g_holdtest_left = 0;
@@ -21034,8 +22029,18 @@ void ls_epoch_begin() {
                 fc_stamp_align("host");   // fcstamp: Solidus' load-time stamps = g_ls_frame0 (the guest does the same in ls_guest_apply)
                 olga_fc_align("host");    // olgafc: Olga's frame-counter-gated counters (the guest does the same in ls_guest_apply)
                 g_ls_rng2 = at<uint32_t>(0x98AE08);
+                if (auto* sb = at<unsigned char*>(kStateBlockPtrRva)) {   // the save count / stamp (see g_ls_svcount), before the world id
+                    if (g_svtest_armed) {   // ls.svtest: a save on this copy only, as the end-of-chapter prompt between epochs made
+                        g_svtest_armed = false;
+                        uint16_t c = *reinterpret_cast<uint16_t*>(sb + 0x136); uint32_t st = *reinterpret_cast<uint32_t*>(sb + 0x13C);
+                        *reinterpret_cast<uint16_t*>(sb + 0x136) = static_cast<uint16_t>(c + g_svtest_bump); *reinterpret_cast<uint32_t*>(sb + 0x13C) = g_svtest_stamp;
+                        logf("save: test: host save count +0x136 %u -> %u, save stamp +0x13C %X -> %X (this copy only, before epoch %u's capture)", c, static_cast<uint16_t>(c + g_svtest_bump), st, g_svtest_stamp, g_ls_epoch);
+                    }
+                    g_ls_svcount = *reinterpret_cast<uint16_t*>(sb + 0x136); g_ls_svstamp = *reinterpret_cast<uint32_t*>(sb + 0x13C); g_ls_sv_have = true;
+                }
                 g_ls_world = ls_world(g_ls_area);
                 g_ls_have_clock0 = true;
+                { unsigned char* v0 = gcl_v0(); logf("lockstep: epoch %u save count %u, save stamp %X, $V0 hash %08X (sent to the guest)", g_ls_epoch, g_ls_svcount, g_ls_svstamp, v0 ? fnv(v0, 0x1C00) : 0); }
                 g_ls_p2tag = p2_look_tag();   // before the first packet: the guest adopts it before its tick 0
                 logf("look: epoch %u starts with P2 as %s (this copy's, sent to the guest)", g_ls_epoch, p2_tag_label(g_ls_p2tag));
                 ls_build_packet(0); ls_send();
@@ -21073,6 +22078,20 @@ void ls_guest_apply() {
         logf("lockstep: guest effect RNG %08X -> host's %08X", at<uint32_t>(0x98AE08), g_ls_rng2);
         at<uint32_t>(0x98AE08) = g_ls_rng2;
         logf("lockstep: guest clock set to the host's %u", g_ls_clock0);
+        // The host's save count / stamp (see g_ls_svcount): a save the host made between epochs, before the world id below
+        if (auto* sb = state_block(); sb && g_ls_sv_have) {
+            uint16_t c0 = *reinterpret_cast<uint16_t*>(sb + 0x136); uint32_t s0 = *reinterpret_cast<uint32_t*>(sb + 0x13C);
+            if (g_svtest_noadopt) logf("save: test: guest keeps its save count %u / stamp %X (the host's %u / %X)", c0, s0, g_ls_svcount, g_ls_svstamp);
+            else {
+                *reinterpret_cast<uint16_t*>(sb + 0x136) = g_ls_svcount; *reinterpret_cast<uint32_t*>(sb + 0x13C) = g_ls_svstamp;
+                if (c0 != g_ls_svcount || s0 != g_ls_svstamp) {
+                    ++g_ls_sv_adopted;
+                    logf("save: guest save count +0x136 %u -> host's %u, save stamp +0x13C %X -> host's %X (a save made between epochs)", c0, g_ls_svcount, s0, g_ls_svstamp);
+                }
+            }
+        } else if (!g_ls_sv_have) logf("save: no save count / stamp from the host this epoch (its state block was not there)");
+        { unsigned char* v0 = gcl_v0(); logf("lockstep: epoch %u save count %u, save stamp %X, $V0 hash %08X (after the host's)", g_ls_epoch,
+                 state_block() ? *reinterpret_cast<uint16_t*>(state_block() + 0x136) : 0, state_block() ? *reinterpret_cast<uint32_t*>(state_block() + 0x13C) : 0, v0 ? fnv(v0, 0x1C00) : 0); }
     } else logf("lockstep: no clock from the host; this epoch runs on the guest's own clock");
     // P2's look: the host's for this epoch (see g_ls_p2tag), before the model tick (g_p2cv2_tick)
     if (g_ls_peer_p2tag >= 1 && g_ls_peer_p2tag <= kLookCount && g_p2_model_label != kLooks[g_ls_peer_p2tag - 1].label) {
@@ -22459,6 +23478,7 @@ void session_end(int why, bool send_bye) {
     sync_reset("session ended");
     g_ls_work = nullptr;
     g_sv_guest.have = false;
+    g_svtest_armed = g_svtest_noadopt = false;   // ls.svtest: per session (noadopt would REFUSE every later epoch)
     g_ft_restore = g_fixed_time != g_fixed_time_cfg;
     g_switch_wait = 0; g_scene_held = false; g_look_req = -1; g_look_inflight = false;
     p2_guard_reset(nullptr); g_p1_out_seen = false;
@@ -24115,6 +25135,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("p2lookPending", g_look_pending >= 0 ? std::string(kLooks[g_look_pending].label) : std::string()); v.set("p2lookPendingSet", g_look_pending >= 0);
         v.set("p2lookEpoch", std::string(p2_tag_label(g_ls_p2tag))); v.set("p2lookEpochTag", static_cast<double>(g_ls_p2tag)); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay)); v.set("hostDelay", static_cast<double>(host_delay())); v.set("session", g_session);
         v.set("role", static_cast<double>(g_ls_role)); v.set("active", g_ls_active); v.set("draws", static_cast<double>(g_lobby_draws));
+        { extern uint64_t g_lobby_skip_font, g_lobby_skip_buf, g_lobby_line_skips, g_lobby_calls, g_lobby_wanted; v.set("drawCalls", static_cast<double>(g_lobby_calls)); v.set("drawWanted", static_cast<double>(g_lobby_wanted)); v.set("skipFont", static_cast<double>(g_lobby_skip_font)); v.set("skipBuf", static_cast<double>(g_lobby_skip_buf)); v.set("lineSkips", static_cast<double>(g_lobby_line_skips)); }
         v.set("nonce", static_cast<double>(g_session_nonce)); v.set("sockConnected", g_sock_connected); v.set("sockOpen", g_sock != INVALID_SOCKET);
         { extern std::string g_end_reason; v.set("endReason", g_end_reason); }
         fc_state(v);   // filecheck
@@ -24732,6 +25753,21 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("readWait", static_cast<double>(g_read_wait)); v.set("readWaitHooked", static_cast<bool>(g_readwait_hook));
         v.set("readWaits", static_cast<double>(g_rw_waits)); v.set("readWaitMaxMs", g_rw_max_ms); v.set("readWaitMs", g_rw_total_ms);
         v.set("readGiveUps", static_cast<double>(g_rw_give_ups)); v.set("readWaitEnds", static_cast<double>(g_rw_ends));
+        {   // videosync: the voice stream's video child (this epoch's counts; own / used: the last hooked status read)
+            Value vd = Value::object();
+            unsigned char* ch = at<unsigned char*>(0x1541020);
+            vd.set("on", g_video_sync); vd.set("hooked", static_cast<bool>(g_vid_mid)); vd.set("eos", static_cast<double>(g_video_eos));
+            vd.set("child", ch != nullptr); vd.set("sampled", static_cast<double>(g_snd_active ? g_snd_cur.vid : INT32_MIN));
+            vd.set("own", static_cast<double>(g_vid_last_own)); vd.set("used", static_cast<double>(g_vid_last_use));
+            vd.set("own5Tick", g_vid.own5 ? static_cast<double>(g_vid.own5_T) : -1.0); vd.set("own7Tick", g_vid.own7 ? static_cast<double>(g_vid.own7_T) : -1.0);
+            vd.set("agreed7Tick", g_vid.agr7 ? static_cast<double>(g_vid.agr7_T) : -1.0);
+            vd.set("children", static_cast<double>(g_vidst.children)); vd.set("reads", static_cast<double>(g_vidst.reads));
+            vd.set("agreed", static_cast<double>(g_vidst.agreed)); vd.set("differ", static_cast<double>(g_vidst.differ));
+            vd.set("notCurrent", static_cast<double>(g_vidst.not_cur)); vd.set("unsampled", static_cast<double>(g_vidst.unsampled)); vd.set("forced", static_cast<double>(g_vidst.forced));
+            v.set("video", vd);
+        }
+        // readwait, load slots: the 0xA4840 hook, and the slotdelay test knob (this copy) with the waits it delayed
+        v.set("slotWaitHooked", static_cast<bool>(g_slotwait_hook)); v.set("slotDelayMs", static_cast<double>(g_slot_delay_ms)); v.set("slotDelays", static_cast<double>(g_sw_delays));
         // rng2level: the setting in force, the head hook, level-start reseeds done (this copy)
         v.set("rng2Level", g_r2_level); v.set("rng2HeadHooked", static_cast<bool>(g_r2_mid)); v.set("rng2LevelReseeds", static_cast<double>(g_r2_lv_count));
         // rng2actor: the setting in force, per-actor reseeds done (this copy); the creator hook and the life ledger's live nodes
@@ -24743,6 +25779,8 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("dualPasses", static_cast<double>(g_dual_passes)); v.set("dualKilled", static_cast<double>(g_dual_killed));
         v.set("dualDataQwords", static_cast<double>(g_dual_p2data.size()));
         v.set("savesBlocked", static_cast<double>(g_saves_blocked)); v.set("saveSeq", static_cast<double>(g_sv_seq));
+        v.set("saveBetween", static_cast<double>(g_sv_between)); v.set("svAdopted", static_cast<double>(g_ls_sv_adopted));
+        if (auto* sb = state_block()) { v.set("svCount", static_cast<double>(*reinterpret_cast<uint16_t*>(sb + 0x136))); char b[16]; std::snprintf(b, sizeof b, "%X", *reinterpret_cast<uint32_t*>(sb + 0x13C)); v.set("svStamp", b); }
         v.set("off", g_ls_off); v.set("refusals", static_cast<double>(g_ls_refusals)); v.set("refusalsLook", static_cast<double>(g_ls_refusals_look)); v.set("sync", static_cast<double>(g_sync)); v.set("syncMsg", g_sync_msg);
         v.set("syncRestarts", static_cast<double>(g_sync_restarts)); v.set("syncBase", static_cast<double>(g_sync_base)); v.set("frames", static_cast<double>(g_frames));
         v.set("rejoin", rejoin_state());
@@ -24801,6 +25839,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("cold", cold_value());           // p2cold: each player's cold fields, sneezes, medicine uses, the team catches / cures
         v.set("revive", revive_value());       // revive: settings, the reviver and its progress, each player's down state, bleed, pending revive, action, life, counters, debug request
         v.set("hatch", hatch_value());         // p2hatch: P2's hatch push messages, opener renames, releases, the stage's door table
+        v.set("rumble", rumble_value());       // rumble per player (this copy): requests per owner, cuts, the last output, the motor bytes
         v.set("lifts", lift_value());          // p2lift: elevator ticks held open for P2, departure / Strut lift ticks waiting for P2
         v.set("radar", radar_value());     // radarscreens / radarfollow
         v.set("lockers", lockers_value()); // p2lockers: counters, each player's locker, the stage's lockers
@@ -24828,6 +25867,15 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("mismatches", static_cast<double>(g_ls_mismatches)); v.set("fpChecked", static_cast<double>(g_ls_fp_checked)); v.set("desyncTick", static_cast<double>(g_ls_desync));
         v.set("passMs", g_lat_pass.value()); v.set("slackInMs", g_lat_slack_in.value()); v.set("slackSndMs", g_lat_slack_snd.value());
         v.set("holdsBy", lat_holds_value(g_holds_by)); v.set("holdFramesBy", lat_holds_value(g_hold_frames_by));
+        {   // stall diagnosis (slowpass / aslow), running totals of this run
+            Value d = Value::object();
+            d.set("slowPasses", static_cast<double>(g_slowpass_n)); d.set("slowPassMaxMs", g_slowpass_max);
+            d.set("audioSlowCalls", static_cast<double>(g_aslow_slow)); d.set("audioMaxMs", g_aslow_max.ms);
+            d.set("audioMaxSite", std::string(g_aslow_max.site)); d.set("audioMaxCh", static_cast<double>(g_aslow_max.ch));
+            d.set("ownStalls", static_cast<double>(g_dl_own_stalls)); d.set("ownStallMaxMs", g_dl_own_stall_max);
+            d.set("logLines", static_cast<double>(g_log_lines.load(std::memory_order_relaxed)));
+            v.set("stallDiag", d);
+        }
         for (auto [name, ring] : {std::pair<const char*, const LatEv*>{"local", g_lat_local}, {"remote", g_lat_remote}}) {
             std::vector<const LatEv*> ev;
             for (int i = 0; i < kLatN; ++i) if (ring[i].seq && ring[i].seq > since) ev.push_back(&ring[i]);
@@ -24862,6 +25910,36 @@ void register_ls_methods(coopbridge::Server& s) {
         else { g_stall_arm = 0; g_stall_until = ms ? GetTickCount64() + ms : 0; }
         logf("test: ls.stall %llu ms%s", static_cast<unsigned long long>(ms), g_stall_arm ? " at the next epoch start" : "");
         Value v = Value::object(); v.set("ms", static_cast<double>(ms)); v.set("armed", g_stall_arm != 0); return v;
+    });
+    // ls.svtest (test only, see g_svtest_bump): {bump, stamp (a hex string, or a number)}: host: at its next epoch start, before the
+    // capture, its save count += bump and its stamp = stamp (an out-of-lockstep save on the host only);
+    // {noadopt: true|false}: guest: skip / do the adoption of the host's at its epoch starts; {op8: true}: guest
+    // between epochs only: run the op 8 hook as the end-of-chapter prompt does (save_handler answers 1, nothing written).
+    s.Register("ls.svtest", [](const Value& p) {
+        Value v = Value::object();
+        if (!p.get("bump").isNull() || !p.get("stamp").isNull()) {
+            if (g_ls_role != 1) throw coopbridge::Error(-32000, "bump / stamp: host only");
+            g_svtest_bump = static_cast<int>(p.get("bump").asNumber(1));
+            const Value& sp = p.get("stamp");   // "54C6C" is hex; a JSON number is taken as it is (asString would drop it)
+            g_svtest_stamp = sp.isNumber() ? static_cast<uint32_t>(sp.asInt(0x54C6C)) : static_cast<uint32_t>(std::stoul(sp.asString("54C6C"), nullptr, 16));
+            g_svtest_armed = true;
+            logf("save: test: ls.svtest armed: save count +%d, stamp %X at the next epoch start (this copy only)", g_svtest_bump, g_svtest_stamp);
+        }
+        if (!p.get("noadopt").isNull()) { g_svtest_noadopt = p.get("noadopt").asBool(false); logf("save: test: ls.svtest noadopt %d", g_svtest_noadopt ? 1 : 0); }
+        if (p.get("op8").asBool(false)) {
+            if (g_ls_role != 2 || g_ls_active || !g_session || g_ls_off || g_ls_dead || g_ls_epoch == 0)
+                throw coopbridge::Error(-32000, "op8: guest in a session, between epochs only (lockstep not running, not paused)");
+            logf("save: test: ls.svtest op8 (between epochs)");
+            v.set("op8", static_cast<double>(hooked_sv8(at<unsigned char*>(0x1698EE0))));   // role 2 between epochs: save_handler returns before any use of the manager
+        }
+        v.set("armed", g_svtest_armed); v.set("noadopt", g_svtest_noadopt); v.set("saveBetween", static_cast<double>(g_sv_between)); v.set("svAdopted", static_cast<double>(g_ls_sv_adopted));
+        if (auto* sb = state_block()) { v.set("svCount", static_cast<double>(*reinterpret_cast<uint16_t*>(sb + 0x136))); char b[16]; std::snprintf(b, sizeof b, "%X", *reinterpret_cast<uint32_t*>(sb + 0x13C)); v.set("svStamp", b); }
+        return v;
+    });
+    s.Register("ls.block", [](const Value& p) {   // {ms}: the game thread sleeps once for ms inside the next pass, sending nothing (a local stall; 0..10000)
+        g_block_ms = static_cast<int>(std::clamp(p.get("ms").asNumber(0), 0.0, 10000.0));
+        logf("test: ls.block %d ms armed (the next pass)", g_block_ms);
+        Value v = Value::object(); v.set("ms", static_cast<double>(g_block_ms)); return v;
     });
     s.Register("session.banner", [](const Value& p) {   // {on?}: the hold banner on / off on this copy (tests); returns its state
         if (!p.get("on").isNull()) g_banner_on = p.get("on").asBool(g_banner_on);
@@ -24911,6 +25989,10 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("resends", static_cast<double>(g_chat_resends)); v.set("lost", static_cast<double>(g_chat_lost)); v.set("dups", static_cast<double>(g_chat_dups));
         v.set("outbox", static_cast<double>(g_chat_out.size()));
         v.set("neutralTicks", static_cast<double>(g_chat_neutral_ticks)); v.set("stripTicks", static_cast<double>(g_chat_strip_ticks)); v.set("quickSent", static_cast<double>(g_chat_quick));
+        // between epochs (no lockstep): frames with neutral pads, boxes opened; drawing: chat draws, whole draws skipped (font gate / buffer), lines skipped (buffer)
+        { extern uint64_t g_lobby_skip_font, g_lobby_skip_buf, g_chat_draws, g_lobby_line_skips;
+          v.set("idleNeutral", static_cast<double>(g_chat_idle_neutral)); v.set("idleOpens", static_cast<double>(g_chat_idle_opens)); v.set("idleNeutralNow", g_chat_idle_neutral_was);
+          v.set("draws", static_cast<double>(g_chat_draws)); v.set("skipFont", static_cast<double>(g_lobby_skip_font)); v.set("skipBuf", static_cast<double>(g_lobby_skip_buf)); v.set("lineSkips", static_cast<double>(g_lobby_line_skips)); }
         Value log = Value::array();
         for (auto& l : g_chat_log) {
             Value e = Value::object();
@@ -25236,6 +26318,7 @@ void cam_table_move() {
     if (done) return;
     done = true;
     if (g_cam_follow_mode == 3 || g_cam_follow_mode == 4) { logf("camtab: not moved (camfollow %d snapshots .data only)", g_cam_follow_mode); return; }
+    if (!g_camtab_cfg) { logf("camtab: not moved (config camtab 0)"); return; }
     struct Site { uint32_t rva; unsigned char op[3]; };
     static const Site sites[] = {{0x75490, {0x48, 0x8D, 0x3D}}, {0x75507, {0x4C, 0x8D, 0x05}}, {0x75526, {0x48, 0x8D, 0x15}}, {0x75567, {0x4C, 0x8D, 0x05}}};
     for (auto& s : sites) {
@@ -25270,6 +26353,34 @@ void cam_table_move() {
     g_cam_tab = tab; g_cam_cap = kCamTabCap;
     logf("camtab: camera table moved to %p (room for %d; %d entries copied; the game's array held 32)", static_cast<void*>(blk), kCamTabCap, n);
 }
+// slowpass (stall diagnosis, timing and log lines only): a pass of 250 ms or more, lockstep or not,
+// writes where its time went (the mod before the game's frame, the game's frame, the mod after it), its
+// slowest audio call (aslow), how many log lines it wrote and the voice / channel state words. Tells
+// apart "blocked in an audio call", "blocked elsewhere in the game's frame" and "the mod's own code".
+// (g_slowpass_n / g_slowpass_max and the test knob g_block_ms are next to the audio timing, aslow.)
+// Delay controller (host): this copy's own pass of kDlOwnStallMs or more is an outage (see
+// g_dl_outage_ms): dl_control clears its window until 3 s after it and rtt_take_pong drops the PINGs
+// sent before then. Only the host's own decision input; a delay change is announced and agreed as before.
+// The pass's own time (dl_own_ms) leaves out its in-pass input waits; a PONG read later in a pass already
+// this long set the outage then (rtt_take_pong), and this call moves it to the pass's end.
+void dl_own_stall(double ms) {
+    ULONGLONG now = GetTickCount64();
+    g_dl_outage_ms = now; g_dl_own_stall_at = now;
+    ++g_dl_own_stalls; g_dl_own_stall_max = std::max(g_dl_own_stall_max, ms);
+    if (g_dl_own_stalls <= 20 || g_dl_own_stalls % 25 == 0)
+        logf("delay: this copy's own pass took %.0f ms at epoch %u tick %u (a local stall, not the link): delay observations and pings cleared for 3 s (%llu so far)%s",
+             ms, g_ls_epoch, g_ls_T, static_cast<unsigned long long>(g_dl_own_stalls), g_dl_own_stalls == 20 ? "; from here only every 25th is logged" : "");
+}
+// The game's frame through a wrapper that keeps the non-volatile registers itself: during the Tanker
+// intro (d00t, NEW GAME) something inside the game's frame returns with r15 changed (seen: r15 = 0x20, with
+// lsteamclient.dll frames on the stack; Proton's Steam bridge is the suspect). hooked_frame keeps import
+// pointers in such registers across the call (GetCurrentThreadId in r15 since the hang log), and the next
+// call through r15 crashed both copies 2 s into a new game. The empty asm with the callee-saved registers
+// as clobbers makes the compiler save them in this function's prologue and restore them in its epilogue.
+__attribute__((noinline)) void game_frame_call() {
+    g_frame_hook.call<void>();
+    asm volatile("" ::: "rbx", "rsi", "rdi", "r12", "r13", "r14", "r15", "memory");
+}
 void hooked_frame() {
     g_tick_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
     cam_table_move();   // once (camtab)
@@ -25295,16 +26406,28 @@ void hooked_frame() {
     }
     if (!g_ls_role) pad_gate_sync();   // no session: the game's own window gate (see padgate)
     if (g_ls_role) {
-        if (stall_frame()) { session_quit_check(); upnp_exit_check(); return; }   // test knob ls.stall
+        if (stall_frame()) {   // test knob ls.stall
+            g_game_tid = GetCurrentThreadId(); g_hang_frame_ms = GetTickCount64();   // hang log: the thread still finishes frames (ls.stall stops progress, g_self_progress_ms; ls.block is the hang test)
+            session_quit_check(); upnp_exit_check(); return;
+        }
         ls_epoch_begin();
         pad_gate_sync();   // lockstep running: the pad update runs on every tick on both copies (see padgate)
-        if (ls_hold_frame()) { banner_held(); session_quit_check(); upnp_exit_check(); return; }   // this tick cannot run yet: nothing below runs this frame; the hold banner (render only; its Present can block a vblank) first, then the quit flag again (BYE) last, as the loop's quit check 0xF970 runs right after
+        if (ls_hold_frame()) {
+            banner_held();
+            g_game_tid = GetCurrentThreadId(); g_hang_frame_ms = GetTickCount64();   // hang log: a held frame finished (the hold has its own notice); a Present blocking in banner_held still trips the watch
+            session_quit_check(); upnp_exit_check(); return;
+        }   // this tick cannot run yet: nothing below runs this frame; the hold banner (render only; its Present can block a vblank) first, then the quit flag again (BYE) last, as the loop's quit check 0xF970 runs right after
     } else if (g_boss_fight_ovr >= 0 && at<unsigned char*>(kPlayerWorkRva)) {
         boss_fight_override("the first player (no session)");   // test (boss.fight) without lockstep
     }
-    int64_t lat_t0 = g_ls_role && g_ls_active ? qpc_now() : 0;   // pass cost (see "latency instrumentation")
+    const int64_t pass_q0 = qpc_now();   // slowpass: every pass, lockstep or not
+    int64_t lat_t0 = g_ls_role && g_ls_active ? pass_q0 : 0;   // pass cost (see "latency instrumentation")
+    g_pass_q0 = lat_t0; g_pass_wait_q = 0; g_pass_wait_q0 = 0;   // dl_own_ms (rtt_take_pong in this pass, dl_own_stall after it)
+    g_aslow = ASlow{};
+    const uint64_t lines0 = g_log_lines.load(std::memory_order_relaxed);
     banner_release();   // not held (or the session just ended): the game's own frame back in the back buffer before the pass presents it
     cw_pre_tick();
+    rum_test_tick();   // test knob rumble.test (this copy's output only)
     if (g_p2_prim_purge > 0) { p2_prims_purge(); if (--g_p2_prim_purge == 0) g_p2_prims.clear(); }
     zone_cams_area(at<unsigned char*>(kPlayerWorkRva));   // frame start, P1's globals live (null between areas)
     cam_twin_tick();
@@ -25322,14 +26445,21 @@ void hooked_frame() {
         }
     }
     bool view_now = g_view == 3 ? (g_frames & 1) != 0 : g_view != 0;   // 3: P2's view on odd frames only
+    if (g_block_ms > 0) {   // test knob ls.block: this copy's game thread blocks once, sending and reading nothing (like the Proton audio stalls)
+        const int ms = g_block_ms; g_block_ms = 0;
+        logf("test: ls.block: the game thread blocks for %d ms now (epoch %u tick %u)", ms, g_ls_epoch, g_ls_T);
+        Sleep(static_cast<DWORD>(ms));
+    }
+    const int64_t game_q0 = qpc_now();
     if (view_now && g_p2) {
         view_enter();
         g_view_active = true;
-        g_frame_hook.call<void>();
+        game_frame_call();
         if (g_view_active) { view_leave(); g_view_active = false; }
     } else {
-        g_frame_hook.call<void>();
+        game_frame_call();
     }
+    const int64_t game_q1 = qpc_now();
     if (g_cam_follow_mode == 4) dual_restore();
     if (g_cam_follow_mode == 7) cam6_restore();
     if (g_ls_role) ls_post_tick();
@@ -25338,7 +26468,26 @@ void hooked_frame() {
     if (g_cam_follow_mode == 3) dual_pass();
     if (g_cam_follow_mode == 5) cam_shift_apply();
     if (g_cam_follow_mode == 6) cam6_show();
-    if (lat_t0) g_lat_pass.add(static_cast<float>(qpc_ms(qpc_now() - lat_t0)));
+    const int64_t pass_q1 = qpc_now();
+    const double pass_ms = qpc_ms(pass_q1 - pass_q0);
+    const uint64_t pass_lines = g_log_lines.load(std::memory_order_relaxed) - lines0;
+    if (lat_t0) {
+        g_lat_pass.add(static_cast<float>(pass_ms));
+        const double own_ms = dl_own_ms(pass_q1);   // less the in-pass input waits (the link's)
+        if (g_ls_role == 1 && own_ms >= kDlOwnStallMs) dl_own_stall(own_ms);
+    }
+    g_pass_q0 = 0; g_pass_wait_q0 = 0;
+    if (pass_ms >= 250.0) {
+        ++g_slowpass_n; g_slowpass_max = std::max(g_slowpass_max, pass_ms);
+        if (g_slowpass_n <= 1000) {
+            char area[16] = {}; current_area(area);
+            logf("slowpass: frame %llu took %.0f ms (mod before the game's frame %.0f, game's frame %.0f, mod after %.0f; area %s, epoch %u tick %u, lockstep %d); slowest audio call %s ch%d %.1f ms; %llu log lines this frame; voice flags %X/%X ch states %X/%X%s",
+                 static_cast<unsigned long long>(g_frames), pass_ms, qpc_ms(game_q0 - pass_q0), qpc_ms(game_q1 - game_q0), qpc_ms(pass_q1 - game_q1), area, g_ls_epoch, g_ls_T,
+                 g_ls_active ? 1 : 0, g_aslow.site, g_aslow.ch, g_aslow.ms, static_cast<unsigned long long>(pass_lines),
+                 at<uint32_t>(0x15520B8), at<uint32_t>(0x15520BC), at<uint32_t>(0x16EB054), at<uint32_t>(0x16EB054 + 0x74),
+                 g_slowpass_n == 1000 ? "; no more 'slowpass:' lines this run" : "");
+        }
+    }
     ++g_frames;
     ULONGLONG now = GetTickCount64();
     g_self_progress_ms = now;
@@ -25477,8 +26626,9 @@ static bool hang_is_ret(uint64_t v) {
 // The game thread's stack read without stopping it (a thread blocked in the kernel cannot be suspended):
 // its bounds from its TEB (NtQueryInformationThread), every return address on it from the lowest address
 // up (the live frames are the lowest valid chain; values below the real stack pointer are stale, so the
-// list is read from where it stops looking stale), and the raw stack in mgs2coop_hang_stack.bin.
-static void hang_stack_scan(HANDLE th) {
+// list is read from where it stops looking stale), and the raw stack in mgs2coop_hang_stack.bin (with a
+// short hangms only at the run's first report: later ones usually land after a short stall has ended).
+static void hang_stack_scan(HANDLE th, bool write_bin) {
     struct TBI { LONG ExitStatus; PVOID TebBaseAddress; PVOID UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; };
     using QIT = LONG(WINAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
     static auto qit = reinterpret_cast<QIT>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
@@ -25511,6 +26661,7 @@ static void hang_stack_scan(HANDLE th) {
         if (++found % 8 == 0) { logf("HANG: return addresses (stack top offset, lowest first):%s", line.c_str()); line.clear(); ++lines; }
     }
     if (!line.empty()) logf("HANG: return addresses (stack top offset, lowest first):%s", line.c_str());
+    if (!write_bin) return;
     wchar_t path[MAX_PATH]; GetModuleFileNameW(g_self, path, MAX_PATH);
     std::wstring dir(path); dir = dir.substr(0, dir.find_last_of(L"\\/"));
     if (FILE* f = _wfopen((dir + L"\\mgs2coop_hang_stack.bin").c_str(), L"wb")) {
@@ -25525,9 +26676,13 @@ static void hang_report(DWORD tid, ULONGLONG stalled) {
     char area[16] = {}; if (g_base) current_area(area);
     logf("HANG: the game thread %lu has not finished a frame for %llu ms (epoch %u tick %u frame %llu area %s, lockstep %d, session %d)",
          tid, static_cast<unsigned long long>(stalled), g_ls_epoch, g_ls_T, static_cast<unsigned long long>(g_frames), area, g_ls_active ? 1 : 0, g_session ? 1 : 0);
+    { extern ULONGLONG g_hold_since; extern const char* g_hold_reason;
+      const ULONGLONG hs = g_hold_since;
+      if (hs) logf("HANG: (this copy is in a hold for %s, %llu ms so far: held frames refresh this watch, so the block is inside a hold frame, e.g. its banner's Present)", g_hold_reason, static_cast<unsigned long long>(GetTickCount64() - hs)); }
     HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
     if (!th) { logf("HANG: cannot open the game thread (%lu)", GetLastError()); return; }
-    hang_stack_scan(th);   // first: it needs no suspend
+    static int reports = 0;
+    hang_stack_scan(th, g_hang_ms >= 2000 || reports++ == 0);   // first: it needs no suspend
     for (int k = 0; k < 6; ++k) {
         HangCtx h{}; h.th = th;
         HANDLE g = CreateThread(nullptr, 0, hang_grab, &h, 0, nullptr);
@@ -25545,7 +26700,7 @@ static void hang_report(DWORD tid, ULONGLONG stalled) {
         logf("HANG: sample %d: rip %s rsp %llX rax %llX rbx %llX rcx %llX rdx %llX rsi %llX rdi %llX", k, rip, h.c.Rsp, h.c.Rax, h.c.Rbx, h.c.Rcx, h.c.Rdx, h.c.Rsi, h.c.Rdi);
         logf("HANG: sample %d: r8 %llX r9 %llX r10 %llX r11 %llX r12 %llX r13 %llX r14 %llX r15 %llX", k, h.c.R8, h.c.R9, h.c.R10, h.c.R11, h.c.R12, h.c.R13, h.c.R14, h.c.R15);
         if (k == 0 || k == 5) logf("HANG: sample %d: stack (game RVAs / mod offsets):%s", k, hang_stack(h.c.Rsp, 32).c_str());
-        Sleep(150);
+        Sleep(g_hang_ms < 2000 ? 50 : 150);   // a short hangms looks at ~1.2 s stalls: sample them before they end
     }
     CloseHandle(th);
     if (g_log) std::fflush(g_log);
@@ -25917,6 +27072,13 @@ DWORD WINAPI worker(LPVOID) {
         static const unsigned char rw_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x0D, 0x05, 0x62, 0x5B, 0x01};
         logf("readwait: read poll hook (0x0A4080) %s; readwait %d (%s)", hook(g_readwait_hook, 0x0A4080, rw_bytes, sizeof rw_bytes, &hooked_readwait),
              g_read_wait, g_read_wait == 1 ? "the codec open, a stream's first fill and its end wait for their reads" : g_read_wait == 2 ? "log only" : "off");
+        // 0xA4840: mov [rsp+10h],rbx; mov [rsp+18h],rbp; mov [rsp+20h],rdi; push r14
+        static const unsigned char sw_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x41, 0x56};
+        logf("readwait: load-slot poll hook (0x0A4840) %s; the codec's load-slot waits %s (cap %.0f ms)%s; slotdelay %d ms%s",
+             hook(g_slotwait_hook, 0x0A4840, sw_bytes, sizeof sw_bytes, &hooked_slotwait),
+             g_read_wait == 1 ? "block" : g_read_wait == 2 ? "are logged only" : "are off", kSlotWaitMaxMs,
+             g_readwait_hook && g_slotwait_hook ? "" : " (readwait needs both hooks: off in a session)",
+             g_slot_delay_ms, g_slot_delay_ms > 0 ? " (TEST: this copy's load-slot polls answer busy that long per wait)" : "");
     }
     {
         // voicesync: 0x646450 push rbx; sub rsp,20h; mov ebx,ecx; call 0x6463B0 / 0x646480 push rbx; sub rsp,20h; movsxd rbx,ecx; mov ecx,ebx
@@ -25929,6 +27091,19 @@ DWORD WINAPI worker(LPVOID) {
         const char* c = hook(g_vput_hook, 0x6466D0, vw_bytes, sizeof vw_bytes, &hooked_vput);
         if (!g_vpos_hook || !g_vq_hook || !g_vput_hook) { g_vpos_hook = {}; g_vq_hook = {}; g_vput_hook = {}; }   // all or nothing: no voicesync without the ring guard
         logf("voicesync: play position hook (0x646450) %s, queue position hook (0x646480) %s, ring guard hook (0x6466D0) %s; voicesync %d", a, b, c, g_voice_sync ? 1 : 0);
+    }
+    {
+        // videosync: 0x761B3 mov rcx,[rbx+78h]; call 0x230C0 (E8 rel32) / 0x761BC cmp eax,5; jne 0x76213 (75 52)
+        // (text.asm, decrypted dump: 48 8B 4B 78 E8 04 CF FA FF 83 F8 05 75 52). The mid hook replaces the
+        // 5 bytes at 0x761BC (cmp + the short jne, relocated by the trampoline); nothing jumps into them.
+        static const unsigned char vs_call[] = {0x48, 0x8B, 0x4B, 0x78, 0xE8};
+        static const unsigned char vs_cmp[] = {0x83, 0xF8, 0x05, 0x75, 0x52};
+        int32_t rel; std::memcpy(&rel, g_base + 0x761B8, 4);
+        bool ok = std::memcmp(g_base + 0x761B3, vs_call, sizeof vs_call) == 0 && 0x761BC + static_cast<uint32_t>(rel) == 0x230C0 &&
+                  std::memcmp(g_base + 0x761BC, vs_cmp, sizeof vs_cmp) == 0;
+        if (ok) g_vid_mid = safetyhook::create_mid(g_base + 0x761BC, vid_mid);
+        logf("videosync: video status hook (0x0761BC) %s; videosync %d, videoeos %d%s", g_vid_mid ? "ok" : ok ? "failed" : "not installed (bytes differ)",
+             g_video_sync ? 1 : 0, g_video_eos, g_video_eos > 0 ? " (TEST: this copy's own video status reads 7 that many ticks after a child's first 5)" : "");
     }
         static const unsigned char go_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x83, 0x3D};
         static const unsigned char snap_bytes[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15};
@@ -26412,6 +27587,8 @@ DWORD WINAPI worker(LPVOID) {
         logf("doorledger: door update hook (0x5C4B50) %s, P2's enters and leaves paired by the door's count %s; P2 runs the player-action traps (p2hang) %s",
              hook(g_doorupd_hook, 0x5C4B50, doorupd_bytes, sizeof doorupd_bytes, &hooked_doorupd), g_door_ledger ? "on" : "off", g_p2_hang ? "on" : "off");
         logf("p2ladder: P2 climbs the ladders (action traps with 0x549AA0 / mesg 7, 8) %s", g_p2_ladder ? "on" : "off");
+        logf("p2floorhatch: P2 opens and uses the floor hatches (lid mesg 6, wall mesg 1, ccall 0xB1210 / 0xB1260, hatch flag shared) %s; busy window %d ticks; hooks: trap runner %s",
+             g_p2_floor_hatch ? "on" : "off", g_fh_busy, g_traprun_hook ? "ok" : "missing");
         logf("p2hatch: P2 opens the Tanker hatches (query 0x545EC0, mesg 6 to P2, opener renamed to P1's, release on removal) %s; hooks: script dispatch %s, message send %s, zone check %s",
              g_p2_hatch ? "on" : "off", g_gcldisp_hook ? "ok" : "missing", g_msgsend_hook ? "ok" : "missing", g_zonecheck_hook ? "ok" : "missing");
     }
@@ -26452,10 +27629,69 @@ DWORD WINAPI worker(LPVOID) {
         logf("p2lift: lift hooks (0x55608C, 0x5568E4, 0x1FFF09) %s, elevators and the Strut lift wait for P2 %s",
              lift_hooked() ? "ok" : ok ? "failed" : "not installed (bytes differ)", g_p2_lift ? "on" : "off");
     }
+    {   // rumble per player (see there). Byte checks VERIFIED in the decrypted .text dump (text_1000.bin / text.asm);
+        // no relocated instruction is a problem for the mid hooks: rip-relative disp32 (the adders' lea, the
+        // stores) and the short jle at 0x6A1FE are what safetyhook rewrites; nothing jumps into the moved bytes.
+        // Adders (leaf, 14 bytes, ret at +13): movsxd rax,ecx; lea rcx,[array]; add [rcx+rax*4],edx; ret
+        static const unsigned char add_b[4][14] = {
+            {0x48, 0x63, 0xC1, 0x48, 0x8D, 0x0D, 0x56, 0x51, 0x4D, 0x01, 0x01, 0x14, 0x81, 0xC3},   // 0x6AF00 -> 0x1540060 (A small)
+            {0x48, 0x63, 0xC1, 0x48, 0x8D, 0x0D, 0x56, 0x51, 0x4D, 0x01, 0x01, 0x14, 0x81, 0xC3},   // 0x6AF10 -> 0x1540070 (A big)
+            {0x48, 0x63, 0xC1, 0x48, 0x8D, 0x0D, 0xA6, 0x51, 0x4D, 0x01, 0x01, 0x14, 0x81, 0xC3},   // 0x6AEE0 -> 0x1540090 (B small)
+            {0x48, 0x63, 0xC1, 0x48, 0x8D, 0x0D, 0xA6, 0x51, 0x4D, 0x01, 0x01, 0x14, 0x81, 0xC3}};  // 0x6AEF0 -> 0x15400A0 (B big)
+        static const uint32_t add_rva[4] = {0x06AF00, 0x06AF10, 0x06AEE0, 0x06AEF0};
+        static const safetyhook::MidHookFn add_fn[4] = {rum_add_mid<0>, rum_add_mid<1>, rum_add_mid<2>, rum_add_mid<3>};
+        // 0x1D2412: mov dword [0x1540060],1
+        static const unsigned char st1_b[] = {0xC7, 0x05, 0x44, 0xDC, 0x36, 0x01, 0x01, 0x00, 0x00, 0x00};
+        // 0x1E0B20: push rbx; sub rsp,20h; mov dword [0x1540060],1 (0x1E0B26); mov rbx,rcx; mov eax,[rcx+58h];
+        // mov [0x1540070],eax (0x1E0B36)
+        static const unsigned char st2_b[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xC7, 0x05, 0x30, 0xF5, 0x35, 0x01, 0x01, 0x00, 0x00, 0x00,
+                                              0x48, 0x8B, 0xD9, 0x8B, 0x41, 0x58, 0x89, 0x05, 0x34, 0xF5, 0x35, 0x01};
+        // 0x3B1845 (inside the jet-wash callback 0x3B1780, not its prologue): mov dword [0x1540070],60h
+        static const unsigned char st3_b[] = {0xC7, 0x05, 0x21, 0xE8, 0x18, 0x01, 0x60, 0x00, 0x00, 0x00};
+        // 0x6A1C0..0x6A218 (0x6A160's port loop; r14 = image base, rdi = 4*port, ebp = port): eax = [0x154004C]|[0x1540048];
+        // ecx / esi = set A unless bit 12, += set B unless bit 13; 0x6A1FC test ecx,ecx; jle; mov edx,1; mov ecx,ebp;
+        // call 0xAC0F0; test esi,esi; jle; mov edx,esi; mov ecx,ebp; call 0xAC100
+        static const unsigned char out_b[] = {
+            0x8B, 0x05, 0x86, 0x5E, 0x4D, 0x01, 0x8B, 0xF3, 0x0B, 0x05, 0x7A, 0x5E, 0x4D, 0x01, 0x8B, 0xCB, 0x0F, 0xBA, 0xE0, 0x0C,
+            0x72, 0x10, 0x42, 0x8B, 0x8C, 0x37, 0x60, 0x00, 0x54, 0x01, 0x42, 0x8B, 0xB4, 0x37, 0x70, 0x00, 0x54, 0x01, 0x0F, 0xBA,
+            0xE0, 0x0D, 0x72, 0x10, 0x42, 0x03, 0x8C, 0x37, 0x90, 0x00, 0x54, 0x01, 0x42, 0x03, 0xB4, 0x37, 0xA0, 0x00, 0x54, 0x01,
+            0x85, 0xC9, 0x7E, 0x0C, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x8B, 0xCD, 0xE8, 0xE4, 0x1E, 0x04, 0x00, 0x85, 0xF6, 0x7E, 0x09,
+            0x8B, 0xD6, 0x8B, 0xCD, 0xE8, 0xE7, 0x1E, 0x04, 0x00};
+        // 0xA9460 (generic actor init, leaf): mov [rcx+8],rdx; mov [rcx+20h],r8; ret
+        static const unsigned char init_b[] = {0x48, 0x89, 0x51, 0x08, 0x4C, 0x89, 0x41, 0x20, 0xC3};
+        // 0x6E960 (the vibration actor's update): mov [rsp+10h],rbx; mov [rsp+18h],rbp; push rsi; push rdi; push r14
+        static const unsigned char vact_b[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56};
+        bool ok = std::memcmp(g_base + 0x1D2412, st1_b, sizeof st1_b) == 0 && std::memcmp(g_base + 0x1E0B20, st2_b, sizeof st2_b) == 0 &&
+                  std::memcmp(g_base + 0x3B1845, st3_b, sizeof st3_b) == 0 && std::memcmp(g_base + 0x06A1C0, out_b, sizeof out_b) == 0;
+        for (int i = 0; i < 4; ++i) ok = ok && std::memcmp(g_base + add_rva[i], add_b[i], sizeof add_b[i]) == 0;
+        int n = 0;
+        if (ok && g_rumble_split) {   // rumble 0: nothing hooked (vanilla output)
+            for (int i = 0; i < 4; ++i) if ((g_rum_add_mid[i] = safetyhook::create_mid(g_base + add_rva[i], add_fn[i]))) ++n;
+            if ((g_rum_set_mid[0] = safetyhook::create_mid(g_base + 0x1D2412, rum_set_small_mid))) ++n;
+            if ((g_rum_set_mid[1] = safetyhook::create_mid(g_base + 0x1E0B26, rum_set_small_mid))) ++n;
+            if ((g_rum_set_mid[2] = safetyhook::create_mid(g_base + 0x1E0B36, rum_set_big_eax_mid))) ++n;
+            if ((g_rum_set_mid[3] = safetyhook::create_mid(g_base + 0x3B1845, rum_set_big_mid))) ++n;
+            if ((g_rum_out_mid = safetyhook::create_mid(g_base + 0x06A1FC, rum_out_mid))) ++n;
+        }
+        g_rum_hooked = n == 9;
+        if (!g_rum_hooked) { for (auto& h : g_rum_add_mid) h = {}; for (auto& h : g_rum_set_mid) h = {}; g_rum_out_mid = {}; }   // all or none: vanilla
+        const char* rv = "not hooked";
+        if (g_rum_hooked && std::memcmp(g_base + 0x0A9460, init_b, sizeof init_b) == 0) {
+            rv = hook(g_vibact_hook, 0x06E960, vact_b, sizeof vact_b, &hooked_vibact);
+            if (g_vibact_hook) g_rum_init_mid = safetyhook::create_mid(g_base + 0x0A9460, rum_init_mid);
+            g_rum_tagging = g_vibact_hook && g_rum_init_mid;
+            if (!g_rum_tagging) { g_vibact_hook = {}; g_rum_init_mid = {}; }
+        }
+        logf("rumble: request / store / output hooks (0x6AF00 0x6AF10 0x6AEE0 0x6AEF0, 0x1D2412 0x1E0B26 0x1E0B36 0x3B1845, 0x6A1FC) %s; "
+             "vibration actor tags (init 0xA9460, update 0x6E960) %s; rumble per player %s",
+             g_rum_hooked ? "ok" : ok ? "failed (all removed: every request rumbles here, as before)" : "not installed (bytes differ: every request rumbles here, as before)",
+             g_rum_tagging ? "ok" : g_rum_hooked ? (std::strcmp(rv, "ok") == 0 ? "failed (vibration actors stay shared)" : "not hooked (vibration actors stay shared)") : "not hooked",
+             g_rumble_split ? "on" : "off (config rumble 0)");
+    }
     static const unsigned char shm_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8};
     logf("P2 shadow: shadow manager hook (0x588210) %s", hook(g_shadowmgr_hook, 0x588210, shm_bytes, sizeof shm_bytes, &hooked_shadowmgr));
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
-    logf("sim hooks: mask %X (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook), 0x1000000 fcstamp (no hook), 0x2000000 fatsoft (Fatman's update hook), 0x4000000 bump (the collide mid hook), 0x8000000 olgafc (no hook; with Olga's update hook), 0x10000000 revive (the life-decision and action mid hooks); a lobby host turns off a feature missing on either copy)", sim_hook_mask());
+    logf("sim hooks: mask %llX (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook), 0x1000000 fcstamp (no hook), 0x2000000 fatsoft (Fatman's update hook), 0x4000000 bump (the collide mid hook), 0x8000000 olgafc (no hook; with Olga's update hook), 0x10000000 revive (the life-decision and action mid hooks), 0x20000000 p2cold (the catch-cold and cure hooks), 0x40000000 camtab (the camera table moved), 0x80000000 videosync (the video status mid hook); a lobby host turns off a feature missing on either copy)", static_cast<unsigned long long>(sim_hook_mask()));
     bool started = server.Start(opt, g_adapter);
     if (started) g_server = &server;
 

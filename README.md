@@ -89,7 +89,7 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 | Edit IP, port or name | Type; **Backspace** deletes |
 | Change player 2's look in game (player 2 only) | Hold **Select** + press **R1**, then d-pad and confirm |
 | Change look by chat | `/LOOK` opens the list; `/LOOK sol` picks by label or name |
-| Text chat | **T** (or the key shown when you first press it), **Enter** sends, **Esc** cancels |
+| Text chat | **T** (or the key shown when you first press it), **Enter** sends, **Esc** cancels. Works in cutscenes too; typing there skips nothing |
 | Quick chat | Hold **R3** + d-pad: **up** FOLLOW ME, **right** OK, **down** WAIT, **left** HELP |
 | Revive your partner | Stand next to them and **hold Triangle** (about 2.5 s) |
 | Stop a stuck "WAITING FOR..." screen | **F8** (keyboard) after 5 s, then rejoin |
@@ -122,6 +122,12 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   in the game (Snake's on the Tanker, Raiden's on the Plant) keep the game's own arms.
 - **Per-player screens:** each player has their own camera, radar, HUD, pickup texts and effects.
 - **Chat** with names, quick chat with sounds.
+- **Rumble per player:** a controller no longer vibrates for the other player's events. The Harrier's
+  jet wash rumbles only on the PC of the player it hits; vibration that player 1's damage zones and
+  zone traps (including scripted shakes they start) or player 1's own update start rumbles on player
+  1's PC only. Player 2 still gets no damage-zone rumble of its own. Shared events (cutscenes,
+  explosions, objects that rumble by themselves) still rumble on both. `rumble 0` brings back the old
+  behaviour on that PC.
 - **Low input lag:** player 2's input delay adapts to the connection (about 4 frames / 67 ms on a
   typical link).
 - **First-person look prediction (player 2, off by default):** in first person, player 2's view,
@@ -145,7 +151,8 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 - **Settings** (in `plugins/mgs2coop_net.txt`, one per line): `upnp 0` turns UPnP off;
   `revive 0` turns revive off; `bump 0` makes players block each other again; `fpvarms 0` (guest)
   goes back to the game's own first-person arms for every look; `fpvpredict 1` (guest) turns the
-  first-person look prediction on (off by default).
+  first-person look prediction on (off by default); `rumble 0` makes this PC's controller rumble for
+  both players' events again.
 
 ## Known gaps
 
