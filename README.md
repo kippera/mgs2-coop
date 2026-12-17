@@ -121,6 +121,8 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   sleeves and hands holding the gun, sized to the look. Looks that have a proper first-person arm set
   in the game (Snake's on the Tanker, Raiden's on the Plant) keep the game's own arms.
 - **Per-player screens:** each player has their own camera, radar, HUD, pickup texts and effects.
+  Map pieces the stage shows or hides by where the player walks (the Deck-A Crew's Lounge floor
+  when going down the stairs) follow each player's own position on their own screen.
 - **Chat** with names, quick chat with sounds.
 - **Rumble per player:** a controller no longer vibrates for the other player's events. The Harrier's
   jet wash rumbles only on the PC of the player it hits; vibration that player 1's damage zones and
@@ -152,7 +154,8 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   `revive 0` turns revive off; `bump 0` makes players block each other again; `fpvarms 0` (guest)
   goes back to the game's own first-person arms for every look; `fpvpredict 1` (guest) turns the
   first-person look prediction on (off by default); `rumble 0` makes this PC's controller rumble for
-  both players' events again.
+  both players' events again; `p2parts 0` (guest) shows the map pieces the stage switches by
+  position (such as the Deck-A lounge floor) as player 1's walk left them again.
 
 ## Known gaps
 

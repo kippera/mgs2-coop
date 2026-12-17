@@ -4729,6 +4729,7 @@ Value p2_spawn(const Value& p) {
     if (!actor) throw coopbridge::Error(-32000, "player constructor failed");
     g_p2 = actor;
     squad_reset();   // a new P2 starts its alert squad record again from P1's
+    { void p2parts_reset(const char*); p2parts_reset("P2 spawn"); }   // p2parts: a new P2 (at P1's spot) starts from what P1's screen shows
     p2_adopt_helpers(actors_before, actor, at<unsigned char*>(kPlayerWorkRva));
     // P2's first-person hands actor (ctor 0x57D3D0, die 0x57D3B0) keeps the view it is drawn in at
     // +0x238 (from work+0x1428 at construction, 0x57D4B3), which is still 0 while P2 is built, so
@@ -5620,6 +5621,7 @@ uint64_t g_team_relays = 0, g_team_kept = 0, g_team_skips = 0, g_team_dropped = 
 int g_trap_logs = 0;
 uint32_t g_cur_trap = 0;   // the trap whose script runs in P2's pass (note_blocked)
 uint64_t g_cur_trap_ptr = 0;   // that trap's entry, in P2's pass only (camrel; 0 in self runs: their timers run for P2)
+int g_p1_trap_depth = 0;   // p2parts: > 0 while a trap runs for P1's own zone state in P1's pass (hooked_traprun)
 // ---- Area exits wait for both players (exitgate 1, default on; host's value) ------------------------
 // An area exit is a trap for the player's name (w12a's roof door: trap F2C637 -> `8B3DF5 'w12b'` (a
 // stage prefetch, handler 0x7E710), proc 14C221 (pad lock, caption, fade with -p 23ADF5 -> ED23EE ->
@@ -5859,7 +5861,8 @@ bool team_strong_mark(void* f, const GclArg* a, int n, const char** what) {
 // p2floorhatch: also the names of animated objects (`chara <ctor 0x456870> <name>`, #72F23C: the Tanker
 // hold's floor-hatch lids 09DC51 / D7DC51) and the box of each doorway wall's literal segments
 // (`-p x1 y1 z1 h1 x2 y2 z2 h2`; the hatch walls EFB703 / F2EF03 line two sides of the hatch hole).
-struct WallBox { uint32_t name; float x0, x1, z0, z1, y0, y1; };
+// seg: its literal segments' x / z end points (x1 z1 x2 z2; the floor-hatch rescue finds the walled sides by them)
+struct WallBox { uint32_t name; float x0, x1, z0, z1, y0, y1; int nseg; float seg[8][4]; };
 struct GclNameMaps { uintptr_t img[3] = {}; std::vector<uint32_t> wall, lbox, cosm, anim; std::vector<WallBox> wbox; };
 GclNameMaps g_gcl_names;
 struct NameScan : GclWalker {
@@ -5873,11 +5876,12 @@ struct NameScan : GclWalker {
         float v[8];
         for (int i = 0; i < 8; ++i) { if (a[k + 1 + i].kind != GA_INT) return; v[i] = static_cast<float>(static_cast<int32_t>(a[k + 1 + i].v)); }
         WallBox b{name, std::min(v[0], v[4]), std::max(v[0], v[4]), std::min(v[2], v[6]), std::max(v[2], v[6]),
-                  std::min(v[1], v[5]), std::max(v[1] + v[3], v[5] + v[7])};
+                  std::min(v[1], v[5]), std::max(v[1] + v[3], v[5] + v[7]), 1, {{v[0], v[2], v[4], v[6]}}};
         for (auto& w : g_gcl_names.wbox)
             if (w.name == name) {
                 w.x0 = std::min(w.x0, b.x0); w.x1 = std::max(w.x1, b.x1); w.z0 = std::min(w.z0, b.z0); w.z1 = std::max(w.z1, b.z1);
                 w.y0 = std::min(w.y0, b.y0); w.y1 = std::max(w.y1, b.y1);
+                if (w.nseg < 8) { std::memcpy(w.seg[w.nseg], b.seg[0], sizeof b.seg[0]); ++w.nseg; }
                 return;
             }
         g_gcl_names.wbox.push_back(b);
@@ -6068,6 +6072,18 @@ struct TrapScan : GclWalker {
 //   hatch walls' box widened by 400 (about a reach: a wrong refusal costs P2 a press, a miss drops P1), and y between the walls' base and 500 above their top): refused, so P1
 //   does not lose the floor (INFERRED hazard). P1's vanilla runs are never refused (P2 on the lid when
 //   P1 opens falls as before this change); P1 using a hatch within the window after P2 is only logged.
+// - rescue: seen live (w04a west, lid 09DC51 open, flag 1, walls EFB703 on): P2 at deck height inside
+//   the walls' box (x -12000..-10000, z -1500..0; P2 seen at x -11526..-10474, z -1026..-474, y -16030)
+//   cannot walk out and no press there runs a hatch trap; in play P2 stands on a closed lid and P1
+//   opens it. fh_rescue_tick (ls_pre_tick, once per lockstep tick, P1's globals live, P2's saved): when
+//   a floor class's flag is 1 and P2's position (work+0x60) is strictly inside one of its wall boxes
+//   in x / z with y between the box's base and 500 above its top, for kFhRescueTicks ticks in a row
+//   without its y moving more than 250 from the streak's first y (a descent or a climb changes y) and
+//   not climbing (P2's [0x16E93CC] bit 0), not dying and not down, P2 is placed kFhRescueOut beyond the
+//   nearest walled side (the box sides an axis-aligned literal segment lies on: w04a west's z0 and x1),
+//   its other coordinate kept (clamped into that segment's span), y kept. The placement goes through
+//   g_places (ls_apply_places -> place_player, as ls.place) for the next tick: every input is
+//   simulation state read at the same point of the tick on both copies, so both queue it alike.
 bool g_selftrap = true;
 bool g_p2_hang = true;                       // sim setting "p2hang"
 bool g_p2_ladder = true;                     // sim setting "p2ladder"
@@ -6837,6 +6853,20 @@ uint64_t g_fh_runs = 0, g_fh_used = 0, g_fh_opens = 0, g_fh_busy_drops = 0, g_fh
 uint64_t g_fh_ref_trap = 0; uint32_t g_fh_ref_tick = 0;   // the last refused trap and tick (one count and log per streak)
 uint32_t g_fh_last_trap = 0, g_fh_last_tick = 0;          // P2's last use (bridge)
 uint32_t g_fh_after_tick = 0xFFFFFFFFu;                   // the tick of the last P1-after-P2 count (once per tick)
+// rescue (fh_rescue_tick): P2's streak inside an open hatch's wall box at deck height
+constexpr uint32_t kFhRescueTicks = 120;                  // ticks in the box (about 2 s) before P2 is placed out
+constexpr float kFhRescueOut = 500;                       // how far beyond the wall P2 is placed (the game's own stand spots are ~500 out)
+constexpr uint32_t kFhRescueAfterUse = 600;              // no rescue for this many ticks after P2's own run of a hatch (its forced moves run inside the box)
+constexpr int kFhRescueMax = 8;                           // rescues per epoch (bounds the rescue / place log lines if P2 keeps ending up inside)
+uint32_t g_fhr_p2use = 0xFFFFFFFFu; int g_fhr_epoch_n = 0;
+constexpr uint32_t kFhNone = 0xFFFFFFFFu;
+uint32_t g_fhr_since = kFhNone, g_fhr_wall = 0;           // the streak's first tick and wall name (kFhNone: no streak)
+float g_fhr_y = 0;                                        // P2's y at the streak's first tick
+uint32_t g_fhr_seen_epoch = kFhNone, g_fhr_seen_T = kFhNone;   // the last tick looked at (once per tick)
+const unsigned char* g_fhr_p2 = nullptr;                  // the P2 work the streak belongs to
+uint64_t g_fh_rescues = 0; int g_fh_rescue_logs = 0;
+void fh_rescue_reset() { g_fhr_since = kFhNone; g_fhr_wall = 0; g_fhr_y = 0; }
+void fh_rescue_epoch() { fh_rescue_reset(); g_fhr_p2use = 0xFFFFFFFFu; g_fhr_epoch_n = 0; }
 uint32_t fh_now() { return g_ls_active ? g_ls_T : static_cast<uint32_t>(g_frames); }
 uint32_t fh_window() { return static_cast<uint32_t>(std::max(g_fh_busy, 1)); }
 void fh_note(uint32_t name, uint8_t who) {
@@ -6987,6 +7017,7 @@ void self_p2_removed() {
     g_p2_self_helpers.clear();
     if (!g_p2_vars.empty() || g_p2_self_cb.sc) logf("selftrap: player 2 removed: its %zu script values%s reset", g_p2_vars.size(), g_p2_self_cb.sc ? " and its callback" : "");
     g_p2_vars.clear(); g_p2_self_cb = {};
+    fh_rescue_epoch(); g_fhr_p2 = nullptr;   // p2floorhatch: the rescue streak
 }
 // Epoch start (ls_epoch_begin, both copies on the same tick): P2's first values are the areas' values now.
 void self_epoch_reset() {
@@ -6999,6 +7030,7 @@ void self_epoch_reset() {
     g_p2_vars.clear(); g_p2_self_cb = {}; g_p2_self_helpers.clear(); g_self_cls.clear();
     g_p2_act_wr.clear(); g_act_classes = 0; g_act_ladders = 0;
     g_fh_classes = 0; g_fh_uses.clear(); g_fh_ref_trap = 0; g_fh_ref_tick = 0; g_fh_after_tick = 0xFFFFFFFFu;
+    fh_rescue_epoch(); g_fhr_seen_epoch = kFhNone; g_fhr_seen_T = kFhNone; g_fhr_p2 = nullptr;   // p2floorhatch: the rescue streak
     VarBases b = var_live();
     g_self_a0_have = b.n[0] && b.n[2];
     for (int i = 0; i < 3; ++i) g_self_a0[i].assign(b.p[i], b.p[i] + b.n[i]);
@@ -7027,6 +7059,8 @@ Value hang_value() {   // p2hang (ls.state "hang")
     fh.set("p1Msgs", static_cast<double>(g_fh_p1_msgs)); fh.set("p1AfterP2", static_cast<double>(g_fh_p1_after));
     char lt[16]; std::snprintf(lt, sizeof lt, "%06X", g_fh_last_trap);
     fh.set("lastTrap", std::string(lt)); fh.set("lastTick", static_cast<double>(g_fh_last_tick)); fh.set("ledger", static_cast<double>(g_fh_uses.size()));
+    fh.set("rescues", static_cast<double>(g_fh_rescues));   // P2 placed out of an open hatch's walls (fh_rescue_tick)
+    fh.set("rescueStreak", static_cast<double>(g_fhr_since != kFhNone && g_ls_T >= g_fhr_since ? g_ls_T - g_fhr_since : 0));
     v.set("floorHatch", fh);
     return v;
 }
@@ -7097,6 +7131,9 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     // rumble per player: a trap run for a player's zone state is that player's (its procs' vibration
     // actors are tagged with it); a relayed trap is the team's (shared); other zone states keep the context
     const unsigned char* rum_p1w = p1_work();
+    // p2parts: a trap run for P1's own zone state in P1's pass (its part messages seed P2's wants, hooked_msgsend)
+    struct P1TrapDepth { bool on; explicit P1TrapDepth(bool o) : on(o) { if (on) ++g_p1_trap_depth; } ~P1TrapDepth() { if (on) --g_p1_trap_depth; } }
+        p1_trap_depth(!g_p2_updating && !g_p2h_active && !g_p2_self && !g_trap_relaying && rum_p1w && zs == reinterpret_cast<uint64_t>(rum_p1w + 0x180));
     RumScope rum_scope(g_trap_relaying ? 0 : rum_p1w && zs == reinterpret_cast<uint64_t>(rum_p1w + 0x180) ? 1
                        : g_p2 && zs == reinterpret_cast<uint64_t>(g_p2 + 0x180) ? 2 : -1);
     uint32_t e = static_cast<uint32_t>(ev & 0xFFFFFF);
@@ -7865,8 +7902,162 @@ Value hatch_value() {
     v.set("doors", list);
     return v;
 }
+// ---- Script-switched map parts as P2's traps leave them (display only, guest: config "p2parts 0|1", default 1) ----
+// A stage script shows / hides a map part (chara 7A8EC1: ctor 0x132EB0, init 0x1329A0, update 0x1325D0)
+// with a message: the update takes its messages by the name at +0x1F4 (0x1325EF, set at 0x1329C5) and
+// jumps on word 0 (table 0x132920): word 0 -> 0x132652 sets +0x1F0 bit 0x10000000 and 0x3000 (views 0
+// and 1) on its first model's flags [[a+0x40]+0x58]; word 1 -> 0x13266C clears both. A trap for the
+// player's name that switches a part by the player's position (w01f, Deck-A Crew's Lounge: trap 21C639's
+// LEAVE hides the lounge floor 64B1C3 when the leaver is below z -13000 and shows it again above;
+// 21C638 switches the roof 332FB7) runs in P2's pass too, but its message is dropped there (the trap
+// filters: p2_trap_msg_filter / door_msg_filter), so the part follows P1 alone and hid the floor on
+// P2's screen while P1 was downstairs (the guest draws as view 1, bit 0x2000).
+// What P2's own trap runs ask for (word 0 / 1) is kept per part name ("wants"); the guest's P2 draw
+// (render_inner) sets / clears the drawn view's bit (0x1000 << view) on the part's first model as P2's
+// wants say, and puts it back right after the draw. Nothing of the game's state is changed: the
+// message is still dropped, +0x1F0 and P1's view bit are never written.
+// A part gets a want only from a trap: from P2's pass (P2's own result), or seeded when a trap run for
+// P1's zone state sends it a word 0 / 1 and P2 has no want yet (the part's state right before P1's
+// message: what P2's screen showed until then). Parts switched by anything else (door callbacks
+// 0DEA75 / 1DEA74, the chara callback for 58C376, the load procs 69FD3F / 910FA9) never get one and
+// keep following the world. LOD parts (-f bit 4: 0x132769, the model picked from slot 0's eye with
+// mask +0x20C) are left alone. Both copies record (mod state only); only the guest draws P2's view.
+// The wants are cleared at each epoch start and when P2 spawns (P2 then stands at P1's spot).
+int g_p2_parts = 1;
+std::unordered_map<uint32_t, int8_t> g_p2_part_want;    // part name (24 bits) -> 0 hidden / 1 shown, as P2's traps left it
+std::unordered_map<uint32_t, uint64_t> g_p2_part_miss;  // a name that was no part: g_frames of the check (rechecked after 120 frames)
+std::unordered_map<uint32_t, uint32_t> g_p2_part_drawn; // the guest: name -> the view bit last forced (0: as the world), for the change logs
+uint64_t g_p2parts_records = 0, g_p2parts_seeds = 0, g_p2parts_flips = 0, g_p2parts_flip_frames = 0, g_p2parts_resets = 0, g_p2parts_walks = 0;
+int g_p2parts_logs = 0, g_p2parts_draw_logs = 0;
+constexpr uint32_t kPartUpd = 0x1325D0;
+bool part_actor(unsigned char* a) {   // a script-switched map part (not LOD), with its first model
+    if (*reinterpret_cast<uint64_t*>(a + 8) != reinterpret_cast<uint64_t>(g_base + kPartUpd)) return false;   // P2's helpers (adopted at P2's spawn) are never parts
+    if (*reinterpret_cast<uint32_t*>(a + 0x1F0) & 4) return false;
+    return *reinterpret_cast<int32_t*>(a + 0x1F8) >= 1 && *reinterpret_cast<unsigned char**>(a + 0x40);
+}
+template <class F> void for_each_part(F f) {   // f(actor, name): false stops the walk (the actor lists as all_actors walks them)
+    ++g_p2parts_walks;
+    size_t seen = 0;
+    for (int lvl = 0; lvl < 12; ++lvl)
+        for (auto* p = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + lvl * 0x78); p && seen < 20000; p = *reinterpret_cast<unsigned char**>(p), ++seen)
+            if (part_actor(p) && !f(p, *reinterpret_cast<uint32_t*>(p + 0x1F4) & 0xFFFFFF)) return;
+}
+unsigned char* part_by_name(uint32_t name) {
+    if (auto it = g_p2_part_miss.find(name); it != g_p2_part_miss.end() && g_frames < it->second + 120) return nullptr;
+    unsigned char* hit = nullptr;
+    for_each_part([&](unsigned char* a, uint32_t n) { if (n != name) return true; hit = a; return false; });
+    if (hit) g_p2_part_miss.erase(name);
+    else if (g_p2_part_miss.size() < 4096) g_p2_part_miss[name] = g_frames;
+    return hit;
+}
+int part_world(unsigned char* a) { return (*reinterpret_cast<uint32_t*>(a + 0x1F0) & 0x10000000u) ? 0 : 1; }   // 0 hidden / 1 shown by the messages so far
+void p2parts_reset(const char* why) {
+    if (!g_p2_part_want.empty() && g_p2parts_logs < 60) { ++g_p2parts_logs; logf("p2parts: %zu wants cleared (%s, tick %u)", g_p2_part_want.size(), why, g_ls_T); }
+    if (!g_p2_part_want.empty()) ++g_p2parts_resets;
+    g_p2_part_want.clear(); g_p2_part_miss.clear(); g_p2_part_drawn.clear();
+}
+void p2parts_epoch_reset() { p2parts_reset("epoch start"); g_p2parts_logs = 0; g_p2parts_draw_logs = 0; }
+// hooked_msgsend, first thing: a script mesg (from the mesg command 0x07E9F0, its call at 0x07EA68)
+// of word 0 / 1 to a part. P2's pass (a trap run for P2's zone state: g_cur_trap_ptr; not a self run,
+// a relay or a helper): P2's want. P1's pass (a trap run for P1's zone state): the seed, if no want yet.
+void p2parts_msg(unsigned char* m, uintptr_t ra) {
+    if (!g_p2_parts || !g_p2 || ra != reinterpret_cast<uintptr_t>(g_base + 0x07EA6D) || g_p2_self || g_p2h_active) return;
+    auto* w = *reinterpret_cast<int32_t**>(m + 8);
+    int n = *reinterpret_cast<int*>(m + 0x3C);
+    if (n < 1 || !w || (w[0] != 0 && w[0] != 1)) return;
+    uint32_t to = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
+    const bool p2 = !g_trap_relaying && g_p2_updating && g_cam_twin && g_cur_trap_ptr;
+    const bool p1 = !g_trap_relaying && !g_p2_updating && g_p1_trap_depth > 0;
+    if (!p2 && !p1) {   // a world switch (a callback, a proc, a relay, another actor's trap): P2's screen follows the world again
+        if (g_p2_part_want.erase(to)) { g_p2_part_drawn.erase(to); if (g_p2parts_logs < 60) { ++g_p2parts_logs; logf("p2parts: part %06X switched by the world (word %d, tick %u): P2's screen follows it again", to, w[0], g_ls_T); } }
+        return;
+    }
+    auto it = g_p2_part_want.find(to);
+    if (p1 && it != g_p2_part_want.end()) return;   // P2 already has its own (or seeded) state for it
+    unsigned char* a = part_by_name(to);
+    if (!a) return;
+    const float* pp = reinterpret_cast<const float*>(g_p2 + 0x60);
+    if (p2) {
+        int8_t was = it != g_p2_part_want.end() ? it->second : -1;
+        g_p2_part_want[to] = static_cast<int8_t>(w[0]);
+        ++g_p2parts_records;
+        if (was != w[0] && g_p2parts_logs < 60) {
+            ++g_p2parts_logs;
+            logf("p2parts: P2's trap %06X: part %06X %s for P2 (world %s, P2 at %.0f %.0f %.0f, tick %u)", g_cur_trap, to, w[0] ? "shown" : "hidden",
+                 part_world(a) ? "shown" : "hidden", pp[0], pp[1], pp[2], g_ls_T);
+        }
+        return;
+    }
+    int8_t seed = static_cast<int8_t>(part_world(a));
+    g_p2_part_want[to] = seed;
+    ++g_p2parts_seeds;
+    if (g_p2parts_logs < 60) {
+        ++g_p2parts_logs;
+        logf("p2parts: P1's trap switches part %06X to %s: P2 keeps it %s (P2 at %.0f %.0f %.0f, tick %u)", to, w[0] ? "shown" : "hidden",
+             seed ? "shown" : "hidden", pp[0], pp[1], pp[2], g_ls_T);
+    }
+}
+// render_inner's P2 branch (the guest), right before the draw: the drawn view's bit on each wanted
+// part's first model as P2's want says. Returns (flags word, its old view bit) to put back after the draw.
+void p2parts_apply(uint32_t vb, std::vector<std::pair<uint32_t*, uint32_t>>& flips) {
+    if (!g_p2_parts || g_p2_part_want.empty()) return;
+    size_t left = g_p2_part_want.size();
+    for_each_part([&](unsigned char* a, uint32_t nm) {
+        auto it = g_p2_part_want.find(nm);
+        if (it == g_p2_part_want.end()) return true;
+        auto* f = reinterpret_cast<uint32_t*>(*reinterpret_cast<unsigned char**>(a + 0x40) + 0x58);
+        const bool hide = it->second == 0, hid = (*f & vb) != 0;
+        uint32_t forced = hide == hid ? 0 : (hide ? vb : vb | 1);   // 0: drawn as the world has it
+        auto& last = g_p2_part_drawn[nm];
+        if (forced != last) {
+            last = forced;
+            if (g_p2parts_draw_logs < 60) {
+                ++g_p2parts_draw_logs;
+                logf("p2parts: P2's screen draws part %06X %s (%s, view bit %X, frame %llu)", nm, hide ? "hidden" : "shown",
+                     forced ? (hide ? "the world shows it" : "the world hides it") : "as the world has it", vb, static_cast<unsigned long long>(g_frames));
+            }
+        }
+        if (forced) {
+            flips.emplace_back(f, *f & vb);
+            *f = hide ? (*f | vb) : (*f & ~vb);
+            ++g_p2parts_flips;
+        }
+        return --left > 0;
+    });
+    if (!flips.empty()) ++g_p2parts_flip_frames;
+}
+Value p2parts_value() {
+    Value v = Value::object();
+    char b[16];
+    v.set("on", g_p2_parts != 0);
+    v.set("records", static_cast<double>(g_p2parts_records)); v.set("seeds", static_cast<double>(g_p2parts_seeds));
+    v.set("flips", static_cast<double>(g_p2parts_flips)); v.set("flipFrames", static_cast<double>(g_p2parts_flip_frames));
+    v.set("resets", static_cast<double>(g_p2parts_resets)); v.set("walks", static_cast<double>(g_p2parts_walks));
+    v.set("logs", static_cast<double>(g_p2parts_logs + g_p2parts_draw_logs));
+    Value list = Value::array();
+    for (auto& [nm, want] : g_p2_part_want) {
+        Value e = Value::object();
+        std::snprintf(b, sizeof b, "%06X", nm);
+        e.set("name", std::string(b));
+        e.set("want", static_cast<double>(want));
+        unsigned char* a = nullptr;
+        for_each_part([&](unsigned char* x, uint32_t n) { if (n != nm) return true; a = x; return false; });
+        e.set("world", a ? static_cast<double>(part_world(a)) : -1.0);
+        if (a) {
+            uint32_t f = *reinterpret_cast<uint32_t*>(*reinterpret_cast<unsigned char**>(a + 0x40) + 0x58);
+            std::snprintf(b, sizeof b, "%08X", f);
+            e.set("modelFlags", std::string(b));
+        }
+        auto d = g_p2_part_drawn.find(nm);
+        e.set("forced", d != g_p2_part_drawn.end() && d->second != 0);
+        list.push(e);
+    }
+    v.set("wants", list);
+    return v;
+}
 bool gcl_wall_name(uint32_t n);
 int64_t hooked_msgsend(unsigned char* m) {
+    p2parts_msg(m, reinterpret_cast<uintptr_t>(__builtin_return_address(0)));   // p2parts: P2's / P1's trap messages to map parts (records only; the filters below still decide)
     // selftrap: a self-effect trap's mesg in P2's run: to the lent player name -> P2's own control name;
     // to a name its charas made (effect, timer) as is; anything else (the follower light) dropped
     if (g_p2_self && __builtin_return_address(0) == g_base + 0x07EA6D) {
@@ -7882,7 +8073,7 @@ int64_t hooked_msgsend(unsigned char* m) {
             note_blocked(0x3000000 | to, 0);
             return 0;
         } else if (g_p2_self->floor) {   // p2floorhatch: the lid / wall message goes to the world as it is
-            ++g_fh_fwd; fh_note(to, 2);
+            ++g_fh_fwd; fh_note(to, 2); g_fhr_p2use = g_ls_T;   // the rescue waits kFhRescueAfterUse after P2's own hatch use
         }
     }
     // p2floorhatch: P1's lid / wall messages (any script of P1's update) are uses of that hatch (the busy guard)
@@ -12180,6 +12371,10 @@ uint64_t render_inner(void* a) {
         if (rmask) vmask = rmask;
         if (rmask != g_p2_rooms_last) { g_p2_rooms_last = rmask; logf("camview: P2's rooms %08X (P1's view %08X): draw mask %08X", rooms, vis0, rmask ? rmask : vmask_old); }
     }
+    // p2parts: script-switched map parts as P2's own traps left them (the drawn view's bit; put back after the draw)
+    std::vector<std::pair<uint32_t*, uint32_t>> pflip;
+    const uint32_t pvb = 0x1000u << (view_idx & 3);   // 0x2000 with viewfold
+    p2parts_apply(pvb, pflip);
     auto vfh = vf_hide_other();
     auto ish = item_screen_fix(g_view_fold ? 1 : 0, 2);   // the guest's screen shows P2's slot-1 camera
     auto irb = irbeam_screen_fix(g_view_fold ? 1 : 0);    // IR beams as P2's goggles / cigarette show them
@@ -12196,6 +12391,7 @@ uint64_t render_inner(void* a) {
     for (auto it = irb.rbegin(); it != irb.rend(); ++it) *it->first = it->second;
     for (auto it = ish.rbegin(); it != ish.rend(); ++it) *it->first = it->second;
     for (auto& [f, old] : vfh) *f = old;
+    for (auto it = pflip.rbegin(); it != pflip.rend(); ++it) *it->first = (*it->first & ~pvb) | it->second;   // p2parts
     if (rmask) {   // as the host's draw leaves it: +0x308 of the last enabled view block (0x089CD0's order)
         vmask = vmask_old;
         if (!at<uint64_t>(0x1553EF0)) {
@@ -13105,6 +13301,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "savedry %d", &v) == 1) g_save_dry = v != 0;
         else if (std::sscanf(line, "savekeep %d", &v) == 1) g_save_keep = v != 0;
         else if (std::sscanf(line, "p2rooms %d", &v) == 1) g_p2_rooms = v;
+        else if (std::sscanf(line, "p2parts %d", &v) == 1) g_p2_parts = v != 0;   // display only, guest: script-switched map parts as P2's traps left them (see p2parts)
         else if (std::sscanf(line, "viewlearn %d", &v) == 1) g_rv_learn = v;
         else if (std::sscanf(line, "slot1learn %d", &v) == 1) g_s1_learn = v;
         else if (std::sscanf(line, "fpsound %d", &v) == 1) g_fp_sound = v != 0;
@@ -21682,8 +21879,90 @@ struct GiveReq { int who, kind, id, count; uint32_t epoch, tick; bool force; };
 std::vector<GiveReq> g_gives;
 // Test: place a player (bridge ls.place {who 1|2, x, y, z, tick}, called on both copies with the same
 // tick) with place_player (position, collision map, area code, y kept).
-struct PlaceReq { int who; float x, y, z; uint32_t epoch, tick; };
+// rescue: queued by fh_rescue_tick (p2floorhatch), not by the bridge
+struct PlaceReq { int who; float x, y, z; uint32_t epoch, tick; bool rescue = false; };
 std::vector<PlaceReq> g_places;
+// p2floorhatch rescue (see "P2 uses the floor hatches", rescue): ls_pre_tick, before ls_apply_places,
+// P1's globals live and P2's saved. Reads only simulation state (P2's work position, the hatch flag,
+// this epoch's floor classes, the script's wall segments, P2's climbing flag, dying / down), so both
+// copies count the same streak and queue the same placement for the same tick.
+void fh_rescue_tick() {
+    if (!g_ls_active) return;
+    if (g_fhr_seen_epoch == g_ls_epoch && g_fhr_seen_T == g_ls_T) return;   // once per tick
+    g_fhr_seen_epoch = g_ls_epoch; g_fhr_seen_T = g_ls_T;
+    if (g_p2 != g_fhr_p2) { fh_rescue_reset(); g_fhr_p2 = g_p2; }
+    if (!g_p2_floor_hatch || !g_p2 || g_p2_swapped || !g_fh_classes || p2_dying() || revive_down(1)) { fh_rescue_reset(); return; }
+    if (auto* q = p2_saved_global(0x16E93CC); q && (*reinterpret_cast<const uint32_t*>(q) & 1)) { fh_rescue_reset(); return; }   // climbing (a ladder)
+    if (g_fhr_p2use != 0xFFFFFFFFu && g_ls_T - g_fhr_p2use < kFhRescueAfterUse) { fh_rescue_reset(); return; }   // P2's own descent / climb: its forced moves pass through the box
+    if (auto* st = p2_saved_global(0x1552098)) { uint64_t v; std::memcpy(&v, st, 8); if (v & (0x2000 | 0x10000)) { fh_rescue_reset(); return; } }   // scripted walk / ladder (as revive_refuse)
+    if (const int16_t stance = *reinterpret_cast<int16_t*>(g_p2 + 0x13D0); stance == 4 || stance == 5) { fh_rescue_reset(); return; }   // hanging
+    if (g_fhr_epoch_n >= kFhRescueMax) return;
+    float p[3]; std::memcpy(p, g_p2 + 0x60, 12);
+    WallBox box{}; bool in = false; uint32_t lid = 0, flagc = 0;
+    for (const auto& sc : g_self_cls) {
+        if (!sc.floor || fh_flag(&sc) != 1) continue;   // only an open hatch (flag 1) boxes P2 in
+        for (uint32_t m : sc.names) {
+            const WallBox* b = gcl_wall_box(m);
+            if (!b || !(p[0] > b->x0 && p[0] < b->x1 && p[2] > b->z0 && p[2] < b->z1 && p[1] >= b->y0 && p[1] <= b->y1 + 500)) continue;
+            box = *b; in = true; lid = sc.lid; flagc = sc.shared.empty() ? 0 : sc.shared[0];
+            break;
+        }
+        if (in) break;
+    }
+    if (!in) { fh_rescue_reset(); return; }
+    if (g_fhr_since == kFhNone || g_fhr_wall != box.name || std::fabs(p[1] - g_fhr_y) > 250.0f) {   // a new streak (a descent / climb moves y)
+        g_fhr_since = g_ls_T; g_fhr_wall = box.name; g_fhr_y = p[1];
+        return;
+    }
+    if (g_ls_T - g_fhr_since < kFhRescueTicks) return;
+    // the walled sides: an axis-aligned segment on a side of the box (0 x0, 1 x1, 2 z0, 3 z1); lo / hi its span
+    constexpr float kEps = 1.0f;
+    bool walled[4] = {}; float lo[4] = {}, hi[4] = {};
+    for (int i = 0; i < box.nseg && i < 8; ++i) {
+        const float* g = box.seg[i];   // x1 z1 x2 z2
+        int side = -1; float a = 0, b = 0;
+        if (std::fabs(g[1] - g[3]) <= kEps && std::fabs(g[0] - g[2]) > kEps) {   // along x: z0 or z1
+            float z = (g[1] + g[3]) * 0.5f;
+            side = std::fabs(z - box.z0) <= kEps ? 2 : std::fabs(z - box.z1) <= kEps ? 3 : -1;
+            a = std::min(g[0], g[2]); b = std::max(g[0], g[2]);
+        } else if (std::fabs(g[0] - g[2]) <= kEps && std::fabs(g[1] - g[3]) > kEps) {   // along z: x0 or x1
+            float x = (g[0] + g[2]) * 0.5f;
+            side = std::fabs(x - box.x0) <= kEps ? 0 : std::fabs(x - box.x1) <= kEps ? 1 : -1;
+            a = std::min(g[1], g[3]); b = std::max(g[1], g[3]);
+        }
+        if (side < 0) continue;
+        if (!walled[side]) { walled[side] = true; lo[side] = a; hi[side] = b; }
+        else { lo[side] = std::min(lo[side], a); hi[side] = std::max(hi[side], b); }
+    }
+    const float dist[4] = {p[0] - box.x0, box.x1 - p[0], p[2] - box.z0, box.z1 - p[2]};
+    int best = -1;
+    for (int k = 0; k < 4; ++k) if (walled[k] && (best < 0 || dist[k] < dist[best])) best = k;   // ties: the first side in x0, x1, z0, z1 order
+    uint32_t n = g_ls_T - g_fhr_since;
+    fh_rescue_reset();   // a new streak from here (P2 is placed next tick)
+    if (best < 0) {
+        if (g_fh_rescue_logs < 40) { ++g_fh_rescue_logs; logf("p2floorhatch: rescue: P2 boxed in by wall %06X for %u ticks, but the wall has no axis-aligned segment on a box side: not placed (tick %u)", box.name, n, g_ls_T); }
+        return;
+    }
+    auto along = [&](float v) { float l = lo[best] + 400.0f, h = hi[best] - 400.0f; return l <= h ? std::clamp(v, l, h) : (lo[best] + hi[best]) * 0.5f; };
+    float t[3] = {p[0], p[1], p[2]};
+    switch (best) {
+        case 0: t[0] = box.x0 - kFhRescueOut; t[2] = along(p[2]); break;
+        case 1: t[0] = box.x1 + kFhRescueOut; t[2] = along(p[2]); break;
+        case 2: t[2] = box.z0 - kFhRescueOut; t[0] = along(p[0]); break;
+        default: t[2] = box.z1 + kFhRescueOut; t[0] = along(p[0]); break;
+    }
+    PlaceReq r{2, t[0], t[1], t[2], g_ls_epoch, g_ls_T};   // applied by ls_apply_places right after this, in the same ls_pre_tick
+    ++g_fhr_epoch_n;
+    r.rescue = true;
+    g_places.push_back(r);
+    ++g_fh_rescues;
+    static const char* const kSide[4] = {"x0", "x1", "z0", "z1"};
+    if (g_fh_rescue_logs < 40) {
+        ++g_fh_rescue_logs;
+        logf("p2floorhatch: rescue: P2 boxed in at %.0f %.0f %.0f for %u ticks (lid %06X open, flag %08X = 1; inside wall %06X's box x %.0f..%.0f z %.0f..%.0f): placed out past its %s side at %.0f %.0f %.0f at tick %u (rescue %llu)",
+             p[0], p[1], p[2], n, lid, flagc, box.name, box.x0, box.x1, box.z0, box.z1, kSide[best], t[0], t[1], t[2], g_ls_T, static_cast<unsigned long long>(g_fh_rescues));
+    }
+}
 void ls_apply_places() {
     for (size_t i = 0; i < g_places.size();) {
         PlaceReq r = g_places[i];
@@ -21694,8 +21973,9 @@ void ls_apply_places() {
             float v[3] = {r.x, r.y, r.z};
             bool ok = place_player(w, v);
             // a copy that got the request after its tick places it later than the other copy: a desync
-            logf("test: P%d %s at %.0f %.0f %.0f at tick %u%s", r.who, ok ? "placed" : "not placed (no collision loaded)", r.x, r.y, r.z, g_ls_T,
-                 g_ls_T == r.tick ? "" : " (LATE: the copies may differ)");
+            if (!r.rescue || !ok || g_ls_T != r.tick)   // a rescue's own line is fh_rescue_tick's
+                logf("%s: P%d %s at %.0f %.0f %.0f at tick %u%s", r.rescue ? "p2floorhatch: rescue" : "test", r.who, ok ? "placed" : "not placed (no collision loaded)", r.x, r.y, r.z, g_ls_T,
+                     g_ls_T == r.tick ? "" : " (LATE: the copies may differ)");
         }
         g_places.erase(g_places.begin() + static_cast<long>(i));
     }
@@ -21996,6 +22276,7 @@ void ls_epoch_begin() {
             ls_diag_epoch_reset();   // the desync lines' stretch, events, pickups and the overlay's OUT OF SYNC (display / logs)
             menu_epoch_reset();      // the weapon / item menus start P1's, on both copies
             door_reset();
+            p2parts_epoch_reset();   // p2parts: P2's wants for the map parts (this copy)
             hatch_reset(true);   // p2hatch: the push stamps, the record queue, the update counts; the record's door field gets -1
             irb_reset();   // IR beam line test: epoch numbers repeat across lobby sessions
             g_p2_door_net.clear();   // doorledger: the doors of the last load are gone (an area reload keeps its name)
@@ -22295,6 +22576,7 @@ void ls_pre_tick() {
     if (g_ls_active && !g_gear_reqs.empty()) ls_apply_gearloads();
     if (g_ls_active && !g_gives.empty()) ls_apply_gives();
     if (g_ls_active && !g_cold_reqs.empty()) ls_apply_colds();   // test: ls.cold
+    if (g_ls_active) fh_rescue_tick();   // p2floorhatch: queues P2's rescue placement (g_places), applied by ls_apply_places in this same tick
     if (g_ls_active && !g_places.empty()) ls_apply_places();
     if (g_ls_active && g_wp.have && (g_wp.epoch != g_ls_epoch || g_ls_T >= g_wp.tick)) {
         if (g_wp.epoch != g_ls_epoch) logf("warp: '%s' for epoch %u dropped (now epoch %u)", g_wp.area, g_wp.epoch, g_ls_epoch);
@@ -25838,6 +26120,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("hang", hang_value());           // p2hang: player-action traps run for P2 (p2ladder: the ladder traps among them)
         v.set("cold", cold_value());           // p2cold: each player's cold fields, sneezes, medicine uses, the team catches / cures
         v.set("revive", revive_value());       // revive: settings, the reviver and its progress, each player's down state, bleed, pending revive, action, life, counters, debug request
+        v.set("p2parts", p2parts_value());     // p2parts: P2's wants for the script-switched map parts, records, seeds, the guest's flips (this copy)
         v.set("hatch", hatch_value());         // p2hatch: P2's hatch push messages, opener renames, releases, the stage's door table
         v.set("rumble", rumble_value());       // rumble per player (this copy): requests per owner, cuts, the last output, the motor bytes
         v.set("lifts", lift_value());          // p2lift: elevator ticks held open for P2, departure / Strut lift ticks waiting for P2
