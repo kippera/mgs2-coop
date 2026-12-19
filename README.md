@@ -100,11 +100,16 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 ## Features
 
 - **Lockstep co-op:** both games run the same input every frame and constantly compare a
-  fingerprint of the game state. If they ever drift, both screens say "OUT OF SYNC SINCE TICK N".
+  fingerprint of the game state. If they ever drift, a short line at the top of both screens says
+  how much: "OUT OF SYNC: GAMEPLAY DIFFERS (P1)" (or P2, GUARDS, BOSS, WORLD) when the game itself
+  went apart, or a dim "VOICE / AUDIO OUT OF SYNC (GAMEPLAY OK)" / "MINOR DESYNC: RANDOM SEED
+  (GAMEPLAY OK SO FAR)" when only speech, sound, script timers or the random seed differ (shown only
+  if it lasts 30 s; short ones heal by themselves).
 - **Player 2 everywhere player 1 can go:** doors (area exits wait for both players), lockers, boxes,
   ladders, railings, lifts, the Tanker's mash-Triangle hatches, story triggers and codec calls,
   pickups, weapons and items (each player has their own), quick equip, first-person aiming with mouse
-  look for both.
+  look for both. Player 2's coolant, D.MIC and book aim in first person like player 1's (the coolant
+  sprays from the can, not from player 2's feet).
 - **Enemies see both players:** guards, cameras, sensors and Cyphers go after whichever player is
   nearer. Hold-ups work on either player.
 - **Bosses target both players:** Olga, Fatman, Harrier, Vamp, the RAYs and Solidus pick the nearer
@@ -115,6 +120,10 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   down costs 10 s. Both players down, or the timer running out, is the normal game over. Falls,
   drowning and scripted deaths still kill at once.
 - **Players pass through each other;** running into your partner plays the game's own stumble.
+- **Friendly kicks knock the partner down a short way** (about 1,000 units, away from the kicker)
+  instead of launching them across the room, and a player who goes down from a bullet or another
+  light hit falls with a short push instead of flying into a wall. The host's `ffknock` sets the
+  length (default 128; `ffknock 0` falls in place).
 - **63 player 2 looks**, changeable at any time in game. Pieces that belong to Snake's sneaking suit
   (the chest pouches, and on player 1's look the bandana) only show on Snake looks.
 - **First-person arms that match the look:** aiming in first person, player 2 sees their own look's
@@ -122,7 +131,17 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   in the game (Snake's on the Tanker, Raiden's on the Plant) keep the game's own arms.
 - **Per-player screens:** each player has their own camera, radar, HUD, pickup texts and effects.
   Map pieces the stage shows or hides by where the player walks (the Deck-A Crew's Lounge floor
-  when going down the stairs) follow each player's own position on their own screen.
+  when going down the stairs) follow each player's own position on their own screen. The Strut C
+  restroom mirrors show player 2's own reflection on player 2's screen.
+- **Cutscene skips need both players:** a cutscene is skipped only when both players have pressed
+  skip (Start or X). The first press shows "P1 WANTS TO SKIP (PRESS START)" on the other player's
+  screen; when the second player presses, both games skip together. If the other player's game is
+  gone (nothing heard from it for 5 seconds), player 1's skip goes through alone after 2 seconds.
+- **Codec calls (experimental, off by default):** with `skipvote 3`, X or Circle from either player
+  shows the next line on both games (at a Yes / No question it answers with player 1's cursor; the
+  cancel button backs out); Triangle, Square and the D-pad stay player 1's. Lines can still be lost
+  or skipped twice when both press at once, so the default `skipvote 1` leaves codec calls to player 1.
+  `skipvote` (host's value): 1 cutscenes (default), 3 cutscenes and codec, 2 codec only, 0 off.
 - **Chat** with names, quick chat with sounds.
 - **Rumble per player:** a controller no longer vibrates for the other player's events. The Harrier's
   jet wash rumbles only on the PC of the player it hits; vibration that player 1's damage zones and
@@ -145,17 +164,27 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   (`filecheck` lines) lists what differs. `filecheck 2` in the host's `mgs2coop_net.txt` refuses a
   mismatched player instead of warning.
 - **"OUT OF SYNC"**: send both players' `plugins/mgs2coop.log` (and any `ffdump_*.bin` /
-  `mgs2coop_olga_e*.bin` files). Reloading the host's save on both (F8) puts the games back in step.
+  `mgs2coop_olga_e*.bin` files). "GAMEPLAY DIFFERS" means the two games really went apart;
+  reloading the host's save on both (F8 from the co-op pause or after a drop) puts them back in
+  step. A "GAMEPLAY OK" line is speech or sound only and can be played through.
 - **No dialogue on Linux:** switch the game to GE-Proton or Proton-CachyOS (Steam → Properties →
   Compatibility).
 - **Stuck on "WAITING FOR PLAYER 2 / THE HOST":** press F8 after 5 s to stop waiting; the other
   player can then rejoin.
 - **Settings** (in `plugins/mgs2coop_net.txt`, one per line): `upnp 0` turns UPnP off;
-  `revive 0` turns revive off; `bump 0` makes players block each other again; `fpvarms 0` (guest)
+  `revive 0` turns revive off; `bump 0` makes players block each other again; `ffknock 0` (host)
+  makes a kicked or downed player fall in place; `fpvarms 0` (guest)
   goes back to the game's own first-person arms for every look; `fpvpredict 1` (guest) turns the
   first-person look prediction on (off by default); `rumble 0` makes this PC's controller rumble for
   both players' events again; `p2parts 0` (guest) shows the map pieces the stage switches by
-  position (such as the Deck-A lounge floor) as player 1's walk left them again.
+  position (such as the Deck-A lounge floor) as player 1's walk left them again; `p2fpeye 0` (host)
+  goes back to player 2's coolant, D.MIC and book aiming from the body (the coolant sprays from
+  player 2's feet); `mirrorscreens 0` (guest) draws the Strut C restroom mirrors from player 1's
+  view again; `desyncshow N` shows "GAMEPLAY DIFFERS" once it lasts N ticks (60 a second, default
+  10); `desyncquiet N` shows a voice / audio / minor difference once it lasts N ticks (default 1800 =
+  30 s, `0` never); `clockpin 0` (the host's setting counts for both) lets stage scripts read each
+  PC's own play-time clock between areas again (with it on, the default, both PCs pick the same
+  order for the Tanker hold's speech); `skipvote 0` (host) lets player 1 skip cutscenes alone again.
 
 ## Known gaps
 
@@ -164,10 +193,12 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   some sleeves look blocky.
 - Player 2's camera could stay on a short scripted shot (for example a Tanker locker's poster shot)
   until the area changed. A safeguard now switches it back; tell us if it still sticks.
-- Some features are built but not yet tested by hand: player 2 on ladders and railings, the
-  elevators, the Shell 2 Core electrified floor for player 2. (Player 2 setting off Semtex beams is
-  confirmed in play.)
+- Some features are built but not yet tested by hand: player 2 on ladders and railings, player 2
+  sliding down the poles in the Tanker's Hold No. 3, the elevators, the Shell 2 Core electrified
+  floor for player 2. (Player 2 setting off Semtex beams is confirmed in play.)
 - `/warp` is a test command and unreliable.
+- `clockpin` does not cover the first area after a NEW GAME: stage scripts there can still read each
+  PC's own play-time clock. Loaded games and the time between later areas are covered.
 
 ## Building from source
 
