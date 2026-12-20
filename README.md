@@ -89,7 +89,7 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 | Edit IP, port or name | Type; **Backspace** deletes |
 | Change player 2's look in game (player 2 only) | Hold **Select** + press **R1**, then d-pad and confirm |
 | Change look by chat | `/LOOK` opens the list; `/LOOK sol` picks by label or name |
-| Text chat | **T** (or the key shown when you first press it), **Enter** sends, **Esc** cancels. Works in cutscenes too; typing there skips nothing |
+| Text chat | **T** (or the key shown when you first press it), **Enter** sends, **Esc** cancels. Up to 160 characters, wrapped over up to 4 lines, with a black outline. Works in cutscenes too; typing there skips nothing |
 | Quick chat | Hold **R3** + d-pad: **up** FOLLOW ME, **right** OK, **down** WAIT, **left** HELP |
 | Revive your partner | Stand next to them and **hold Triangle** (about 2.5 s) |
 | Stop a stuck "WAITING FOR..." screen | **F8** (keyboard) after 5 s, then rejoin |

@@ -13816,6 +13816,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "selftrap %d", &v) == 1) g_selftrap = v != 0;
         else if (std::sscanf(line, "hangms %d", &v) == 1) { extern ULONGLONG g_hang_ms; g_hang_ms = static_cast<ULONGLONG>(std::max(500, v)); }   // this copy: the hang log's threshold (default 4000)
         else if (std::sscanf(line, "camtab %d", &v) == 1) g_camtab_cfg = v != 0;   // this copy: 0 = the game's own 32-entry camera table (see "camtab")
+        else if (std::sscanf(line, "chatoutline %d", &v) == 1) { extern bool g_chat_outline; g_chat_outline = v != 0; }   // display only: the black outline around chat lines
         else if (std::sscanf(line, "rumble %d", &v) == 1) g_rumble_split = v != 0;   // this copy (output only): 0 = the other player's rumble too, as before (see "rumble per player")
         else if (std::sscanf(line, "fpvpredict %d", &v) == 1) { extern bool g_fpp_on; g_fpp_on = v != 0; }   // this copy (drawing only): the guest's first-person view turns with its not yet applied input (see "first-person look prediction")
         else if (std::sscanf(line, "fpvarmsfit %d", &v) == 1) { extern bool g_fpv_arms_fit; g_fpv_arms_fit = v != 0; }   // this copy (drawing only): fpvarms keeps the look's bone lengths
@@ -19679,7 +19680,7 @@ void fc_state(Value& v) {
 // leaves their packets alone once a game is starting.
 bool sync_handle(const LobbyPacket& p, const char* extra, size_t extra_n);
 bool session_handle(const LobbyPacket& p, bool from_peer);
-bool chat_handle(const LobbyPacket& p, bool from_peer);
+bool chat_handle(const LobbyPacket& p, const char* extra, size_t extra_n, bool from_peer);
 bool fpparts_handle(const LobbyPacket& p, const char* extra, size_t extra_n, bool from_peer);
 uint32_t session_new_nonce();
 bool rejoin_handle(const LobbyPacket& p, const char* extra, size_t extra_n, const sockaddr_in* from);
@@ -19695,7 +19696,7 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
     if (from_peer && (g_session || g_lobby_state >= 2)) peer_alive();
     if (sync_handle(p, extra, extra_n)) return true;
     if (session_handle(p, from_peer)) return true;   // STATUS, BYE (in game too), PING in game
-    if (chat_handle(p, from_peer)) return true;      // CHAT, CHATACK (sessions only)
+    if (chat_handle(p, extra, extra_n, from_peer)) return true;      // CHAT, CHATACK (sessions only; a long message's whole text follows the packet)
     if (fpparts_handle(p, extra, extra_n, from_peer)) return true;   // FPPARTS (sessions only; diagnostic)
     if (files_handle(p, extra, extra_n, from_peer)) return true;     // FILES (filecheck)
     if (g_lobby_state == 0 && !(g_session && (p.type == LP_PING || p.type == LP_PONG))) return true;
@@ -20969,8 +20970,10 @@ void lobby_draw() {
 // until acknowledged or the session ends (g_to_silence); the receiver drops repeats by number. They
 // change nothing but the mod's own state and the 2D text drawn in the render pass (lobby_draw, not
 // on held frames), so they cannot make the copies differ. Each message shows on both screens, the
-// sender's at once: the last 4 lines in the top-left corner under the life bar, "P1:" (host) /
-// "P2:" (guest), 8 s each, fading over the last 2 s. The log is per session (chat_reset).
+// sender's at once, on the left between the life / boss bars and the item box (owner 2026-12-20):
+// "NAME:" (else "P1:" host / "P2:" guest), up to kChatMax characters word-wrapped to lines of
+// kChatWrap (chat_wrap), the last kChatLines drawn lines with a black outline, 8 s each, fading over
+// the last 2 s. The log is per session (chat_reset).
 // Free text: the chat key (chat_pick_key: T unless the game binds it, config "chatkey") opens a box
 // while lockstep runs and between epochs in a session (see "Between epochs" below). Typed: A-Z,
 // 0-9, space and . , ! ? ' - : / + ( ) (shown in uppercase: the 2D font has cells for 0x20..0x7F
@@ -21024,8 +21027,10 @@ void lobby_draw() {
 // address in this exe is not checked) with the slot's id at that point of the tick on both copies,
 // with sound sync on (the host's sample then includes it, the mirrored start bits match). Only short
 // one-shot effect ids are safe (no streams: 0x7DEF0 / the stream actor wait on those).
-constexpr size_t kChatMax = 40;      // fits LobbyPacket::text and one line at x 20 (the mod's in-game lines reach ~60 characters)
-constexpr int kChatLines = 4, kChatX = 20, kChatY = 60;   // top-left under the life bar: lines y 60..108, the box at 124, above the notices (202..266)
+constexpr size_t kChatMax = 160;     // owner 2026-12-20: longer messages; the first 47 characters in LobbyPacket::text, the whole text after the packet (chat_send)
+constexpr size_t kChatWrap = 44;     // a drawn line: messages and the SAY box wrap at word boundaries to lines of at most this many characters
+constexpr int kChatLines = 5, kChatX = 20, kChatY = 120;   // left, between the life / boss bars (to about y 100) and the item box (from about y 340), owner 2026-12-20: the last 5 drawn lines at y 120..184, the SAY box (up to 4 lines) from y 200
+constexpr int kChatBoxLines = 4;
 constexpr uint64_t kChatShowMs = 8000, kChatFadeMs = 2000;
 constexpr uint32_t kNoSound = 0xFFFFFFFFu;
 struct ChatLine { int who; std::string text; uint64_t at; int kind, preset; uint32_t sound; };
@@ -21041,7 +21046,7 @@ ChatPreset g_chat_presets[4] = {{"up", "FOLLOW ME", 0x58}, {"right", "OK", 0xFA}
 // effects (every area), 0x100.. the area's own bank (silent on both copies where it has none).
 uint16_t g_snd_req = 0;          // this copy's next request (0 none), taken into the next captured entry
 uint64_t g_snd_played = 0; uint32_t g_snd_last = 0;
-struct ChatOut { LobbyPacket p; uint64_t first, last; };
+struct ChatOut { LobbyPacket p; std::string extra; uint64_t first, last; };   // extra: the whole text, sent after the packet
 std::vector<ChatOut> g_chat_out;      // sent, not yet acknowledged
 std::vector<int32_t> g_chat_seen;     // the peer's latest message numbers (repeats are dropped)
 int32_t g_chat_tx_seq = 0;
@@ -21163,6 +21168,11 @@ void chat_log_add(int who, const std::string& text, int kind, int preset, uint32
     g_chat_log.push_back({who, text, GetTickCount64(), kind, preset, sound});
     if (g_chat_log.size() > 16) g_chat_log.erase(g_chat_log.begin());
 }
+void chat_tx(const ChatOut& o) {   // the packet, then the whole text (a peer reads the text from there when it is longer than p.text)
+    std::string b(reinterpret_cast<const char*>(&o.p), sizeof o.p);
+    b += o.extra;
+    net_tx(b.data(), static_cast<int>(b.size()));
+}
 bool chat_send(const std::string& text, int kind, int preset, uint32_t sound) {
     if (!g_session || g_sock == INVALID_SOCKET || (g_ls_role != 1 && g_ls_role != 2) || text.empty()) return false;
     ChatOut o{};
@@ -21172,10 +21182,11 @@ bool chat_send(const std::string& text, int kind, int preset, uint32_t sound) {
     p.arg[0] = static_cast<int16_t>(kind); p.arg[1] = static_cast<int16_t>(preset);
     p.blk6 = static_cast<uint32_t>(g_ls_role); p.blk158a = sound;
     std::snprintf(p.text, sizeof p.text, "%s", text.c_str());
+    o.extra = text;   // the whole message (up to kChatMax) after the packet; p.text holds its start
     o.first = o.last = GetTickCount64();
     if (g_chat_out.size() >= 16) { g_chat_out.erase(g_chat_out.begin()); ++g_chat_lost; }
     g_chat_out.push_back(o);
-    net_tx(&p, sizeof p);
+    chat_tx(o);
     ++g_chat_tx;
     chat_log_add(g_ls_role, text, kind, preset, sound);   // the sender's own screen too
     logf("chat: P%d says \"%s\" (%s, message %d)", g_ls_role, text.c_str(), kind ? "quick chat" : "typed", p.seq);
@@ -21187,11 +21198,11 @@ void chat_pump(uint64_t now) {   // session_tick, every frame in a session
     for (size_t i = 0; i < g_chat_out.size();) {
         ChatOut& o = g_chat_out[i];
         if (now - o.first > static_cast<uint64_t>(g_to_silence)) { logf("chat: message %d was not acknowledged in %d ms", o.p.seq, g_to_silence); ++g_chat_lost; g_chat_out.erase(g_chat_out.begin() + static_cast<long>(i)); continue; }   // the session ends (NO SIGNAL) by then
-        if (now - o.last >= 200) { o.last = now; o.p.proc = static_cast<int32_t>(g_session_nonce); net_tx(&o.p, sizeof o.p); ++g_chat_resends; }
+        if (now - o.last >= 200) { o.last = now; o.p.proc = static_cast<int32_t>(g_session_nonce); chat_tx(o); ++g_chat_resends; }
         ++i;
     }
 }
-bool chat_handle(const LobbyPacket& p, bool from_peer) {
+bool chat_handle(const LobbyPacket& p, const char* extra, size_t extra_n, bool from_peer) {
     if (p.type != LP_CHAT && p.type != LP_CHATACK) return false;
     if (!g_session || !from_peer || static_cast<uint32_t>(p.proc) != g_session_nonce) return true;
     if (p.type == LP_CHATACK) {
@@ -21206,7 +21217,7 @@ bool chat_handle(const LobbyPacket& p, bool from_peer) {
     for (int32_t s : g_chat_seen) if (s == p.seq) { ++g_chat_dups; return true; }
     g_chat_seen.push_back(p.seq);
     if (g_chat_seen.size() > 64) g_chat_seen.erase(g_chat_seen.begin());
-    std::string t = chat_clean(std::string(p.text, strnlen(p.text, sizeof p.text)));
+    std::string t = chat_clean(extra_n ? std::string(extra, std::min(extra_n, kChatMax)) : std::string(p.text, strnlen(p.text, sizeof p.text)));
     if (t.empty()) return true;
     chat_log_add(static_cast<int>(p.blk6), t, p.arg[0], p.arg[1], p.blk158a);
     ++g_chat_rx;
@@ -21584,12 +21595,51 @@ void chat_text(int x, int y, int r, int g, int b, int a, const char* s) {
     reinterpret_cast<void (*)(int, int, int, int, int)>(g_base + 0x77940)(1, r, g, b, a);
     reinterpret_cast<void (*)(const char*, ...)>(g_base + 0x777A0)("%s", s);
 }
+// Chat lines and the SAY box get a black outline (owner, 2026-12-20: hard to read on bright scenes): the
+// line drawn 4 times in black one text unit (about 2-4 screen pixels) up, down, left and right, then in
+// its colour on top. The game's text buffer (0x20 bytes a glyph, end [0x1541140]) has room for about
+// 2000 glyphs a frame, so a full chat (5 lines and a 4-line SAY box) cannot have 5 draws a line: chat_draw
+// works out the style once for all its lines (chat_ol_mode): the outline when every line fits with it,
+// else a drop shadow (one black copy down-right), else plain, so no line is ever left out for its
+// outline. Config "chatoutline 0": always plain.
+bool g_chat_outline = true;
+int g_chat_ol_mode = 2;   // this frame: 2 outline, 1 shadow, 0 plain (chat_draw)
+uint64_t g_chat_ol_frames[3] = {};   // frames drawn plain / shadow / outline (chat.state)
+void chat_text_ol(int x, int y, int r, int g, int b, int a, const char* s) {
+    if (g_chat_ol_mode == 2) {
+        static const int d[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+        for (auto& o : d) chat_text(x + o[0], y + o[1], 0, 0, 0, a, s);
+    } else if (g_chat_ol_mode == 1) chat_text(x + 1, y + 1, 0, 0, 0, a, s);
+    chat_text(x, y, r, g, b, a, s);
+}
+// the style that lets all of this frame's chat lines fit: n characters in all
+int chat_ol_mode(size_t n) {
+    if (!g_chat_outline) return 0;
+    const uint64_t cur = at<uint64_t>(0x15410D8), end = at<uint64_t>(0x1541140), keep = !g_ls_work && !main_menu_idle() ? 0x2000 : 0x100;
+    auto fits = [&](int draws) { return cur + (n + 8) * static_cast<uint64_t>(draws) * 0x20 + keep <= end; };   // + 8: the per-line slack lobby_fits counts
+    return fits(5) ? 2 : fits(2) ? 1 : 0;
+}
+// Word wrap for the chat lines and the SAY box: lines of at most kChatWrap characters, broken at a
+// space where there is one (a word longer than a line is cut); continuation lines are indented by 2.
+std::vector<std::string> chat_wrap(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t room = out.empty() ? kChatWrap : kChatWrap - 2;
+        if (s.size() - i <= room) { out.push_back(s.substr(i)); break; }
+        size_t cut = s.rfind(' ', i + room);
+        if (cut == std::string::npos || cut <= i) cut = i + room;   // no space in the line: cut the word
+        out.push_back(s.substr(i, cut - i));
+        i = cut; while (i < s.size() && s[i] == ' ') ++i;
+    }
+    for (size_t k = 1; k < out.size(); ++k) out[k] = "  " + out[k];
+    return out;
+}
 void chat_draw(uint64_t now) {
-    size_t n = g_chat_log.size(), first = n > static_cast<size_t>(kChatLines) ? n - kChatLines : 0;
-    char line[96];
-    int row = 0;
-    for (size_t i = first; i < n; ++i, ++row) {   // oldest at the top; a line keeps its row while it fades
-        const ChatLine& l = g_chat_log[i];
+    // the drawn lines of the shown messages, oldest first; the last kChatLines of them are drawn
+    struct Row { std::string t; int r, g, b, a; };
+    std::vector<Row> rows;
+    for (const ChatLine& l : g_chat_log) {
         uint64_t age = now - l.at;
         if (!g_chat_open && age >= kChatShowMs) continue;
         int a = 0x80;
@@ -21597,13 +21647,26 @@ void chat_draw(uint64_t now) {
         if (a <= 0) continue;   // the glyph writer (0x77C2A) treats alpha 0 as 0x80 (opaque)
         int r = l.who == 1 ? 0x60 : 0x80, g = 0x80, b = l.who == 1 ? 0x80 : 0x50;   // P1 cyan, P2 yellow
         const std::string& nm = g_name[l.who == 1 ? 0 : 1];   // the player's own name (lobby NAME row), else P1 / P2 (owner, 2026-12-13)
-        if (!nm.empty()) std::snprintf(line, sizeof line, "%s: %s", nm.c_str(), l.text.c_str());
-        else std::snprintf(line, sizeof line, "P%d: %s", l.who, l.text.c_str());
-        chat_text(kChatX, kChatY + row * 16, r * a / 0x80, g * a / 0x80, b * a / 0x80, a, line);
+        std::string full = (!nm.empty() ? nm : "P" + std::to_string(l.who)) + ": " + l.text;
+        for (auto& w : chat_wrap(full)) rows.push_back({w, r * a / 0x80, g * a / 0x80, b * a / 0x80, a});
     }
+    size_t first = rows.size() > static_cast<size_t>(kChatLines) ? rows.size() - kChatLines : 0;
+    std::vector<std::string> box;
+    size_t bf = 0;
     if (g_chat_open) {
-        std::snprintf(line, sizeof line, "SAY: %s_", g_chat_draft.c_str());
-        chat_text(kChatX, kChatY + kChatLines * 16, 0x80, 0x80, 0x80, 0x80, line);
+        box = chat_wrap("SAY: " + g_chat_draft + "_");
+        bf = box.size() > static_cast<size_t>(kChatBoxLines) ? box.size() - kChatBoxLines : 0;
+    }
+    size_t chars = 0;
+    for (size_t i = first; i < rows.size(); ++i) chars += rows[i].t.size() + 4;
+    for (size_t i = bf; i < box.size(); ++i) chars += box[i].size() + 4;
+    g_chat_ol_mode = chat_ol_mode(chars);
+    ++g_chat_ol_frames[g_chat_ol_mode];
+    for (size_t i = first; i < rows.size(); ++i)
+        chat_text_ol(kChatX, kChatY + static_cast<int>(i - first) * 16, rows[i].r, rows[i].g, rows[i].b, rows[i].a, rows[i].t.c_str());
+    if (g_chat_open) {
+        for (size_t i = bf; i < box.size(); ++i)
+            chat_text_ol(kChatX, kChatY + (kChatLines + static_cast<int>(i - bf)) * 16, 0x80, 0x80, 0x80, 0x80, box[i].c_str());
     }
 }
 
@@ -27811,6 +27874,7 @@ void register_ls_methods(coopbridge::Server& s) {
         uint64_t now = GetTickCount64();
         v.set("session", g_session); v.set("player", static_cast<double>(g_session ? g_ls_role : 0));
         v.set("open", g_chat_open); v.set("release", g_chat_release); v.set("draft", g_chat_draft);
+        v.set("olPlain", static_cast<double>(g_chat_ol_frames[0])); v.set("olShadow", static_cast<double>(g_chat_ol_frames[1])); v.set("olOutline", static_cast<double>(g_chat_ol_frames[2]));
         v.set("key", static_cast<double>(g_chat_key)); v.set("keyNote", g_chat_key_note); v.set("bindings", g_chat_bind_text);
         v.set("mod", static_cast<double>(g_chat_mod));
         v.set("tx", static_cast<double>(g_chat_tx)); v.set("rx", static_cast<double>(g_chat_rx)); v.set("acked", static_cast<double>(g_chat_acked));
