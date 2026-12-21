@@ -92,6 +92,7 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 | Text chat | **T** (or the key shown when you first press it), **Enter** sends, **Esc** cancels. Up to 160 characters, wrapped over up to 4 lines, with a black outline. Works in cutscenes too; typing there skips nothing |
 | Quick chat | Hold **R3** + d-pad: **up** FOLLOW ME, **right** OK, **down** WAIT, **left** HELP |
 | Revive your partner | Stand next to them and **hold Triangle** (about 2.5 s) |
+| Drop a ration or ammo for your partner | Open the item menu (rations) or the weapon menu (SOCOM, RGB6, AKS-74u, M4), highlight it and press **Triangle**; it drops when the menu closes (one ration, or up to a clip) |
 | Stop a stuck "WAITING FOR..." screen | **F8** (keyboard) after 5 s, then rejoin |
 | Rejoin after a drop / reload the host's save on both | **F8** or **L1 + R1 + Select** |
 | Play a sound effect on both games | `/sound 53` (hex id) in chat |
@@ -184,7 +185,12 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   10); `desyncquiet N` shows a voice / audio / minor difference once it lasts N ticks (default 1800 =
   30 s, `0` never); `clockpin 0` (the host's setting counts for both) lets stage scripts read each
   PC's own play-time clock between areas again (with it on, the default, both PCs pick the same
-  order for the Tanker hold's speech); `skipvote 0` (host) lets player 1 skip cutscenes alone again.
+  order for the Tanker hold's speech); `skipvote 0` (host) lets player 1 skip cutscenes alone again;
+  `itemdrop 0` (host) turns the menu drops off; `revivebox 0` (host) stops a player in a cardboard box
+  from reviving; `spawnfloor 0` (host) stops moving player 2 back up to player 1's floor when it
+  spawns far below (the Strut A roof after the elevator); `mirrorbody 0` (guest) hides player 2's
+  body in the mirrors in first person again; `p2conn 0` (guest) draws the rooms joined to player 2's
+  room (Strut E parcel room, Strut F floors) as player 1's opened them again.
 
 ## Known gaps
 
