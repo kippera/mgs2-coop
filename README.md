@@ -1,11 +1,12 @@
 # METAL GEAR SOLID 2 COOP MOD
 
-Experimental online co-op for **METAL GEAR SOLID 2: Sons of Liberty** in the **Master Collection
+Online co-op for **METAL GEAR SOLID 2: Sons of Liberty** in the **Master Collection
 Vol.1 (Steam, PC)**. One player hosts (player 1), the other joins as **player 2**, a second
 character in the same world. Both games run the same simulation in lockstep, so guards, bosses,
 items and cutscenes play out identically on both PCs.
 
-> **Test build.** Expect bugs, keep your saves backed up, and send both players' logs
+> **Stable release: v1.0.0.** Builds marked *Pre-release* on the Releases page are test builds with
+> newer fixes that have had less play. Keep your saves backed up, and send both players' logs
 > (`plugins/mgs2coop.log`) when something goes wrong.
 
 - [Requirements](#requirements)
@@ -37,7 +38,8 @@ items and cutscenes play out identically on both PCs.
 1. Install MGSHDFix into the MGS2 game folder (the folder with `METAL GEAR SOLID2.exe`). It creates a
    `plugins` folder.
 2. Download the latest release zip from the
-   [Releases page](https://github.com/kippera/mgs2-coop/releases).
+   [Releases page](https://github.com/kippera/mgs2-coop/releases) (the newest one not marked
+   *Pre-release* is the stable one).
 3. Copy the files into the game's `plugins` folder:
    - the player who **hosts**: everything from `host/plugins/`;
    - the player who **joins**: everything from `guest/plugins/`.
@@ -69,6 +71,7 @@ Both players start the game and wait on the main menu.
 | Guest | Press **F8** (or **Select**) → MODE: **JOIN** → type the host's IP → **JOIN GAME** (Steam Deck: Steam + X opens the keyboard) |
 | Both | **NAME** row: Enter, type a name, Enter. It shows on your life bar and in chat |
 | Guest | **P2 LOOK** row: pick one of 63 looks (soldiers, Snake, Solidus, Olga, Otacon, Fatman, Vamp, civilians...) or RANDOM |
+| Host | **P1 LOOK** row: the same looks for player 1, or AREA DEFAULT (the game's own Snake / Raiden) |
 
 When the host's panel shows **PLAYER 2 JOINED**, the host starts the game from the normal menu:
 
@@ -88,15 +91,18 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 | Pick / back | Enter or confirm / Esc or cancel |
 | Edit IP, port or name | Type; **Backspace** deletes |
 | Change player 2's look in game (player 2 only) | Hold **Select** + press **R1**, then d-pad and confirm |
-| Change look by chat | `/LOOK` opens the list; `/LOOK sol` picks by label or name |
+| Change look by chat | `/LOOK` opens the list; `/LOOK sol` picks by label or name. Player 1 (host) uses this too: player 1's new look shows from the next area, CONTINUE or reload (`/LOOK area` goes back to the game's own) |
 | Text chat | **T** (or the key shown when you first press it), **Enter** sends, **Esc** cancels. Up to 160 characters, wrapped over up to 4 lines, with a black outline. Works in cutscenes too; typing there skips nothing |
 | Quick chat | Hold **R3** + d-pad: **up** FOLLOW ME, **right** OK, **down** WAIT, **left** HELP |
+| Ping / need / countdown | Hold **R3** + **Square**: mark the guard or spot ahead (or under the crosshair) on both screens (keyboard: **G**); **Triangle**: tell your partner what you are low on; **Circle**: a shared 3, 2, 1, GO in the chat. Also `/PING`, `/NEED`, `/COUNT` |
+| Session stats | `/STATS` in chat (again to hide), `/STATS ALL` for both screens |
+| While you are down | You see your partner's screen; **R1** switches to your own view and back |
 | Revive your partner | Stand next to them and **hold Triangle** (about 2.5 s) |
-| Drop a ration or ammo for your partner | Open the item menu (rations) or the weapon menu (SOCOM, RGB6, AKS-74u, M4), highlight it and press **Triangle**; it drops when the menu closes (one ration, or up to a clip) |
+| Drop a ration or ammo for your partner | Open the item menu (rations) or the weapon menu (SOCOM, RGB6, AKS-74u, M4), highlight it and press **Triangle**; it drops when the menu closes (the line under EQUIP says how much) |
 | Stop a stuck "WAITING FOR..." screen | **F8** (keyboard) after 5 s, then rejoin |
 | Rejoin after a drop / reload the host's save on both | **F8** or **L1 + R1 + Select** |
 | Play a sound effect on both games | `/sound 53` (hex id) in chat |
-| Test only (host): move both players to an area | `/warp w12b` in chat (unreliable) |
+| List the chat commands | `/help` in chat (shown on your screen only) |
 
 ## Features
 
@@ -117,23 +123,44 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   player when they start an attack, and never switch mid-attack.
 - **Revive (Peace Walker style):** a player whose life hits 0 goes down instead of dying. The life
   bar shows a countdown ("DOWN 59.83", 60 s). The partner holds Triangle next to them to revive them
-  with a quarter of their life. Guards and bosses leave a downed player alone; each hit taken while
+  with a quarter of their life, even from inside a cardboard box. Guards and bosses leave a downed player alone; each hit taken while
   down costs 10 s. Both players down, or the timer running out, is the normal game over. Falls,
   drowning and scripted deaths still kill at once.
+- **Share rations and ammo:** in the item menu (rations) or the weapon menu (SOCOM, RGB6, AKS-74u,
+  M4 ammo, grenades, chaff, stun grenades, empty magazines), highlight it and press Triangle. The menu shows "△ - DROP 12" under EQUIP / WEAPON when the
+  highlighted entry can be dropped. It drops when the menu closes: one ration, or a clip; with less than
+  a clip left, half of what is left, rounded down. You can't take your own drop back until you have
+  walked a step away.
+- **Partner arrow:** an arrow with your partner's name and distance when they are out of view, far away or on
+  another floor; amber while they are down.
+- **Session stats:** a table for both players on MISSION FAILED, at the end of the session and with `/STATS`.
+- **Elevators:** either player can press the call button and pick the floor in the Shell cores; the lift
+  waits until both are in. Player 2 also falls through the loose panels of the Strut E-F bridge.
 - **Players pass through each other;** running into your partner plays the game's own stumble.
 - **Friendly kicks knock the partner down a short way** (about 1,000 units, away from the kicker)
   instead of launching them across the room, and a player who goes down from a bullet or another
   light hit falls with a short push instead of flying into a wall. The host's `ffknock` sets the
   length (default 128; `ffknock 0` falls in place).
-- **63 player 2 looks**, changeable at any time in game. Pieces that belong to Snake's sneaking suit
-  (the chest pouches, and on player 1's look the bandana) only show on Snake looks.
+- **63 looks for both players.** Player 2's changes at once, at any time in game; player 1's applies
+  when player 1 is next built (a new area, CONTINUE, a reload) and only in story areas (not VR missions
+  or Boss Survival). Hair, helmets and accessories (the ninja's helmet, Emma's hair and glasses,
+  Solidus's eyepatch, the civilians' hair, the brown wig on the Tanker) come with the look. Pieces that
+  belong to Snake's sneaking suit (the chest pouches, and the bandana) only show on Snake looks.
+- **Both players in the cutscenes:** in the scenes the game draws itself, player 1 wears the look they
+  picked, and player 2 is there too, a step behind, following player 1's moves a moment later. The
+  pre-recorded videos are unchanged.
+- **Looks in the codec and in the Plant's opening:** player 1's look shows in codec calls (soldiers and
+  civilians too, with a still mouth). In the opening both players' looks wear the diving mask until Raiden
+  takes his off.
 - **First-person arms that match the look:** aiming in first person, player 2 sees their own look's
   sleeves and hands holding the gun, sized to the look. Looks that have a proper first-person arm set
   in the game (Snake's on the Tanker, Raiden's on the Plant) keep the game's own arms.
-- **Per-player screens:** each player has their own camera, radar, HUD, pickup texts and effects.
+- **Per-player screens:** each player has their own camera, radar, HUD, pickup texts and effects, and
+  their own first-person overlays (guard mask, diving goggles, scope, digital camera).
   Map pieces the stage shows or hides by where the player walks (the Deck-A Crew's Lounge floor
-  when going down the stairs) follow each player's own position on their own screen. The Strut C
-  restroom mirrors show player 2's own reflection on player 2's screen.
+  when going down the stairs, the Strut E parcel room and Strut F floors) follow each player's own
+  position on their own screen. The Strut C restroom mirrors show player 2's own reflection on player
+  2's screen, in first person too.
 - **Cutscene skips need both players:** a cutscene is skipped only when both players have pressed
   skip (Start or X). The first press shows "P1 WANTS TO SKIP (PRESS START)" on the other player's
   screen; when the second player presses, both games skip together. If the other player's game is
@@ -164,33 +191,44 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   remove leftover mod files (a verify does not delete files a mod *added*). The log
   (`filecheck` lines) lists what differs. `filecheck 2` in the host's `mgs2coop_net.txt` refuses a
   mismatched player instead of warning.
-- **"OUT OF SYNC"**: send both players' `plugins/mgs2coop.log` (and any `ffdump_*.bin` /
-  `mgs2coop_olga_e*.bin` files). "GAMEPLAY DIFFERS" means the two games really went apart;
+- **"OUT OF SYNC"**: send both players' `plugins/mgs2coop.log`. "GAMEPLAY DIFFERS" means the two games really went apart;
   reloading the host's save on both (F8 from the co-op pause or after a drop) puts them back in
   step. A "GAMEPLAY OK" line is speech or sound only and can be played through.
 - **No dialogue on Linux:** switch the game to GE-Proton or Proton-CachyOS (Steam → Properties →
   Compatibility).
 - **Stuck on "WAITING FOR PLAYER 2 / THE HOST":** press F8 after 5 s to stop waiting; the other
   player can then rejoin.
-- **Settings** (in `plugins/mgs2coop_net.txt`, one per line): `upnp 0` turns UPnP off;
-  `revive 0` turns revive off; `bump 0` makes players block each other again; `ffknock 0` (host)
-  makes a kicked or downed player fall in place; `fpvarms 0` (guest)
-  goes back to the game's own first-person arms for every look; `fpvpredict 1` (guest) turns the
-  first-person look prediction on (off by default); `rumble 0` makes this PC's controller rumble for
-  both players' events again; `p2parts 0` (guest) shows the map pieces the stage switches by
-  position (such as the Deck-A lounge floor) as player 1's walk left them again; `p2fpeye 0` (host)
-  goes back to player 2's coolant, D.MIC and book aiming from the body (the coolant sprays from
-  player 2's feet); `mirrorscreens 0` (guest) draws the Strut C restroom mirrors from player 1's
-  view again; `desyncshow N` shows "GAMEPLAY DIFFERS" once it lasts N ticks (60 a second, default
-  10); `desyncquiet N` shows a voice / audio / minor difference once it lasts N ticks (default 1800 =
-  30 s, `0` never); `clockpin 0` (the host's setting counts for both) lets stage scripts read each
-  PC's own play-time clock between areas again (with it on, the default, both PCs pick the same
-  order for the Tanker hold's speech); `skipvote 0` (host) lets player 1 skip cutscenes alone again;
-  `itemdrop 0` (host) turns the menu drops off; `revivebox 0` (host) stops a player in a cardboard box
-  from reviving; `spawnfloor 0` (host) stops moving player 2 back up to player 1's floor when it
-  spawns far below (the Strut A roof after the elevator); `mirrorbody 0` (guest) hides player 2's
-  body in the mirrors in first person again; `p2conn 0` (guest) draws the rooms joined to player 2's
-  room (Strut E parcel room, Strut F floors) as player 1's opened them again.
+- **Settings:** add a line to `plugins/mgs2coop_net.txt`, for example `revive 0`. "Host" settings are
+  taken from the host for both games; "guest" settings change only player 2's own screen; the rest
+  apply to the PC they are set on.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `upnp 0` | 1 | Don't ask the router to open UDP 47011 (only the host's matters) |
+| `revive 0` (host) | 1 | No revive: a player at life 0 dies as in the normal game |
+| `revivebox 0` (host) | 1 | A player in a cardboard box can't revive |
+| `itemdrop 0` (host) | 1 | Nothing can be dropped from the menus |
+| `quickacts 0` (host) | 1 | No ping, need and countdown buttons |
+| `partnerarrow N` | 1 | Arrow to your partner: 0 off, 1 out of view, far or down, 2 always |
+| `downview 0` | 1 | Your own view while you are down, not your partner's |
+| `stats 0` | 1 | No session stats |
+| `bump 0` (host) | 2 | Players block each other instead of passing through |
+| `ffknock N` (host) | 128 | How far a kicked or downed player is pushed; `0` falls in place |
+| `skipvote N` (host) | 1 | 1 cutscenes need both players, 3 cutscenes and codec, 2 codec only, 0 player 1 skips alone |
+| `clockpin 0` (host) | 1 | Stage scripts read each PC's own play clock between areas (the Tanker hold's speech order can then differ) |
+| `spawnfloor 0` (host) | 1 | Don't move player 2 up to player 1's floor when it spawns far below |
+| `p2fpeye 0` (host) | 1 | Player 2's coolant, D.MIC and book aim from the body (the coolant sprays from the feet) |
+| `rumble 0` | 1 | This PC's controller rumbles for both players' events again |
+| `fpvarms 0` (guest) | 1 | The game's own first-person arms for every look |
+| `fpvpredict 1` (guest) | 0 | First-person look prediction on |
+| `p2parts 0` (guest) | 1 | Position-switched map pieces (Deck-A lounge floor) follow player 1's walk |
+| `p2conn 0` (guest) | 1 | Rooms joined to player 2's room (Strut E parcel room, Strut F) follow player 1's doors |
+| `mirrorscreens 0` (guest) | 1 | Strut C mirrors drawn from player 1's view |
+| `mirrorbody 0` (guest) | 1 | Player 2's body hidden in the mirrors in first person |
+| `chatoutline 0` | 1 | Chat lines without the black outline |
+| `desyncshow N` | 10 | Ticks (60 a second) a gameplay difference lasts before "GAMEPLAY DIFFERS" shows |
+| `desyncquiet N` | 1800 | Ticks a voice / audio / minor difference lasts before its dim line shows; `0` never |
+| `filecheck 2` (host) | 1 | Refuse a player whose game files differ instead of warning |
 
 ## Known gaps
 
@@ -202,7 +240,8 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 - Some features are built but not yet tested by hand: player 2 on ladders and railings, player 2
   sliding down the poles in the Tanker's Hold No. 3, the elevators, the Shell 2 Core electrified
   floor for player 2. (Player 2 setting off Semtex beams is confirmed in play.)
-- `/warp` is a test command and unreliable.
+- The Tanker hold's Commandant rooms can slow both games down when one PC is slower: co-op runs at
+  the slower PC's pace there.
 - `clockpin` does not cover the first area after a NEW GAME: stage scripts there can still read each
   PC's own play-time clock. Loaded games and the time between later areas are covered.
 
@@ -224,6 +263,9 @@ commits next to this folder (`../deps/safetyhook` v0.7.0, `../deps/zydis` v4.1.1
 
     cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake -DCMAKE_BUILD_TYPE=Release -G Ninja
     cmake --build build
+
+Stable releases are built with `-DMGS2COOP_STABLE=ON`, which leaves out the test-only `/warp` chat
+command.
 
 The `.asi` files are loaded from the game's `plugins/` folder by the Ultimate ASI Loader that
 MGSHDFix installs.

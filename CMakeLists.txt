@@ -21,11 +21,11 @@ add_library(mgs2coop_re SHARED src/re_bridge.cpp src/bot_io.cpp)
 set_target_properties(mgs2coop_re PROPERTIES PREFIX "" SUFFIX ".asi")
 target_compile_features(mgs2coop_re PRIVATE cxx_std_23)
 target_include_directories(mgs2coop_re PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../coop-anything/tools/bridge/include)
-target_link_libraries(mgs2coop_re PRIVATE safetyhook Zydis ws2_32 d3d11 dxgi)
+target_link_libraries(mgs2coop_re PRIVATE safetyhook Zydis ws2_32 d3d11 dxgi psapi)
 target_link_options(mgs2coop_re PRIVATE -static -static-libgcc -static-libstdc++)
 
 # The co-op mod: step-4 logger plus the second-player (P2) experiment; control through a bridge server.
-add_library(mgs2coop SHARED src/coop.cpp)
+add_library(mgs2coop SHARED src/coop.cpp src/lookpics_data.cpp)
 set_target_properties(mgs2coop PROPERTIES PREFIX "" SUFFIX ".asi")
 target_compile_features(mgs2coop PRIVATE cxx_std_23)
 target_include_directories(mgs2coop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../coop-anything/tools/bridge/include)

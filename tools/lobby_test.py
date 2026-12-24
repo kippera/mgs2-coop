@@ -2,7 +2,7 @@
 """End-to-end check of the co-op lobby on two copies on this PC, both on the idle main menu:
 copy 1 opens the CO-OP panel (F8) and hosts, copy 2 opens it, switches to JOIN and connects to
 127.0.0.1; copy 1 then starts NEW GAME -> PLANT (default options) and both should run the same
-intro; the host's confirm presses advance it (the guest's pad follows the host's) until the player
+intro; both copies press start / confirm through it (a skip needs both players' votes) until the player
 appears on both and lockstep runs. Prints the lobby and lockstep state at each stage and takes
 screenshots (local/shots/lobbytest_*).
 With --chapter bossraiden / bosssnake the host starts SPECIAL -> BOSS SURVIVAL -> FIGHT AS RAIDEN /
@@ -73,10 +73,22 @@ class Copy:
     def lobby(self):
         return self.mod.call("lobby.state")
 
+    def ready(self, t=6):
+        """The MULTIPLAYER page is on screen and takes input (it draws its frame first)."""
+        end = time.time() + t
+        while time.time() < end:
+            if self.lobby().get("ready"): return True
+            time.sleep(0.05)
+        print(f"{self.game}: the MULTIPLAYER page did not open", flush=True)
+        return False
+
     def goto_row(self, row):
-        for _ in range(8):
+        self.ready()
+        if row == 5 and self.lobby().get("page") == 0: row = 10   # the first page: HOST GAME
+        for _ in range(16):
             if self.lobby()["row"] == row: return
             self.pad("DOWN")
+        print(f"{self.game}: row {row} not reached: {self.lobby().get('rows')}", flush=True)
 
     def looks(self):
         return self.mod.call("lobby.looks")["looks"]
@@ -115,6 +127,8 @@ class Copy:
         """HOST mode: the same row is P1 LOOK (TEST); its list holds "" (AREA DEFAULT) and the P1 looks.
         CONFIRM (Enter) opens it, UP / DOWN to the label, Enter picks. True when the panel shows it."""
         if self.lobby().get("p1look") == label: return True
+        if self.lobby().get("page") == 0:   # the host picks it in the lobby (waiting or connected); before that only the bridge does
+            self.mod.call("lobby.pickP1Look", {"label": label}); return self.lobby().get("p1look") == label
         self.goto_row(4)
         self.key(0x0D)
         lp = self.lobby().get("lookPicker", {})
@@ -138,8 +152,16 @@ class Copy:
         return not lb["lookPicker"].get("open") and lb["open"] and lb.get("p1look") == label
 
     def set_mode(self, mode):
-        if self.lobby()["mode"] != mode:
-            self.goto_row(0); self.pad("RIGHT")
+        """0: the first MULTIPLAYER page (HOST GAME there); 1: its JOIN GAME page."""
+        self.ready()
+        pg = self.lobby().get("page")
+        if mode == 1 and pg == 0: self.goto_row(11); self.key(0x0D)
+        elif mode == 0 and pg == 1: self.goto_row(12); self.key(0x0D)
+
+    def story(self):
+        """The host's lobby on GAME : STORY."""
+        self.ready()
+        if self.lobby().get("versus"): self.goto_row(0); self.pad("RIGHT")
 
     def type_ip(self, ip):   # the IP row, keyboard: clear the field, then digits and dots
         self.goto_row(2)
@@ -170,13 +192,9 @@ def boss_menu_start(host, a):
     (ctor +0x8C = 3) and DOWN wraps to FIGHT AS RAIDEN, then FIGHT AS SNAKE. The difficulty list opens on
     row 1 (ctor +0xAC = 1): UP for 0, DOWN for 2."""
     ch = BOSS_CH[a.chapter]
-    host.pad("UP")
-    for _ in range(3): host.pad("DOWN")
-    host.shot("mainmenu_special")
-    host.pad("CONFIRM"); time.sleep(1.5)
-    for _ in range(5): host.pad("DOWN")
+    host.story(); host.goto_row(15)   # the lobby's BOSS SURVIVAL opens the boss menu itself
     host.shot("special_boss")
-    host.pad("CONFIRM"); time.sleep(1.5)
+    host.pad("CONFIRM"); time.sleep(3)
     for _ in range(1 + ch): host.pad("DOWN")
     host.shot("boss_menu")
     host.pad("CONFIRM"); time.sleep(1.0)
@@ -275,6 +293,7 @@ def main():
                     "put in on both copies at the first fight's epoch start); the first stage is still Olga's ('boss'): "
                     "--fight N-1 then boss_reach.py --fight N reaches fight N, see the docstring")
     ap.add_argument("--p2wait", type=float, default=90, help="Boss Survival: seconds to wait for P2's spawn after both players exist")
+    ap.add_argument("--connected", action="store_true", help="skip the connection steps")
     ap.add_argument("--ticks", type=int, default=600, help="lockstep ticks to watch after P2 spawns")
     ap.add_argument("--p2look", default="any", help="look label the guest picks in the P2 LOOK row's list (see the bridge's lobby.looks, e.g. dvr sna tng gtk; "
                     "empty: P1's look; random: the panel's RANDOM; any (default): this test picks one of the tested looks at random, for coverage)")
@@ -296,39 +315,41 @@ def main():
     for c in (host, guest):
         if not c.lobby()["idle"]:
             print(f"{c.game} is not on the idle main menu"); return 1
-    # host: open the panel, go to the last row (HOST GAME), confirm
-    host.key(0x77); host.set_mode(0)
-    if a.p1look is not None:
-        if not host.pick_p1_look(a.p1look):
-            print(f"FAILED: P1 look (host has '{host.lobby().get('p1look')}')"); return 1
-        print(f"host P1 look '{host.lobby().get('p1look')}'", flush=True)
-    host.goto_row(5)
-    host.key(0x0D)
-    # guest: open the panel, MODE -> JOIN, type the host's address, last row (JOIN GAME), confirm
-    guest.key(0x77); guest.set_mode(1)
-    if guest.lobby()["ip"] != "127.0.0.1": guest.type_ip("127.0.0.1")   # the field keeps its value
-    typed = guest.lobby()["ip"]
-    print(f"guest typed ip '{typed}'", flush=True)
-    if typed != "127.0.0.1":
-        print("FAILED: IP entry"); return 1
-    # P2 LOOK row: pick the wanted look in its list (always checked: the guest remembers its last pick)
-    guest.pick_look(a.p2look)
-    print(f"guest P2 look '{guest.lobby().get('p2look')}'", flush=True)
-    if guest.lobby().get("p2look") != a.p2look:
-        print("FAILED: P2 look"); return 1
-    guest.goto_row(5)
-    guest.key(0x0D)
-    for _ in range(20):
-        if host.lobby()["state"] == 3 and guest.lobby()["state"] == 3: break
-        time.sleep(0.5)
-    show("handshake", (host, guest))
-    for c in (host, guest): c.shot("connected")
-    if host.lobby()["state"] != 3 or guest.lobby()["state"] != 3:
-        print("FAILED: not connected"); return 1
-    # host: close the panel, NEW GAME, chapter, then default options until the game starts
-    host.key(0x77)
-    if a.load:   # the menu opens on LOAD GAME when a save exists; the load list opens on the newest save (--up N: N presses of UP)
-        host.pad("CONFIRM"); time.sleep(3)
+    if not a.connected:   # (--connected: the copies are in a session on the title already, the host's panel open, the menu on LOAD GAME: after a versus match)
+        # host: open the panel, go to the last row (HOST GAME), confirm
+        host.key(0x77); host.set_mode(0)
+        if a.p1look is not None:
+            if not host.pick_p1_look(a.p1look):
+                print(f"FAILED: P1 look (host has '{host.lobby().get('p1look')}')"); return 1
+            print(f"host P1 look '{host.lobby().get('p1look')}'", flush=True)
+        host.goto_row(5)
+        host.key(0x0D)
+        # guest: open the panel, MODE -> JOIN, type the host's address, last row (JOIN GAME), confirm
+        guest.key(0x77); guest.set_mode(1)
+        if guest.lobby()["ip"] != "127.0.0.1": guest.type_ip("127.0.0.1")   # the field keeps its value
+        typed = guest.lobby()["ip"]
+        print(f"guest typed ip '{typed}'", flush=True)
+        if typed != "127.0.0.1":
+            print("FAILED: IP entry"); return 1
+        # P2 LOOK row: pick the wanted look in its list (always checked: the guest remembers its last pick)
+        guest.pick_look(a.p2look)
+        print(f"guest P2 look '{guest.lobby().get('p2look')}'", flush=True)
+        if guest.lobby().get("p2look") != a.p2look:
+            print("FAILED: P2 look"); return 1
+        guest.goto_row(5)
+        guest.key(0x0D)
+        for _ in range(20):
+            if host.lobby()["state"] == 3 and guest.lobby()["state"] == 3: break
+            time.sleep(0.5)
+        show("handshake", (host, guest))
+        for c in (host, guest): c.shot("connected")
+        if host.lobby()["state"] != 3 or guest.lobby()["state"] != 3:
+            print("FAILED: not connected"); return 1
+    # host: NEW GAME / LOAD GAME / BOSS SURVIVAL from the lobby, chapter, then default options until the game starts
+    if not host.lobby()["open"]: host.key(0x77)
+    host.story()
+    if a.load:   # the load list opens on the newest save (--up N: N presses of UP)
+        host.goto_row(14); host.pad("CONFIRM"); time.sleep(4)
         if a.pick:
             host.shot("loadlist_pick"); print("load list open on the host: pick the save there", flush=True); return 0
         # unverified: assumes older saves are UP from the newest (goto_plant.py: the list is a grid,
@@ -356,8 +377,7 @@ def main():
                 print("WARNING: --fight 6 takes the Olga stage's other fade branch after her results", flush=True)
         if not boss_menu_start(host, a): return 1
     else:
-        host.pad("UP")   # NEW GAME is the top row
-        host.pad("CONFIRM"); time.sleep(1.5)
+        host.goto_row(13); host.pad("CONFIRM"); time.sleep(3)
         for _ in range(CHAPTER_ROW[a.chapter]): host.pad("DOWN")
         for i in range(8):
             host.pad("CONFIRM"); time.sleep(2)
@@ -391,7 +411,12 @@ def main():
         s1, s2 = host.state(), guest.state()
         if s1["work"] != "0" and s2["work"] != "0": break
         if i % 10 == 0: print(f"intro {i}: host {s1['area']} guest {s2['area']}", flush=True)
-        host.pad("START" if i % 2 == 0 else "CONFIRM"); time.sleep(0.8)   # Start skips cinematics, confirm advances the codec
+        # Start skips cinematics, triangle a codec call, confirm advances its lines; a skip needs both players' votes (skipvote), so the guest presses too
+        for b in ("START" if i % 2 == 0 else "CONFIRM", "TRIANGLE"):
+            for c in (host, guest):   # no wait: during a load the pad parser stands still, which used to end this test
+                try: c.re.call("pad.raw", {"buttons": f"{bot.padbits(b):X}", "frames": 8, "lx": 128, "ly": 128, "wait": False})
+                except Exception as e: print(f"intro {i}: {c.game}: {e}", flush=True)
+            time.sleep(0.6)
     print(f"in game: host {host.state()} guest {guest.state()}", flush=True)
     if boss:
         rc = boss_checks(host, guest, a, logpos)

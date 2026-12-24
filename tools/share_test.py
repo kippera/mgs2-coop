@@ -52,6 +52,15 @@ def menu_drop(c, menu):
     time.sleep(1.5)
 
 
+def landing():
+    """where the last drop lies now: its pickup's position (+0x260), from the host's log line and memory"""
+    import re, struct
+    ls = [l for l in log_tail(H, 0).split("\n") if "itemdrop: P" in l and "(pickup " in l]
+    m = re.search(r"\(pickup ([0-9a-fA-F]+)", ls[-1])
+    b = bytes.fromhex(H.re.call("re.readabs", {"addr": f"{int(m[1], 16) + 0x260:X}", "size": 12})["hex"].replace(" ", ""))
+    return struct.unpack("<3f", b)
+
+
 def test_drop():
     m0 = mm()
     if not it.give(1, "item", 1, 3): return
@@ -63,7 +72,7 @@ def test_drop():
     print(f"itemdrop host {d1} guest {dg}; rations {r0} -> {r1}", flush=True)
     it.check("ration drop made on both copies", d1.get("made", 0) == d0.get("made", 0) + 1 and dg.get("made") == d1.get("made"), f"(host {d1}, guest {dg})")
     it.check("P1's rations 3 -> 2", r1.get("p1") == 2, f"({r0.get('p1')} -> {r1.get('p1')})")
-    # P2 stands 450 from P1; the toss goes toward P2. Wait for the pickup, else bring P2 to P1's spot.
+    # P2 stands 450 from P1; the toss goes where P1 faces. Wait for the pickup, else bring P2 to where it landed.
     t0 = time.time(); r2 = r1
     while time.time() - t0 < 6:
         r2 = it.inv("item", 1)
@@ -71,9 +80,9 @@ def test_drop():
         time.sleep(0.5)
     if r2.get("p2") == r1.get("p2"):
         p = it.positions()
-        print(f"no pickup yet (positions {p}): P2 placed on P1's spot", flush=True)
+        q = landing(); print(f"no pickup yet (positions {p}): P2 placed where it landed {q}", flush=True)
         T = it.tick_both() + 45
-        for c in (H, G): print(c.mod.call("ls.place", {"who": 2, "x": p[0][0], "y": p[0][1], "z": p[0][2], "tick": T}))
+        for c in (H, G): print(c.mod.call("ls.place", {"who": 2, "x": q[0], "y": p[0][1], "z": q[2], "tick": T}))
         it.wait_tick(T); time.sleep(2.0)
         r2 = it.inv("item", 1)
     it.check("P2 took the dropped ration (+1)", r2.get("p2") == (r1.get("p2") or 0) + 1, f"(P2 {r1.get('p2')} -> {r2.get('p2')}, P1 {r2.get('p1')})")
@@ -94,8 +103,8 @@ def test_drop():
         time.sleep(0.5)
     if a2.get("p2") == a1.get("p2"):
         p = it.positions()
-        T = it.tick_both() + 45
-        for c in (H, G): c.mod.call("ls.place", {"who": 2, "x": p[0][0] + 100, "y": p[0][1], "z": p[0][2], "tick": T})
+        q = landing(); T = it.tick_both() + 45
+        for c in (H, G): c.mod.call("ls.place", {"who": 2, "x": q[0], "y": p[0][1], "z": q[2], "tick": T})
         it.wait_tick(T); time.sleep(2.0)
         a2 = it.inv("weapon", 3)
     it.check("P2 took the dropped SOCOM ammo (+12)", a2.get("p2") == (a1.get("p2") or 0) + 12, f"(P2 {a1.get('p2')} -> {a2.get('p2')})")
