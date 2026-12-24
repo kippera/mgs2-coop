@@ -3344,6 +3344,17 @@ void p2_visor_force(unsigned char* a, uint64_t orig) {
 }
 void p2_adopt_tree(unsigned char* a, int d);
 void p2_adopt_singletons();
+// The drip effect (0x350D50, see "P2 drips when he comes out of the water") and the footprints (0x3175E0) put their drawables into the
+// draw groups of the rooms in [0x17B4940] (the union of [0x17B4930 + 4 * slot], 0x6D5F5: what the game's own cameras see):
+// P2's in a room none of them sees were not drawn on his screen.
+// While P2's update his room (work+0x120) is in the word too. Display only.
+struct WetRooms {
+    bool on; uint32_t keep = 0;
+    explicit WetRooms(uint64_t upd) : on(g_p2 && (upd == reinterpret_cast<uint64_t>(g_base + 0x350D50) || upd == reinterpret_cast<uint64_t>(g_base + 0x3175E0))) {
+        if (on) { keep = at<uint32_t>(0x17B4940); at<uint32_t>(0x17B4940) = keep | *reinterpret_cast<uint32_t*>(g_p2 + 0x120); }
+    }
+    ~WetRooms() { if (on) at<uint32_t>(0x17B4940) = keep; }
+};
 void p2h_thunk(unsigned char* actor) {
     auto it = g_p2h_orig.find(actor);
     if (it == g_p2h_orig.end()) return;
@@ -3358,7 +3369,7 @@ void p2h_thunk(unsigned char* actor) {
     prim_collect(pb);
     swap_in();
     g_p2h_active = true;
-    fn(actor);
+    { WetRooms rooms(orig); fn(actor); }
     // What P2's weapon / item makes in its own update (the PSG-1's scope HUD 0x4E7120 and the scope
     // overlay 0x70ED20, the goggles' screen filter 0x71D6E0 / 0x71D760) is adopted at once, before
     // its first update could run with P1's globals (it would make or show P1's scope overlay).
@@ -6044,6 +6055,7 @@ Value p2_spawn(const Value& p) {
     else { g_p2_twins.clear(); logf("P2 spawn: model %06X is not P1's %06X: no hair replay", model, p1_model); }
     if (!p2_make_mask(actor, model)) p2_make_accessories(actor, model);
     p2_make_naked();
+    { void wet_fresh(); wet_fresh(); }   // p2wet: his drip in the next tick (the rain, or what he had before)
     p2_prims_note(prims_before);
     g_p2_prim_watch = 120;
     logf("P2 drawables: %zu registered by the constructor", g_p2_prims.size());
@@ -7008,6 +7020,9 @@ bool g_p2_cam_block = false;      // selftrap phase 0: P2's pass runs a trap tha
 bool g_p2_lockers = true;         // P2 uses lockers (see "P2 uses lockers"; shared sim setting "p2lockers")
 bool g_p2_hatch = true;           // P2 opens the Tanker's watertight hatches (see "P2 opens the hatches"; shared sim setting "p2hatch")
 void conn_ccall_check(const unsigned char* args);   // p2conn: the connector ccall (see "room connectors as P2's traps leave them")
+bool wet_cmd(const unsigned char* fn, const unsigned char* args);   // p2wet: a drip command in P2's run (see "P2 drips when he comes out of the water")
+bool wet_msg(unsigned char* m, uintptr_t ra);
+bool wet_chara(const void* fn);
 extern int g_p2_conn;
 // VERSUS: a VR room is a mission around an empty arena. Its script builds the mission as separate actors, and a
 // match wants none of them, so their commands (chara 0x7E930, chara-call 0x7E9A0) get the answer of a chara that
@@ -7134,6 +7149,7 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
         return;
     }
     if (!(g_p2_updating || g_p2_self) || !g_cam_twin) return;
+    if (wet_cmd(*reinterpret_cast<unsigned char**>(reinterpret_cast<unsigned char*>(ctx.rdi) + 8), reinterpret_cast<const unsigned char*>(ctx.rcx))) return;   // p2wet: to hooked_drip_ctor / wet_msg
     auto* entry = reinterpret_cast<unsigned char*>(ctx.rdi);
     auto* fn = *reinterpret_cast<unsigned char**>(entry + 8);
     if (g_p2_self) {   // selftrap: a self-effect trap's commands for P2 (with P2's globals)
@@ -8001,7 +8017,7 @@ bool slip_listed(uint32_t hash, const char* area) {
 // rumble on timers. Message 0B is the swim module's (0x55CFE0). P2's pass dropped it, so P2 stopped at the edge and only
 // ever got wet by hanging off a railing (owner, 2026-12-22). Now they are self-effect traps of their own kind
 // ("water"): the anchor is that message. Their messages to 7ED32F and its chara 4BAB34 (0x3520C0, a drip effect on
-// the player's name) are left out of P2's run: self_run drops what is not listed.
+// the player's name) go to P2's own drip (p2wet, see "P2 drips when he comes out of the water"); with p2wet 0 they are left out.
 constexpr uint32_t kWaterTraps[] = {0xA14638, 0xA14639, 0xA1463A, 0xA1463B, 0xA1463C};
 constexpr const char* kWaterAreas[] = {"w11a", "w11b"};
 constexpr uint32_t kDripName = 0x7ED32F;
@@ -10722,6 +10738,73 @@ Value reflect_value() {   // ls.state "reflect"
     v.set("floors", list);
     return v;
 }
+// ---- P2's puddle ripples (p2puddle 1, default on; host's value; SH_P2PUDDLE) -----------------------
+// The puddle actor (puddle.c; chara C8DBCC, ctor 0x3DE9E0: level 9, 0xA80 bytes; update 0x3DD4D0, die 0x3DDD60) of
+// the Tanker deck (w01a, w01b, their VR versions a01a / a01b / ta01a / ta01b) holds a fixed name list from its script
+// (P1 and the guards), looked up ONCE in the control registry when it is made (0x3DDE23), so P2 was never in it.
+// +0x380: 32 entries of 0x38 bytes: +0 name (0: free), +4 flags (0x4000 in a puddle, 0x8000 a body of 21 bones, 0x10 /
+// 0x20 / 0x40 / 0x80: toe joint 16 / 20, forearm 5 / 9 is up), +0x10 -> control+0xBA (bit 0: on the floor), +0x18 ->
+// control+0xB0 (floor height), +0x20 the control, +0x30 the body's joints (+0x140 + n * 0x180: the world place).
+// The trap 839ECC (any actor) sends it `0|1 <name>`. A ring pair (32 slots at +0x80) starts when a toe crosses floor + 50
+// or a forearm floor + 20, and now and then under a joint of somebody lying down (control less than 500 up).
+// It only draws: no noise, no message sent; it draws the effect RNG (0x98AE08), so both copies must do the same.
+// (0x1675380 / 0x1676380 are the engine's shared scratch: the builder 0x3DE230 loads and stores each prim's own buffers.)
+// Fix: P2 is put in the last free entry for each update, from P2's own zone state (in the trap or not), and taken
+// out after it, so no pointer into P2 stays there; the entry's flags are left in it (the game skips a nameless one).
+// He gets a copy of his joints' places: a look with shorter legs than Raiden's (hip to toe 1103: Emma -124, Johnson
+// -128, Olga and Meryl -77) may stand with its toes over the 50 line; the copy's toes are lowered by what the lower
+// one is off the floor, never more than the legs are shorter. The rings are view 0 prims: fxscreens shows them to P2.
+constexpr uint32_t kPuddleUpd = 0x3DD4D0, kPuddleTrap = 0x839ECC;
+bool g_p2_puddle = true;     // sim setting "p2puddle"
+SafetyHookInline g_puddle_hook;
+uint64_t g_puddle_runs = 0, g_puddle_enters = 0, g_puddle_steps = 0;
+uint32_t g_puddle_flags = 0; float g_puddle_lift = 0; int g_puddle_logs = 0;
+void hooked_puddle(unsigned char* a) {
+    alignas(16) static unsigned char joints[0x110 + 21 * 0x180];
+    unsigned char* e = nullptr;
+    for (int i = 31; i >= 0 && !e; --i) if (auto* q = a + 0x380 + i * 0x38; !*reinterpret_cast<uint32_t*>(q)) e = q;
+    if (!e) { g_puddle_hook.call<void>(a); return; }
+    auto& fl = *reinterpret_cast<uint32_t*>(e + 4);
+    unsigned char* c = g_p2 ? g_p2 + 0x60 : nullptr;
+    auto* body = g_p2 ? *reinterpret_cast<unsigned char**>(g_p2 + 0x290) : nullptr;
+    auto* kms = body ? *reinterpret_cast<unsigned char**>(body + 0x48) : nullptr;
+    const bool in = g_p2_puddle && kms && !g_p2_updating && !g_p2h_active && !g_p2_swapped && *reinterpret_cast<int32_t*>(kms + 4) == 21
+        && *reinterpret_cast<int16_t*>(body + 0x64) >= 21 && (*reinterpret_cast<uint32_t*>(c + 0xC0) & *reinterpret_cast<uint32_t*>(a + 0x5C)) && p2_in_trap(kPuddleTrap);
+    if (!in) { g_puddle_flags = fl = 0; g_puddle_hook.call<void>(a); return; }
+    ++g_puddle_runs;
+    const float floor = *reinterpret_cast<float*>(c + 0xB0);
+    auto at_y = [&](int n) -> float& { return *reinterpret_cast<float*>(joints + 0x140 + n * 0x180 + 4); };
+    float legs = 0;
+    for (int n = 0; n < 21; ++n) {
+        std::memcpy(joints + 0x140 + n * 0x180, body + 0x140 + n * 0x180, 16);
+        if (n >= 13 && n <= 16) legs -= *reinterpret_cast<float*>(body + 0x110 + n * 0x180 + 0x154);   // the model's own offset from the joint before (hip, knee, ankle, toe)
+    }
+    const float lift = std::clamp(std::min(at_y(16), at_y(20)) - floor, 0.0f, std::clamp(1103.0f - legs, 0.0f, 200.0f));
+    at_y(16) -= lift; at_y(20) -= lift;
+    g_puddle_lift = lift;
+    if (!(fl & 0x4000u)) {   // he steps in: as 0x3DDCB1..0x3DDD3A
+        fl = 0xC000u | (at_y(16) > floor + 50.0f ? 0x10u : 0) | (at_y(20) > floor + 50.0f ? 0x20u : 0) | (at_y(5) > floor + 20.0f ? 0x40u : 0) | (at_y(9) > floor + 20.0f ? 0x80u : 0);
+        ++g_puddle_enters;
+        if (g_puddle_logs < 40) { ++g_puddle_logs; const float* p = reinterpret_cast<const float*>(c); logf("p2puddle: P2 in the puddles at %.0f %.0f %.0f, floor %.0f, toes %.0f %.0f (lowered %.0f), tick %u", p[0], p[1], p[2], floor, at_y(16), at_y(20), lift, g_ls_T); }
+    }
+    const uint32_t was = fl;
+    const uint32_t name = *reinterpret_cast<uint32_t*>(c + 0x50);
+    *reinterpret_cast<uint32_t*>(e) = name ? name : 1;
+    void* const ptr[6] = {c + 0xC0, c + 0xBA, c + 0xB0, c, c + 0x10, joints};
+    std::memcpy(e + 8, ptr, sizeof ptr);
+    g_puddle_hook.call<void>(a);
+    *reinterpret_cast<uint32_t*>(e) = 0;
+    std::memset(e + 8, 0, sizeof ptr);
+    if ((was ^ fl) & 0xF0u) ++g_puddle_steps;
+    g_puddle_flags = fl;
+}
+Value puddle_value() {   // ls.state "puddle"
+    Value v = Value::object();
+    v.set("on", g_p2_puddle); v.set("hooked", static_cast<bool>(g_puddle_hook));
+    v.set("runs", static_cast<double>(g_puddle_runs)); v.set("enters", static_cast<double>(g_puddle_enters)); v.set("steps", static_cast<double>(g_puddle_steps));
+    v.set("flags", static_cast<double>(g_puddle_flags)); v.set("lowered", static_cast<double>(g_puddle_lift));
+    return v;
+}
 // render_inner's P2 branch (the guest), right before the draw: the drawn view's bit on each wanted
 // part's first model as P2's want says. Returns (flags word, its old view bit) to put back after the draw.
 void p2parts_apply(uint32_t vb, std::vector<std::pair<uint32_t*, uint32_t>>& flips) {
@@ -10948,6 +11031,7 @@ int64_t hooked_msgsend(unsigned char* m) {
     conn_msg(m, reinterpret_cast<uintptr_t>(__builtin_return_address(0)));   // p2conn: P2's / P1's trap words to room connectors (records only)   // p2parts: P2's / P1's trap messages to map parts (records only; the filters below still decide)
     mirror_msg(m, reinterpret_cast<uintptr_t>(__builtin_return_address(0)));     // mirrorscreens: P2's trap word to a wall mirror (records only)
     refl_msg(m, reinterpret_cast<uintptr_t>(__builtin_return_address(0)));       // p2reflect: the players' words to a shiny floor (records only)
+    if (wet_msg(m, reinterpret_cast<uintptr_t>(__builtin_return_address(0)))) return g_msgsend_hook.call<int64_t>(m);   // p2wet: P2's trap words to the drip effect, readdressed to P2's own
     // selftrap: a self-effect trap's mesg in P2's run: to the lent player name -> P2's own control name;
     // to a name its charas made (effect, timer) as is; anything else (the follower light) dropped
     if (g_p2_self && __builtin_return_address(0) == g_base + 0x07EA6D) {
@@ -11078,6 +11162,7 @@ void* hooked_charaid(uint32_t h) {
     void* fn = g_charaid_hook.call<void*>(h);
     if (g_lift_two_streams && fn == g_base + 0x5C4300) return reinterpret_cast<void*>(&lift_streams_busy);   // p2lift: w24a's check with P2's disguise, "both streams in use": no scene
     if (g_p2_self) return fn;   // selftrap: decided at the dispatch (hooked_gcldisp)
+    if (g_p2_updating && wet_chara(fn)) return fn;   // p2wet: hooked_drip_ctor takes P2's (nothing is built for P1)
     if (g_p2_updating && g_cam_twin && fn && __builtin_return_address(0) == g_base + 0x07E9B0) {
         if (p2_query_chara(fn)) return fn;
         note_blocked(0x2000000 | h, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
@@ -16080,6 +16165,7 @@ uint64_t render_inner(void* a) {
     st_draw();   // session stats
     lobby_draw();
     pa_draw();
+    { void meta_draw(); meta_draw(); }   // metatricks (display only)
     static bool p2_ever = false;
     if (g_p2) p2_ever = true;
     vs_draw(false);   // versus: the intro's text, on top of the mod's other lines
@@ -17218,6 +17304,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "hitwrap %d", &v) == 1) g_hit_wrap = v != 0;
         else if (std::sscanf(line, "camview %d", &v) == 1) g_cam_view_p2 = v != 0;
         else if (std::sscanf(line, "downview %d", &v) == 1) { extern bool g_downview; g_downview = v != 0; }   // this copy (display only, default 1): while down, this screen shows the partner's camera (R1: back to the own view)
+        else if (std::sscanf(line, "metatricks %d", &v) == 1) { extern bool g_meta_on; g_meta_on = v != 0; }   // shared (default 1; display only): Arsenal Gear's co-op jokes (see "Arsenal Gear plays with the players")
         else if (std::sscanf(line, "scenehold %d", &v) == 1) g_scene_hold = v != 0;
         else if (std::sscanf(line, "rng2probe %d", &v) == 1) g_r2_probe = v != 0;
         else if (std::sscanf(line, "rng2reseed %d", &v) == 1) { extern bool g_r2_reseed; g_r2_reseed = v != 0; }
@@ -17229,6 +17316,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "fcstamp %d", &v) == 1) { extern bool g_fc_stamp; g_fc_stamp = v != 0; }   // shared (sim setting): Solidus' load-time frame-counter stamps set to the epoch's base (see fcstamp)
         else if (std::sscanf(line, "olgafc %d", &v) == 1) { extern bool g_olga_fc; g_olga_fc = v != 0; }   // shared (sim setting): Olga's frame-counter-gated counters set back to their no-boundary values at the epoch start (see olgafc)
         else if (std::sscanf(line, "revivedown %d", &v) == 1) { extern int g_revive_down; g_revive_down = v == 1 ? 1 : 0; }   // shared (sim setting): the forced down action, 0 thrown flat 0x524150, 1 lying flat 0x5206D0 (see revive)
+        else if (std::sscanf(line, "p2wet %d", &v) == 1) { extern bool g_p2_wet; g_p2_wet = v != 0; }   // shared (sim setting, default 1): P2 drips after the water and in the rain (see "P2 drips when he comes out of the water")
         else if (std::sscanf(line, "p2naked %d", &v) == 1) g_p2_naked = v != 0;   // shared (sim setting, default 1): P2's own naked pose actor in Arsenal Gear (see p2_make_naked)
         else if (std::sscanf(line, "p2cold %d", &v) == 1) { extern bool g_p2_cold; g_p2_cold = v != 0; }   // shared (sim setting, default 1): P2's cold bit only with its own cold, team catch-cold / script cure (see "The cold")
         else if (std::sscanf(line, "revivebleed %d", &v) == 1) { extern int g_revive_bleed; g_revive_bleed = v; }   // shared (sim setting): seconds a downed player lasts (<= 0: no bleed-out; tests use a short one) (see revive)
@@ -17290,6 +17378,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "pickupbox %d", &v) == 1) g_pickup_box = v != 0;         // shared (sim setting): a pickup goes to a player in the game's pickup box
         else if (std::sscanf(line, "p2save %d", &v) == 1) g_p2_save_on = v != 0;            // shared (sim setting): P2's state is kept with the host's saves
         else if (std::sscanf(line, "p2ckpt %d", &v) == 1) g_p2_ckpt_on = v != 0;            // shared (sim setting): checkpoint commits made as P2 go to P2's checkpoint
+        else if (std::sscanf(line, "scenelook %d", &v) == 1) { extern bool g_scene_look; g_scene_look = v != 0; }   // this copy only (the guest): own sticks in scenes without a player
         else if (std::sscanf(line, "p2splash %d", &v) == 1) g_p2_splash = v != 0;           // shared (sim setting): P2 falling into water splashes and makes the level-9 noise
         else if (std::sscanf(line, "doorledger %d", &v) == 1) g_door_ledger = v != 0;       // shared (sim setting): card doors keep P2's enters and leaves paired by the door's own count
         else if (std::sscanf(line, "p2hang %d", &v) == 1) g_p2_hang = v != 0;               // shared (sim setting): P2 runs the player-action traps (railings, ledges, pipes) for itself
@@ -17320,6 +17409,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "p2hair %d", &v) == 1) g_p2_hair = v != 0;
         else if (std::sscanf(line, "p2shadow %d", &v) == 1) g_p2_shadow = v != 0;
         else if (std::sscanf(line, "p2reflect %d", &v) == 1) g_p2_reflect = v != 0;   // shared (sim setting): P2 in floor reflections, and all of them on P2's screen
+        else if (std::sscanf(line, "p2puddle %d", &v) == 1) g_p2_puddle = v != 0;     // shared (sim setting): P2's steps make rings in the Tanker deck's puddles
         else if (std::sscanf(line, "p2model %63s", a) == 1) {
             if (look_find(a) > 0) g_p2_model_label = a; else g_p2_model = a;
         }
@@ -21899,6 +21989,28 @@ uint32_t g_idle_seq = 0, g_idle_last_seq = 0, g_idle_latched = 0;
 unsigned char g_idle_e[kIn];
 ULONGLONG g_idle_time = 0;
 uint64_t g_idle_rx = 0, g_idle_applied = 0;
+// "scenelook 1" (this copy's own, default on): a scene seen through P1's eyes (Stillman's talk in w16a: no player, lockstep off) lets
+// the player turn the view, and each copy turns its own. The guest had the host's sticks there, so its view went where the host's
+// went, or drifted off with nobody able to bring it back (owner, 2026-12-24). In scenes without a player the guest's sticks are its
+// own; the buttons still follow the host's (skips, lines). Nothing of it reaches the simulation: the next epoch starts anew.
+bool g_scene_look = true; uint64_t g_scene_look_n = 0, g_scene_look_log = 0;
+void idle_own_sticks(unsigned char* e) {
+    if (!g_scene_look || !g_session || at<unsigned char*>(kPlayerWorkRva) || g_ls_work) return;
+    char area[16]; current_area(area);
+    if (!area[0] || !std::strcmp(area, "n_title") || !std::strcmp(area, "init") || !std::strcmp(area, "select")) return;
+    unsigned char own[0x18]; std::memcpy(own, g_base + 0x167D7B0, sizeof own);   // as this copy's pad update just read it
+    bool window_active();
+    if (!g_bginput && !window_active()) { std::memset(own + 0x12, 0, 2); std::memset(own + 0x14, 0x80, 4); }   // no pad update ran (the window is not in front): this is what was applied last, not this player's stick
+    uint32_t host, mine; std::memcpy(&host, e + 0x14, 4); std::memcpy(&mine, own + 0x14, 4);
+    auto off = [](uint32_t v) { int m = 0; for (int i = 0; i < 4; ++i) m = std::max(m, std::abs(static_cast<int>(v >> (8 * i) & 0xFF) - 0x80)); return m; };
+    if ((off(host) > 4 || off(mine) > 4) && g_frames - g_scene_look_log > 600) {   // a view that drifts: whose stick was off its centre
+        g_scene_look_log = g_frames;
+        logf("scenelook: %s: sticks (right x y, left x y) own %02X %02X %02X %02X, host's %02X %02X %02X %02X", area, own[0x14], own[0x15], own[0x16], own[0x17], e[0x14], e[0x15], e[0x16], e[0x17]);
+    }
+    std::memcpy(e, own, 2);                 // the kind of pad the sticks belong to
+    std::memcpy(e + 0x12, own + 0x12, 6);   // its analog flags, both sticks; the direction word (+0x10, menus) stays the host's
+    ++g_scene_look_n;
+}
 bool g_idle_was = false;
 // chat_neutral_pads (the box open between epochs) wrote this frame's pads before idle_follow: the
 // buttons the game saw last frame (g_ls_prev_buttons before that write), for the host's pad's edges
@@ -21934,6 +22046,7 @@ void idle_follow() {
     if (!g_idle_time || GetTickCount64() - g_idle_time > 500) return;   // host silent: keep the guest's own input
     unsigned char e[kIn]; std::memcpy(e, g_idle_e, kIn);
     uint32_t b, own; std::memcpy(&b, e + 4, 4); std::memcpy(&own, g_base + 0x167D7B0 + 4, 4);
+    { bool window_active(); if (!g_bginput && !window_active()) own = 0; }   // the pad update did not run: +4 is what this function applied last, a followed button would never be released
     // skipvote: in a cutscene / codec the skip buttons (the host's, latched, this copy's own) are taken
     // out, and those still held after it until released; the guest's own press is its vote / advance;
     // the host's skip comes as one injected press
@@ -21942,6 +22055,7 @@ void idle_follow() {
     skv_guest_frame(own, b, &sv_strip, &sv_inject, &sv_keep);
     b &= ~sv_strip;
     std::memcpy(e + 4, &b, 4);
+    idle_own_sticks(e);
     unsigned char ed[kIn]; std::memcpy(ed, e, kIn);   // the direct pad's entry (the skip goes there only, as on the host)
     uint32_t bd = b | sv_inject; std::memcpy(ed + 4, &bd, 4);
     if (g_chat_np_pending) { g_ls_prev_buttons[0] = g_chat_np_saved[0]; g_ls_prev_buttons[1] = g_chat_np_saved[1]; }   // edges against what the game saw, not the neutral write this replaces
@@ -22282,6 +22396,9 @@ void names_apply_player(unsigned char* actor) {
         return;
     }
     if (revive_label(i, actor, down[i])) { name_apply(g_name_slot[i], actor + 0x390, down[i]); return; }   // display only, like the names
+    bool meta_name(int k, std::string& out);
+    static std::string meta[2];
+    if (meta_name(i, meta[i])) { name_apply(g_name_slot[i], actor + 0x390, meta[i]); return; }   // metatricks: the partner under this player's name
     // no name: P2's bar shows its look's character; P1's too while P1 wears a look (the same on both copies)
     const std::string& want = !g_session ? none : !g_name[i].empty() ? g_name[i] : i == 1 ? look_bar_name(g_p2_model_label)
                             : g_p1_look_on ? look_bar_name(g_p1_look_label) : none;
@@ -22290,6 +22407,155 @@ void names_apply_player(unsigned char* actor) {
     std::string life_label;
     if (g_session) { char lb[16]; std::memcpy(lb, actor + 0x390, 16); lb[15] = 0; life_label = lb; }
     grip_name_apply(i, actor + 0x400, !g_session ? none : !want.empty() ? want : life_label);
+}
+// ---- P2 drips when he comes out of the water, or stands in the rain (p2wet 1, default on; host's value; SH_P2WET) ----
+// The drops that run off the player are chara 4BAB34 (charaspread.c: ctor 0x3520C0, init 0x351490, level 9, 0x108 bytes, update
+// 0x350D50, die 0x3513B0), "-n <player> -a 32 -t <ticks> -r / -g 0x40404030". Every update looks its owner up by name (+0xC0,
+// 0x74250; gone: it ends), takes the body from ctrl+0x100 and lets drops fall from the joints of the table 0x96AD90 (19 15 10 6
+// 18 14 9 5: hands, arms, legs; every look has them) with the joints' speed, none in first person ([0x1552098] & 3); hidden
+// while the body is hidden in both views (+0x58 & 0x3000) and so is the second one ([ctrl+0x100]+0x30, & 0x300), if any. +0xCC counts -t down (<= 0: no end), then +0x74 = 1 and it goes 360 ticks later. Words to
+// its name (+0x58): 0 drops again, 1 stops after 360 ticks, 2 ends after 360, 4 goes at once.
+// Scripts make it: name 7ED32F at the dock (w11a / w11b A14638, out by the steps, 240 ticks; into the water by the steps or a
+// ledge: word 4 on a timer, 64 / 49 ticks later; the railings 5D4637..C: word 4 when he takes hold, 180 ticks when he lets go
+// above the water), w31b / w31c (FCA576, 240; railings 180); EF256D in the Tanker's
+// rain (w00a..c, no end; w00a's trap 614639, under the roof: words 1 / 0), w01a / w01b and CA7825 in w01e (240 ticks, only for some ways in).
+// P2 had none: these commands are blocked in his trap runs (seen in the logs: 14BAB34 and 37ED32F at 5D4637 / 39 / 3B).
+// Now his runs reach the constructor hook, which notes the order and makes nothing; wet_tick makes P2's own, built as the ctor
+// does, under P2's control name and a name of its own, adopted as a P2 helper (P2's globals, goes with P2). The words of
+// his traps go to that name. The rain's is made with P2, from what P1's has left. P2 built again in the same area (a new look, a
+// scene) goes on dripping where he was. A P2 whose swimming ends without a script's drip (no trap run of his own) gets 240 ticks,
+// in the areas that have the effect (their chara table), as P1 stays dry in the others.
+// Simulation state (the drops draw from both RNGs): orders come from P2's trap runs, the rest from the tick, on both copies.
+bool g_p2_wet = true;            // sim setting "p2wet"
+constexpr uint32_t kWetWater = 0x7ED32F, kWetRain = 0xEF256D, kWetRain2 = 0xCA7825, kWetUpd = 0x350D50, kWetCtor = 0x3520C0;
+SafetyHookInline g_wet_ctor_hook;
+struct WetState {
+    bool ordered = false; int t = 0;                 // an order for the next wet_tick
+    bool fresh = false, swam = false;                // P2 was built since the last tick; he swam in it
+    bool have = false, alive = false; int left = 0, stop = 0, stop_in = 0; uint32_t at = 0;   // P2's drip when he was removed (this epoch)
+} g_wet;
+int g_wet_logs = 0; uint64_t g_wet_made = 0, g_wet_words = 0;
+uint32_t wet_own_name() { static const uint32_t n = h24("coop_p2drip"); return n; }
+bool wet_name(uint32_t n) { return n == kWetWater || n == kWetRain || n == kWetRain2; }
+bool wet_code_ok() {   // the init (0x351490) and the update (0x350D50) are the functions that were read
+    static const unsigned char i[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x33, 0xC0, 0x48, 0x8B, 0xD9};
+    static const unsigned char u[] = {0x40, 0x56, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xF1, 0x8B, 0x89, 0xC0, 0x00, 0x00, 0x00};
+    return g_base && std::memcmp(g_base + 0x351490, i, sizeof i) == 0 && std::memcmp(g_base + kWetUpd, u, sizeof u) == 0;
+}
+bool wet_p2_run() { return g_p2 && !g_trap_relaying && (g_p2_self || (g_p2_updating && g_cam_twin && g_cur_trap_ptr)); }   // a trap run of P2's own
+bool wet_chara(const void* fn) { return g_p2_wet && g_wet_ctor_hook && fn == g_base + kWetCtor && wet_p2_run(); }
+bool wet_cmd(const unsigned char* fn, const unsigned char* args) {   // hooked_gcldisp: chara 4BAB34 / mesg <drip> in P2's run
+    uint32_t h = 0;
+    if (!g_p2_wet || !g_wet_ctor_hook || (fn != g_base + 0x07E930 && fn != g_base + 0x07E9F0) || !wet_p2_run() || !gcl_peek_hash(args, &h)) return false;
+    return fn == g_base + 0x07E930 ? g_charaid_hook.call<void*>(h) == g_base + kWetCtor : wet_name(h & 0xFFFFFF);
+}
+bool wet_msg(unsigned char* m, uintptr_t ra) {   // hooked_msgsend: true: P2's word to his own drip (readdressed)
+    const uint32_t to = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
+    if (!g_p2_wet || !g_wet_ctor_hook || ra != reinterpret_cast<uintptr_t>(g_base + 0x07EA6D) || !wet_name(to) || !wet_p2_run()) return false;
+    *reinterpret_cast<uint32_t*>(m) = (*reinterpret_cast<uint32_t*>(m) & 0xFF000000u) | wet_own_name();
+    ++g_wet_words;
+    auto* w = *reinterpret_cast<int32_t**>(m + 8);
+    if (g_wet_logs < 60) { ++g_wet_logs; logf("p2wet: P2's trap %06X: word %d to the drip %06X -> P2's (tick %u)", g_cur_trap, w && *reinterpret_cast<int*>(m + 0x3C) > 0 ? w[0] : -1, to, g_ls_T); }
+    return true;
+}
+unsigned char* hooked_drip_ctor(uint32_t name, uint32_t where) {
+    const bool p2 = g_p2_wet && wet_p2_run();
+    if (!g_p2 && (name == kWetRain || name == kWetRain2)) g_wet.have = false;   // P1 comes into the rain while P2 is away (a scene): the next P2 takes P1's, not his own old state
+    if (p2 || (g_p2_wet && g_p2 && !g_wet.fresh && !g_p2_updating && !g_p2h_active && (name == kWetRain || name == kWetRain2))) {
+        const uint64_t keep = at<uint64_t>(0x17DB920);   // the readers move the script's value pointer (see hooked_closeup_ctor)
+        auto opt = reinterpret_cast<int (*)(char, int)>(g_base + 0x0A75A0);
+        const uint32_t owner = static_cast<uint32_t>(opt('n', 0)) & 0xFFFFFF; const int t = opt('t', -1);
+        at<uint64_t>(0x17DB920) = keep;
+        const bool player = owner == 0x9B1527 || owner == 0x28DCE6;   // the scripts' names for P1, on the Plant / the Tanker
+        // w31b / w31c ask for it on every tick of a held button while P2 swims at P1's way out, which does not move P2: not taken
+        const bool swims = p2 && !g_p2_self && (at<uint64_t>(0x1552098) >> 45 & 1);
+        if (player && !swims) { g_wet.ordered = true; g_wet.t = t; }
+        if (p2) return nullptr;   // 0x7E930 ignores the result
+    }
+    return g_wet_ctor_hook.call<unsigned char*>(name, where);
+}
+template <class F> void wet_each(F f) {   // P2's live drips
+    for (auto& [a, upd] : g_p2h_orig)
+        if (upd == reinterpret_cast<uint64_t>(g_base + kWetUpd) && *reinterpret_cast<uint64_t*>(a + 8) == reinterpret_cast<uint64_t>(&p2h_thunk)) f(a);
+}
+unsigned char* wet_build(int t, const char* why) {   // as 0x3520C0 with the scripts' options; P1's globals live
+    const uint32_t owner = *reinterpret_cast<uint32_t*>(g_p2 + 0xB0);   // control +0x50
+    if (!owner || !*reinterpret_cast<unsigned char**>(g_p2 + 0x290)) return nullptr;
+    auto* a = reinterpret_cast<unsigned char* (*)(int, int, int, int)>(g_base + 0x0A89E0)(9, 0x1000, 0x108, 0);
+    if (!a) { if (g_wet_logs < 60) { ++g_wet_logs; logf("p2wet: no memory (tick %u)", g_ls_T); } return nullptr; }
+    reinterpret_cast<void (*)(unsigned char*, void*, void*)>(g_base + 0x0A9460)(a, g_base + kWetUpd, g_base + 0x3513B0);
+    *reinterpret_cast<uint32_t*>(a + 0x10) |= 0x80;
+    std::memset(a + 0x38, 0, 0x18);
+    *reinterpret_cast<uint64_t*>(a + 0x50) = reinterpret_cast<uint64_t>(g_base + 0x0A8AD0);
+    *reinterpret_cast<uint32_t*>(a + 0x58) = wet_own_name(); *reinterpret_cast<uint32_t*>(a + 0xC0) = owner;
+    const int16_t n[4] = {12, 32, 0, 32};   // -p, -v (the ctor's defaults), -o, -a
+    std::memcpy(a + 0xC4, n, sizeof n);
+    *reinterpret_cast<int*>(a + 0xCC) = t;
+    *reinterpret_cast<float*>(a + 0xD0) = 10.0f; *reinterpret_cast<float*>(a + 0xD4) = 10.0f;   // -b, -s
+    *reinterpret_cast<uint32_t*>(a + 0xD8) = 0x40404030; *reinterpret_cast<uint32_t*>(a + 0xDC) = 0x40404030;   // -r, -g
+    *reinterpret_cast<int*>(a + 0xE0) = 30; *reinterpret_cast<int*>(a + 0xE4) = 40;   // -l, -m: a drop's ticks
+    swap_in();   // registry slot 0 = P2's control: the init finds P2's body
+    g_p2h_active = true;
+    const int r = reinterpret_cast<int (*)(unsigned char*, uint32_t, uint32_t)>(g_base + 0x351490)(a, wet_own_name(), 0);
+    g_p2h_active = false;
+    swap_out();
+    if (r < 0) { reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(a); logf("p2wet: P2's drip could not be made (tick %u)", g_ls_T); return nullptr; }   // as the ctor
+    // the init reads the messages to its name (0x351C82): a word 4 still in the queue has ended it already (update 0xA8800). Not adopted: the
+    // thunk would take 0xA8800 for its update
+    if (*reinterpret_cast<uint64_t*>(a + 8) != reinterpret_cast<uint64_t>(g_base + kWetUpd)) return nullptr;
+    p2_adopt_one(a, 0x5000);
+    ++g_wet_made;
+    if (g_wet_logs < 60) { ++g_wet_logs; logf("p2wet: P2 drips for %d ticks: %s (actor %p, tick %u)", t, why, static_cast<void*>(a), g_ls_T); }
+    return a;
+}
+void wet_save() {   // p2_remove: P2's drip as it is, for the P2 built next in this area
+    g_wet.have = true; g_wet.alive = false; g_wet.ordered = false; g_wet.at = g_ls_T;
+    wet_each([&](unsigned char* a) {
+        const int t = *reinterpret_cast<int*>(a + 0xCC);
+        if (*reinterpret_cast<int*>(a + 0x74) || (g_wet.alive && g_wet.left <= t)) return;   // ending already; of two the shorter (the order of the map differs per copy)
+        g_wet.alive = true; g_wet.left = t; g_wet.stop = *reinterpret_cast<int*>(a + 0x6C); g_wet.stop_in = *reinterpret_cast<int*>(a + 0x70);
+    });
+}
+void wet_fresh() { g_wet.fresh = true; g_wet.swam = false; g_wet.ordered = false; }   // p2_spawn
+void wet_reset() { g_wet = WetState{}; g_wet_logs = 0; }                              // an epoch start
+void wet_tick() {   // after o2_tick: before each lockstep tick, P1's globals live, the same tick on both copies
+    if (!g_p2 || g_p2_swapped || !g_ls_active || !g_p2_wet || !g_wet_ctor_hook) return;
+    if (*reinterpret_cast<uint64_t*>(g_p2 + 8) == reinterpret_cast<uint64_t>(g_base + 0x0A8800)) return;   // being removed
+    uint64_t st = 0; if (auto* q = p2_saved_global(0x1552098)) std::memcpy(&st, q, 8);
+    const bool swims = st >> 45 & 1;
+    if (g_wet.fresh) {
+        g_wet.fresh = false;
+        if (g_wet.have) {
+            const int left = g_wet.left <= 0 ? g_wet.left : g_wet.left - static_cast<int>(g_ls_T - g_wet.at);
+            if (g_wet.alive && (g_wet.left <= 0 || left > 0))
+                if (auto* a = wet_build(left, "as before he was built again")) { *reinterpret_cast<int*>(a + 0x6C) = g_wet.stop; *reinterpret_cast<int*>(a + 0x70) = g_wet.stop_in; }
+            g_wet.have = false;
+        } else {   // P1's from the rain: P2 came the same way
+            int k = 0; bool rain = false; int t = 0;
+            for (auto* p = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + 9 * 0x78); p && k < 20000; p = *reinterpret_cast<unsigned char**>(p), ++k) {
+                if (*reinterpret_cast<uint64_t*>(p + 8) != reinterpret_cast<uint64_t>(g_base + kWetUpd)) continue;   // (P2's own run p2h_thunk)
+                const uint32_t n = *reinterpret_cast<uint32_t*>(p + 0x58) & 0xFFFFFF;
+                if ((n == kWetRain || n == kWetRain2) && !*reinterpret_cast<int*>(p + 0x74)) { rain = true; t = *reinterpret_cast<int*>(p + 0xCC); }
+            }
+            if (rain) wet_build(t, "in from the rain, as P1");
+        }
+    } else if (g_wet.swam && !swims && !g_wet.ordered && *reinterpret_cast<float*>(g_p2 + 0x64) > at<float>(0x17B497C)) {
+        bool any = false; wet_each([&](unsigned char*) { any = true; });
+        if (!any && chara_fn(0x4BAB34) == g_base + kWetCtor) { g_wet.ordered = true; g_wet.t = 240; }
+    }
+    g_wet.swam = swims;
+    if (!g_wet.ordered) return;
+    g_wet.ordered = false;
+    bool same = false;   // one that is as fresh is there (a trap that asks again and again)
+    wet_each([&](unsigned char* a) { const int c = *reinterpret_cast<int*>(a + 0xCC); if (!*reinterpret_cast<int*>(a + 0x74) && (g_wet.t <= 0 ? c <= 0 : c <= 0 || c > g_wet.t - 30)) same = true; });
+    if (!same) wet_build(g_wet.t, "out of the water");
+}
+Value wet_value() {
+    Value v = Value::object(); int live = 0, left = 0;
+    wet_each([&](unsigned char* a) { ++live; left = *reinterpret_cast<int*>(a + 0xCC); });
+    v.set("on", g_p2_wet); v.set("hooked", static_cast<bool>(g_wet_ctor_hook)); v.set("made", static_cast<double>(g_wet_made)); v.set("words", static_cast<double>(g_wet_words));
+    v.set("live", static_cast<double>(live)); v.set("left", static_cast<double>(left));
+    return v;
 }
 // ---- P2's air (p2o2 1, default on; sim setting, the host's value) ----
 // The O2 bar is an actor (ctor 0x566DD0, made by the area script where there is water; level 5, 0xF0 bytes,
@@ -22574,11 +22840,13 @@ enum : int64_t { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD =
 // sets ffknock -1 (the old launches) on both copies.
 constexpr int64_t SH_FFKNOCK = 0x400000000LL;
 constexpr int64_t SH_P2SLIP = 0x8000000000LL;   // p2slip: the four trap hooks (as p2pole)
+constexpr int64_t SH_P2WET = 0x2000000000000LL;   // p2wet: the drip ctor hook (0x3520C0), the script dispatch and message send hooks, the game code it calls
 constexpr int64_t SH_P2NAKED = 0x1000000000000LL;   // p2naked: no hook: this build has p2_make_naked and the game code it calls (0x542320)
 constexpr int64_t SH_P2HANGDIR = 0x800000000000LL;   // p2hangdir: the shimmy test's mid hook (0x52C5EC)
 constexpr int64_t SH_PLAYERCQC = 0x200000000000LL;   // playercqc: the revive hooks, the collide mid hook, the line trace and the game code it calls (cqc_code_ok)
 bool cqc_code_ok();
 constexpr int64_t SH_P2REFLECT = 0x400000000000LL;   // p2reflect: the reflection actor's update hook (0x5814D0), its add / free functions and the message send hook
+constexpr int64_t SH_P2PUDDLE = 0x4000000000000LL;   // p2puddle: the puddle actor's update hook (0x3DD4D0)
 constexpr int64_t SH_P2PANEL = 0x100000000000LL;   // p2panel: the floor panels' "who stands on me" test (0x148DD0) and the message send hook
 constexpr int64_t SH_P2SWIM = 0x2000000000LL;   // p2swim: the 8 slot sites, the 2 eye sites and the death-list insert, all or none
 constexpr int64_t SH_PHOTOJUDGE = 0x20000000000LL;   // photojudge: the photo judge hook (0x4AC110)
@@ -22638,6 +22906,7 @@ int64_t sim_hook_mask() {
     m |= SH_FCSTAMP;      // no hook: this build has fc_stamp_align
     if (olga_hooked()) m |= SH_OLGAFC;   // olgafc: no hook of its own; with Olga's update hook (as olgaseed), which counts her updates outside lockstep for its log
     if (naked_code_ok()) m |= SH_P2NAKED;
+    if (g_wet_ctor_hook && g_gcldisp_hook && g_msgsend_hook) m |= SH_P2WET;
     if (cold_hooked()) m |= SH_P2COLD;
     if (g_cam_tab) m |= SH_CAMTAB;   // camtab: the camera table was moved (room for kCamTabCap); a peer without it keeps both at 32   // p2cold: the catch-cold (0x515E30) and cure (0x515DF0) hooks, both or none
     if (revive_hooked()) m |= SH_REVIVE;   // revive: the life-decision mid hook (0x5412AF) and the action mid hook (0x522730), both or none
@@ -22659,6 +22928,7 @@ int64_t sim_hook_mask() {
     if (p2save_hooked()) m |= SH_P2SAVE;
     if (cqc_code_ok()) m |= SH_PLAYERCQC;
     if (g_refl_hook && g_refl_code_ok && g_msgsend_hook) m |= SH_P2REFLECT;
+    if (g_puddle_hook) m |= SH_P2PUDDLE;
     if (cdc_hooked()) m |= SH_P1CODEC;
     if (g_clkrd_mid && g_clkwr_mid) m |= SH_CLOCKPIN;   // the GCL read / write mid hooks (0x0A5D4B, 0x0A630E; see clockpin)
     return m;
@@ -22680,13 +22950,13 @@ void sim_hooks_agree() {
                            {SH_RNG2EARLY, "rng2early", &g_r2_early, false}, {SH_OLGASEED, "olgaseed", &g_olga_seed, false},
                            {SH_FCSTAMP, "fcstamp", &g_fc_stamp, false}, {SH_FATSOFT, "fatsoft", &g_fat_soft, false},
                            {SH_BUMP, "bump", nullptr, false, &g_bump}, {SH_OLGAFC, "olgafc", &g_olga_fc, false},
-                           {SH_REVIVE, "revive", &g_revive, false}, {SH_P2COLD, "p2cold", &g_p2_cold, false}, {SH_P2NAKED, "p2naked", &g_p2_naked, false},
+                           {SH_REVIVE, "revive", &g_revive, false}, {SH_P2COLD, "p2cold", &g_p2_cold, false}, {SH_P2NAKED, "p2naked", &g_p2_naked, false}, {SH_P2WET, "p2wet", &g_p2_wet, false},
                            {SH_CAMTAB, "camtab", &g_camtab_use, false}, {SH_P2FLOORHATCH, "p2floorhatch", &g_p2_floor_hatch, false},
                            {SH_P2FPEYE, "p2fpeye", &g_p2_fpeye, false}, {SH_P2POLE, "p2pole", &g_p2_pole, false}, {SH_P2SLIP, "p2slip", &g_p2_slip, false},
                            {SH_P2HANGDIR, "p2hangdir", &g_p2_hangdir, false}, {SH_FFKNOCK, "ffknock", nullptr, false, nullptr, 0, &g_ff_knock},
                            {SH_P2SWIM, "p2swim", &g_p2_swim, false}, {SH_PIPCAM, "pipcam", &g_pip_fix, false}, {SH_PHOTOJUDGE, "photojudge", &g_photo_judge, false}, {SH_P2PANEL, "p2panel", &g_p2_panel, false}, {SH_P2DOOR, "p2door", &g_p2_walkin, false},
                            {SH_CLOCKPIN, "clockpin", &g_clock_pin, false}, {SH_P2SAVE, "p2save", &g_p2_save_on, false}, {SH_P1CODEC, "p1codec", nullptr, false, &g_p1_codec},
-                           {SH_PLAYERCQC, "playercqc", nullptr, false, &g_player_cqc}, {SH_P2REFLECT, "p2reflect", &g_p2_reflect, false}};
+                           {SH_PLAYERCQC, "playercqc", nullptr, false, &g_player_cqc}, {SH_P2REFLECT, "p2reflect", &g_p2_reflect, false}, {SH_P2PUDDLE, "p2puddle", &g_p2_puddle, false}};
     static bool have_cfg = false;
     for (auto& f : feats) {
         if (f.on) { if (!have_cfg) f.cfg = *f.on; else *f.on = f.cfg; }
@@ -22712,7 +22982,7 @@ void sim_hooks_agree() {
 // Gameplay settings both copies must share (they change what the simulation does or what the
 // desync fingerprint covers). The host's values win: its WELCOME carries them and the guest adopts
 // them. P2's model is the guest's choice: its HELLO carries those and the host adopts them.
-extern int g_pvp_ko_ticks, g_pvp_prot_ticks, g_pvp_aim, g_pvp_radar; extern bool g_pvp_rearm;
+extern int g_pvp_ko_ticks, g_pvp_prot_ticks, g_pvp_aim, g_pvp_radar; extern bool g_pvp_rearm, g_meta_on;
 struct SimSetting { const char* name; char kind; void* p; bool guest_owned; };
 const std::vector<SimSetting>& sim_settings() {
     static const std::vector<SimSetting> v = {
@@ -22722,7 +22992,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"revive", 'b', &g_revive, false}, {"revivedown", 'i', &g_revive_down, false},   // revive (see "revive")
         {"revivebleed", 'i', &g_revive_bleed, false}, {"revivehold", 'i', &g_revive_hold, false}, {"revivelife", 'i', &g_revive_life, false},
         {"revivedist", 'i', &g_revive_dist, false}, {"downhits", 'i', &g_revive_downhits, false}, {"revivecrouch", 'b', &g_revive_crouch, false}, {"revivebox", 'b', &g_revive_box, false},
-        {"p2naked", 'b', &g_p2_naked, false}, {"p2cold", 'b', &g_p2_cold, false},   // p2cold (see "The cold")
+        {"p2naked", 'b', &g_p2_naked, false}, {"p2wet", 'b', &g_p2_wet, false}, {"p2cold", 'b', &g_p2_cold, false},   // p2cold (see "The cold")
         {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"bump", 'i', &g_bump, false}, {"bumpv", 'f', &g_bump_v, false}, {"bumpcool", 'i', &g_bump_cool, false}, {"bumpr", 'f', &g_bump_r, false},
@@ -22732,7 +23002,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"playercqc", 'i', &g_player_cqc, false},   // CQC between the players (SH_PLAYERCQC)
         {"p2persist", 'b', &g_p2_persist_on, false}, {"blockswapfull", 'b', &g_block_swap_full, false}, {"hitwrap", 'b', &g_hit_wrap, false},
         {"fpsound", 'b', &g_fp_sound, false}, {"guardnear", 'b', &g_guard_near, false}, {"guardsquad", 'b', &g_guard_squad, false}, {"guardview", 'b', &g_guard_view, false}, {"guardhold", 'b', &g_guard_hold, false}, {"p2helpers", 'b', &g_p2_helpers, false},
-        {"p2bit37", 'b', &g_p2_bit37, false}, {"p2hair", 'b', &g_p2_hair, false}, {"p2shadow", 'b', &g_p2_shadow, false}, {"p2reflect", 'b', &g_p2_reflect, false},
+        {"p2bit37", 'b', &g_p2_bit37, false}, {"p2hair", 'b', &g_p2_hair, false}, {"p2shadow", 'b', &g_p2_shadow, false}, {"p2reflect", 'b', &g_p2_reflect, false}, {"p2puddle", 'b', &g_p2_puddle, false},
         {"modelswitch", 'i', &g_model_switch, false}, {"p2hairshadow", 'b', &g_p2_hair_shadow, false}, {"soundsync", 'b', &g_snd_sync, false},
         {"pvpaim", 'i', &g_pvp_aim, false}, {"pvpradar", 'i', &g_pvp_radar, false}, {"pvpko", 'i', &g_pvp_ko_ticks, false}, {"pvpprotect", 'i', &g_pvp_prot_ticks, false}, {"pvprearm", 'b', &g_pvp_rearm, false},   // versus (see "VERSUS: the rules")
         {"radarscreens", 'b', &g_radar_screens, false},
@@ -22750,6 +23020,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"p1scenes", 'i', &g_p1_scenes, false}, {"p1codec", 'i', &g_p1_codec, false},
         {"p2scenes", 'i', &g_p2_scenes, false},
         {"p2props", 'i', &g_p2_props, false},
+        {"metatricks", 'b', &g_meta_on, false},   // display only: no sim hook bit
         {"divemask", 'b', &g_dive_mask, false},
         {"quickacts", 'b', &g_quick_acts, false},   // R3 + Square / Triangle / Circle (the countdown starts sounds in the tick: the same on both copies)
         {"pvproom", 's', &g_pvp_room_cfg, false}, {"pvpmode", 'i', &g_pvp_mode, false}, {"pvpkeep", 'i', &g_pvp_keep, false}, {"pvpclock", 'i', &g_pvp_clock, false},   // VERSUS: how the room is started
@@ -27408,6 +27679,7 @@ int p2_remove() {
     // update = 0x0A8800) and let the next actor pass unlink them, run their die and free them. Every
     // direct destroy tried before left a helper half-unlinked (crash at 0x0A8810).
     // A guard P2 holds or drags lets go first (see "bodies"): marked, P2 no longer updates its hold.
+    { void wet_save(); wet_save(); }   // p2wet: before the helpers are marked
     p2_unlink("removed (p2_remove)");
     p2_ladder_release("removed");   // P1's menu bits a climb set (see p2_ladder_release)
     g_menu_bits[1] = 0;             // menuown: P2's own menu locks go with it
@@ -30192,11 +30464,13 @@ void pa_draw() {
     const uint32_t vis = !camview_p2_live() ? vis0 : seen ? seen : g_p2_rooms == 2 ? 0u : vis0, rm = *reinterpret_cast<const uint32_t*>(wk[ot] + 0x120);
     g_pa.room = vis && rm && !(vis & rm);   // he is in a room this screen does not draw
     // the name his life bar shows, kept on every frame: while he is down the bar reads "DOWN 42" (and can for a moment after)
-    if (!revive_down(ot) && std::memcmp(wk[ot] + 0x390, "DOWN", 4) != 0) { std::memcpy(g_pa.name[ot], wk[ot] + 0x390, 15); g_pa.name[ot][15] = 0; }
+    bool meta_name(int k, std::string& out);
+    std::string mn; const bool joke = meta_name(ot, mn);   // metatricks: the bar shows another name; the arrow follows it, but must not keep it
+    if (!joke && !revive_down(ot) && std::memcmp(wk[ot] + 0x390, "DOWN", 4) != 0) { std::memcpy(g_pa.name[ot], wk[ot] + 0x390, 15); g_pa.name[ot][15] = 0; }
     const bool down = revive_down(ot), away = g_pa.far_ || g_pa.floor || g_pa.room || (!g_pa.in && g_pa.dist > (g_pa.run ? 3.5f : 4.0f));   // right beside him the arrow is only clutter (first person, a camera in a corner)
     g_pa.run = away ? std::min(g_pa.run + 1, kPaWait) : 0;
     if (!down && g_pa_mode != 2 && g_pa.run < kPaWait) { g_pa.why = away ? "waits" : "in view"; return; }
-    const char* nm = g_pa.name[ot];
+    const char* nm = joke && !revive_down(ot) ? mn.c_str() : g_pa.name[ot];
     for (const char* s = nm; *s; ++s) if (*s < 0x20) { nm = ""; break; }
     std::snprintf(g_pa.text, sizeof g_pa.text, "%s %dM", *nm ? nm : rv_name(ot), static_cast<int>(std::min(g_pa.dist + 0.5f, 9999.0f)));
     const int tw = pa_text_width(g_pa.text), full = tw + (g_pa.floor ? 9 : 0);
@@ -30853,7 +31127,8 @@ void downview_tick() {   // every frame that runs a pass, right before it
     const char* why = dv_refuse(me);
     g_dv.ready = !why;
     g_dv.why = why ? why : g_dv.own ? "own view (R1)" : "";
-    const bool on = !why && !g_dv.own;
+    bool meta_watch(int me);
+    const bool on = why ? meta_watch(me) : !g_dv.own;   // metatricks: the fake game over's small window
     if (on != g_dv_on) {
         if (on) ++g_dv.starts;
         // leftovers of an earlier watch (display state only): the fog blend would run on from the fog drawn then, and
@@ -30861,7 +31136,7 @@ void downview_tick() {   // every frame that runs a pass, right before it
         g_fog_shown = FogShown{};
         if (on && me == 0) g_cvn.good_cam = nullptr;
         static int logs = 0;
-        if (logs++ < 200) logf("downview: P%d's screen shows %s (%s, tick %u)", me + 1, on ? "the partner's camera" : "its own camera", on ? "down" : g_dv.why, g_ls_T);
+        if (logs++ < 200) logf("downview: P%d's screen shows %s (%s, tick %u)", me + 1, on ? "the partner's camera" : "its own camera", on ? why ? "metatricks: the small window" : "down" : g_dv.why, g_ls_T);
     }
     g_dv_on = on;
     if (on) ++g_dv.frames;
@@ -30889,6 +31164,208 @@ Value downview_value() {
     v.set("starts", static_cast<double>(g_dv.starts)); v.set("toggles", static_cast<double>(g_dv.toggles)); v.set("frames", static_cast<double>(g_dv.frames));
     v.set("p2BranchDraws", static_cast<double>(g_rv_frames));   // draws of P2's camera on this copy so far
     const char* l = downview_line(); v.set("line", std::string(l ? l : ""));
+    return v;
+}
+// ---- Arsenal Gear plays with the players (metatricks 1, default on; shared: the host's value) ----
+// In w41a..w45a the game itself plays with the player (the Colonel's calls, the fake game over). Co-op versions of it, each
+// once per run through the section, spread out over the time the players are in control (owner, 2026-12-24):
+//   1 left     "PLAYER 2 LEFT" / "THE HOST LEFT" while he stands there, then a lobby plate with WAITING
+//   2 third    a third life bar, and a third dot closing in on the radar (where the game shows one)
+//   3 name     the partner's life bar reads this player's own name
+//   4 colonel  two lines from the Colonel, others on each screen
+//   5 chat     a chat line of the partner's that he never typed (this copy's chat log only, nothing is sent)
+//   6 sync     OUT OF SYNC: REALITY DIFFERS and a ping that climbs to 1998 MS
+//   7 window   the fake game over (w45a: chara #C3C46C, ctor 0x59D600, update 0x59C8C0, level 3) copies the finished picture into its
+//              small window, so the window shows whatever camera this copy draws: for 10 s of its 20 the partner's (as downview)
+// Display only: nothing is written that the simulation reads. The schedule (which one, since when, how long, what was played) is
+// stepped once per lockstep tick from simulation state alone, so both screens have a trick together. What is wrong on this copy only
+// (co-op paused, a wait for the other PC longer than the hold notice's limit, out of sync, the end message) never touches the
+// schedule: it mutes the running trick here for the rest of its time. A menu or a pause hides it and stops its clock.
+// The fake game over's own clock: +0x64, 300 a second (0x143D0: 5 a tick), its phase +0x68 (3 from 1400 on, the window in place),
+// its end +0x308: 6000 after 20 Tengu, 3000 after 40 (w45a proc CA9F8A); the clock stands while [0x17DBC7C] is set.
+enum : int { MT_NONE, MT_LEFT, MT_THIRD, MT_NAME, MT_COLONEL, MT_CHAT, MT_SYNC, MT_WINDOW, kMetaN };
+constexpr const char* kMetaName[kMetaN] = {"none", "left", "third", "name", "colonel", "chat", "sync", "window"};
+constexpr uint32_t kMetaLen[kMetaN] = {0, 480, 600, 720, 600, 60, 420, 600};   // ticks
+struct MetaPlan { int trick, area; uint32_t after; };   // area: from this one on (1 w41a .. 5 w45a); after: ticks of free play since the last one
+constexpr MetaPlan kMetaPlan[] = {{MT_CHAT, 1, 2700}, {MT_COLONEL, 2, 3600}, {MT_THIRD, 2, 4200}, {MT_SYNC, 3, 3600}, {MT_LEFT, 3, 4200}, {MT_NAME, 4, 2700}};
+bool g_meta_on = true;
+struct MetaState {
+    uint32_t nonce = 0, play = 0, t = 0, len = 0, done = 0;   // play: ticks of free play since the last trick; t: the running one's clock; done: bits 1 << trick
+    bool mute = false; uint32_t last_ep = 0; uint64_t last_ms = 0, real_until = 0;   // this copy only: see meta_real
+    int trick = MT_NONE, ask = MT_NONE; uint32_t ask_tick = 0, ask_len = 0, ask_wait = 0;   // ask: bridge meta.play
+    const char* why = ""; uint32_t shown[kMetaN] = {}; uint64_t draws = 0;
+} g_meta;
+int meta_area() {
+    char a[16]; current_area(a);
+    return a[0] == 'w' && a[1] == '4' && a[2] >= '1' && a[2] <= '5' && a[3] == 'a' && !a[4] ? a[2] - '0' : 0;
+}
+unsigned char* meta_fission() {   // the fake game over's actor while it runs
+    int n = 0;
+    for (auto* a = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + 3 * 0x78); a && n < 20000; a = *reinterpret_cast<unsigned char**>(a), ++n) if (is_upd(a, 0x59C8C0)) return a;
+    return nullptr;
+}
+const char* meta_refuse() {   // simulation state: the same on both copies
+    if (!g_meta_on) return "off";
+    if (g_pvp.on) return "versus";
+    if (!g_ls_active || !g_p2 || !at<unsigned char*>(kPlayerWorkRva)) return "no partner";
+    if (gameover_running() || rv_demo() || scene_active()) return "scene";
+    if (p_out(0) || p_out(1)) return "a player is down";
+    return nullptr;
+}
+const char* meta_busy() {   // simulation state too: a trick waits, it does not end (the weapon and item menus are opened all the time)
+    if (at<uint32_t>(0x17DBC7C) & ~0x20u) return "paused";
+    if ((at<uint32_t>(0x1540050) | at<uint32_t>(0x1540054)) & 0x708u) return "HUD off";   // as pa_refuse
+    return nullptr;
+}
+const char* meta_real() {   // this copy: something real to tell, so no joke. (g_hold_since says nothing here: hold_end clears it before a pass runs)
+    extern uint64_t g_end_until;
+    const uint64_t now = GetTickCount64();
+    if (g_ls_off || g_ls_dead || g_sync || now < g_meta.real_until) return "the connection";
+    if (g_ls_desync >= 0 && g_ls_match_run < 360) return "out of sync";   // 120 ticks until it counts as healed, then BACK IN SYNC for 3 s, on the same line
+    return now < g_end_until ? "the session's end" : nullptr;
+}
+void meta_stop(const char* why) {
+    logf("meta: %s ends (%s) at epoch %u tick %u", kMetaName[g_meta.trick], why, g_ls_epoch, g_ls_T);
+    g_meta.trick = MT_NONE; g_meta.play = 0; g_meta.mute = false;
+}
+void meta_start(int k, uint32_t len) {
+    MetaState& m = g_meta;
+    m.done |= 1u << k; m.play = 0; m.trick = k; m.t = 0; m.len = len ? len : kMetaLen[k];
+    const char* real = meta_real();
+    m.mute = real != nullptr;
+    logf("meta: %s at epoch %u tick %u%s%s", kMetaName[k], g_ls_epoch, g_ls_T, real ? ", muted here: " : "", real ? real : "");
+    if (real) return;
+    ++m.shown[k];
+    if (k == MT_CHAT) chat_log_add(3 - g_ls_role, g_ls_role == 1 ? "I PUT MY PAD DOWN TEN MINUTES AGO" : "WHO IS PLAYING YOUR CHARACTER?", 0, -1, kNoSound);
+}
+void meta_tick() {   // once per lockstep tick, P1's globals live
+    MetaState& m = g_meta;
+    if (m.nonce != g_session_nonce) { m = MetaState{}; m.nonce = g_session_nonce; }
+    const uint64_t now = GetTickCount64();
+    if (g_ls_active && m.last_ms && m.last_ep == g_ls_epoch && now - m.last_ms > static_cast<uint64_t>(std::max(g_notice_ms, 250))) m.real_until = now + 8000;   // this copy stood still: the wait's notice and its toast are real
+    m.last_ms = now; m.last_ep = g_ls_epoch;
+    const char *no = meta_refuse(), *busy = no ? nullptr : meta_busy();
+    m.why = no ? no : busy ? busy : "";
+    if (m.trick) {
+        if (const char* real = m.mute ? nullptr : meta_real()) { m.mute = true; logf("meta: %s muted here (%s) at epoch %u tick %u", kMetaName[m.trick], real, g_ls_epoch, g_ls_T); }
+        if (no) meta_stop(no);
+        else if (m.trick != MT_WINDOW && meta_area() == 5 && meta_fission()) meta_stop("the fake game over");
+        else if (!busy && ++m.t >= m.len) meta_stop("over");
+        return;
+    }
+    if (m.ask && g_ls_T >= m.ask_tick) {   // the test command waits up to 10 s for a moment
+        const int k = m.ask;
+        if (!no && !busy) { m.ask = MT_NONE; meta_start(k, m.ask_len); return; }
+        if (++m.ask_wait > 600) { m.ask = MT_NONE; logf("meta: %s not played: %s", kMetaName[k], m.why); }
+    }
+    if (!g_meta_on) return;
+    const int ar = meta_area();
+    if (!ar) { char a[16]; current_area(a); if (a[0] == 'w') m.done = m.play = 0; return; }   // another part of the game (not the scenes in between): all of them again next time
+    if (no || busy || (ar == 5 && meta_fission())) return;
+    ++m.play;
+    for (auto& p : kMetaPlan) if (!(m.done & (1u << p.trick))) { if (ar >= p.area && m.play >= p.after) meta_start(p.trick, 0); return; }
+}
+bool meta_watch(int me) {   // downview_tick, frame start: this frame shows the partner's camera
+    if (!g_meta_on || g_pvp.on || !g_ls_role || !g_ls_active || !g_p2 || !at<unsigned char*>(kPlayerWorkRva) || gameover_running() || scene_active() || rv_demo() || p_out(0) || p_out(1) || meta_real()) return false;
+    if (g_meta.trick != MT_WINDOW || g_meta.mute) {
+        auto* f = meta_area() == 5 ? meta_fission() : nullptr;
+        if (!f || *reinterpret_cast<int*>(f + 0x68) < 3 || *reinterpret_cast<int*>(f + 0x308) < 6000) return false;
+        const int t = *reinterpret_cast<int*>(f + 0x64);
+        if (t < 1800 || t >= 4800) return false;
+    }
+    if (me) return true;
+    auto* dir = at<unsigned char*>(0x1540C40);   // the host needs slot 1's camera (as dv_refuse)
+    auto* c1 = g_cam_twin && dir ? *reinterpret_cast<unsigned char**>(dir + 0x40 + 0xBD0 + 0xBB0) : nullptr;
+    return c1 && cam_registered(c1) && *reinterpret_cast<int*>(c1 + 0xA4) == 1;
+}
+bool meta_name(int k, std::string& out) {   // names_apply_player: player k's bar on this screen
+    if (g_meta.trick != MT_NAME || g_meta.mute || !g_ls_active || k == rv_local()) return false;
+    const std::string& own = g_name[rv_local()];
+    out = g_session && !own.empty() ? own : "YOU";
+    return true;
+}
+void meta_draw() {   // render_inner, after the mod's other lines
+    const int k = g_meta.trick;
+    if ((k != MT_LEFT && k != MT_THIRD && k != MT_COLONEL && k != MT_SYNC) || g_meta.mute || !radar_free() || g_lobby_open || main_menu_idle() || meta_refuse() || meta_busy() || meta_real()) return;
+    if (k == MT_LEFT && g_chat_open) return;   // its lines lie where the SAY box is, and asking the partner is the natural thing to do
+    const uint64_t cur = at<uint64_t>(0x15410D8);   // the 2D stream, as lobby_draw checks it (this adds less than 0x1000, the Colonel's outlined lines 0x2200)
+    if (at<uint64_t>(0x1541068) != reinterpret_cast<uint64_t>(g_base + 0x769C0) || !at<uint64_t>(0x15410C8) ||
+        cur < reinterpret_cast<uint64_t>(g_base + 0x15411B0) || cur + (k == MT_COLONEL ? 0x2800 : 0x1800) > at<uint64_t>(0x1541140)) return;
+    const int me = rv_local(), t = static_cast<int>(g_meta.t), len = static_cast<int>(g_meta.len);
+    const float inset = at<float>(0x15410EC); unsigned char slots[0x30]; std::memcpy(slots, g_base + 0x15410F0, sizeof slots);
+    reinterpret_cast<void (*)(float)>(g_base + 0x77840)(0.0f);
+    using B = unsigned char*;
+    B c = nullptr;
+    auto begin = [&] { c = reinterpret_cast<B (*)()>(g_base + 0x77410)(); c = reinterpret_cast<B (*)(B, uint64_t)>(g_base + 0x94730)(c, 0x44); };
+    auto box = [&](float x0, float y0, float x1, float y1, uint32_t l, uint32_t r) {   // colours 0xAABBGGRR, left and right; the corners in drop_line's order
+        c = reinterpret_cast<B (*)(B, float, float, uint32_t, float, float, uint32_t, float, float, uint32_t, float, float, uint32_t)>(g_base + 0x94A40)(c, x0, y0, l, x0, y1, l, x1, y1, r, x1, y0, r);
+    };
+    auto end = [&] { reinterpret_cast<void (*)(B)>(g_base + 0x773B0)(c); reinterpret_cast<void (*)(uint64_t)>(g_base + 0x779C0)(0x44); };
+    char b[64];
+    if (k == MT_LEFT) {   // the lines session_end leaves (lobby_draw's place and colours), then the plate
+        std::snprintf(b, sizeof b, "%s LEFT - CONTINUING SOLO", me ? "THE HOST" : "PLAYER 2");
+        lobby_text(20, 202, 0x80, 0x60, 0x40, b);
+        if (t >= len * 5 / 8 && (t / 5) % 6 != 0 && !menu_notice_text() && GetTickCount64() >= g_toast_until) {   // not over a real notice
+            begin(); box(130, 240, 382, 306, 0x70010101u, 0x70010101u); end();
+            lobby_text(256, 244, 0x80, 0x80, 0x80, "MULTIPLAYER", 2);
+            for (int p = 0; p < 2; ++p) {
+                const int y = 264 + p * 18;
+                lobby_text(142, y, 0x60, 0x70, 0x70, p ? "P2" : "P1");
+                lobby_text(172, y, 0x80, 0x80, 0x80, p == me ? rv_name(p) : "");
+                if (p == me || (t / 20) % 2 == 0) lobby_text(370, y, p == me ? 0x60 : 0x80, p == me ? 0x80 : 0x70, p == me ? 0x60 : 0x40, p == me ? "CONNECTED" : "WAITING", 1);
+            }
+        }
+        if (t >= len - 90) lobby_text(20, 218, 0x80, 0x70, 0x50, "LOOK BEHIND YOU");
+        else if (me) lobby_text(20, 218, 0x80, 0x70, 0x50, "SAVING IS OFF IN THE HOST'S WORLD");   // the guest's real message has this line
+    } else if (k == MT_THIRD) {
+        const unsigned char* g = g_p2 + 0x390;   // the bars' place, size and colours from P2's (0x577790); the row under the last bar [0x16E9B1C]
+        auto u16 = [&](int o) { return static_cast<float>(*reinterpret_cast<const uint16_t*>(g + o)); };
+        auto rgb = [&](int i) { return 0x80000000u | static_cast<uint32_t>(g[0x59 + i]) << 16 | static_cast<uint32_t>(g[0x55 + i]) << 8 | g[0x51 + i]; };
+        const float x = u16(0x20), w = u16(0x14), h = u16(0x16), y = static_cast<float>(at<int>(0x16E9B1C));
+        const bool bar = at<int>(0x16E9B10) == 0 && w > 20.0f && w < 400.0f && h > 4.0f && h < 40.0f && y >= 0.0f && y < 200.0f;
+        begin();
+        if (bar) {
+            const float full = w - 6.0f, life = full * std::clamp(static_cast<float>(len - t) / 60.0f, 0.0f, 1.0f);   // it drops to nothing in the last second
+            const float lw = static_cast<float>(reinterpret_cast<int (*)(const char*)>(g_base + 0x577630)("PLAYER 3"));   // the label's width, as the bars have it at +0x5C
+            box(x, y, x + w, y + h, 0x60010101u, 0x60010101u);
+            box(x, y + h, x + lw, y + 15, 0x60010101u, 0x60010101u);   // the dark plate under the label (rows +4..+15, 0x577EC2)
+            if (life >= 1.0f) box(x + 4, y + 1, x + 4 + life, y + h - 1, rgb(0), rgb(1));
+        }
+        const unsigned char* own = me ? p2_saved_global(0x16E9AE0) : g_base + 0x16E9AE0;
+        float o[3] = {}; if (own) std::memcpy(o, own, 12);
+        const float far_ = 9000.0f - 7500.0f * static_cast<float>(t) / static_cast<float>(std::max(len, 1)), an = static_cast<float>(t) * 0.012f;
+        const float p[3] = {o[0] + far_ * std::cos(an), o[1], o[2] + far_ * std::sin(an)};
+        if (float rx, ry; own && qa_radar(p, rx, ry)) { box(rx - 4, ry - 4, rx + 4, ry + 4, 0x80010101u, 0x80010101u); box(rx - 2, ry - 2, rx + 2, ry + 2, 0x80FFFFFFu, 0x80FFFFFFu); }
+        end();
+        if (bar) lobby_text(static_cast<int>(x) + 2, static_cast<int>(y + h * 0.5f) - (at<int>(0x1659B40) == 2 ? 1 : 2), 0xC4, 0xC4, 0xC4, "PLAYER 3");   // place and colour as 0x57780F..0x577872 (h 8: bar + 3 or + 2)
+    } else if (k == MT_COLONEL) {   // private: the other player reads something else
+        static constexpr const char* kSays[2][2] = {{"I COUNTED YOU AGAIN. THERE IS ONLY ONE PLAYER.", "DO NOT TELL THE OTHER ONE ABOUT THIS."},
+                                                    {"YOUR NAME IS NOT IN THE MISSION PLAN.", "ASK THEM WHAT THEY SEE. THEY WILL LIE TO YOU."}};
+        const int i = t >= len / 2 ? 1 : 0;
+        auto say = [](int y, int r, int g, int c, const char* s) {   // with the chat's black outline: a bright floor swallowed the green
+            for (auto& o : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) lobby_text(256 + o.first, y + o.second, 0, 0, 0, s, 2);
+            lobby_text(256, y, r, g, c, s, 2);
+        };
+        say(300, 0x50, 0x80, 0x60, "COLONEL");
+        say(316, 0x60, 0x80, 0x68, kSays[me][i]);
+    } else {   // desync_banner_text's gameplay line, and a round trip that runs away
+        lobby_text(256, 10, 0x80, 0x60, 0x30, "OUT OF SYNC: REALITY DIFFERS", 2);
+        std::snprintf(b, sizeof b, "PING %d MS", std::min(48 + std::max(0, t - 90) * 13, 1998));
+        lobby_text(256, 26, 0x80, 0x60, 0x30, b, 2);
+    }
+    at<float>(0x15410EC) = inset; std::memcpy(g_base + 0x15410F0, slots, sizeof slots);
+    ++g_meta.draws;
+}
+Value meta_value() {   // bridge meta.state / meta.play
+    Value v = Value::object();
+    const MetaState& m = g_meta;
+    v.set("setting", g_meta_on); v.set("trick", std::string(kMetaName[m.trick])); v.set("asked", std::string(kMetaName[m.ask]));
+    v.set("left", static_cast<double>(m.trick ? m.len - m.t : 0)); v.set("muted", m.mute); v.set("why", std::string(m.why));
+    const char* real = meta_real(); v.set("real", std::string(real ? real : ""));
+    v.set("area", static_cast<double>(meta_area())); v.set("play", static_cast<double>(m.play)); v.set("done", static_cast<double>(m.done)); v.set("draws", static_cast<double>(m.draws));
+    Value s = Value::object(); for (int i = 1; i < kMetaN; ++i) s.set(kMetaName[i], static_cast<double>(m.shown[i]));
+    v.set("shown", s); v.set("tick", static_cast<double>(g_ls_T)); v.set("partnerView", g_dv_on);
+    if (auto* f = meta_fission()) { v.set("fission", static_cast<double>(*reinterpret_cast<int*>(f + 0x64))); v.set("fissionEnd", static_cast<double>(*reinterpret_cast<int*>(f + 0x308))); }
     return v;
 }
 // ---- VERSUS: the HUD (display only, this copy's screen) ----
@@ -33355,10 +33832,12 @@ void ls_epoch_begin() {
             menu_epoch_reset();      // the weapon / item menus start P1's, on both copies
             g_menu_bits[0] = g_menu_bits[1] = 0;   // menuown
             { extern uint32_t g_o2_epoch; g_o2_epoch = ~0u; }   // p2o2: epoch numbers repeat across lobby games
+            { void wet_reset(); wet_reset(); }   // p2wet: a new area starts dry (the rain's comes with P2)
             door_reset();
             p2parts_epoch_reset();   // p2parts: P2's wants for the map parts (this copy)
             mirror_p2_reset("epoch start"); g_mirror_msg_logs = 0; g_mir.key_logs = 0; g_mir.write_logs = 0; g_mir.last_key = ~0ull;   // mirrorscreens: P2's trap words for the wall mirrors, the choice logs (this copy)
             g_refl_logs = 0; g_refl_draw.logs = 0; refl_reset("epoch start");   // p2reflect: P2's floor words, on both copies
+            g_puddle_logs = 0;   // p2puddle (its state is in the puddle actor's own entry)
             hatch_reset(true);   // p2hatch: the push stamps, the record queue, the update counts; the record's door field gets -1
             irb_reset();   // IR beam line test: epoch numbers repeat across lobby sessions
             g_p2_door_net.clear();   // doorledger: the doors of the last load are gone (an area reload keeps its name)
@@ -38054,6 +38533,19 @@ void register_ls_methods(coopbridge::Server& s) {
         if (!p.get("on").isNull()) g_downview = p.get("on").asBool(true);
         return downview_value();
     });
+    s.Register("meta.state", [](const Value& p) {   // metatricks; {on: true|false} switches it on this copy
+        if (!p.get("on").isNull()) g_meta_on = p.get("on").asBool(true);
+        return meta_value();
+    });
+    s.Register("meta.play", [](const Value& p) {   // test: {trick: name or 1..7, seconds, tick}: plays it in any area at that lockstep tick of this epoch (send the same to both copies)
+        int k = static_cast<int>(p.get("trick").asNumber(0));
+        if (p.get("trick").isString()) for (int i = 1; i < kMetaN; ++i) if (p.get("trick").asString("") == kMetaName[i]) k = i;
+        if (k > MT_NONE && k < kMetaN) {
+            g_meta.ask_len = static_cast<uint32_t>(std::max(0.0, p.get("seconds").asNumber(0)) * 60.0);
+            g_meta.ask_tick = static_cast<uint32_t>(p.get("tick").asNumber(0)); g_meta.ask_wait = 0; g_meta.ask = k;
+        }
+        return meta_value();
+    });
     s.Register("diag.mirror", [](const Value& p) {   // wall mirrors per screen (mirrorscreens); {on: true|false} switches it (display only, this copy)
         if (!p.get("on").isNull()) {
             g_mirror_screens = p.get("on").asBool(true);
@@ -38256,8 +38748,11 @@ void register_ls_methods(coopbridge::Server& s) {
         }
         v.set("pickups", pickups_value());     // pickupbox / p2ckpt: who takes pickups, P2's checkpoint commits
         v.set("swim", swim_value());           // p2swim
+        v.set("sceneLook", static_cast<double>(g_scene_look_n));   // scenelook: frames with this copy's own sticks in a scene
         v.set("splash", splash_value());       // p2splash: water-plane updates with P2's control appended, P2's crossings
+        v.set("wet", wet_value());             // p2wet: P2's drip
         v.set("reflect", reflect_value());     // p2reflect: the shiny floors, P2's copy in them, what P2's screen shows
+        v.set("puddle", puddle_value());       // p2puddle: updates with P2 in the puddles, his steps
         v.set("doorLedger", doorledger_value());   // doorledger: P2's enters the card doors counted, leaves turned off, forced updates
         v.set("hang", hang_value());           // p2hang: player-action traps run for P2 (p2ladder: the ladder traps among them)
         v.set("cold", cold_value());           // p2cold: each player's cold fields, sneezes, medicine uses, the team catches / cures
@@ -38988,6 +39483,8 @@ void hooked_frame() {
         MPPass mp(MP_PRE);
         ls_pre_tick();
         o2_tick();         // p2o2: P2's own air
+        { void meta_tick(); meta_tick(); }   // metatricks: which one is on (display only)
+        wet_tick();        // p2wet: P2's own drip
         ls_tick_start();   // the tick's sound sample and agreed sound state (every tick that runs, pad actor or not), padskip's level-0 list
     } else {
         session_p2_tick();   // after a session ended: P2 is removed once it is safe
@@ -40356,6 +40853,9 @@ DWORD WINAPI worker(LPVOID) {
         // P2's water splash (see "P2's water splash"): push rbx; sub rsp,0x100; mov rax,[rip+0x6B95A8]
         // (the stack cookie; only the first 9 bytes are relocated). MGSHDFix patterns: none overlap 0x2D0F00..0x2D0F1F
         static const unsigned char splash_bytes[] = {0x40, 0x53, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xA8, 0x95, 0x6B, 0x00};
+        // the drip effect (see "P2 drips when he comes out of the water"): mov [rsp+10],rbx; mov [rsp+18],rsi; push rdi; sub rsp,0x20
+        static const unsigned char drip_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20};
+        logf("p2wet: drip effect ctor hook (0x3520C0) %s, P2 drips %s", !wet_code_ok() ? "not set (code differs)" : hook(g_wet_ctor_hook, kWetCtor, drip_bytes, sizeof drip_bytes, &hooked_drip_ctor), g_p2_wet ? "on" : "off");
         logf("p2splash: water-plane update hook (0x2D0F00) %s, P2 splashes %s",
              hook(g_splash_hook, 0x2D0F00, splash_bytes, sizeof splash_bytes, &hooked_splash), g_p2_splash ? "on" : "off");
         // card doors (see "The door's own count"): mov [rsp+10],rbx; mov [rsp+18],rsi; mov [rsp+20],rdi;
@@ -40485,6 +40985,10 @@ DWORD WINAPI worker(LPVOID) {
         g_refl_code_ok = std::memcmp(g_base + 0x581FF0, add_b, sizeof add_b) == 0 && std::memcmp(g_base + 0x5824F0, free_b, sizeof free_b) == 0;
         logf("p2reflect: reflection actor update hook (0x5814D0) %s, add / free code %s; P2 in floor reflections %s", hook(g_refl_hook, 0x5814D0, upd_b, sizeof upd_b, &hooked_refl),
              g_refl_code_ok ? "ok" : "differs: off", g_p2_reflect ? "on" : "off");
+    }
+    {   // p2puddle: mov [rsp+8],rbx; push rdi; sub rsp,0x80; movaps [rsp+0x50],xmm8 (no rip-relative code; no branch lands inside)
+        static const unsigned char pud_b[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x44, 0x0F, 0x29, 0x44, 0x24, 0x50};
+        logf("p2puddle: puddle actor update hook (0x3DD4D0) %s; P2's rings %s", hook(g_puddle_hook, kPuddleUpd, pud_b, sizeof pud_b, &hooked_puddle), g_p2_puddle ? "on" : "off");
     }
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
     logf("sim hooks: mask %llX (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook), 0x1000000 fcstamp (no hook), 0x2000000 fatsoft (Fatman's update hook), 0x4000000 bump (the collide mid hook), 0x8000000 olgafc (no hook; with Olga's update hook), 0x10000000 revive (the life-decision and action mid hooks), 0x20000000 p2cold (the catch-cold and cure hooks), 0x40000000 camtab (the camera table moved), 0x80000000 videosync (the video status mid hook), 0x100000000 p2floorhatch (the script dispatch, message send, zone check and trap run hooks), 0x400000000 ffknock (the hit callback hook and the knock-back code check); a lobby host turns off a feature missing on either copy)", static_cast<unsigned long long>(sim_hook_mask()));
