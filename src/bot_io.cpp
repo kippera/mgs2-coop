@@ -8,12 +8,14 @@
 //   re.diff     {a, b?, max?}         dwords that differ between snapshot a and b (or live memory)
 //   game.frames                       Present calls so far, and the thread that makes them
 //   game.screenshot {path}            next back buffer as a 32-bit BMP at an absolute path
+//   game.video  {path, every, width}  every n-th picture, made smaller, into a mapped file (see VidHead); path "" stops
 
 #include <winsock2.h>
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -122,10 +124,81 @@ void capture(IDXGISwapChain* sc) {
     g_shot_state.store(ok ? 2 : 3);
 }
 
+// The live picture for the cutscene editor (local/scene_studio): two pictures in a mapped file, written in turn. The copy
+// from the card is read some pictures later, so nothing waits for it.
+struct VidHead { uint32_t magic, seq, w, h, frame[2], pad[10]; };   // seq & 1: the newest slot; frame: the scene's frame [0x94E098] it shows
+constexpr size_t kVidMax = 1280 * 720 * 4;
+struct Vid {
+    HANDLE file = INVALID_HANDLE_VALUE, map = nullptr; unsigned char* mem = nullptr; int every = 2, width = 960;
+    ID3D11Texture2D* st[3] = {}; uint32_t frame[3] = {}; bool full[3] = {}; UINT w = 0, h = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; int next = 0; uint64_t n = 0;
+} g_vid;
+std::mutex g_vid_mu;
+void vid_textures_drop() { for (int i = 0; i < 3; ++i) { if (g_vid.st[i]) g_vid.st[i]->Release(); g_vid.st[i] = nullptr; g_vid.full[i] = false; } g_vid.w = 0; }
+void vid_write(const unsigned char* px, UINT pitch, uint32_t frame) {
+    auto* H = reinterpret_cast<VidHead*>(g_vid.mem);
+    const UINT step = std::max<UINT>(1, (g_vid.w + g_vid.width - 1) / g_vid.width), w = g_vid.w / step, h = g_vid.h / step;
+    if (static_cast<size_t>(w) * h * 4 > kVidMax) return;
+    const uint32_t slot = (H->seq + 1) & 1; auto* o = reinterpret_cast<uint32_t*>(g_vid.mem + sizeof(VidHead) + slot * kVidMax);
+    const bool ten = g_vid.fmt == DXGI_FORMAT_R10G10B10A2_UNORM, bgr = g_vid.fmt == DXGI_FORMAT_B8G8R8A8_UNORM || g_vid.fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || g_vid.fmt == DXGI_FORMAT_B8G8R8X8_UNORM;
+    for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+        uint32_t a = 0, b = 0, c = 0;
+        for (UINT j = 0; j < step; ++j) {
+            const auto* s = reinterpret_cast<const uint32_t*>(px + (y * step + j) * pitch) + x * step;
+            for (UINT i = 0; i < step; ++i) { const uint32_t v = s[i]; if (ten) { a += v >> 2 & 255; b += v >> 12 & 255; c += v >> 22 & 255; } else { a += v & 255; b += v >> 8 & 255; c += v >> 16 & 255; } }
+        }
+        const uint32_t d = step * step; a /= d; b /= d; c /= d;
+        *o++ = bgr ? a | b << 8 | c << 16 : c | b << 8 | a << 16;   // B, G, R, 0
+    }
+    H->w = w; H->h = h; H->frame[slot] = frame;
+    std::atomic_thread_fence(std::memory_order_release);
+    H->seq = H->seq + 1;
+}
+void vid_present(IDXGISwapChain* sc) {
+    std::lock_guard<std::mutex> g(g_vid_mu);
+    if (!g_vid.mem || g_vid.n++ % static_cast<uint64_t>(g_vid.every)) return;
+    ID3D11Texture2D* bb = nullptr; ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
+    if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) || !bb) return;
+    bb->GetDevice(&dev); dev->GetImmediateContext(&ctx);
+    D3D11_TEXTURE2D_DESC d; bb->GetDesc(&d);
+    if (d.SampleDesc.Count == 1) {
+        if (d.Width != g_vid.w || d.Height != g_vid.h || d.Format != g_vid.fmt) {
+            vid_textures_drop();
+            D3D11_TEXTURE2D_DESC t = d; t.Usage = D3D11_USAGE_STAGING; t.BindFlags = 0; t.CPUAccessFlags = D3D11_CPU_ACCESS_READ; t.MiscFlags = 0; t.MipLevels = 1; t.ArraySize = 1;
+            bool ok = true; for (auto*& x : g_vid.st) ok = ok && SUCCEEDED(dev->CreateTexture2D(&t, nullptr, &x));
+            if (ok) { g_vid.w = d.Width; g_vid.h = d.Height; g_vid.fmt = d.Format; } else vid_textures_drop();
+        }
+        if (g_vid.w) {
+            const int k = g_vid.next; D3D11_MAPPED_SUBRESOURCE m;   // the oldest copy first
+            if (g_vid.full[k] && SUCCEEDED(ctx->Map(g_vid.st[k], 0, D3D11_MAP_READ, 0, &m))) { vid_write(static_cast<unsigned char*>(m.pData), m.RowPitch, g_vid.frame[k]); ctx->Unmap(g_vid.st[k], 0); }
+            ctx->CopyResource(g_vid.st[k], bb); g_vid.full[k] = true; g_vid.frame[k] = *reinterpret_cast<const uint32_t*>(g_base + 0x94E098);
+            g_vid.next = (k + 1) % 3;
+        }
+    }
+    ctx->Release(); dev->Release(); bb->Release();
+}
+std::string vid_start(const std::string& path, int every, int width) {
+    std::lock_guard<std::mutex> g(g_vid_mu);
+    if (g_vid.mem) UnmapViewOfFile(g_vid.mem);
+    if (g_vid.map) CloseHandle(g_vid.map);
+    if (g_vid.file != INVALID_HANDLE_VALUE) CloseHandle(g_vid.file);
+    g_vid.mem = nullptr; g_vid.map = nullptr; g_vid.file = INVALID_HANDLE_VALUE;
+    if (path.empty()) return "off";
+    g_vid.every = std::clamp(every, 1, 60); g_vid.width = std::clamp(width, 160, 1280);
+    const DWORD size = static_cast<DWORD>(sizeof(VidHead) + 2 * kVidMax);
+    g_vid.file = CreateFileW(std::wstring(path.begin(), path.end()).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (g_vid.file == INVALID_HANDLE_VALUE) return "the file could not be opened";
+    g_vid.map = CreateFileMappingW(g_vid.file, nullptr, PAGE_READWRITE, 0, size, nullptr);
+    if (g_vid.map) g_vid.mem = static_cast<unsigned char*>(MapViewOfFile(g_vid.map, FILE_MAP_ALL_ACCESS, 0, 0, size));
+    if (!g_vid.mem) return "the file could not be mapped";
+    auto* H = reinterpret_cast<VidHead*>(g_vid.mem); H->seq = 0; H->magic = 0x3156534D;   // 'MSV1'
+    return "ok";
+}
+
 HRESULT WINAPI hooked_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     g_presents.fetch_add(1, std::memory_order_relaxed);
     g_present_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
     if (g_shot_state.load() == 1) capture(sc);
+    vid_present(sc);
     return g_present_hook.call<HRESULT>(sc, sync, flags);
 }
 
@@ -452,6 +525,10 @@ std::string init(coopbridge::Server& s, unsigned char* base, const std::vector<s
         if (st == 1) throw coopbridge::Error(-32001, "no frame presented within 3 s");
         if (st == 3) throw coopbridge::Error(-32000, res);
         Value v = Value::object(); v.set("info", res); return v;
+    }, false);
+
+    s.Register("game.video", [](const Value& p) {
+        Value v = Value::object(); v.set("info", vid_start(p.get("path").asString(""), static_cast<int>(p.get("every").asNumber(2)), static_cast<int>(p.get("width").asNumber(960)))); return v;
     }, false);
 
     s.Register("pad.press", [](const Value& p) {

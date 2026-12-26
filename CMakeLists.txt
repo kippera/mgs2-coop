@@ -35,4 +35,9 @@ option(MGS2COOP_STABLE "Build a stable release (no test-only chat commands)" OFF
 if(MGS2COOP_STABLE)
   target_compile_definitions(mgs2coop PRIVATE MGS2COOP_STABLE)
 endif()
+# The cutscene editor's build (local tool): plays any scene from its file for the editor.
+option(MGS2COOP_STUDIO "Build with the cutscene editor's side" OFF)
+if(MGS2COOP_STUDIO)
+  target_compile_definitions(mgs2coop PRIVATE MGS2COOP_STUDIO)
+endif()
 target_link_options(mgs2coop PRIVATE -static -static-libgcc -static-libstdc++)

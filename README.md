@@ -52,13 +52,18 @@ items and cutscenes play out identically on both PCs.
 
 The host's game listens on **UDP port 47011**.
 
-- **Same network:** the guest joins the host's local IP (e.g. `192.168.x.x`).
+- **Join code:** the host's lobby shows a code like `K7QM-3XRA-9PLD`. It holds the host's address and
+  port, so the guest needs nothing else. The page also shows the address itself, which works just as
+  well.
 - **Over the internet, with UPnP (automatic):** when the host picks HOST GAME, the mod asks the
-  router to open UDP 47011 and shows the host's **public IP** on the co-op panel. Give that address
-  to your friend. Only the host does this.
+  router to open UDP 47011, and the code is then for the host's **public IP**. Only the host does this.
+- **Same network or VPN:** on the CODE line, left / right picks another of the host's addresses, and
+  the line on the right says where that code works. A friend in the same house needs the one that says
+  IN YOUR NETWORK.
+- The code is not a password: whoever has it can work out the address. Send it to your friend only.
 - **If UPnP fails** (the panel says so, or warns about CGNAT): forward UDP 47011 to the host's PC in
-  the router, **or** both players use a VPN such as **Tailscale** or ZeroTier and the guest joins the
-  host's VPN address (no port forwarding needed).
+  the router and give your friend your public IP, **or** both players use a VPN such as **Tailscale**
+  or ZeroTier and the guest joins with the code or address for that (no port forwarding needed).
 - Both players need the same game language/region and the same confirm-button setting.
 
 ## Playing
@@ -67,8 +72,8 @@ Both players start the game and wait on the main menu.
 
 | Who | Steps |
 |---|---|
-| Host | Press **F8** (or **Select**) → MODE: **HOST** → **HOST GAME** |
-| Guest | Press **F8** (or **Select**) → MODE: **JOIN** → type the host's IP → **JOIN GAME** (Steam Deck: Steam + X opens the keyboard) |
+| Host | Pick **MULTIPLAYER** on the title menu (or press **F8** / **Select**) → **HOST GAME** → confirm on the **CODE** line copies it: send it to your friend |
+| Guest | **MULTIPLAYER** → **JOIN GAME** → **PASTE CODE** (or **Ctrl + V**, or press Enter and type the code or the host's IP) → **CONNECT** (Steam Deck: Steam + X opens the keyboard) |
 | Both | **NAME** row: Enter, type a name, Enter. It shows on your life bar and in chat |
 | Guest | **P2 LOOK** row: pick one of 63 looks (soldiers, Snake, Solidus, Olga, Otacon, Fatman, Vamp, civilians...) or RANDOM |
 | Host | **P1 LOOK** row: the same looks for player 1, or AREA DEFAULT (the game's own Snake / Raiden) |
@@ -89,7 +94,7 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 | Open / close the co-op panel (main menu) | **F8** or **Select** |
 | Move in the panel / lists | Arrows or d-pad (one step per press, hold to repeat) |
 | Pick / back | Enter or confirm / Esc or cancel |
-| Edit IP, port or name | Type; **Backspace** deletes |
+| Edit code, IP, port or name | Type (code and name: Enter first); **Backspace** deletes |
 | Change player 2's look in game (player 2 only) | Hold **Select** + press **R1**, then d-pad and confirm |
 | Change look by chat | `/LOOK` opens the list; `/LOOK sol` picks by label or name. Player 1 (host) uses this too: player 1's new look shows from the next area, CONTINUE or reload (`/LOOK area` goes back to the game's own) |
 | Text chat | **T** (or the key shown when you first press it), **Enter** sends, **Esc** cancels. Up to 160 characters, wrapped over up to 4 lines, with a black outline. Works in cutscenes too; typing there skips nothing |
@@ -98,7 +103,7 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
 | Session stats | `/STATS` in chat (again to hide), `/STATS ALL` for both screens |
 | While you are down | You see your partner's screen; **R1** switches to your own view and back |
 | Revive your partner | Stand next to them and **hold Triangle** (about 2.5 s) |
-| Drop a ration or ammo for your partner | Open the item menu (rations) or the weapon menu (SOCOM, RGB6, AKS-74u, M4), highlight it and press **Triangle**; it drops when the menu closes (the line under EQUIP says how much) |
+| Share supplies with your partner | Open the item menu (rations, bandages, medicine, pentazemin) or the weapon menu (ammo for any gun, grenades, claymores, C4, books), highlight it and press **Triangle**; it drops when the menu closes (the line under EQUIP says how much) |
 | Stop a stuck "WAITING FOR..." screen | **F8** (keyboard) after 5 s, then rejoin |
 | Rejoin after a drop / reload the host's save on both | **F8** or **L1 + R1 + Select** |
 | Play a sound effect on both games | `/sound 53` (hex id) in chat |
@@ -126,8 +131,9 @@ The panel remembers mode, IP, port, name and look for next time (`plugins/mgs2co
   with a quarter of their life, even from inside a cardboard box. Guards and bosses leave a downed player alone; each hit taken while
   down costs 10 s. Both players down, or the timer running out, is the normal game over. Falls,
   drowning and scripted deaths still kill at once.
-- **Share rations and ammo:** in the item menu (rations) or the weapon menu (SOCOM, RGB6, AKS-74u,
-  M4 ammo, grenades, chaff, stun grenades, empty magazines), highlight it and press Triangle. The menu shows "△ - DROP 12" under EQUIP / WEAPON when the
+- **Share supplies:** in the item menu (rations, bandages, medicine, pentazemin) or the weapon menu (ammo
+  for every gun, grenades, chaff, stun grenades, claymores, C4, books, empty magazines), highlight it and
+  press Triangle. Guns and gear need no sharing: when one of you finds them, both have them. The menu shows "△ - DROP 12" under EQUIP / WEAPON when the
   highlighted entry can be dropped. It drops when the menu closes: one ration, or a clip; with less than
   a clip left, half of what is left, rounded down. You can't take your own drop back until you have
   walked a step away.
