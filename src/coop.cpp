@@ -143,6 +143,9 @@ constexpr Global kPlayerGlobals[] = {
     // and its die cleared P1's pointer. The fuel max [0x17DF7E0] stays shared (written only by the
     // stage reset 0x576360 and 0x4B97C8).
     {0x16E8950, 8}, {0x17DF7E2, 2}, {0x16E9990, 0x10},
+    // The zoom kick of a PSG1 shot (set 0x57AFB0, cleared 0x57AFC0; the zoom step reads it at 0x57AAC8 in place of
+    // its own zoom while it is not 0). Shared, one player's shot also kicked the other's scope (2026-12-27).
+    {0x16E9BA0, 4},
     // Stinger (see "Stinger per player"): the lock target [0x17DF6D0] (written by the lock-on HUD
     // 0x49FEDA, 0x4A1A38, 0x4A201A, 0x4A2567, 0x4A284F, 0x4A28A2, 0x4A3325 and cleared by the stage reset
     // 0x5763BD; read by the HUD (0x49FEB6..0x4A335E), the missile 0x4A89EF / 0x4A8C33 / 0x4AA44E and the
@@ -150,8 +153,8 @@ constexpr Global kPlayerGlobals[] = {
     // missile spawn gate / count [0x16E83F0] / [0x16E83F4] (set 0x4AB34C / 0x4AB33B, cleared 0x4A9C30
     // and by the missile's die 0x4A9FCA..0x4A9FEA). Shared, the two HUDs overwrote and reset each other's
     // lock, P2's shot was dropped while P1's missile flew and P2's missile homed on P1's lock. The
-    // missile position [0x16E99A0] (written by both missiles, 0x4A8EA6 / 0x4AA93F) stays shared.
-    {0x17DF6D0, 8}, {0x16E83F0, 8},
+    // missile position [0x16E99A0] (written by both missiles, 0x4A8EA6 / 0x4AA93F) is per player too: see RayMissile.
+    {0x17DF6D0, 8}, {0x16E83F0, 8}, {0x16E99A0, 0x10},
     // State audit (2026-12-09). Life deltas: 0x541010 applies and clears +0x0 (lethal) / +0x4 (non-
     // lethal) early in the update (0x521083); the bleed drip (0x522E37), cigarette drain (0x522CFC) and
     // low-life regen (0x522DB9) add to them later, so shared, each player's bleeding hit the other
@@ -243,6 +246,13 @@ constexpr Global kPlayerGlobals[] = {
     // +0x60. Shared, two players walking at once took each other's target and end proc (see "P2 comes in
     // through the door"). The handler node 0x16E9140..0x16E915F (list [0x17DF778]) stays shared.
     {0x16E9160, 0x80},
+    // Climbing onto waist-high surfaces (see p2ledge at self_fn_ok): what the script's setup 0x543210 leaves (motions
+    // 0x16E9220..33, zone -t 0x16E9234, -p / -f 0x16E9238 / 3C, on 0x16E9240, -d 0x16E9244, height and tolerance -c
+    // 0x16E9248 / 4C), touched by the climb code 0x542370..0x543320 only. The node 0x16E9210 stays shared.
+    {0x16E9220, 0x30},
+    // The fall message (code 0x10, 0x5508C0): motions, height, end proc and flags of the fall action 0x5506A0 / 0x550430
+    // (0x5502F1..0x550A33 only). Shared, two players falling at once took each other's. The node 0x16E94A0 stays shared.
+    {0x16E94B0, 0x1C},
 };
 
 HMODULE g_self = nullptr;
@@ -478,7 +488,13 @@ void inv_read_flags() {
 }
 bool inv_consumable(int id) { return id == 1 || id == 3 || id == 4 || id == 5 || id == 33 || id == 34; }
 bool inv_gear(const InvSet& s, int id) { return s.weapon || (id >= 1 && !inv_consumable(id)); }
-bool inv_owned(const InvSet& s, int16_t x) { return s.weapon ? x != -1 : x > 0; }
+// A single weapon (D.MIC, coolant, blade: flag 0x8000 without 0x4000) is had only with a count above 0, as in the game's own check (0x1E5103):
+// a scene that lends the other D.MIC (weapon 20) takes it back with a subtract, which leaves 0, not -1. Read as owned, that gave P2 a real one
+// beside his own (2026-12-27: two D.MICs). The resync at P2's next build takes such a one away again.
+bool inv_owned(const InvSet& s, int id, int16_t x) {
+    if (s.weapon && id > 0 && id < 22 && (g_weapon_flags[id] & 0xC000) == 0x8000) return x > 0;
+    return s.weapon ? x != -1 : x > 0;
+}
 int16_t inv_gain_count(const InvSet& s, int id, int16_t c) {
     if (s.weapon) return (g_weapon_flags[id] & 0x4000) ? c : (g_weapon_flags[id] & 0x8000) ? int16_t(1) : int16_t(0);
     return (g_item_flags[id] & 0x8000) ? int16_t(1) : c;
@@ -515,14 +531,14 @@ void inv_mirror(const unsigned char* cur, int16_t* prev, unsigned char* other, c
             int16_t c, ot; std::memcpy(&c, cur + o, 2); std::memcpy(&ot, other + o, 2);
             int16_t pv = prev[o / 2];
             if (!s.weapon && id == 18) {   // security card: the level
-                if (inv_owned(s, c) && c > pv && c > ot) { std::memcpy(other + o, &c, 2); if (g_inv_logs++ < 200) logf("inventory: %s gets gear card level %d (%s's set)", dir, c, s.snake ? "Snake" : "Raiden"); continue; }
-            } else if (!inv_owned(s, pv) && inv_owned(s, c) && !inv_owned(s, ot) && !inv_attached(other, inv_attach_bit(s.weapon, id))) {
+                if (inv_owned(s, id, c) && c > pv && c > ot) { std::memcpy(other + o, &c, 2); if (g_inv_logs++ < 200) logf("inventory: %s gets gear card level %d (%s's set)", dir, c, s.snake ? "Snake" : "Raiden"); continue; }
+            } else if (!inv_owned(s, id, pv) && inv_owned(s, id, c) && !inv_owned(s, id, ot) && !inv_attached(other, inv_attach_bit(s.weapon, id))) {
                 int16_t n = inv_gain_count(s, id, c);
                 std::memcpy(other + o, &n, 2);
                 if (g_inv_logs++ < 200) logf("inventory: %s gets gear %s %d (%s's set, count %d)", dir, inv_kind(s), id, s.snake ? "Snake" : "Raiden", n);
                 continue;
             }
-            if (loss && inv_owned(s, pv) && !inv_owned(s, c) && inv_owned(s, ot) && !inv_attached(cur, inv_attach_bit(s.weapon, id))) {
+            if (loss && inv_owned(s, id, pv) && !inv_owned(s, id, c) && inv_owned(s, id, ot) && !inv_attached(cur, inv_attach_bit(s.weapon, id))) {
                 int16_t n = s.weapon ? -1 : 0;
                 std::memcpy(other + o, &n, 2);
                 bool uneq = inv_unequip_p2(s, id);
@@ -538,7 +554,7 @@ void inv_resync_p2(const unsigned char* live) {
             if (!inv_gear(s, id)) continue;
             uint32_t o = s.off + id * 2;
             int16_t c1, c2; std::memcpy(&c1, live + o, 2); std::memcpy(&c2, g_p2_saved.block + o, 2);
-            bool o1 = inv_owned(s, c1), o2 = inv_owned(s, c2);
+            bool o1 = inv_owned(s, id, c1), o2 = inv_owned(s, id, c2);
             int16_t n = c2;
             const uint32_t ab = inv_attach_bit(s.weapon, id);
             if (o1 && !o2) { if (!inv_attached(g_p2_saved.block, ab)) { n = (!s.weapon && id == 18) ? c1 : inv_gain_count(s, id, c1); ++add; } }
@@ -2287,15 +2303,18 @@ void boss_extra_xchg(uint32_t m);
 // (0x55C3F7..0x55C418), so a dry P2 switched off P1's underwater camera one tick after each switch-on
 // (0x55F8C0, only on an action's first tick). Now P2 has its slot-1 twin there, and its own swim statics.
 // Shared on purpose: the nodes 0x16E9760..0x16E979F, the stage's values 0x16E97A8..B4 / 0x16E97C0 /
-// 0x16E9840..4F / 0x97FC50..97, the bubble actor 0x16E9868, the words 0x17DF820..0x17DF837 the partner
-// actor (0x563B40) reads.
+// 0x97FC50..97, the bubble actor 0x16E9868.
+// The words 0x17DF820..0x17DF837 are the swimmer's word to the partner he carries (Emma, 0x563B40, update 0x561340): her air and,
+// at 0x17DF830, the motion she plays. She is P1's. Shared, P2's strokes gave her theirs: P1 climbed out of w31f with her while P2 swam,
+// her motion at the top (0xE, its end 7E0CB3 gives P1 his pads back) was replaced and P1 stood locked for good (owner, 2026-12-28).
 constexpr uint32_t kSwimCamId = 0xD16C76, kSwimCamPtr = 0x17DF810;
 constexpr struct { uint32_t rva, size; } kSwimState[] = {
     {0x16E97B8, 8},      // posture, flags
     {0x16E97C4, 0x7C},   // camera smoothing, angles, distance, zoom, stick state, neck vectors
+    {0x16E9840, 0x10},   // the climbs' script procs (chara-call 5282A9, set just before each climb): P1's unlock P1's pads
     {0x16E9850, 0x10}, {0x16E9870, 0x14},   // mouth position; stick tick, wall angle / tick, roll
     {0x97FCA0, 0x40},    // wall push
-    {0x17DF80C, 4}, {0x17DF818, 8}};   // stroke count; look-at override
+    {0x17DF80C, 4}, {0x17DF818, 0x20}};   // stroke count; look-at override, the words to the partner
 constexpr size_t kSwimBytes = [] { size_t n = 0; for (auto& r : kSwimState) n += r.size; return n; }();
 bool g_p2_swim = true;            // sim setting "p2swim"
 bool g_swim_in = false;           // P2's swim state is live (between swim_in and swim_out)
@@ -2384,6 +2403,7 @@ void hooked_deathnode(unsigned char* n, void* act, void* pred) {
             }
     g_deathnode_hook.call<void>(n, act, pred);
 }
+const char* area_script(const char* area) { return std::strcmp(area, "w31f") ? area : "w31c"; }   // the area whose script and map this one uses
 bool swim_hooked() {
     for (auto& h : g_swimslot_mid) if (!h) return false;
     return g_swimeye_mid[0] && g_swimeye_mid[1] && g_deathnode_hook;
@@ -2403,6 +2423,41 @@ uint64_t swim_spawn_status(uint64_t st) {
     logf("p2swim: P2 built while P1 swims: starts dry");
     return st & ~(1ull << 45);
 }
+// ... but Shell 2's water has no sink value ([0x97FC58] -1: one gets in by the steps, or an area's script starts the player
+// swimming: `mesg <player> 0B 1AF440` after a scene in w31b, `0B BAF43D` in w31c, to P1 only). P2 walked on the bottom
+// after the scene (owner, 2026-12-28). A P2 built while P1 swims, or rebuilt while he swam himself (a look change), gets the
+// same message once he is below the water; an area whose own sink test takes him first is left to it. Simulation state.
+struct { int left = 0, under = 0, sent = 0; bool flat = false; } g_swim_start;
+constexpr int kSwimStartTicks = 180, kSwimStartUnder = 4, kSwimStartGap = 12;
+void swim_start_arm(bool rebuilt) {   // before p2_spawn, P1's globals live
+    g_swim_start = {};
+    if (!g_p2_swim) return;
+    uint64_t was = 0;
+    if (rebuilt) if (auto* q = p2_saved_global(0x1552098)) std::memcpy(&was, q, 8);
+    const bool own = was >> 45 & 1, p1 = at<uint64_t>(0x1552098) >> 45 & 1;
+    if (!own && !p1) return;
+    int posture = at<int>(0x16E97B8);
+    if (own) std::memcpy(&posture, g_swim_p2, 4);
+    g_swim_start.left = kSwimStartTicks; g_swim_start.flat = posture == 2;   // 2: lying in the water (0x558340), else upright (0x55C770)
+}
+void swim_start_tick() {   // once per tick, after P2's spawn placement (p2_guard_tick)
+    void pool_send(int32_t*, int); bool p2_dying(); extern uint32_t g_p2_ctrl_name;
+    auto& s = g_swim_start;
+    if (s.left <= 0) return;
+    --s.left;
+    uint64_t st = 0; auto* q = p2_saved_global(0x1552098);
+    if (!g_p2 || !q || !g_p2_ctrl_name || p2_dying() || !at<unsigned char*>(kSwimCamPtr) || swim_find(0) != at<unsigned char*>(kSwimCamPtr)) { s.under = 0; return; }
+    std::memcpy(&st, q, 8);
+    const float* p = reinterpret_cast<const float*>(g_p2 + 0x60);
+    if (st >> 45 & 1) { logf("p2swim: P2 swims (tick %u, %.0f %.0f %.0f, %d messages)", g_ls_T, p[0], p[1], p[2], s.sent); s.left = 0; return; }
+    if ((st & 0xA002) || !(p[1] < at<float>(0x17B497C))) { s.under = 0; return; }   // climbing, dying, held (the sink's entry too), or not in the water
+    if (++s.under < kSwimStartUnder) return;
+    if (s.sent >= 3) { logf("p2swim: P2 does NOT swim after %d messages (status %016llX, tick %u)", s.sent, static_cast<unsigned long long>(st), g_ls_T); s.left = 0; return; }
+    s.under = kSwimStartUnder - kSwimStartGap; ++s.sent;
+    int32_t w[4] = {0xB, s.flat ? 0xBAF43D : 0x1AF440, 0, -1};   // -1: keeps his facing
+    pool_send(w, 4);
+    logf("p2swim: P2 is under water and dry: starts swimming (%s) at %.0f %.0f %.0f, water %.0f, tick %u", s.flat ? "lying" : "upright", p[0], p[1], p[2], at<float>(0x17B497C), g_ls_T);
+}
 // session stats (see "session stats"): the hooks into the rest of the file
 extern bool g_stats; extern int g_st_who;
 void st_take(int who); void st_bullet(unsigned char* bullet, int who); void st_friendly(unsigned char* atk, unsigned char* w); void st_drop(int who);
@@ -2421,12 +2476,25 @@ void bl_xchg() {
     size_t o = 0;
     for (auto& r : kBlMine) { std::swap_ranges(g_base + r.rva, g_base + r.rva + r.len, g_bl_p2 + o); o += r.len; }
 }
+// The story's own blade (w43a on, from Snake's sword on): the same per-player part, exchanged from P2's spawn to his die. With it shared, P2's
+// update put a sword away because P1's was drawn, and the sheath it hung on P2's body (0x51A670 -> 0x4C3AE0, [0x16E8D00]) died with P1's
+// globals: it stayed in the list of P2's body and the shadow pass read freed memory (0x93C01, 2026-12-29: P2 built with P1's sword out,
+// his own weapon none).
+bool g_bl_story = false;                            // changes only outside every swap
+void bl_story_begin() {   // P2's spawn, before his constructor, on the same tick on both copies
+    g_bl_story = !g_bl_on && at<int>(0x16E8F9C) == 1;
+    if (!g_bl_story) return;
+    std::memset(g_bl_p2, 0, sizeof g_bl_p2);         // as the plugin's start leaves them (0x519D30): not drawn, no sheath
+    const int32_t none = -1; std::memcpy(g_bl_p2 + 0x0C + 0x60 + 0x1C, &none, 4);   // [0x16E8F8C]
+    logf("P2 spawn: the sword plugin runs: P2 has a sword state of his own (P1: drawn %d, sheath %p)", at<int>(0x16E8CF0), at<void*>(0x16E8D00));
+}
+void p2_adopt_one(unsigned char* a, uint32_t off);
 void bl_after_update(int k);   // at the end of player k's own update, his globals live
 void bl_end();
 int bl_attack(const unsigned char* t, const unsigned char* w, int who);   // whose: 0 no blade attack of his, 1 the blade, 2 the blade's kick
 void swap_in() {
     st_take(0);   // what the shared counters gained up to here is P1's
-    if (g_bl_on) bl_xchg();
+    if (g_bl_on || g_bl_story) bl_xchg();
     if (g_boss_x) boss_extra_xchg(g_boss_xmask);
     if (g_guard_x) { guard_view_xchg(g_guard_x_full); if (g_guard_nested++ < 5) logf("guards: swap inside a guard update (tick %u)", g_ls_T); }
     if (g_missile_x) missile_view_xchg();
@@ -2435,7 +2503,7 @@ void swap_in() {
 }
 void swap_out() {
     st_take(1);   // session stats
-    if (g_bl_on) bl_xchg();
+    if (g_bl_on || g_bl_story) bl_xchg();
     swim_out();   // p2swim
     save_globals(g_p2_saved); load_globals(g_p1_saved); if (!g_xglobals.empty()) { x_save(g_x_p2); x_load(g_x_p1); } hb_out(); g_p2_swapped = false;
     if (g_missile_x) missile_view_xchg();
@@ -2990,6 +3058,20 @@ void fc_load_align() {
     at<uint32_t>(0x17DBC78) = g_fc_load == 2 ? (v & ~1u) + (g_ls_role == 2 ? 1 : 0) : n;
     logf("fcload: frame counter %u -> %u while the area is built (last lockstep tick's %u)", v, at<uint32_t>(0x17DBC78), g_fc_last);
 }
+// ---- P1 before tick 0 (same shared setting as olgaseed) ----
+// P1 is built and updated a time or two before the epoch's tick 0, when the guest takes the host's effect RNG [0x98AE08]. What
+// P1 draws from it there was each copy's own. Rifle held at the shoulder: 0x51EB80 starts the stance (motion 0xD0..0xD2) at a random
+// point of its sway (0x51EBCC), and above difficulty 10 that sway pulls the look yaw work+0xD22 from the 33rd tick on
+// (0x51EE9B). The Vamp sniping fight (w32b) starts P1 in that stance: "GAMEPLAY DIFFERS (P1)" at tick 32 (owner, 2026-12-28).
+// So P1's constructor and its updates outside a lockstep tick draw from a value both copies work out alike: session
+// nonce, epoch + 1, and the count since the constructor. This copy's own value is put back after.
+uint32_t p1_seed_in(bool ctor, bool* seeded);
+struct P1PreSeed {
+    uint32_t saved = 0; bool on = false;
+    P1PreSeed(bool use, bool ctor) { if (use) saved = p1_seed_in(ctor, &on); }
+    ~P1PreSeed() { if (on) at<uint32_t>(0x98AE08) = saved; }
+};
+void p1_pose_log(unsigned char* w);
 unsigned char* hooked_player_ctor(uint32_t name, uint32_t where) {
     if (!g_spawning) {
         fc_load_align();
@@ -3017,7 +3099,8 @@ unsigned char* hooked_player_ctor(uint32_t name, uint32_t where) {
         auto before = group_snapshot();
         auto actors0 = m_at ? all_actors() : std::vector<unsigned char*>{};
         code_patches_apply(ninja, true);
-        auto* w = g_ctor_hook.call<unsigned char*>(name, where);
+        unsigned char* w;
+        { P1PreSeed ps(true, true); w = g_ctor_hook.call<unsigned char*>(name, where); }
         code_patches_apply(ninja, false);
         if (m_at && w) p1_extras_build(w, g_p1_look_label, actors0);
         if (mag_skip) { snamag_skip_end(); logf("P1 look %s: Snake's magazine pouches skipped -> work+0x1420 %p", g_p1_look_label.c_str(), w ? *reinterpret_cast<void**>(w + 0x1420) : nullptr); }
@@ -3072,7 +3155,7 @@ int g_desync_show = 10;          // config "desyncshow N": OUT OF SYNC shows onc
                                  // (since the per-part digest: a gameplay stretch; voice / audio / minor ones use desyncquiet)
 int g_desync_quiet = 1800;       // config "desyncquiet N": a voice / audio / minor stretch (no gameplay part differs) shows its dim line once it lasts N ticks (0: never); display only, per copy
 int g_read_wait = 1;             // sim setting "readwait": 0 off, 1 the codec's read waits and a stream's first fill block until the read is done, 2 log only (see hooked_readwait)
-bool g_cam_twin = false;         // config "camtwin 1": slot-1 copies of the zone cameras, switched by P2's zone checks
+bool g_cam_twin = true;          // config "camtwin 0|1": slot-1 copies of the zone cameras, switched by P2's zone checks
 bool g_p2_updating = false;     // true while P2's update runs (globals swapped to P2)
 // Each player's own menu locks (menuown 1, default on; sim setting). The player code closes the weapon menu (bit 0)
 // and the item menu (bit 1) through one shared word, [0x1540050], while its player swims, climbs a ladder, hangs from a
@@ -3108,11 +3191,13 @@ uint32_t g_p2_ctrl_name = 0;         // P2's own control name ([g_p2+0xB0]) at t
 bool self_helper_update(unsigned char* actor, void (*fn)(unsigned char*));   // true: a self helper, run here
 void self_helper_died(unsigned char* actor);
 void self_p2_removed();
+bool rail_press_timer(uint32_t h);
 bool pole_alias_drop(void* target);   // p2pole: P2's pole-slide run drops its alias-table edits (see "P2 slides down the poles")
 extern bool g_p2_ckpt_pending;
 void lift_before_p2(); void lift_after_p2(unsigned char* p1w); void lift_use_reset();   // p2lift: P2 calls the elevator and uses its floor panel (see there)
 bool lift_p2_cam(const unsigned char* src); bool lift_drop_cam(const void* fn);
 void trap_relay_run(unsigned char* p1w);   // runs trap entries P2 set off, as P1 (see hooked_traprun)
+void locker_after_p2();   // see "P2 at the lockers of Emma's room"
 void exit_gate_after_p1(unsigned char* p1w);   // area exits that wait for both players (see hooked_traprun)
 bool walkin_busy();                               // p2door: P2 is on its walk-in (see "P2 comes in through the door")
 void hatch_before_p2_update();                    // p2hatch: the hatch record before P2's update (see "P2 opens the hatches")
@@ -3266,6 +3351,7 @@ void hooked_player_update(unsigned char* actor) {
         g_update_hook.call<void>(actor);
         g_p2_updating = false;
         if (g_bl_on) bl_after_update(1);
+        else if (g_bl_story) p2_adopt_one(at<unsigned char*>(0x16E8D00), 0xD00);   // his sheathed sword runs and dies with his globals
         cold_watch(1);                 // diag (logs only): P2's sneeze starts
         if (sh) sh_collect(g_sh_p2);   // diag
         p2_adopt_equipment(actor);
@@ -3284,6 +3370,7 @@ void hooked_player_update(unsigned char* actor) {
         *reinterpret_cast<uint32_t*>(actor + 0x190) = p2_name;
         lift_after_p2(at<unsigned char*>(kPlayerWorkRva));
         p2_goggles_tick();   // divemask: before the trap relay, which may take P2 away
+        locker_after_p2();
         trap_relay_run(at<unsigned char*>(kPlayerWorkRva));
         ++g_p2_updates;
         if (g_spawn_diag_left > 0) { --g_spawn_diag_left; p2_spawn_diag_log(actor); }
@@ -3298,11 +3385,12 @@ void hooked_player_update(unsigned char* actor) {
     const uint32_t lock0 = at<uint32_t>(0x1540050) & 3u;   // menuown
     if (g_p1_prim_watch > 0 && actor && actor == g_p1_prims_actor) {   // P1's first updates (see P1's leftover drawables)
         auto before = group_snapshot();
-        { P1UpdScope pu(p1upd); g_update_hook.call<void>(actor); }
+        { P1UpdScope pu(p1upd); P1PreSeed ps(p1upd, false); g_update_hook.call<void>(actor); }
         size_t n0 = g_p1_prims.size();
         p1_prims_note(before);
         if (--g_p1_prim_watch == 0 || g_p1_prims.size() != n0) logf("P1 drawables: %zu so far", g_p1_prims.size());
-    } else { P1UpdScope pu(p1upd); g_update_hook.call<void>(actor); }
+    } else { P1UpdScope pu(p1upd); P1PreSeed ps(p1upd, false); g_update_hook.call<void>(actor); }
+    if (p1upd) p1_pose_log(actor);
     if (g_bl_on && p1upd) bl_after_update(0);
     if (p1upd) { const uint32_t w = at<uint32_t>(0x1540050) & 3u; g_menu_bits[0] = (g_menu_bits[0] & w) | (w & ~lock0); }   // menuown: P1's own locks
     if (sh) sh_collect(g_sh_p1);   // diag
@@ -3358,7 +3446,99 @@ unsigned char* p2_held_item_model() {
     if (upd != reinterpret_cast<uint64_t>(g_base + 0x4EDA20) && upd != reinterpret_cast<uint64_t>(g_base + 0x7172D0)) return nullptr;
     return *reinterpret_cast<unsigned char**>(it + 0x60);
 }
+bool p2_dying();
+// P2's Stinger, D.MICs and coolant (weapon updates 0x7151F0, 0x500A20): always used in first person, so the game hides the model in the body's
+// hand from view 0, its owner's; P2's owner looks through view 1. That model (Stinger +0x60; D.MIC and coolant +0xA0, the D.MIC's headphones
+// +0xE0) follows a joint matrix of the body (+0x40; the first-person one follows the hands'). P1's need nothing: view 1 shows them (seen 2026-12-27).
+template <class F> void p2_tools_words(F f) {   // the hide words of those models and of their parts (the D.MIC's and the coolant's parts have the bit too)
+    if (!g_p2) return;
+    auto* wp = *reinterpret_cast<unsigned char**>(g_p2 + 0xB98);
+    auto* body = *reinterpret_cast<unsigned char**>(g_p2 + 0x290);
+    if (!wp || !body) return;
+    auto o = g_p2h_orig.find(wp);
+    const uint64_t upd = o != g_p2h_orig.end() ? o->second : *reinterpret_cast<uint64_t*>(wp + 8);
+    const bool stinger = upd == reinterpret_cast<uint64_t>(g_base + 0x7151F0);
+    if (!stinger && upd != reinterpret_cast<uint64_t>(g_base + 0x500A20)) return;
+    const int joints = *reinterpret_cast<int16_t*>(body + 0x64);
+    for (uint32_t off : {0x60u, 0xA0u, 0xE0u}) {
+        if (stinger && off != 0x60u) break;
+        auto* m = *reinterpret_cast<unsigned char**>(wp + off);
+        if (!m) continue;
+        auto* par = *reinterpret_cast<unsigned char**>(m + 0x40);
+        if (par < body + 0x110 || par >= body + 0x110 + joints * 0x180) continue;
+        f(m + 0x58);
+        for (int i = 0, n = *reinterpret_cast<int16_t*>(m + 0x64); i < n && i < 64; ++i) f(m + 0x1D0 + i * 0x180);
+    }
+}
+// P2's sword (update 0x4C2AE0: models +0x60 .. +0x1A0, the sheathed one [0x16E8D00] on his back, the drawn one his weapon). In first person the
+// game takes it off the player's screen when his body has view 0's bit (0x4C2C22); P2's body has view 1's then, so the sheath stayed in front of
+// his own eyes (owner, 2026-12-29: with the Stinger, the RAY fight). f gets the hide words while P2's body is hidden from P2; the drawn blade
+// only when the game would hide it (0x4C2C43: the bits of its first-person stance).
+template <class F> void p2_sword_words(F f) {
+    if (!g_p2 || (!g_bl_on && !g_bl_story) || g_p2_swapped) return;
+    auto* body = *reinterpret_cast<unsigned char**>(g_p2 + 0x290);
+    if (!body || !(*reinterpret_cast<uint32_t*>(body + 0x58) & 0x2000u)) return;
+    unsigned char* own[2] = {nullptr, *reinterpret_cast<unsigned char**>(g_p2 + 0xB98)};
+    std::memcpy(&own[0], g_bl_p2 + 0x0C, 8);   // [0x16E8D00]
+    for (int k = 0; k < 2; ++k) {
+        auto* a = own[k];
+        if (!a) continue;
+        auto o = g_p2h_orig.find(a);
+        if ((o != g_p2h_orig.end() ? o->second : *reinterpret_cast<uint64_t*>(a + 8)) != reinterpret_cast<uint64_t>(g_base + 0x4C2AE0)) continue;
+        if (k == 1) { uint64_t st = 0; if (auto* q = p2_saved_global(0x15520A0)) std::memcpy(&st, q, 8); if (st & 0x8000000000000400ull) continue; }
+        static int logs = 0;
+        if (logs < 3) { ++logs; logf("sword: P2's %s %p off his own screen in first person", k ? "blade" : "sheathed sword", static_cast<void*>(a)); }
+        for (uint32_t off = 0x60; off <= 0x1A0; off += 0x40) if (auto* m = *reinterpret_cast<unsigned char**>(a + off)) f(m + 0x58);
+    }
+}
+// What P2 wears: the owner object (update 0x578A70) with the holsters and hip things (+0x68 .. +0x80, hide word +0x58, bits 0x1000 << view), the body
+// armor (+0x98) and the Tanker's piece (+0xA0; bits 0x100 << view). The game takes them off the player's screen when his body has view 0's bit
+// (0x5797F9, 0x579904, 0x579A80, 0x578EBB) and the area's Raiden in one skin (+0x30) has its own; P2's has view 1's, so P2 looked at the inside of
+// his own body armor (owner, 2026-12-29, the RAY fight). f(hide word, bit) while P2's body is hidden from P2.
+template <class F> void p2_worn_words(F f) {
+    if (!g_p2 || g_p2_swapped) return;
+    auto** holder = reinterpret_cast<unsigned char**>(g_p2 + 0x290);
+    if (!*holder || !(*reinterpret_cast<uint32_t*>(*holder + 0x58) & 0x2000u)) return;
+    if (holder[6] && !(*reinterpret_cast<uint32_t*>(holder[6] + 0x58) & 0x300u)) return;
+    for (auto& [o, upd] : g_p2h_orig) {
+        if (upd != reinterpret_cast<uint64_t>(g_base + 0x578A70) || *reinterpret_cast<unsigned char***>(o + 0x58) != holder) continue;
+        for (uint32_t off : {0x68u, 0x70u, 0x78u, 0x80u}) if (auto* m = *reinterpret_cast<unsigned char**>(o + off)) f(m + 0x58, 0x2000u);
+        for (uint32_t off : {0x98u, 0xA0u}) if (auto* m = *reinterpret_cast<unsigned char**>(o + off)) {
+            static bool told = false;
+            if (!told && off == 0x98u && !(*reinterpret_cast<uint32_t*>(m + 0x58) & 0x300u)) { told = true; logf("vest: P2's body armor off his own screen in first person"); }
+            f(m + 0x58, 0x200u);
+        }
+    }
+}
+// P1's view: the bit off for the draw only. (P2's own view gets view 1's bit instead, see the folds in render_inner: the body's D.MIC
+// was drawn there over P2's hand, 2026-12-27.)
+std::vector<std::pair<uint32_t*, uint32_t>> p2_tools_show() {
+    std::vector<std::pair<uint32_t*, uint32_t>> out;
+    if (!g_p2 || p2_dying()) return out;
+    auto* body = *reinterpret_cast<unsigned char**>(g_p2 + 0x290);
+    if (!body || (*reinterpret_cast<uint32_t*>(body + 0x58) & 0x1000u)) return out;   // P2 himself is hidden here (box, locker, stealth ...)
+    p2_tools_words([&](unsigned char* w) {
+        auto* f = reinterpret_cast<uint32_t*>(w);
+        if (*f & 0x1000u) { out.emplace_back(f, *f); *f &= ~0x1000u; }
+    });
+    return out;
+}
+// The Nikita / RGB6 (weapon update 0x4B89A0) and the claymore (0x712D50) have two models: +0x60 on the body, +0xA0 for first person. Their update
+// tests the body for the right player's view bit but then writes view 0's 0x1000 (0x4B8A7E.., 0x712E14..) for either player: P2's launcher left P1's
+// screen while P2 held R1, and P2's own view kept the body's one (owner, 2026-12-28). After P2's update both get the bits of P2's own view (view 1).
+void p2_launcher_hide(unsigned char* a, uint64_t orig) {
+    const bool place = orig == reinterpret_cast<uint64_t>(g_base + 0x712D50);
+    if ((!place && orig != reinterpret_cast<uint64_t>(g_base + 0x4B89A0)) || !g_p2 || a != *reinterpret_cast<unsigned char**>(g_p2 + 0xB98)) return;
+    if (place && *reinterpret_cast<int32_t*>(a + 0x104) > 0) return;   // just placed: both hidden by the game
+    auto *body = *reinterpret_cast<unsigned char**>(g_p2 + 0x290), *held = *reinterpret_cast<unsigned char**>(a + 0x60), *fp = *reinterpret_cast<unsigned char**>(a + 0xA0);
+    if (!body || !held || !fp) return;
+    const uint32_t b = *reinterpret_cast<uint32_t*>(body + 0x58) & 0x3000u;   // 0x2000: first person; 0x1000: hidden from P1 (a box, a locker ...)
+    auto set = [](unsigned char* m, uint32_t v) { auto& f = *reinterpret_cast<uint32_t*>(m + 0x58); f = (f & ~0x3000u) | v; };
+    set(held, b & 0x1000u ? 0x3000u : b);
+    set(fp, b & 0x2000u ? 0x1000u : 0x3000u);
+}
 void p2_visor_force(unsigned char* a, uint64_t orig) {
+    p2_launcher_hide(a, orig);
     p2_attach_hide(a, orig);
     if (!g_nin_visor_tanker || orig != reinterpret_cast<uint64_t>(g_base + 0x578FD0) || !tanker_now()) return;
     auto* open = reinterpret_cast<int32_t*>(a + 0x60); auto* close = reinterpret_cast<int32_t*>(a + 0x64);
@@ -3377,6 +3557,34 @@ struct WetRooms {
     }
     ~WetRooms() { if (on) at<uint32_t>(0x17B4940) = keep; }
 };
+// The Stinger's lock-on HUD (0x49FE70) puts each target on the screen through view block 0 (0x4A0D10 -> 0x89130, 0x4A11B0 the frame), and
+// picks and holds the lock from where it lands (0x4A0800): P1's camera, on both copies. So P2's boxes were where P1 would see the targets, and
+// his lock followed them (owner, 2026-12-29). While P2's runs, block 0 is built from the camera he looks through (slot 1's chosen, the same on
+// both copies: its object, not the director's eye, which may differ), the way his photos are judged. Simulation: it decides the lock.
+void photo_view(int who, unsigned char* cam);
+struct StgView {
+    bool on = false;
+    alignas(16) unsigned char block[0x530];
+    explicit StgView(uint64_t upd) {
+        if (!g_p2 || upd != reinterpret_cast<uint64_t>(g_base + 0x49FE70)) return;
+        auto* dir = at<unsigned char*>(0x1540C40);
+        auto* cam = dir ? *reinterpret_cast<unsigned char**>(dir + 0xBD0 + 0xBF0) : nullptr;
+        if (!cam) return;
+        unsigned char scale[0x10], side[0x10];
+        std::memcpy(block, g_base + 0x15522A0, sizeof block); std::memcpy(scale, g_base + 0xAA9F70, 0x10); std::memcpy(side, g_base + 0x15521E0, 0x10);
+        photo_view(1, cam);
+        std::memcpy(g_base + 0xAA9F70, scale, 0x10); std::memcpy(g_base + 0x15521E0, side, 0x10);
+        on = true;
+        static int logs = 0; static unsigned char* last = nullptr;
+        if (cam != last && logs < 20) {
+            ++logs; last = cam;
+            const float* c = reinterpret_cast<const float*>(cam);
+            logf("stinger: P2's lock-on HUD looks through P2's camera %p: eye %.0f %.0f %.0f target %.0f %.0f %.0f zoom %.2f, scale %.4f %.4f", static_cast<void*>(cam), c[0], c[1], c[2], c[4], c[5], c[6], c[8],
+                 at<float>(0x15522A0 + 0xC0), at<float>(0x15522A0 + 0xD4));
+        }
+    }
+    ~StgView() { if (on) std::memcpy(g_base + 0x15522A0, block, sizeof block); }
+};
 void p2h_thunk(unsigned char* actor) {
     auto it = g_p2h_orig.find(actor);
     if (it == g_p2h_orig.end()) return;
@@ -3391,7 +3599,7 @@ void p2h_thunk(unsigned char* actor) {
     prim_collect(pb);
     swap_in();
     g_p2h_active = true;
-    { WetRooms rooms(orig); fn(actor); }
+    { WetRooms rooms(orig); StgView view(orig); fn(actor); }
     // What P2's weapon / item makes in its own update (the PSG-1's scope HUD 0x4E7120 and the scope
     // overlay 0x70ED20, the goggles' screen filter 0x71D6E0 / 0x71D760) is adopted at once, before
     // its first update could run with P1's globals (it would make or show P1's scope overlay).
@@ -3571,6 +3779,13 @@ void hudslot_mid(SafetyHookContext& ctx) {
 // The Stinger (ctor 0x7158C0) takes the first-person camera [0x17DF6A0 + i*8] with i = [0x17DF7E8]
 // (0x715975), which reads 0 in P2's update: P2's Stinger kept P1's camera at +0x110. At 0x71597C
 // (mov rax,[rcx+rax*8]) the index becomes 1 for P2, as zoomcam_mid does.
+// The zoom step of a scope's camera (0x57A...; r14 the camera, +0xA4 its slot) takes the PSG1's kick [0x16E9BA0] at 0x57AAC8 when it is not 0. It
+// runs with the cameras, not in P2's pass: P2's camera takes P2's own value there (P1's shot kicked P2's scope, 2026-12-27).
+SafetyHookMid g_kick_mid;
+void kick_mid(SafetyHookContext& ctx) {   // at 0x57AAD0, xmm0 just loaded
+    if (g_p2_updating || g_p2h_active || !g_p2 || *reinterpret_cast<int32_t*>(ctx.r14 + 0xA4) != 1) return;
+    if (auto* v = p2_saved_global(0x16E9BA0)) std::memcpy(&ctx.xmm0.f32[0], v, 4);
+}
 SafetyHookMid g_stgcam_mid;
 void stgcam_mid(SafetyHookContext& ctx) { if (g_p2_updating || g_p2h_active) ctx.rax = 1; }
 // The Stinger's update 0x7151F0 tests the fire button in pad 0's held bits [0x167D714] (0x715388,
@@ -3590,7 +3805,7 @@ void stgpad_mid(SafetyHookContext& ctx) {
 // die 0x4A9F80 (0xA9460 at 0x4AB39D) and calls its init 0x4AA000 at 0x4AB3D2 (rcx = rbx = the missile):
 // a P2 missile is adopted there, before its init. A failed init destroys it at 0x4AB3E0 (its die then
 // runs through p2h_die_thunk, directly: P2's globals are live). Adopt tag 0x5000 (0x4000 is selftrap).
-// The missile position [0x16E99A0] stays shared (last writer wins), the HUD-off bit 0x8000 of
+// The missile position [0x16E99A0] is per player as well (RayMissile), the HUD-off bit 0x8000 of
 // [0x17B4974] too. INFERRED: enemy 0x5937A0 sees only P1's missile bit (0x593892 / 0x59392E).
 SafetyHookMid g_stgmsl_mid;
 uint64_t g_stg_adopts = 0;
@@ -4092,6 +4307,14 @@ void nik_chosen_mid(SafetyHookContext& c) {
     auto* dir = at<unsigned char*>(0x1540C40);
     if (dir && *reinterpret_cast<uint64_t*>(dir + 0xBD0 + 0xBF0)) c.rcx = 1;
 }
+// The missile's model starts hidden from its owner, whose camera sits in it: 0x4EB36E sets view 0's bit 0x1000 for either player, and only the
+// owner's bit is ever cleared, so P1 never saw P2's missile (owner, 2026-12-28). P2's gets view 1's. At the end (0x4EAD47) the model
+// is hidden from its owner only, for the 60 ticks the missile still lives: from both now.
+SafetyHookMid g_nik_born_mid, g_nik_end_mid;
+void nik_born_mid(SafetyHookContext& c) {   // 0x4EB375: rax = the model
+    if (nik_p2()) { auto& f = *reinterpret_cast<uint32_t*>(c.rax + 0x58); f = (f & ~0x1000u) | 0x2000u; }
+}
+void nik_end_mid(SafetyHookContext& c) { c.rax = 0x3000; }   // 0x4EAD47: or [rdx+0x58],eax
 // Room set calls skipped for P2's missile (each a 5-byte call; execution resumes after it).
 constexpr uint32_t kNikRoomCalls[] = {0x4EA087, 0x4EB163, 0x4EB171, 0x4EB182, 0x4EBBF4, 0x4EBC02, 0x4EBD04, 0x4EBD19, 0x4EBD2A};
 template <size_t I> void nik_skip_mid(SafetyHookContext& c) { if (nik_p2()) c.rip = reinterpret_cast<uintptr_t>(g_base + kNikRoomCalls[I] + 5); }
@@ -4183,7 +4406,7 @@ void collide_push(unsigned char* w, unsigned char* p1w) {
 // contact pending [w+0xAD8] & 0x80 (the reaction takes one contact a tick); not already in 0x5373F0)
 // and the mod's own: the vanilla bump branch (0x5278DF..0x52794B) puts the item (0x57C020 & 0x40 ->
 // 0x534530) and the weapon (0x57B2C0 & 0xC -> 0x534490) away and drops the held body or guard [w+0xA20],
-// so no player reacts while holding one [w+0xA20], and the one run into (role 2: it did nothing) does
+// so no player reacts while holding one [w+0xA20], nor while at a panel, a hatch ... ([w+0x1450] set), and the one run into (role 2: it did nothing) does
 // not react with a weapon or item out either; (not on the dummy pad (status bit 41), no load
 // [0x1540058], no scripted scene, P1's pad 0 not locked ([0x167D734] & 0x103), the bumpcool ticks
 // since its last mod bump, P2 built 120 updates ago, neither control hidden (+0x44 & 0x100), shared
@@ -4234,6 +4457,10 @@ const char* bump_gate(unsigned char* w, int k, unsigned char* ow, int role) {
     if (st & 0x301000001B680ULL) return "status";                                            // 0x540E3D
     if (*reinterpret_cast<uint32_t*>(w + 0x1418) != *reinterpret_cast<uint32_t*>(w + 0x1458)) return "motion set";   // 0x540E58
     if (*reinterpret_cast<uint64_t*>(w + 0xA20)) return "holding";                          // 0x527920 would drop it (covers 0x540E7D's held test)
+    // At something he uses (the elevator's floor panel, a hatch ...): [w+0x1450] is what puts the camera, the pad and the HUD back when a guard or a hit
+    // knocks him off it (0x540FC5, 0x540212). The mod's bump does not run it: P2, run into at the panel, kept its camera until the next area
+    // (owner, 2026-12-28). A partner does not knock anyone off it.
+    if (*reinterpret_cast<uint64_t*>(w + 0x1450)) return "using something";
     if (role == 2 && (bump_equip(w, 0xBC8) & 0xC)) return "weapon out";                    // 0x5278F3: would put the weapon away
     if (role == 2 && (bump_equip(w, 0xBA0) & 0x40)) return "item out";                     // 0x5278DF: would put the item away
     if (*reinterpret_cast<unsigned char*>(w + 0x878) & 1) return "hit";                     // 0x526FF0: the damage path first
@@ -5420,9 +5647,15 @@ void hooked_player_die(unsigned char* actor) {
         self_p2_removed();     // selftrap: P2's script values and callback go, its self helpers are removed
         p2_destroy_twins();
         p2_shadow_release(actor);
+        if (g_bl_on || g_bl_story)   // his sheathed sword goes before his body does: only the plugin's end would remove it
+            if (auto* sheath = at<unsigned char*>(0x16E8D00); sheath && g_p2h_orig.count(sheath)) {
+                reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8D40)(sheath);
+                at<uint64_t>(0x16E8D00) = 0;
+            }
         g_die_hook.call<void>(actor);
         g_p2h_active = false;
         swap_out();
+        g_bl_story = false;
         p2_persist_save();
         g_p2 = nullptr;
         p2_prims_purge();
@@ -6025,6 +6258,16 @@ Value p2_spawn(const Value& p) {
     const bool mag_skip = !mag_keep && snamag_skip_begin();
     apply(true);
     at<uint64_t>(0x16EA9F0) = 0;   // a BDU built by P2's constructor (0x52F3AB) makes its own mask view, not P1's (put back by load_globals)
+    // P2 is built from P1's block, with P1's weapon in hand. A scoped gun built there is not raised by the game (P2 had no scope) and its
+    // constructor sets the scope-off bit [0x17B4974] 0x100 (0x713B34; the Stinger 0x10) in P1's bits, so P1's scope went too, both until they
+    // equipped it again (Vamp's sniping fight starts with it out, 2026-12-29). P2 is built empty-handed and P2's own update equips the gun.
+    bl_story_begin();
+    int16_t scoped = 0;
+    if (auto* blk = state_block()) {
+        std::memcpy(&scoped, blk + 0x104, 2);
+        if (scoped == 4 || scoped == 7 || scoped == 19 || scoped == 13) { const int16_t none = 0; std::memcpy(blk + 0x104, &none, 2); } else scoped = 0;   // PSG1, STINGER, PSG1-T; the sword (bl_story_begin)
+    }
+    const uint32_t p1_hud_bits = at<uint32_t>(0x17B4974) & 0x3FF, p1_wp_bits = at<uint32_t>(0x17DF7D0) & kWeaponBitsPerPlayer;
     unsigned char* actor = nullptr;
     {
         GclStateGuard gcl;
@@ -6061,8 +6304,23 @@ Value p2_spawn(const Value& p) {
     FlushInstructionCache(GetCurrentProcess(), g_base + kIdxStoreRva, sizeof idx_store);
     VirtualProtect(g_base + kIdxStoreRva, sizeof idx_store, oldp, &oldp);
     at<uint64_t>(kGclArgCursorRva) = old_cursor;
+    if (scoped) if (auto* blk = state_block()) std::memcpy(blk + 0x104, &scoped, 2);   // (P2's own weapon comes with p2_persist_restore below)
+    if (g_bl_story) {   // P1's sword is out: its button handler and its block are his. With them an empty-handed P2 took the sword's stance (0x516C10), and a
+        // hit out of it left him on the sword's motions (work+0x1458) until he drew one: only an equipped sword sets the way back, work+0x1450 (owner, w61a)
+        const bool h = at<uint64_t>(0x17DF6D8) == reinterpret_cast<uint64_t>(g_base + 0x518C10), b = at<uint64_t>(0x17DF6E8) == reinterpret_cast<uint64_t>(g_base + 0x5198F0);
+        if (h) at<uint64_t>(0x17DF6D8) = 0;
+        if (b) at<uint64_t>(0x17DF6E8) = 0;
+        if (h || b) logf("P2 spawn: P1's sword handlers are not P2's (attack %d, block %d)", h ? 1 : 0, b ? 1 : 0);
+    }
     save_globals(g_p2_saved);
     load_globals(g_p1_saved);
+    {   // the bits P2's constructor set are not P1's
+        auto& hb = at<uint32_t>(0x17B4974); auto& wb = at<uint32_t>(0x17DF7D0);
+        const bool diff = (hb & 0x3FF) != p1_hud_bits || (wb & kWeaponBitsPerPlayer) != p1_wp_bits;
+        if (scoped || diff) logf("P2 spawn: built %s; P1's item bits %03X -> %03X, weapon bits %03X -> %03X", scoped ? "empty-handed (P1 holds a scoped gun or the sword: P2's own weapon comes in P2's update)" : "with P1's weapon",
+                                 hb & 0x3FF, p1_hud_bits, wb & kWeaponBitsPerPlayer, p1_wp_bits);
+        hb = (hb & ~0x3FFu) | p1_hud_bits; wb = (wb & ~kWeaponBitsPerPlayer) | p1_wp_bits;
+    }
     swim_reset();   // p2swim: P2's swim state starts the same on both copies
     if (auto* q = p2_saved_global(0x16E9950)) std::memset(q, 0, 0xC);   // P2 starts with no pending life changes
     bool boss_fresh = g_boss_fresh && boss_survival();
@@ -6075,6 +6333,28 @@ Value p2_spawn(const Value& p) {
         int16_t life; std::memcpy(&life, g_p2_saved.block + 0xFA, 2);
         if (life < 1) life = 1;
         *reinterpret_cast<int16_t*>(actor + 0x8D2) = life;
+    }
+    // The Solidus fight (w61a): the game takes everyone's gear at its start (0x747B0), then sets P1 up alone: full life with a new maximum (152
+    // for 75), the sword in his hand, a ration, a bandage. P2 went in with the life he had left (1 of 75: down after five seconds) and an empty
+    // hand (owner, 2026-12-29). P2 starts it as P1 does, but for the dog tags and the disc. Only then: P2 has no sword yet (a rebuild in the
+    // middle of the fight keeps what is his). Also after CONTINUE and from a save: the script does it all again.
+    if (auto* live = state_block(); live && !boss_fresh && !std::strncmp(reinterpret_cast<const char*>(live + 0x2C), "w61a", 4)) {
+        unsigned char* own = g_p2_saved.block;
+        const int k = (*reinterpret_cast<uint16_t*>(live + 6) & 0x1000) ? 0 : 2;
+        const InvSet &ws = kInvGear[k], &is = kInvGear[k + 1];
+        auto g16 = [](const unsigned char* q) { int16_t v; std::memcpy(&v, q, 2); return v; };
+        const int16_t w1 = g16(live + 0x104), i1 = g16(live + 0x106), life = std::max<int16_t>(g16(live + 0xFA), 1), was = g16(own + 0xFA), was_max = g16(own + 0xFC);
+        const bool give = g_inv_per_player && w1 == 13 && inv_owned(ws, 13, g16(live + ws.off + 13 * 2)) && !inv_owned(ws, 13, g16(own + ws.off + 13 * 2));
+        if (give) {
+            for (int id = 1; id < 22; ++id) std::memcpy(own + ws.off + id * 2, live + ws.off + id * 2, 2);
+            for (int id = 1; id < 41; ++id) if (id != 33 && id != 34) std::memcpy(own + is.off + id * 2, live + is.off + id * 2, 2);
+            std::memcpy(own + 0x104, &w1, 2); std::memcpy(own + 0x106, &i1, 2);
+            std::memcpy(own + 0xFA, &life, 2); std::memcpy(own + 0xFC, live + 0xFC, 2);
+            *reinterpret_cast<int16_t*>(actor + 0x8D2) = life;   // the player's life
+            const uint32_t one = 1;
+            for (uint32_t f : {0x16E9940u, 0x16E9944u}) if (auto* q = p2_saved_global(f)) std::memcpy(q, &one, 4);   // both changed: his first update builds them
+        }
+        logf("P2 spawn: the Solidus fight: P1 has weapon %d, item %d, life %d/%d; P2 had life %d/%d: %s", w1, i1, life, g16(live + 0xFC), was, was_max, give ? "P2 starts as P1 does" : "P2 keeps his own");
     }
     g_inv_prev_ok = false;
     g_p2_stale = false;
@@ -6464,6 +6744,7 @@ void camrel_on_cmd(unsigned char* tw, uint32_t id, int was_on) {
     }
 }
 extern bool g_pip_fix; bool pip_cam(const unsigned char* c);   // the radar's picture-in-picture box, see kPipCam
+void shot_cam_cmd(uint32_t id, const unsigned char* cam); extern bool g_scene_shot;   // a scene's shot in play
 bool g_pip_p2_pick = false;   // this tick P2's own camera command asked slot 1 to pick again (used up by the director)
 uint64_t hooked_gclcam(uint32_t id) {
     static int logs = 0;
@@ -6525,6 +6806,7 @@ uint64_t hooked_gclcam(uint32_t id) {
     else if (sf && r && pip_cam(reinterpret_cast<unsigned char*>(r))) *sf = (*sf & ~1u) | (sf0 & 1u);
     if (tw) ls_event(EV_P2CAM, "P2 camera %06X on %d", id, *reinterpret_cast<int*>(tw + 0x2C));   // for the desync lines (ls_events_near)
     if (tw) camrel_on_cmd(tw, id, was_on);
+    if (!p2cmd) shot_cam_cmd(id & 0xFFFFFF, reinterpret_cast<const unsigned char*>(r));
     if (tw) {   // the first 3 per id (at most 64 ids): what P2's command set up
         auto it = std::find_if(g_gclcam_p2_logs.begin(), g_gclcam_p2_logs.end(), [id](auto& e) { return e.first == id; });
         if (it == g_gclcam_p2_logs.end() && g_gclcam_p2_logs.size() < 64) { g_gclcam_p2_logs.emplace_back(id, 0); it = g_gclcam_p2_logs.end() - 1; }
@@ -7070,6 +7352,7 @@ bool gcl_peek_hash(const unsigned char* a, uint32_t* h) {
     if (t == 9 || t == 0xA || t == 0xD) { std::memcpy(h, a + 1, 4); return true; }
     return false;
 }
+extern bool g_p2_ledge; extern uint64_t g_ledge_setups;
 bool p2_query_chara(void* fn);
 void camrel_timer_blocked(const unsigned char* args);
 void camrel_run_end();
@@ -7222,6 +7505,14 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
         auto* f = *reinterpret_cast<unsigned char**>(reinterpret_cast<unsigned char*>(ctx.rdi) + 8);
         if (f == g_base + 0x07E9A0 || f == g_base + 0x07E930) conn_ccall_check(reinterpret_cast<const unsigned char*>(ctx.rcx));
     }
+    extern bool g_locker_run;
+    if (g_locker_run) {   // Emma's lockers, P2's press or its end: everything but P1's camera (see "P2 at the lockers of Emma's room")
+        auto* e = reinterpret_cast<unsigned char*>(ctx.rdi);
+        uint32_t h = 0;
+        if (*reinterpret_cast<unsigned char**>(e + 8) == g_base + 0x07E930 && gcl_peek_hash(reinterpret_cast<const unsigned char*>(ctx.rcx), &h) && (h & 0xFFFFFF) == 0x43F718)
+            ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry);
+        return;
+    }
     if (g_trap_relaying) {   // a trap run as P1 for the team: the deny list again (defence in depth)
         void relay_mover_check(const SafetyHookContext&); relay_mover_check(ctx);   // TEAM_MOVE: P1 is placed here, if at all
         auto* entry = reinterpret_cast<unsigned char*>(ctx.rdi);
@@ -7253,6 +7544,7 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
                 ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry);
                 return;
             }
+            if (!query && peeked && rail_press_timer(h & 0xFFFFFF)) { ctx.rdi = reinterpret_cast<uintptr_t>(&g_noop_entry); return; }
             if (pole_alias_drop(target)) {   // p2pole: the level edits of P2's pole slide (no-ops on the live table: pole_refused)
                 ctx.rdi = query ? reinterpret_cast<uintptr_t>(&g_noop_query_entry) : reinterpret_cast<uintptr_t>(&g_noop_entry);
                 return;
@@ -7280,6 +7572,10 @@ void hooked_gcldisp(SafetyHookContext& ctx) {
         }
         // P2's camera twins / pure player-state queries; the camera not for a trap that stores a player
         // callback (selftrap phase 0: its camera's off switch is in the callback, which P2 never runs)
+        if (query && g_p2_ledge && g_p2_updating && target == g_base + 0x543210) {   // p2ledge: P2's own climb setup
+            if (++g_ledge_setups <= 40) logf("p2ledge: trap %06X sets P2's climb up (tick %u)", g_cur_trap, g_ls_T);
+            return;
+        }
         if (target && (query ? p2_query_chara(target) : (target == g_base + 0x06C4F0 && !g_p2_cam_block))) return;
         if (!query && target == g_base + 0x5C4860 && g_p2_updating)   // the timer: a deferred command P2 never gets (camrel)
             camrel_timer_blocked(reinterpret_cast<const unsigned char*>(ctx.rcx));
@@ -7565,6 +7861,23 @@ struct WalkIn {
 WalkIn g_walkin;
 uint64_t g_walkin_runs = 0, g_walkin_done = 0, g_walkin_gaveup = 0, g_walkin_refused = 0;
 bool walkin_busy() { return g_p2 && g_walkin.phase != WI_OFF; }
+// ---- A scene's shot in play (sim setting "sceneshot 0|1", the host's value) -----------------------------
+// A trap or a timer locks P1's pad (6A725A -r: [0x167D734] bit 1) and switches a camera on for some seconds (w25c's relieving
+// guard, w31a's views, Stillman's bomb in w16a): no cutscene, both players stay in the world. P2 kept its own camera (one a
+// trap switches counts as zone-driven) and its controls, and ran about (owner, 2026-12-27). For the time of the shot
+// P2's input is neutral, as P1's is, and P2's screen shows P1's view (downview: with P1's rooms, fog and light).
+// A shot: the pad lock is on, slot 0 shows a camera P1's script switched on at the lock or later (not from a "-c" zone camera trap).
+struct ShotCam { const unsigned char* cam; uint32_t id, tick; };
+struct Shot { bool on = false; uint32_t id = 0, since = 0, lock = 0, epoch = ~0u; bool locked = false; std::vector<ShotCam> cams; };
+Shot g_shot; bool g_scene_shot = true; uint64_t g_shot_count = 0; uint64_t g_run_trap = 0;   // the trap whose script runs, either player's pass
+constexpr uint32_t kShotMost = 3600;
+bool shot_busy() { return g_shot.on; }
+void shot_cam_cmd(uint32_t id, const unsigned char* cam) {   // hooked_gclcam, P1's command, after it ran
+    if (!cam || !g_ls_active || !*reinterpret_cast<const int*>(cam + 0x2C) || *reinterpret_cast<const int*>(cam + 0xA4) != 0) return;
+    if (g_run_trap && (reinterpret_cast<const unsigned char*>(g_run_trap)[0x10] & 1)) return;
+    for (auto& c : g_shot.cams) if (c.cam == cam) { c.id = id; c.tick = g_ls_T; return; }
+    if (g_shot.cams.size() < 64) g_shot.cams.push_back({cam, id, g_ls_T});
+}
 extern uint32_t g_ls_T;
 // P1 waits at an exit: an enter held (g_exit_pend) or a stay held on this or the last tick
 bool p1_at_exit() { return g_exit_pend.on || (g_exit_stay.trap && g_ls_T <= g_exit_stay.tick + 1); }
@@ -7612,6 +7925,8 @@ enum { GA_OTHER = 0, GA_INT, GA_STR, GA_VAR, GA_OPT, GA_LOCAL, GA_ARGREF, GA_TEX
 constexpr int kGclMaxArgs = 32;
 struct GclWalker {
     bool strict = false, follow_literals = false, descend_expr = false;
+    bool fall_ends = false;   // p2fall: the procs a fall message (mesg <player> 0x10 .. <proc> <proc>) names are run later by the
+                              // fall action itself, in the falling player's update, not by the trap: do not walk them
     int steps = 0, max_steps = 20000;
     const char* unparsed = nullptr;
     bool stop = false;
@@ -7741,7 +8056,8 @@ struct GclWalker {
         int skip = proc ? 0 : h == 0x6592A7 ? 2 : (h == 0x082BC9 || h == 0x3822C7) ? 1 : 0;
         GclArg a[kGclMaxArgs]; int n = 0;
         while (q && q < nxt && !stop) {
-            GclArg v; q = arg(q, nxt, depth, n >= skip, &v);
+            const bool fall = fall_ends && !proc && h == 0x3822C7 && n >= 2 && (a[1].kind == GA_INT || a[1].kind == GA_STR) && a[1].v == 0x10;
+            GclArg v; q = arg(q, nxt, depth, n >= skip && !fall, &v);
             if (!q) break;
             if (n < kGclMaxArgs) a[n] = v;
             ++n;
@@ -8062,12 +8378,23 @@ bool g_p2_floor_hatch = true;                // sim setting "p2floorhatch"
 int g_fh_busy = 300;                         // sim setting "floorhatchbusy": ticks P2's floor-hatch runs wait after P1's use (0: the same tick only)
 bool g_p2_pole = true;                       // sim setting "p2pole"
 bool g_p2_slip = true;                       // sim setting "p2slip"
+// P2 climbs onto waist-high surfaces (p2ledge 1; host's value; SH_P2LEDGE). The climb (Triangle, 0x5427E0) works only
+// with what chara-call #B35703 (0x543210) set up last: the trap in front of a ledge calls it when a player walks in
+// (w25b ED4636..ED4639: -t zone -c height tolerance). P2's pass blocked it, so P2 climbed only where P1's last setup
+// happened to fit (real session 2026-12-27, w25b: 18 s at a ledge P1 took in one). It reads its arguments and writes
+// the statics above, nothing else: it runs for P2 now, on P2's own copy.
+bool g_p2_ledge = true;                      // sim setting "p2ledge"
+// P2 dies of a fall (p2fall 1; host's value; acts with p2hang; SH_P2FALL). The traps under the bridges and roofs (w25a
+// 8BC757, w25b 8BC637, ..: proc 29794D) send the player 0xE (facing) and 0x10 (the fall action 0x5506A0, GM_GameOver).
+// Code 0x10 was not a player-action code, so P2 landed on the sea floor alive. It is one now (as p2panel's falls).
+bool g_p2_fall = true;                       // sim setting "p2fall"
+uint64_t g_ledge_setups = 0, g_fall_msgs = 0; int g_fall_cls_logs = 0;
 int g_pole_busy = 180;                       // sim setting "polebusy": ticks P2's pole slides wait after P1 ran that pole (0: the same tick only)
 // floor: a p2floorhatch class (shared: its write-set, kept as one world value; lid: its lid's name)
 // pole: a p2pole class (aops: its alias edits {set, h, a} in walk order; fm: its forced move's words, for the logs)
 struct SelfClass { uint64_t trap, key; uint32_t hash, player; std::vector<uint32_t> wr, names; bool action = false; bool floor = false; std::vector<uint32_t> shared; uint32_t lid = 0;
                    bool pole = false; std::vector<std::array<uint8_t, 3>> aops; std::string fm;
-                   bool slip = false; bool lift = false; };   // slip: a p2slip class (the bird droppings); lift: the elevator's call button / floor panel (p2lift)
+                   bool slip = false; bool lift = false; uint32_t press = 0, press_t = 0; };   // slip: a p2slip class (the bird droppings); lift: the elevator's call button / floor panel (p2lift)
 std::deque<SelfClass> g_self_cls;            // enabled self-effect traps of this epoch (stable addresses)
 const SelfClass* g_p2_self = nullptr;
 std::map<uint32_t, uint32_t> g_p2_vars;      // P2's values of the write-set variables, by variable code
@@ -8132,6 +8459,8 @@ bool act_math(void* f) {
 }
 bool act_ccall_ok(void* f) {
     return act_math(f) || f == g_base + 0x516830 || f == g_base + 0x516930 || f == g_base + 0x5167B0 || f == g_base + 0x516670 || p2_query_chara(f)
+        || (g_p2_ledge && f == g_base + 0x543210)
+        || (g_p2_fall && f == g_base + 0x4AEB10)   // #3AF581, beside the fall message of w18a 8BC637, w25c / w25d 8BC638: stores its three arguments ([0x16E8448..53]), nothing else (the loose panels' -R runs it for P2 too)
         || (g_p2_ladder && f == g_base + 0x549AA0);   // p2ladder: the ladder setup (writes only the per-player ladder statics)
 }
 // p2ladder: player mesg codes of the ladder traps (7 start the climb, 8 the ladder-top flag bit 42)
@@ -8145,6 +8474,20 @@ bool self_fn_ok(void* f) {
 void slip_note(void* f) { if (g_p2_self && g_p2_self->slip && slip_noise(f)) ++g_slip_noises; }
 // p2pole: an alias-table edit in P2's pole-slide run is dropped (pole_refused proved it a no-op on the live table)
 uint64_t g_pole_alias_drops = 0;
+struct RailPress { uint32_t epoch = ~0u, due = 0, bits = 0; } g_rail_press;   // a railing's timer for P2 (see ActScan::press)
+extern uint32_t g_ls_epoch, g_ls_T;
+// P1's own push (6A725A -p 64 on those railings: they are wet, X lets go) is on pad 0 for the pad update only, and ls_apply then writes the
+// shared input over it: P1 never slipped in a session (owner, 2026-12-27). Kept here and put into P1's entry at the next tick.
+SafetyHookInline g_padpush_hook; uint32_t g_p1_push_epoch = ~0u;
+void hooked_padpush(int pad, uint32_t bits) {
+    g_padpush_hook.call<void>(pad, bits);
+    if (pad == 0 && bits == 0x40 && g_ls_active) g_p1_push_epoch = g_ls_epoch;
+}
+bool rail_press_timer(uint32_t h) {   // P2's run starts the timer: kept here, the game's own would press on P1's pad
+    if (!g_p2_self || !g_p2_self->press || h != 0x743C9F) return false;
+    g_rail_press = {g_ls_epoch, g_ls_T + g_p2_self->press_t, g_p2_self->press};
+    return true;
+}
 bool pole_alias_drop(void* target) {
     if (!g_p2_self || !g_p2_self->pole || !target || !fh_alias_ccall(target)) return false;
     ++g_pole_alias_drops;
@@ -8277,11 +8620,15 @@ constexpr size_t kSelfMax = 128;   // self-effect and player-action traps per ep
 // p2hang: the player-action rule (see "Player-action traps"); the write-set as for self-effect traps
 struct ActScan : SelfScan {
     bool mark = false, ladder = false;
+    bool fall = false;                                                // p2fall: a player mesg 0x10
     bool lid = false, wallmsg = false, alias = false, pos1 = false;   // p2floorhatch: a lid mesg 6, a wall mesg 1 / 2, an alias chara-call, a player mesg 1
     std::vector<uint32_t> wn;                                         // p2floorhatch: the lid / wall names it sends to
     bool fmove = false, alias_lit = true;                             // p2pole: a player mesg 0 (forced move); every alias edit has literal -h / -a
     std::vector<std::array<uint8_t, 3>> aops;                         // p2pole: the alias edits {set, h, a} in walk order
     std::string fm;                                                   // p2pole: the first forced move's words (logs)
+    // Ten railings of w00a start a timer with the hang (chara 743C9F .. -t 110 -e { 6A725A -p 64 }): it presses X on pad 0, which lets
+    // go. P2 has the press on P2's own pad instead (rail_press_pad); the walk meets the timer's block before the timer.
+    uint32_t push = 0, press = 0, press_t = 0;
     // p2pole: the alias edit's -h / -a (as 0xA75A0: the first option of the letter; the default -1 would
     // index the table at -1): literal and 0..30 (the table's 31 words; a shift of 31 would be 0)
     void alias_op(void* f, const GclArg* a, int n) {
@@ -8303,6 +8650,11 @@ struct ActScan : SelfScan {
             uint32_t ch = a[0].v & 0xFFFFFF;
             void* f = chara_fn(ch);
             if (!f) return;   // not in the stage: the vanilla command does nothing
+            if (h == 0x082BC9 && f == g_base + 0x06F3C0 && n == 3 && a[1].kind == GA_OPT && a[1].v == 'p' && a[2].kind == GA_INT && !push && !press) { push = a[2].v; return; }
+            if (h == 0x6592A7 && ch == 0x743C9F && push) {
+                for (int i = 1; i + 1 < n; ++i) if (a[i].kind == GA_OPT && a[i].v == 't' && a[i + 1].kind == GA_INT && a[i + 1].v >= 1 && a[i + 1].v <= 600) press_t = a[i + 1].v;
+                if (press_t) { press = push; push = 0; return; }
+            }
             if (h == 0x6592A7) { if (f != g_base + 0x06C4F0) no("chara", ch); return; }
             if ((g_p2_floor_hatch || g_p2_pole) && fh_alias_ccall(f)) { alias = true; alias_op(f, a, n); return; }   // p2floorhatch / p2pole: world state (only with a lid, or as a pole: act_classify)
             if (!act_ccall_ok(f)) { no("chara-call", ch); return; }
@@ -8320,7 +8672,8 @@ struct ActScan : SelfScan {
                 no("mesg not to the player", to); return;
             }
             if (g_p2_floor_hatch && c == 1) { pos1 = true; return; }   // p2floorhatch: set the own position (w04b 2A47AA; only with a lid)
-            if (c != 0 && c != 2 && c != 4 && c != 0xE && !act_ladder_code(c)) { no("player mesg code", c); return; }
+            if (c == 0x10) fall = true;
+            if (c != 0 && c != 2 && c != 4 && c != 0xE && !(g_p2_fall && c == 0x10) && !act_ladder_code(c)) { no("player mesg code", c); return; }
             if (act_ladder_code(c)) ladder = true;
             if (c) mark = true;
             if (c == 0 && !fmove) {   // p2pole: the forced move (its words for the logs)
@@ -8351,9 +8704,14 @@ uint64_t trap_key(const unsigned char* t) {
 void current_area(char* out);
 // p2hang: a player-action trap runs for P2 like an enabled self-effect trap (no allow table)
 void act_classify(const unsigned char* t, TrapInfo* e, uint32_t hash, uint32_t name, const char* area) {
-    ActScan s; s.follow_literals = true; s.descend_expr = true; s.player = name;
+    ActScan s; s.follow_literals = true; s.descend_expr = true; s.player = name; s.fall_ends = g_p2_fall;
     s.trap_script(t, kActDepth);
-    if (s.unparsed || s.missed || s.fail) return;
+    if (s.fall && (s.unparsed || s.missed || s.fail) && g_fall_cls_logs < 40) {
+        ++g_fall_cls_logs;
+        logf("p2fall: trap %06X (name %06X) in %s has the fall message but fails the rule (%s %06X): not run for P2", hash, name, area,
+             s.unparsed ? s.unparsed : s.fail ? s.fail : "a proc not walked", s.fail_h);
+    }
+    if (s.unparsed || s.missed || s.fail || s.push) return;   // push: a button pressed at once, not by a timer (the ladders' stay traps)
     // p2floorhatch: a lid, its wall and the alias-table edits together, or none of them
     bool floor = g_p2_floor_hatch && s.lid && s.wallmsg && s.alias;
     // p2pole: a forced move and literal alias edits, nothing else (w04c 8BC637 / 8BC638 / 2A5746; not
@@ -8380,7 +8738,7 @@ void act_classify(const unsigned char* t, TrapInfo* e, uint32_t hash, uint32_t n
     if (!sc) {
         if (g_self_cls.size() >= kSelfMax) { logf("p2hang: trap %06X: too many self-effect / action traps this epoch: not enabled", hash); return; }
         SelfClass c{reinterpret_cast<uint64_t>(t), key, hash, name, s.wr, {}};
-        c.action = true;
+        c.action = true; c.press = s.press; c.press_t = s.press_t;
         if (floor) {   // p2floorhatch: the hatch flag stays one world value; the lid / wall messages go on as they are
             c.floor = true; c.shared = c.wr; c.wr.clear();
             c.names = s.wn; std::sort(c.names.begin(), c.names.end()); c.names.erase(std::unique(c.names.begin(), c.names.end()), c.names.end());
@@ -8414,7 +8772,7 @@ void act_classify(const unsigned char* t, TrapInfo* e, uint32_t hash, uint32_t n
             char ws[160] = {}; size_t wl = 0;
             for (uint32_t c2 : sc->wr) if (wl + 10 < sizeof ws) wl += std::snprintf(ws + wl, sizeof ws - wl, " %08X", c2);
             logf("p2hang: trap %06X (name %06X) in %s is a player-action trap%s: P2 runs it for itself (write-set:%s)", hash, name, area,
-                 s.ladder ? " (p2ladder: a ladder)" : sc->pole ? " (p2pole: a pole slide)" : "", ws[0] ? ws : " none");
+                 s.ladder ? " (p2ladder: a ladder)" : sc->pole ? " (p2pole: a pole slide)" : sc->press ? " (lets go by itself)" : "", ws[0] ? ws : " none");
         }
     }
     e->self = 2; e->sc = sc;
@@ -8787,6 +9145,7 @@ void relay_mover_check(const SafetyHookContext& ctx) {
 // Runs the queued team events as P1, right after P2's update and after P1's update (leaves queued
 // when P2 was removed). Zone state: P2's position pointer (+0), or P1's when P2 is gone, P1's name at
 // +0x10 and the triggering zone's hash at +0x18; the runner reads only those three fields (0x0B18F0).
+void ask_relay(uint64_t trap, const std::function<void()>& run);   // P2 asks a hostage
 void trap_relay_run(unsigned char* p1w) {
     if (g_trap_relay.empty()) return;
     auto q = std::move(g_trap_relay); g_trap_relay.clear();
@@ -8825,7 +9184,7 @@ void trap_relay_run(unsigned char* p1w) {
         ++g_team_relays;
         if (mover) g_relay_mover = RelayMover{p1w, hash, *reinterpret_cast<uint32_t*>(t + 4) & 0xFFFFFF, ev == kEvStay};
         g_trap_relaying = true;
-        g_traprun_hook.call<void>(r.trap, reinterpret_cast<uint64_t>(fz), r.ev, r.arg);
+        ask_relay(r.trap, [&] { g_traprun_hook.call<void>(r.trap, reinterpret_cast<uint64_t>(fz), r.ev, r.arg); });
         g_trap_relaying = false;
         if (mover && ev == kEvEnter && g_relay_mover.p1w) team_log(r.trap, 0x40, "trap relay: %06X: the script moves nobody now: P1 stays where he is (tick %u)", hash, g_ls_T);
         if (mover && ev == kEvEnter && g_relay_mover.p1w && (*reinterpret_cast<uint32_t*>(t + 8) & 0xFFFFFF) == kEvEnter)
@@ -8898,7 +9257,7 @@ void exit_solo_after_p1(unsigned char* p1w) {   // P1's update just ran, no sess
 // - the question and a scene (target d...) run wherever P2 is, unless revive_exit_hold() (a player is down or getting up, or one holds
 //   the other): the question's scene is an epoch start too, which would raise a downed player;
 // - another play area: runs when P2 stands in the trap's zone too, whatever he presses, and no revive_exit_hold(). Else nothing happens and
-//   the hint stays for kBtnHintTicks; P1 presses again.
+//   the hint stays for kBtnHintTicks; P1 presses again. P2's press there counts the same way: button_exit_p2_press.
 // A refused press is "a player is at a door" for cqc_cut on the next tick, as a held door is (btn_refused_now): one player holding
 // the other lets go, and the next press counts. So g_btn_hold is simulation state: cleared at the epoch start and the session's end.
 // "Stands in the zone": the player's zone state keeps the hashes of all zones he is in, before any trap condition: count u16 +0x1C
@@ -8906,7 +9265,7 @@ void exit_solo_after_p1(unsigned char* p1w) {   // P1's update just ran, no sess
 // all 32 when the trap's top byte is set. The ladders' zones (w25b.hzx, w25c.hzx) are 1250 x 1000 and 1250 x 1500 units.
 // All of it is simulation state (P2's list is last tick's on both copies: P1 updates first).
 constexpr uint32_t kBtnHintTicks = 150;
-struct ButtonHold { uint64_t trap = 0; uint32_t epoch = 0, tick = 0; bool scene = false; } g_btn_hold;   // the last press that did not run
+struct ButtonHold { uint64_t trap = 0; uint32_t epoch = 0, tick = 0; bool scene = false, p2 = false; } g_btn_hold;   // the last press that did not run
 struct ButtonLog { uint64_t trap = 0; int lines = 0, why = 0, same = 0; } g_btn_log;   // per epoch; a refusal like the last one is only counted
 // ---- P2 logs in at the nodes ------------------------------------------------------------------------
 // Every area's node is the same button trap 38C8E5 (stay, -k 16) for the player's name; its script locks the menus and opens the login
@@ -8942,7 +9301,9 @@ bool node_p2_press(uint64_t trap, uint64_t zs, uint32_t ev, uint64_t arg) {   //
     logf("node: P2 logs in (tick %u)", g_ls_T);
     return true;
 }
-void button_exit_reset() { g_btn_hold = ButtonHold{}; g_btn_log = ButtonLog{}; g_node = NodeLogin{}; }
+struct Ask { uint8_t by = 0; bool ran = false; uint64_t trap = 0; uint32_t since = 0; int picked = -1; } g_ask;   // see "P2 asks a hostage"
+void lean_reset();
+void button_exit_reset() { g_btn_hold = ButtonHold{}; g_btn_log = ButtonLog{}; g_node = NodeLogin{}; g_ask = Ask{}; lean_reset(); }
 bool btn_refused_now() { return g_btn_hold.trap && g_btn_hold.epoch == g_ls_epoch && g_ls_T - g_btn_hold.tick <= 1; }   // on this tick or the last
 bool zone_stands(const unsigned char* zs, uint64_t trap) {
     const uint32_t want = *reinterpret_cast<uint32_t*>(trap);
@@ -8970,6 +9331,184 @@ Question question_vars() {
     if (var_get(b, 0x11800104, &w) && var_get(b, 0x14070FDB, &f)) { q.weapon = w; q.busy = f; }
     return q;
 }
+// ---- P2 asks a hostage (w24c) -------------------------------------------------------------------------
+// The two D.MIC button traps named 614637 (the question, Triangle; the later one, -k 512) ask for the hostage the player's mic points at: the script
+// tests $11800104 (the weapon), C27387 (0x148700) and, 30 ticks later, the noise 9DD632 (0x0701B0, at $198000E8..) make the hostage manager
+// 0x1480B0 pick the nearest one (+0x1360 < 3000, measured by its own update 0x144F50 from 0x16E9AE0) within the cone of slot 0's eye (0x157F70).
+// All of that was P1's. P2's press runs the trap as the team's, and until that hostage has answered those four see P2: the weapon and the eye
+// while the script runs, the eye for the manager, the position for the hostages' updates and for the noise. P2's eye is the camera object
+// of the work (the aim camera +0xD38 while it is on, else +0xD28), as slot 1's eye is not the same on both copies. Simulation state.
+int g_ask_logs = 0;
+constexpr uint32_t kAskMax = 1800;   // the script's own limit for a line is 900 ticks, a hostage's answer follows
+bool ask_trap(uint64_t trap) {
+    if ((*reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF) != 0x614637 || !trap_button(trap)) return false;
+    char here[16]; current_area(here);
+    return !std::strcmp(here, "w24c");
+}
+bool ask_p2_eye(float eye[4], float tgt[4]) {
+    if (!g_p2) return false;
+    auto* c = *reinterpret_cast<unsigned char**>(g_p2 + 0xD38);
+    if (!c || readable_span(c, 0x30) < 0x30 || !*reinterpret_cast<int*>(c + 0x2C)) c = *reinterpret_cast<unsigned char**>(g_p2 + 0xD28);
+    if (!c || readable_span(c, 0x30) < 0x30) return false;
+    std::memcpy(eye, c, 16); std::memcpy(tgt, c + 0x10, 16);
+    return true;
+}
+struct AskEye {   // slot 0's eye and target are P2's while this lives
+    float old[8]; float* at_ = nullptr;
+    AskEye() {
+        auto* dir = at<unsigned char*>(0x1540C40); float e[4], t[4];
+        if (!dir || !ask_p2_eye(e, t)) return;
+        at_ = reinterpret_cast<float*>(dir + 0xAE0);
+        std::memcpy(old, at_, sizeof old); std::memcpy(at_, e, 12); std::memcpy(at_ + 4, t, 12);
+    }
+    ~AskEye() { if (at_) std::memcpy(at_, old, sizeof old); }
+    AskEye(const AskEye&) = delete; AskEye& operator=(const AskEye&) = delete;
+};
+bool ask_world() { return g_ask.by == 2 && g_ask.ran && g_p2 && !g_p2_updating && !g_p2h_active && !g_p2_swapped && !g_guard_x; }
+bool ask_p2_press(uint64_t trap, uint64_t zs, uint32_t ev, uint64_t arg) {   // P2's pass set off the trap (P2's values are live): true = handled here
+    if (!g_ls_active || !g_p1w_cache || (ev & 0xFFFFFF) != kEvEnter || !ask_trap(trap) || !trap_for(trap, *reinterpret_cast<uint32_t*>(zs + 0x10))) return false;
+    if (!question_vars().asks()) return false;
+    if (g_ask.by == 2 && !g_ask.ran) return true;
+    if (p2_dying() || gameover_running() || walkin_busy() || revive_exit_hold()) { if (g_ask_logs++ < 100) logf("hostages: P2's question refused (tick %u)", g_ls_T); return true; }
+    g_ask = Ask{2, false, trap, g_ls_T, -1};
+    team_queue(trap, zs, ev, arg);
+    return true;
+}
+void ask_relay(uint64_t trap, const std::function<void()>& run) {   // trap_relay_run: outside P2's pass, P1's values are live
+    if (g_ask.by != 2 || g_ask.ran || g_ask.trap != trap) { run(); return; }
+    g_ask.ran = true;
+    auto* blk = state_block();
+    auto* mgr = at<unsigned char*>(0x17DC460); auto* p2p = p2_saved_global(0x16E9AE0);
+    float q[3] = {}; if (p2p) std::memcpy(q, p2p, 12);
+    if (mgr && p2p) for (int i = 0, n = std::clamp(*reinterpret_cast<int*>(mgr + 0x158), 0, 32); i < n; ++i) {   // their distance to P2 (their updates do it from the next tick on)
+        auto* h = reinterpret_cast<unsigned char**>(mgr + 0x58)[i]; if (!h) continue;
+        const float* c = *reinterpret_cast<float**>(h + 0x448); if (!c) continue;
+        *reinterpret_cast<int*>(h + 0x1360) = static_cast<int>(std::sqrt((q[0] - c[0]) * (q[0] - c[0]) + (q[1] - c[1]) * (q[1] - c[1]) + (q[2] - c[2]) * (q[2] - c[2])));
+    }
+    int16_t w1 = 0; if (blk) { std::memcpy(&w1, blk + 0x104, 2); std::memcpy(blk + 0x104, g_p2_saved.block + 0x104, 2); }
+    { AskEye eye; run(); }
+    if (blk) std::memcpy(blk + 0x104, &w1, 2);
+    float e[4] = {}, t[4] = {}; ask_p2_eye(e, t);
+    if (g_ask_logs++ < 100) logf("hostages: P2 asks (epoch %u tick %u; P2 at %.0f %.0f %.0f, eye %.1f %.1f %.1f to %.1f %.1f %.1f)", g_ls_epoch, g_ls_T, q[0], q[1], q[2], e[0], e[1], e[2], t[0], t[1], t[2]);
+}
+SafetyHookInline g_hostmgr_hook, g_hostage_hook, g_gclnoise_hook;
+void hooked_hostmgr(unsigned char* actor) {
+    if (!ask_world()) { g_hostmgr_hook.call<void>(actor); return; }
+    { AskEye eye; g_hostmgr_hook.call<void>(actor); }
+    const int pick = *reinterpret_cast<int*>(actor + 0x168);
+    if (pick >= 0 && pick != g_ask.picked) {
+        g_ask.picked = pick;
+        if (g_ask_logs++ < 100) logf("hostages: P2's question picks hostage %d (tick %u, %u after it)", pick, g_ls_T, g_ls_T - g_ask.since);
+    }
+    uint32_t busy = 1; var_get(var_live(), 0x14070FDB, &busy);
+    bool answering = false;
+    if (g_ask.picked >= 0)
+        for (int i = 0, n = std::clamp(*reinterpret_cast<int*>(actor + 0x158), 0, 32); i < n; ++i)
+            if (auto* h = reinterpret_cast<unsigned char**>(actor + 0x58)[i]; h && *reinterpret_cast<int*>(h + 0x1490) == g_ask.picked) answering = *reinterpret_cast<int*>(h + 0x1348) != 0;
+    const uint32_t dt = g_ls_T - g_ask.since;
+    if (dt > kAskMax || (dt > 45 && !busy && !answering)) g_ask = Ask{};
+}
+void hooked_hostage(unsigned char* actor) {
+    if (!ask_world()) { g_hostage_hook.call<void>(actor); return; }
+    guard_view_xchg(false); g_guard_x = true; g_guard_x_full = false;   // as a guard who looks at P2
+    g_hostage_hook.call<void>(actor);
+    g_guard_x = false; guard_view_xchg(false);
+}
+int64_t hooked_gclnoise(void* a, void* b, void* c, void* d) {
+    auto* blk = state_block();
+    if (!blk || !ask_world() || g_ls_T - g_ask.since > 45) return g_gclnoise_hook.call<int64_t>(a, b, c, d);
+    unsigned char p1[12]; std::memcpy(p1, blk + 0xE8, 12); std::memcpy(blk + 0xE8, g_p2_saved.block + 0xE8, 12);
+    const int64_t v = g_gclnoise_hook.call<int64_t>(a, b, c, d);
+    std::memcpy(blk + 0xE8, p1, 12);
+    return v;
+}
+// ---- The relieving guard's stream (pee.c, update 0x1C1440) lands on either player ----------------------
+// The actor keeps 11 targets on the player's body (+0xA1F0 + i * 0xF0, placed at the end of its update from [0x1552090]); a target the stream met
+// (+0xA8 bit 0) makes the drops burst there, with its sound and rumble, and sets bit 0x200 of the state block's +0x114. Only P1's body
+// had them. Now the update runs for the player nearer to the stream, seen from above: from the guard's bone ([[+0x70]] + 0x140) to where the drops
+// landed last (+0xAD80, when +0xAD74). The drops on the lens stay P1's (they are drawn for view 0).
+SafetyHookInline g_pee_hook; uint64_t g_pee_p2 = 0; int g_pee_logs = 0;
+void hooked_pee(unsigned char* a) {
+    auto* s2 = p2_saved_global(0x16E9AE0); auto* blk = state_block();
+    auto** src = *reinterpret_cast<unsigned char***>(a + 0x70);
+    if (!g_p2 || !g_ls_active || !s2 || !blk || !src || !*src || p2_dying() || g_p2_updating || g_p2h_active || g_p2_swapped || g_guard_x) { g_pee_hook.call<void>(a); return; }
+    float from[3], to[3], q[3]; std::memcpy(from, *src + 0x140, 12); std::memcpy(to, *reinterpret_cast<int*>(a + 0xAD74) ? a + 0xAD80 : *src + 0x140, 12); std::memcpy(q, s2, 12);
+    auto off = [&](const float* p) {
+        const float dx = to[0] - from[0], dz = to[2] - from[2], l2 = dx * dx + dz * dz, ex = p[0] - from[0], ez = p[2] - from[2];
+        const float k = l2 > 1.0f ? std::clamp((ex * dx + ez * dz) / l2, 0.0f, 1.0f) : 0.0f;
+        return std::hypot(ex - k * dx, ez - k * dz);
+    };
+    { static uint32_t ep = ~0u; static int n = 0; if (ep != g_ls_epoch) { ep = g_ls_epoch; n = 0; }
+      if (*reinterpret_cast<int*>(a + 0xAD74) && n < 5 && g_ls_T % 120 == 0) { ++n; logf("pee: from %.0f %.0f %.0f, comes down at %.0f %.0f %.0f; P2 is %.0f from it (tick %u)", from[0], from[1], from[2], to[0], to[1], to[2], off(q), g_ls_T); } }
+    if (!(off(q) < off(reinterpret_cast<const float*>(g_base + 0x16E9AE0)))) { g_pee_hook.call<void>(a); return; }
+    uint16_t w1, w2; std::memcpy(&w1, blk + 0x114, 2); std::memcpy(&w2, g_p2_saved.block + 0x114, 2);
+    std::memcpy(blk + 0x114, &w2, 2);
+    guard_view_xchg(true); g_guard_x = g_guard_x_full = true;
+    { RumScope rum(2); g_pee_hook.call<void>(a); }
+    g_guard_x = false; guard_view_xchg(true); g_guard_x_full = false;
+    uint16_t now; std::memcpy(&now, blk + 0x114, 2);
+    std::memcpy(g_p2_saved.block + 0x114, &now, 2); std::memcpy(blk + 0x114, &w1, 2);
+    if ((now & 0x200) && !(w2 & 0x200)) { ++g_pee_p2; if (g_pee_logs++ < 20) logf("pee: the stream lands on P2 (tick %u, %.0f %.0f %.0f)", g_ls_T, q[0], q[1], q[2]); }
+}
+// ---- A lean in first person (L2 / R2) as the other player sees it -------------------------------------
+// The game slides the whole body sideways with the eye (0x5377B0, from the control update 0x5218E9: every joint += work+0xD50 - work+0xD10,
+// up to 750, all in one tick): nobody sees that alone, first person hides the body. Here the feet stay, the back bends to that side, and it goes there and
+// back over some ticks. Both triggers lift only the eye (work+0xC90 bit 30): the body goes up on its toes. Both copies do the same, and bullets meet the body where it is drawn. The body's own place (+0x30) stays the game's: the next update takes its shift off again.
+struct Lean { float x = 0, y = 0, z = 0, tip = 0; };
+Lean g_lean[2];
+SafetyHookInline g_lean_hook;
+void lean_reset() { g_lean[0] = g_lean[1] = Lean{}; }
+int rv_player(unsigned char* w);
+void hooked_lean(unsigned char* w) {
+    constexpr int kJoints = 21, kHead = 12; constexpr float kGo = 0.17f, kMost = 0.42f, kTip = 0.7f;
+    const int k = g_ls_active ? rv_player(w) : -1;
+    auto* body = k < 0 ? nullptr : *reinterpret_cast<unsigned char**>(w + 0x290);
+    if (!body) { g_lean_hook.call<void>(w); return; }
+    float was[kJoints][16];
+    for (int i = 0; i < kJoints; ++i) std::memcpy(was[i], body + 0x110 + i * 0x180, 64);
+    const float rise = *reinterpret_cast<float*>(w + 0xD54) - *reinterpret_cast<float*>(w + 0xD14);   // as the game is about to lift the eye
+    const bool up = (at<uint64_t>(0x1552098) & 1) && (*reinterpret_cast<uint64_t*>(w + 0xC90) & 0x40000004) == 0x40000004;
+    g_lean_hook.call<void>(w);
+    const auto* r = reinterpret_cast<const float*>(body + 0x140);
+    Lean to{r[0] - was[0][12], r[1] - was[0][13], r[2] - was[0][14]}; Lean& c = g_lean[k];
+    const bool there = std::fabs(to.x) + std::fabs(to.y) + std::fabs(to.z) > 0.5f;
+    if (!there && !up && std::fabs(c.x) + std::fabs(c.y) + std::fabs(c.z) + c.tip * 100.0f < 2.0f) { c = Lean{}; return; }
+    float low = was[0][13]; for (const auto& m : was) low = std::min(low, m[13]);
+    const float high = std::max(was[kHead][13] - low, 200.0f);
+    if (const float l = std::hypot(to.x, to.z), most = high * kMost; l > most) { to.x *= most / l; to.z *= most / l; }   // no further than a back bends
+    c.x += (to.x - c.x) * kGo; c.y += (to.y - c.y) * kGo; c.z += (to.z - c.z) * kGo;
+    c.tip += ((up && high > 1100.0f ? std::clamp(rise / 300.0f, 0.0f, 1.0f) : 0.0f) - c.tip) * kGo;
+    if (c.tip > 0.001f) {   // each foot turns about its toe joint (16, 20), the ankle comes up and forward, all above goes along
+        const float cs = std::cos(c.tip * kTip), sn = std::sin(c.tip * kTip); float mv[2][3], all[3];
+        for (int f = 0; f < 2; ++f) {
+            float* a = was[15 + f * 4]; const float* t = was[16 + f * 4];
+            float fx = t[12] - a[12], fz = t[14] - a[14]; const float fl = std::max(std::hypot(fx, fz), 1.0f), h = a[13] - t[13]; fx /= fl; fz /= fl;
+            const float fwd = fl - (fl * cs - h * sn), lift = h * cs + fl * sn - h;
+            mv[f][0] = fwd * fx; mv[f][1] = lift; mv[f][2] = fwd * fz;
+            for (int x = 0; x < 3; ++x) {
+                float* v = a + x * 4; const float u = v[0] * fx + v[2] * fz, y = v[1], du = u * cs + y * sn - u;
+                v[0] += du * fx; v[2] += du * fz; v[1] = y * cs - u * sn;
+            }
+        }
+        for (int x = 0; x < 3; ++x) all[x] = 0.5f * (mv[0][x] + mv[1][x]);
+        for (int i = 0; i < kJoints; ++i) if (i != 16 && i != 20) for (int x = 0; x < 3; ++x)
+            was[i][12 + x] += i == 15 ? mv[0][x] : i == 19 ? mv[1][x] : i == 14 ? 0.5f * (mv[0][x] + all[x]) : i == 18 ? 0.5f * (mv[1][x] + all[x]) : all[x];
+    }
+    const float l = std::hypot(c.x, c.z), dx = l > 0.01f ? c.x / l : 1.0f, dz = l > 0.01f ? c.z / l : 0.0f, q = l / high;
+    for (int i = 0; i < kJoints; ++i) {
+        float m[16]; std::memcpy(m, was[i], 64);
+        const float t = std::clamp((m[13] - low) / high, 0.0f, 1.2f), root = std::sqrt(t);
+        const float slope = 1.5f * q * root, cs = 1.0f / std::sqrt(1.0f + slope * slope), sn = slope * cs;   // the back's line: q * high * t^1.5 to the side
+        for (int a = 0; a < 3; ++a) {   // the joint's axes turn with it
+            float* v = m + a * 4; const float u = v[0] * dx + v[2] * dz, h = v[1], du = u * cs + h * sn - u;
+            v[0] += du * dx; v[2] += du * dz; v[1] = h * cs - u * sn;
+        }
+        const float u = (m[12] - was[0][12]) * dx + (m[14] - was[0][14]) * dz, side = q * high * t * root + u * (cs - 1.0f);
+        m[12] += side * dx; m[14] += side * dz;
+        m[13] += c.y - 0.5625f * q * q * high * t * t - u * sn;   // as long as before: the head comes down a little
+        std::memcpy(body + 0x110 + i * 0x180, m, 64);
+    }
+}
 bool btn_down() { bool rv_settling(int); return revive_any_down() || rv_settling(0) || rv_settling(1); }   // revive_exit_hold without the hold between the players
 bool button_exit_waits(uint64_t trap) {   // P1's own press, P2 in the game: true = the trap does not run
     if (!trap_button(trap)) return false;
@@ -8993,14 +9532,32 @@ bool button_exit_waits(uint64_t trap) {   // P1's own press, P2 in the game: tru
     L.trap = trap; L.why = why; L.same = 0;
     return !run;
 }
+// P2's press at an exit with a button that leads to another play area (the ladder w25b / w25c F2C637): it did nothing, P2 could only wait for P1's
+// (owner, 2026-12-28). It now counts as P1's does: with both players in the zone the exit runs, as the team's (trap_relay_run, after P2's update).
+bool button_exit_p2_press(uint64_t trap, uint64_t zs, uint32_t ev, uint64_t arg) {   // P2's pass set off the trap: true = handled here
+    const uint32_t e = ev & 0xFFFFFF;
+    if ((e != kEvEnter && e != kEvStay) || !trap_button(trap) || !exit_gate_live() || !team_relay_live() || !g_p1w_cache || !trap_for(trap, *reinterpret_cast<uint32_t*>(zs + 0x10))) return false;
+    TrapInfo* i = trap_info(trap);
+    if (!i || !i->exit || i->area[0] == 'd' || hostage_question(trap) || ask_trap(trap)) return false;   // the scenes and the question have their own rules
+    if (gameover_running() || walkin_busy()) return true;
+    const bool hold = revive_exit_hold(), p1in = zone_stands(g_p1w_cache + 0x180, trap), run = p1in && !hold;
+    if (run) { ++g_exit_runs; g_btn_hold = ButtonHold{}; team_queue(trap, zs, ev, arg); }
+    else { ++g_exit_waits; if (hold) ++g_rv_gate_exit; g_btn_hold = ButtonHold{trap, g_ls_epoch, g_ls_T, false, true}; }
+    static int logs = 0;
+    if (logs < 60) { ++logs; logf("exitgate: button exit %06X to %s: P2's press at tick %u %s (P1 %s its zone%s)", *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF, i->area[0] ? i->area : "?", g_ls_T,
+                                  run ? "runs" : "does not run", p1in ? "in" : "not in", hold ? ", a player is down, getting up or held" : ""); }
+    return true;
+}
 bool button_hint_on() {   // display only
     if (!g_btn_hold.trap || g_btn_hold.epoch != g_ls_epoch || g_ls_T - g_btn_hold.tick >= kBtnHintTicks || !exit_gate_live()) return false;
+    if (g_btn_hold.p2) return btn_down() || (g_p1w_cache && !zone_stands(g_p1w_cache + 0x180, g_btn_hold.trap));
     return btn_down() || (!g_btn_hold.scene && !p2_stands_in(g_btn_hold.trap));
 }
 const char* exit_notice_text() {
     if (!g_session || !g_ls_active) return nullptr;
     bool host = g_ls_role != 2;
-    if (button_hint_on()) return btn_down() ? "THE DOOR WAITS UNTIL BOTH PLAYERS ARE UP" : host ? "WAITING FOR PLAYER 2 AT THE DOOR" : "PLAYER 1 IS WAITING AT THE DOOR";
+    if (button_hint_on()) return btn_down() ? "THE DOOR WAITS UNTIL BOTH PLAYERS ARE UP" : g_btn_hold.p2 ? (host ? "PLAYER 2 IS WAITING AT THE DOOR" : "WAITING FOR PLAYER 1 AT THE DOOR")
+                                                  : host ? "WAITING FOR PLAYER 2 AT THE DOOR" : "PLAYER 1 IS WAITING AT THE DOOR";
     if (p1_at_exit() && revive_exit_hold()) return "THE DOOR WAITS UNTIL BOTH PLAYERS ARE UP";   // revive gates (display only)
     if (p1_at_exit()) return host ? "WAITING FOR PLAYER 2 AT THE DOOR" : "PLAYER 1 IS WAITING AT THE DOOR";
     if (g_exit_p2_waiting) return host ? "PLAYER 2 IS WAITING AT THE DOOR" : "WAITING FOR PLAYER 1 AT THE DOOR";
@@ -9462,6 +10019,10 @@ int g_lift_cam2 = 0;                   // P2's own on flag of the panel camera
 bool g_lift_two_streams = false;
 unsigned char* g_lift_body = nullptr;  // P2's body, hidden in view 1 instead of view 0
 uint32_t g_lift_body2 = 0;             // its own view-1 hide bit before that
+// The panel hides the body with 0x1000 whoever stands there (0x557576); the way out of first person shows it again with
+// 0x1000 << pad index (0x52A1D7..0x52A1F1), for P2 0x2000: P2 cancelled the panel and stayed invisible in both views until
+// the next area (owner, 2026-12-27). So the bit the panel set is taken off here once P2 is out of the panel.
+bool g_lift_hid = false;               // the panel's 0x1000 is on P2's body
 struct LiftX { unsigned char* cam = nullptr; int p1on = 0; uint32_t hud = 0, pick = 0; } g_lx;
 int64_t lift_streams_busy() { return 2; }
 bool lift_use_on() { return g_p2_lift && lift_hooked() && g_cam_twin && g_cbrun_hook && g_p2; }
@@ -9471,7 +10032,7 @@ bool lift_panel_on(const unsigned char* w) { return w && *reinterpret_cast<const
 bool lift_p2_cam(const unsigned char* src) { return g_lift_cam2 && g_p2 && src && lift_actor() && src == at<unsigned char*>(0x16E96D8) && !p2_dying(); }
 bool lift_drop_cam(const void* fn) { return g_p2_self && g_p2_self->lift && fn == g_base + 0x06C4F0; }
 void lift_use_reset() {
-    g_lift_press[0] = g_lift_press[1] = 0; g_lift_cb = 0; g_lift_floor = -1; g_lift_shown = -1; g_lift_cam2 = 0; g_lift_body = nullptr; g_lift_body2 = 0;
+    g_lift_press[0] = g_lift_press[1] = 0; g_lift_cb = 0; g_lift_floor = -1; g_lift_shown = -1; g_lift_cam2 = 0; g_lift_body = nullptr; g_lift_body2 = 0; g_lift_hid = false;
 }
 bool lift_pressing(int who) { const uint32_t t = g_lift_press[who], now = fh_now() + 1; return t && now >= t && now - t < kLiftPressTicks; }
 // why the call button is not P2's now (nullptr: it is). P1's globals or P2's: only shared words are read
@@ -9566,6 +10127,16 @@ void lift_after_p2(unsigned char* p1w) {   // P1's globals live again
         }
         g_lx = LiftX{};
     }
+    if (auto* body = g_p2 ? *reinterpret_cast<unsigned char**>(g_p2 + 0x290) : nullptr) {
+        if (lift_panel_on(g_p2)) g_lift_hid = true;
+        else if (g_lift_hid) {
+            g_lift_hid = false;
+            auto& f = *reinterpret_cast<uint32_t*>(body + 0x58);
+            const bool own = (*reinterpret_cast<uint64_t*>(g_p2 + 0xC90) & 0x400000000000000ull) != 0;   // hidden by 0x521A60, which shows it itself (0x520F96)
+            logf("p2lift: P2 left the floor panel, body bits %04X%s (tick %u)", f & 0x3000u, (f & 0x1000u) && !own ? ", shown again" : "", g_ls_T);
+            if (!own) f &= ~0x1000u;
+        }
+    }
     const uint32_t cb = g_lift_cb; g_lift_cb = 0;
     auto* e = lift_actor();
     if (!e || !p1w || !lift_use_on() || gameover_running() || (at<uint64_t>(0x1552098) & 0x8000)) { g_lift_floor = -1; return; }
@@ -9600,7 +10171,9 @@ void lift_after_p2(unsigned char* p1w) {   // P1's globals live again
     logf("p2lift: both in the car: floor %lld, proc %06X (tick %u)", static_cast<long long>(f), proc & 0xFFFFFF, g_ls_T);
     if (static_cast<int32_t>(proc) > 0) g_cbrun_hook.call<int64_t>(static_cast<uint64_t>(proc), static_cast<void*>(av));
 }
+void locker_p2_done(uint64_t id, const void* argv);
 int64_t hooked_cbrun(uint64_t id, void* argv) {
+    if (g_p2_updating && !g_p2_self && (id & 0xFFFFFF) == 0x3D8589 && __builtin_return_address(0) == g_base + 0x5353DC) { locker_p2_done(id, argv); return 0; }   // P2 opened or shut a locker of Emma's room
     if (g_p2_updating && !g_p2_self && __builtin_return_address(0) == g_base + 0x5579EA && lift_use_on()) { lift_p2_pick(); return 0; }   // p2lift: P2's floor
     if (g_p2_updating && g_p2_self_cb.sc && !g_p2_self && __builtin_return_address(0) == g_base + 0x5353DC &&
         static_cast<uint32_t>(id) == g_p2_self_cb.id) {
@@ -9659,6 +10232,10 @@ void hooked_sparks(unsigned char* a) {
     g_p2h_active = false;
     swap_out();
 }
+bool vamp_pool_p2(uint64_t trap, uint32_t e);
+bool locker_p2_press(uint64_t trap, uint64_t zs, uint32_t e, uint64_t ev, uint64_t arg);
+bool locker_p1_refused(uint64_t trap, uint32_t e);
+bool pool_p2_trap(uint64_t trap, uint32_t e);   // P2 climbs into and out of Shell 2's water
 void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     // rumble per player: a trap run for a player's zone state is that player's (its procs' vibration
     // actors are tagged with it); a relayed trap is the team's (shared); other zone states keep the context
@@ -9680,7 +10257,7 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
         auto* p1w = p1_work();
         if (p1w && zs == reinterpret_cast<uint64_t>(p1w + 0x180) && button_exit_waits(trap)) return;
     }
-    if (p1_trap_depth.on && e == kEvEnter && hostage_question(trap)) { void hear_question(); hear_question(); }   // log only, before the script sets $14070FDB
+    if (p1_trap_depth.on && e == kEvEnter && hostage_question(trap)) { if (question_vars().asks()) g_ask = Ask{}; void hear_question(); hear_question(); }   // log only, before the script sets $14070FDB
     if (!g_p2_updating && !g_trap_relaying && e == kEvEnter && exit_gate_live()) {
         auto* p1w = p1_work();
         char area[16] = {};
@@ -9733,8 +10310,14 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
         if (TrapInfo* ti = trap_info(trap); ti && ti->self == 2 && ti->sc && ti->sc->pole) pole_p1_run(trap, ti->sc);
     bool p2_pass = g_p2_updating && g_cam_twin && g_p2 && zs == reinterpret_cast<uint64_t>(g_p2 + 0x180);
     if (p1_trap_depth.on && lift_p1_press(trap, e)) return;   // p2lift: P2 presses the call button
+    if (p1_trap_depth.on && g_ls_active && g_p2 && locker_p1_refused(trap, e)) return;   // P2 has this locker's door in the hand
     if (p1_trap_depth.on && g_ls_active) node_p1_press(trap);
     if (p2_pass && node_p2_press(trap, zs, static_cast<uint32_t>(ev), arg)) return;   // P2 at a node
+    if (p2_pass && ask_p2_press(trap, zs, static_cast<uint32_t>(ev), arg)) return;   // P2 asks a hostage
+    if (p2_pass && button_exit_p2_press(trap, zs, static_cast<uint32_t>(ev), arg)) return;   // P2 at an exit with a button
+    if (p2_pass && vamp_pool_p2(trap, e)) return;   // P2 in the pool under the fight with Vamp
+    if (p2_pass && locker_p2_press(trap, zs, e, ev, arg)) return;   // P2 at a locker of Emma's room
+    if (p2_pass && pool_p2_trap(trap, e)) return;   // P2 at Shell 2's ways into and out of the water
     if (p2_pass && lift_p2_trap(trap, zs, e, ev, arg)) return;   // p2lift: P2 at the call button or the floor panel
     // selftrap: a self-effect trap P2 sets off runs for P2, with P2's globals and script values
     if (p2_pass) if (const SelfClass* sc = self_for_p2(trap, zs)) {
@@ -9822,9 +10405,11 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
     // p2water: w31c's fog trap sends its words only while $12000949 (P1's last side) differs, so a P2 who surfaced after
     // P1 got none: P2's run always sees a change. Put back below with the variables; its words are only recorded (fog_msg).
     if (p2_pass && g_cur_trap == 0xA14A37 && state_block())
-        if (const char* ar = reinterpret_cast<const char*>(state_block() + 0x2C); !std::strcmp(ar, "w31c") || !std::strcmp(ar, "a31c"))
+        if (const char* ar = reinterpret_cast<const char*>(state_block() + 0x2C); !std::strcmp(area_script(ar), "w31c") || !std::strcmp(ar, "a31c"))
             for (auto& va : g_var_areas) if (va.p && va.p == at<unsigned char*>(0x949330) && va.n > 0x949) va.p[0x949] = 0xFF;
+    const uint64_t prev_run = g_run_trap; g_run_trap = trap;
     g_traprun_hook.call<void>(trap, zs, ev, arg);
+    g_run_trap = prev_run;
     if (act_vars) self_vars_out(g_p2_act_wr, act_live);
     g_p2_cam_block = prev_block;
     g_cur_trap = prev_trap;
@@ -9855,6 +10440,153 @@ void hooked_traprun(uint64_t trap, uint64_t zs, uint64_t ev, uint64_t arg) {
 // 0xC walk-to, 0xA pose/turn) and the global walk-to / pose handlers 0x541D30 / 0x542070
 // (return 0 = keep for next frame, 1 = done, -1 = dropped).
 SafetyHookInline g_msgsend_hook, g_walkto_hook, g_pose_hook;
+// Shell 2's core B1 is loaded as w31c for the fight with Vamp and as w31f after it: the same script and map. P2 could not get
+// into the water there (owner, 2026-12-28). What is listed for w31c holds for both.
+// ---- P2 climbs into and out of Shell 2's water ------------------------------------------------------
+// w31b A14638 / A14639, w31c A14A38 / A14A39 (procs FCAAAE in, FCA576 out): in the zone and dry -> in, swimming with the eyes above the water ->
+// out. The scripts also lock P1's pads, close the codec, count a busy flag ($1405140F) that a callback clears and carry Emma along, so they are
+// no "water" class of selftrap (w11a's) and P2 stood at the edge (owner, 2026-12-27). P2 gets only the climb: the messages of 988168 /
+// 982DE8, to P2's own control. In P2's pass, P2's globals live; the message's handler (0x55CFE0) makes its own tests too. Simulation state.
+struct PoolWay { const char* area; uint32_t trap; int32_t in[5], out[5]; };   // x y z facing height
+constexpr PoolWay kPoolWays[] = {
+    {"w31b", 0xA14638, {8750, -4000, -252000, 2048, 4000}, {8750, -8000, -255900, 0, 4000}},
+    {"w31b", 0xA14639, {-8500, -6250, -230000, 0, 1500}, {-8500, -7750, -228600, 2048, 1500}},
+    {"w31c", 0xA14A38, {-11000, -6250, -247500, 3072, 2000}, {-12900, -8250, -247500, 1024, 2000}},
+    {"w31c", 0xA14A39, {-9500, -6250, -253000, 2048, 2000}, {-9500, -8250, -254900, 0, 2000}},
+};
+constexpr uint32_t kPoolGap = 240;   // ticks from one climb to the next (P1's take 164 and 245 with the script's wait)
+struct { uint32_t epoch = ~0u, T = 0; } g_pool;
+void pool_send(int32_t* w, int n) {
+    alignas(16) unsigned char msg[0x40] = {};
+    *reinterpret_cast<uint32_t*>(msg) = g_p2_ctrl_name & 0xFFFFFF; *reinterpret_cast<int32_t**>(msg + 8) = w; *reinterpret_cast<int*>(msg + 0x3C) = n;
+    g_msgsend_hook.call<int64_t>(msg);
+}
+bool pool_p2_trap(uint64_t trap, uint32_t e) {   // true: handled here
+    if (!g_p2_swim || !g_ls_active || !g_p2_ctrl_name || (e != kEvEnter && e != kEvStay)) return false;
+    const uint32_t hash = *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF;
+    const PoolWay* way = nullptr; char area[16] = {};
+    for (auto& k : kPoolWays) if (k.trap == hash) { if (!area[0]) current_area(area); if (!std::strcmp(area_script(area), k.area)) way = &k; }
+    if (!way) return false;
+    const uint64_t st = at<uint64_t>(0x1552098);
+    const bool swims = st >> 45 & 1, eyes_up = st >> 60 & 1;
+    if (g_pool.epoch == g_ls_epoch && g_ls_T == g_pool.T + 20) logf("p2swim: 20 ticks into the climb: %s", st & 0x2000 ? "climbing" : "NOT climbing");
+    if ((g_pool.epoch == g_ls_epoch && g_ls_T - g_pool.T < kPoolGap) || (st & 0xA002) || (swims && !eyes_up)) return true;   // climbing, dying, held, or below the surface
+    if (p2_dying() || revive_down(1) || revive_exit_hold() || gameover_running() || walkin_busy() || shot_busy()) return true;   // shot: P1 climbs
+    g_pool.epoch = g_ls_epoch; g_pool.T = g_ls_T;
+    if (!swims) {
+        const int32_t* a = way->in; int32_t w[7] = {0xB, 0x0CD1FE, a[4] + 500, a[3], a[0], a[2], a[1] + 1000};
+        pool_send(w, 7);
+    } else {
+        const int32_t* a = way->out; int32_t w1[4] = {1, a[0], a[1] + 1000, a[2]}, w2[4] = {0xB, 0x0799FE, a[4], a[3]};
+        pool_send(w1, 4); pool_send(w2, 4);
+    }
+    const float* q = reinterpret_cast<const float*>(g_p2 + 0x60);
+    logf("p2swim: P2 climbs %s the water at %06X in %s (%.0f %.0f %.0f, tick %u)", swims ? "out of" : "into", hash, area, q[0], q[1], q[2], g_ls_T);
+    return true;
+}
+// The pool of the fight with Vamp (w31c, w31f) kills whoever falls in: traps 734637..734639, on every stay tick, unless the player
+// hangs from the edge. Their script also moves the water's splash level and P1's camera, so p2fall's rule refuses them and P2 sank
+// to the floor below and lived (owner, 2026-12-28). P2 gets the death message alone. In P2's pass, P2's globals live. Simulation state.
+struct { uint32_t epoch = ~0u, T = 0; } g_vamp_pool;
+bool vamp_pool_p2(uint64_t trap, uint32_t e) {   // true: handled here
+    const uint32_t hash = *reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF;
+    if (hash < 0x734637 || hash > 0x734639 || !g_p2_fall || !g_ls_active || !g_p2_ctrl_name || (e != kEvEnter && e != kEvStay)) return false;
+    char area[16] = {}; current_area(area);
+    if (std::strcmp(area_script(area), "w31c")) return false;
+    // the script's own test (0x5160A0 bits 0x40 and 0x20000000; the call itself reads the running script's options): hanging, not hurt
+    if ((at<uint64_t>(0x1552098) & 0x1000) && !(at<uint64_t>(0x15520A0) & 0x8000000000000001ull)) return true;
+    if (p2_dying() || gameover_running() || (g_vamp_pool.epoch == g_ls_epoch && g_ls_T - g_vamp_pool.T < 30)) return true;
+    g_vamp_pool.epoch = g_ls_epoch; g_vamp_pool.T = g_ls_T;
+    int32_t w[8] = {0x10, 27, 27, 27, -10000, 4, 0x2ED228, 0x33D074};
+    pool_send(w, 8);
+    const float* q = reinterpret_cast<const float*>(g_p2 + 0x60);
+    logf("p2fall: P2 is in the pool of %s (trap %06X, %.0f %.0f %.0f, tick %u): dies as P1 does", area, hash, q[0], q[1], q[2], g_ls_T);
+    return true;
+}
+// ---- P2 at the lockers of Emma's room (Shell 2 B1, w31c / w31f) ----
+// These are not the game's lockers but doors of the script (proc 6F5048): eight button traps F64A37..F64A3E, locker number =
+// trap - F64A37. A press (in front of it, or 0x5160A0's bit 32: from the door's other side) moves the door's model, sends the player
+// to it with an action (mesg 9B1527 0 <19..23> dir dir 0 4|5 x z), stores the action's end 3D8589 (ccall 709DF6) and cuts to a camera;
+// the end turns the open / shut variable ($2403091C[8][number]) and the door's wall over and gives the camera back. P2's pass runs no
+// such commands, so the doors did nothing for P2 (owner, 2026-12-28). Now P2's press runs the trap right after P2's update with P2's
+// globals, the player's messages go to P2 (as at the floor panels) and the end runs, when P2's action is over, for the world. The
+// camera is left out: it is P1's. One player at a door at a time. F64A3B is Emma's own locker: her scene d055p01, run as the team's.
+// Simulation state only.
+bool g_locker_run = false;                 // hooked_gcldisp: such a trap or its end runs for P2
+struct LockerPress { uint64_t trap = 0, key = 0, ev = 0, arg = 0; uint32_t zone = 0; } g_locker_press;
+struct LockerEnd { bool on = false; uint64_t id = 0; int64_t a[5] = {}; } g_locker_end;
+struct LockerUse { uint32_t epoch = 0, T = 0; } g_locker_use[2];   // each player's last press
+constexpr uint32_t kLocker0 = 0xF64A37, kLockerN = 8, kLockerEmma = 4, kLockerTicks = 600;
+int locker_of(uint64_t trap, uint32_t e) {   // the locker's number, -1: another trap
+    const uint32_t n = (*reinterpret_cast<uint32_t*>(trap) & 0xFFFFFF) - kLocker0;
+    if (n >= kLockerN || (e != kEvEnter && e != kEvStay)) return -1;
+    char area[16] = {}; current_area(area);
+    return std::strcmp(area_script(area), "w31c") ? -1 : static_cast<int>(n);
+}
+bool locker_busy(int who, const unsigned char* cs, int n) {   // this player's action at door n is not over (cs: the player's callback slot)
+    const LockerUse& u = g_locker_use[who];
+    if (!cs || !u.T || u.epoch != g_ls_epoch || g_ls_T - u.T > kLockerTicks) return false;
+    return (*reinterpret_cast<const uint32_t*>(cs + 0x1C) & 0xFFFFFF) == 0x3D8589 && *reinterpret_cast<const int32_t*>(cs + 0x2C) == n;
+}
+bool locker_p1_refused(uint64_t trap, uint32_t e) {   // P1's press, P1's globals live
+    const int n = locker_of(trap, e);
+    if (n < 0 || n == static_cast<int>(kLockerEmma)) return false;
+    unsigned char* cs = nullptr;
+    if (auto* q = p2_saved_global(0x17DF8E0)) std::memcpy(&cs, q, 8);
+    if (locker_busy(1, cs, n)) return true;
+    g_locker_use[0] = LockerUse{g_ls_epoch, g_ls_T};
+    return false;
+}
+bool locker_p2_press(uint64_t trap, uint64_t zs, uint32_t e, uint64_t ev, uint64_t arg) {   // P2's pass set off the trap: true = handled here
+    const int n = locker_of(trap, e);
+    if (n < 0 || !g_ls_active || !g_p2_ctrl_name) return false;
+    if (p2_dying() || gameover_running() || walkin_busy()) return true;
+    if (n == static_cast<int>(kLockerEmma)) {
+        const bool run = team_relay_live() && !revive_exit_hold();
+        if (run) team_queue(trap, zs, static_cast<uint32_t>(ev), arg);
+        logf("p2lockers: P2 at Emma's locker: %s (tick %u)", run ? "her scene" : "not now", g_ls_T);
+        return true;
+    }
+    g_locker_press = LockerPress{trap, trap_key(reinterpret_cast<unsigned char*>(trap)), ev, arg, *reinterpret_cast<uint32_t*>(zs + 0x18)};
+    return true;
+}
+void locker_p2_done(uint64_t id, const void* argv) {   // 0x5353D7: five arguments, the second is the door's number
+    g_locker_end = LockerEnd{}; g_p2_self_cb = {};
+    const uint16_t k = *static_cast<const uint16_t*>(argv);
+    if (k < 2 || k > 5) return;
+    std::memcpy(g_locker_end.a, *reinterpret_cast<int64_t* const*>(static_cast<const unsigned char*>(argv) + 8), k * 8);
+    g_locker_end.id = id; g_locker_end.on = true;
+}
+void locker_after_p2() {   // right after P2's update, P1's globals live
+    if (g_locker_end.on) {
+        g_locker_end.on = false;
+        alignas(16) unsigned char av[0x10] = {};
+        int64_t a[5]; std::memcpy(a, g_locker_end.a, sizeof a);
+        *reinterpret_cast<uint16_t*>(av) = 5; *reinterpret_cast<int64_t**>(av + 8) = a;
+        g_locker_run = true;
+        g_cbrun_hook.call<int64_t>(g_locker_end.id, static_cast<void*>(av));
+        g_locker_run = false;
+        logf("p2lockers: P2 is done at Emma's room's locker %lld (tick %u)", static_cast<long long>(a[1]), g_ls_T);
+    }
+    const LockerPress p = g_locker_press; g_locker_press = LockerPress{};
+    if (!p.trap || !g_p2 || g_p2_swapped || p2_dying()) return;
+    auto* t = reinterpret_cast<unsigned char*>(p.trap);
+    if (readable_span(t, 0x20) < 0x20 || trap_key(t) != p.key) return;
+    const int n = static_cast<int>((*reinterpret_cast<uint32_t*>(t) & 0xFFFFFF) - kLocker0);
+    if (locker_busy(0, at<unsigned char*>(0x17DF8E0), n)) return;
+    alignas(16) unsigned char fz[0x60] = {};
+    std::memcpy(fz, g_p2 + 0x180, 0x20);
+    *reinterpret_cast<uint16_t*>(fz + 0x1E) = 0;
+    *reinterpret_cast<uint32_t*>(fz + 0x18) = p.zone;
+    if (auto* p1w = at<unsigned char*>(kPlayerWorkRva)) *reinterpret_cast<uint32_t*>(fz + 0x10) = *reinterpret_cast<uint32_t*>(p1w + 0x190);
+    extern bool g_panel_run; extern uint64_t g_panel_msgs;
+    const uint64_t m0 = g_panel_msgs;
+    g_locker_use[1] = LockerUse{g_ls_epoch, g_ls_T};
+    swap_in(); g_p2h_active = true; g_panel_run = true; g_locker_run = true;
+    g_traprun_hook.call<void>(p.trap, reinterpret_cast<uint64_t>(fz), p.ev, p.arg);
+    g_locker_run = false; g_panel_run = false; g_p2h_active = false; swap_out();
+    logf("p2lockers: P2 at Emma's room's locker %d: %s (tick %u)", n, g_panel_msgs != m0 ? "goes to the door" : "the script does nothing now", g_ls_T);
+}
 int g_msg_logs = 0;
 const char* pass_name() { return g_p2h_active ? "P2-helper" : g_p2_updating ? "P2" : "P1/world"; }
 bool is_live_door(uint32_t name) {
@@ -11332,6 +12064,7 @@ int64_t hooked_msgsend(unsigned char* m) {
             if (g_self_logs < 80) { ++g_self_logs; logf("selftrap: %06X: mesg to the player -> P2's %06X (words %X %X, tick %u)", g_p2_self->hash, g_p2_ctrl_name & 0xFFFFFF, w && n > 0 ? w[0] : -1, w && n > 1 ? w[1] : -1, g_ls_T); }
             if (g_p2_self->floor) ++g_fh_fwd;
             if (g_p2_self->slip) ++g_slip_sent;   // p2slip
+            if (w && n > 0 && w[0] == 0x10 && ++g_fall_msgs <= 40) logf("p2fall: trap %06X: P2 falls (tick %u)", g_p2_self->hash, g_ls_T);
         } else if (!std::binary_search(g_p2_self->names.begin(), g_p2_self->names.end(), to)) {
             ++g_self_dropped;
             note_blocked(0x3000000 | to, 0);
@@ -11367,6 +12100,10 @@ int64_t hooked_msgsend(unsigned char* m) {
     }
     uint32_t addr = *reinterpret_cast<uint32_t*>(m) & 0xFFFFFF;
     extern bool g_panel_run; extern uint64_t g_panel_msgs;
+    if (addr == 0xD9D9A0 && (g_p2_updating || g_p2h_active)) {   // p2fire: P2 puts out his own flames, not P1's
+        *reinterpret_cast<uint32_t*>(m) = (*reinterpret_cast<uint32_t*>(m) & 0xFF000000u) | 0xD9D9A1;
+        return g_msgsend_hook.call<int64_t>(m);
+    }
     if (g_panel_run && addr == 0x9B1527 && g_p2_ctrl_name) {   // p2panel: a floor panel's fall proc run for P2 (see "Floor panels that give way")
         *reinterpret_cast<uint32_t*>(m) = (*reinterpret_cast<uint32_t*>(m) & 0xFF000000u) | (g_p2_ctrl_name & 0xFFFFFF);
         ++g_panel_msgs;
@@ -11825,7 +12562,8 @@ struct BossSide { bool ok; float x, z; uint64_t st; unsigned char *ctl, *body, *
 // yet); shot_upd: upd of the last update after which it had dropped (a shot); adv: updates in a row the
 // other player passed boss_pick's distance test; hold: the last FatHold (0xFF: none; for the change log).
 struct BossTgt { uint8_t who = 1; uint32_t since = 0, upd = 0, upd_at = 0; unsigned char *p2ctl = nullptr, *p2bones = nullptr, *p2cam = nullptr;
-                 int32_t mag = -1; uint32_t shot_upd = 0, adv = 0; uint8_t hold = 0xFF; };
+                 int32_t mag = -1; uint32_t shot_upd = 0, adv = 0; uint8_t hold = 0xFF;
+                 bool far_ = false, atk = false; uint8_t due = 1; };   // the RAYs' turns (ray_pick)
 // margin: absolute; frac: a further part of the current target's distance (Vamp's 25%; 0 adds exactly 0.0f);
 // maxof: the larger of the two instead of their sum (Solidus: max(2000, 25%))
 struct BossRule { float margin; uint32_t hold; float frac = 0.0f; bool maxof = false; };
@@ -11839,11 +12577,12 @@ uint64_t g_bn_calls[BN_COUNT], g_bn_p2[BN_COUNT], g_bn_switches[BN_COUNT], g_bn_
 uint64_t g_bn_gone = 0, g_bn_gun_p2 = 0, g_bn_obs_p2 = 0;   // P2-gone re-points; Olga's gun / sight helper updates run with P2's view
 bool g_bn_logged[BN_COUNT];
 int g_bn_logs = 0;
+bool g_ray_far = false; int g_ray_logs = 0;   // the next new RAY's first turn (ray_pick)
 int g_fat_hold_logs = 0;   // fatsoft: Fatman's hold-change lines (own cap, so they never use up the switch lines')
 void boss_reset() {   // from squad_reset (P2 spawn, epoch start); the log limits too, so both copies log the same lines
     g_boss_tgt.clear(); g_boss_sub.clear(); g_boss_ctx_who = 1;
     for (auto& b : g_bn_logged) b = false;
-    g_bn_logs = 0; g_fat_hold_logs = 0;
+    g_bn_logs = 0; g_fat_hold_logs = 0; g_ray_far = false; g_ray_logs = 0;
 }
 
 unsigned char* bones_of(unsigned char* body) { return body ? *reinterpret_cast<unsigned char**>(body) : nullptr; }
@@ -11881,7 +12620,7 @@ int boss_pick(const BossTgt& r, const BossSide (&s)[3], float bx, float bz, bool
 }
 // the switch line: sim values and g_ls_T only, so host and guest logs diff clean
 void bn_log(int b, int from, int to, float bx, float bz, const BossSide (&s)[3], uint32_t extra) {
-    if (g_bn_logs >= 300) return;
+    if (g_bn_logs >= 300 || (b == BN_RAY && !extra)) return;   // (not the RAYs still waiting under water)
     ++g_bn_logs;
     auto d = [&](int k) { float x = s[k].x - bx, z = s[k].z - bz; return static_cast<int>(std::sqrt(x * x + z * z)); };
     logf("bossnear: %s P%d -> P%d at (%d %d), d1 %d d2 %d, step %06X, tick %u", kBossNames[b], from, to, static_cast<int>(bx), static_cast<int>(bz),
@@ -11904,6 +12643,35 @@ unsigned char* boss_live(uint32_t rva, int only = -1) {
             if (node_update(p) == want) return p;
         }
     return nullptr;
+}
+
+// ---- Emma by the hand (chara 9B3B8B, ctor 0x2038B0, update 0x203700, L6) ----------------------------------
+// One hold for the whole game: [0x16E94E8] its state, [0x16E94EC] taken, [0x16E94F0] her place, all set by the player who takes her hand
+// (offered at 0x5515D0; his actions 0x551770, 0x5518D0, 0x551A80 leave the clean-up 0x551730 at work+0x1450). Her update walks her to the
+// hand of "the player": his control, body and status (0x25B6B0, 0x2544D0, 0x2549F0). Those were always P1's: with her hand in P2's she flew
+// between the two (owner, 2026-12-28). Now her update has P2's view while he is the one who holds her, as a boss that is after P2.
+// The offer runs in both players' updates and drops the hold when its own player is in a state that cannot have it (status 0x2200):
+// not for a hold that is the other player's.
+SafetyHookInline g_ema_hook;
+SafetyHookMid g_ema_offer_mid;
+int g_ema_holder = 0, g_ema_logs = 0;   // who held her at her last update (1 / 2, 0 nobody)
+bool holds_ema(const unsigned char* w) { return w && *reinterpret_cast<const uint64_t*>(w + 0x1450) == reinterpret_cast<uint64_t>(g_base + 0x551730); }
+void hooked_ema_update(unsigned char* a) {
+    if (!boss_outside()) { g_ema_hook.call<void>(a); return; }
+    if (!g_p2 && g_ema_holder == 2) { at<int>(0x16E94E8) = 0; at<int>(0x16E94EC) = 0; }   // P2 went with her hand in his: free again
+    const bool held = at<int>(0x16E94E8) || at<int>(0x16E94EC);
+    const int who = !held ? 0 : holds_ema(at<unsigned char*>(kPlayerWorkRva)) ? 1 : g_p2 && holds_ema(g_p2) ? 2 : 0;
+    if (who != g_ema_holder && g_ema_logs < 60) { ++g_ema_logs; logf("emma: her hand: %s (tick %u)", who == 2 ? "P2 has it" : who ? "P1 has it" : "free", g_ls_T); }
+    g_ema_holder = who;
+    if (who == 2) boss_view_in(true, 0);
+    g_ema_hook.call<void>(a);
+    if (who == 2) boss_view_out(true);
+}
+void ema_offer_mid(SafetyHookContext& c) {   // 0x5515E8, rbx = the player whose update this is: about to drop the hold
+    auto* w = reinterpret_cast<unsigned char*>(c.rbx);
+    auto* p1 = p1_work();
+    auto* other = w == g_p2 ? p1 : g_p2;
+    if (g_p2 && !holds_ema(w) && other != w && holds_ema(other)) c.rip = reinterpret_cast<uintptr_t>(g_base + 0x55160D);   // "nothing to offer"
 }
 
 // Olga (Boss Survival fight 0, the 'boss' stage: proc EBE05B builds #7798F6 unconditionally; update
@@ -12161,14 +12929,14 @@ BossTgt& boss_record(unsigned char* w, const BossRule& rule, bool& fresh) {
     if (fresh) { r.who = 1; r.since = g_ls_T - rule.hold; r.upd = 0; r.upd_at = 0u - rule.hold; }   // free to switch at once
     return r;
 }
-int boss_choose(int bn, unsigned char* w, const BossRule& rule, const float* pos, bool free, bool force1, const BossSide (&s)[3], uint32_t state, int& from) {
+int boss_choose(int bn, unsigned char* w, const BossRule& rule, const float* pos, bool free, bool force1, const BossSide (&s)[3], uint32_t state, int& from, int want = 0) {   // want: the target, already chosen (the RAYs)
     bool fresh;
     BossTgt& r = boss_record(w, rule, fresh);
     ++g_bn_calls[bn];
     from = r.who;
     free = free || fresh;
     float bx = pos[0], bz = pos[2];
-    int who = force1 ? 1 : boss_pick(r, s, bx, bz, free, rule);
+    int who = force1 ? 1 : want ? want : boss_pick(r, s, bx, bz, free, rule);
     if (who != r.who) {
         bn_log(bn, r.who, who, bx, bz, s, state);
         r.who = static_cast<uint8_t>(who); r.since = g_ls_T; r.upd_at = r.upd; ++g_bn_switches[bn];
@@ -12926,17 +13694,63 @@ bool ray_free(unsigned char* r) {
     if (ray_attack(i32(0x9E0)) || ray_attack(i32(0x9E4)) || (i32(0x9D0) & 0xF00)) return false;
     return i32(0xD30) == 0 && i32(0x8A0) == 0 && i32(0x155C) == 0 && i32(0x1560) == 0;
 }
+// A RAY has one damage volume for what the player fires (RAY+0x10A0). Its update hides it (0x5B63F6) and, while [0x17DF7D0] bit 0 says that a
+// Stinger missile flies and 0x5B5AA0(RAY, [0x16E99A0]) finds it touching the RAY's parts, puts it on the missile (0x5B6532..0x5B6572). The bit is
+// P1's there, so P2's missiles flew through every RAY (owner, 2026-12-29), and with both in the air the place was the last writer's.
+// Now a RAY sees P2's missile (its own bit and place, P2's saved globals) when P1 has none in the air, or when P2's is the one that touches it.
+struct RayMissile {
+    bool on = false; uint32_t bit = 0; unsigned char pos[0x10];
+    explicit RayMissile(unsigned char* r) {
+        if (!g_p2 || g_p2_swapped || g_p2_updating || g_p2h_active || !(g_wb_p2 & 1)) return;
+        const unsigned char* q = p2_saved_global(0x16E99A0);
+        if (!q) return;
+        alignas(16) float p[4]; std::memcpy(p, q, sizeof p);
+        bit = at<uint32_t>(0x17DF7D0) & 1;
+        if (!*reinterpret_cast<unsigned char**>(r + 0x2B0)) return;
+        const bool touch = reinterpret_cast<int (*)(unsigned char*, const float*)>(g_base + 0x5B5AA0)(r, p) != 0;
+        if (bit && !touch) return;   // P1's flies too: his, unless P2's is there
+        std::memcpy(pos, g_base + 0x16E99A0, 0x10); std::memcpy(g_base + 0x16E99A0, p, 0x10);
+        at<uint32_t>(0x17DF7D0) |= 1; on = true;
+        static int logs = 0;
+        if (touch && logs++ < 40) logf("bossnear: P2's Stinger missile touches RAY %p at %.0f %.0f %.0f (P1's %s, epoch %u tick %u)", static_cast<void*>(r), p[0], p[1], p[2], bit ? "flies too" : "none", g_ls_epoch, g_ls_T);
+    }
+    ~RayMissile() {
+        if (!on) return;
+        std::memcpy(g_base + 0x16E99A0, pos, 0x10); at<uint32_t>(0x17DF7D0) = (at<uint32_t>(0x17DF7D0) & ~1u) | bit;
+    }
+};
+// The RAYs take turns (owner, 2026-12-29: whoever stood closest took everything): a RAY's attack goes for the player nearest to it, its next
+// one for the furthest, and so on; a new RAY starts with the turn the last new one did not have. Two players about as far away (the rule's
+// margin) have no nearest: the turn is then simply the other one's. One of them down or out: the other, as for every boss (boss_pick).
+int ray_pick(BossTgt& t, bool fresh, unsigned char* r, const float* q, bool free, const BossSide (&s)[3]) {
+    const int32_t st = *reinterpret_cast<int32_t*>(r + 0x9E0);
+    if (fresh) { t.far_ = g_ray_far; g_ray_far = !g_ray_far; t.due = t.far_ ? 2 : 1; }
+    if (st >= 6 && st <= 9) {
+        auto d = [&](int k) { const float x = s[k].x - q[0], z = s[k].z - q[2]; return static_cast<int>(std::sqrt(x * x + z * z)); };
+        if (!t.atk && g_ray_logs < 200) ++g_ray_logs, logf("bossnear: ray attack %d at P%d (%s turn), d1 %d d2 %d, tick %u", st, t.who, t.far_ ? "far" : "near", d(1), s[2].ctl ? d(2) : -1, g_ls_T);
+        t.atk = true;
+    }
+    const bool turn = t.atk && free;   // its attack is over
+    if (turn) { t.atk = false; t.far_ = !t.far_; t.due = static_cast<uint8_t>(3 - t.due); }   // due: whose turn it is while the two are about as far away; kept while one is down
+    if (!s[1].ok || !s[2].ok) return boss_pick(t, s, q[0], q[2], free || fresh, kRayRule);
+    if (!turn && !fresh && (!free || t.upd % kRayEvery != 0)) return t.who;
+    auto d = [&](int k) { const float x = s[k].x - q[0], z = s[k].z - q[2]; return std::sqrt(x * x + z * z); };
+    const float d1 = d(1), d2 = d(2);
+    if (std::fabs(d1 - d2) > kRayRule.margin) t.due = (d1 < d2) != t.far_ ? 1 : 2;
+    return t.due;
+}
 void hooked_ray(unsigned char* r) {
+    RayMissile missile(r);
     if (!g_boss_near || !boss_outside()) { g_ray_hook.call<void>(r); return; }
     const float* q = reinterpret_cast<const float*>(r + 0x80);
     uint32_t st = *reinterpret_cast<uint32_t*>(r + 0x9E0);
     bool free = ray_free(r);
     boss_first_log(BN_RAY, q, free, st);
     if (!g_p2) { boss_drop_record(BN_RAY, r); g_ray_hook.call<void>(r); return; }   // its missiles: g_boss_ctx_who 1
-    if (auto it = g_boss_tgt.find(r); it != g_boss_tgt.end() && it->second.upd % kRayEvery != 0) free = false;
     BossSide s[3]; boss_sides(s);
-    int from = 1;
-    int who = boss_choose(BN_RAY, r, kRayRule, q, free, false, s, st, from);
+    int from = 1; bool fresh;
+    BossTgt& t = boss_record(r, kRayRule, fresh);
+    int who = boss_choose(BN_RAY, r, kRayRule, q, free, false, s, st, from, ray_pick(t, fresh, r, q, free, s));
     g_boss_ctx_who = static_cast<uint8_t>(who);   // read by the missile ctor nested in this update
     if (who == 2) { ++g_bn_p2[BN_RAY]; boss_view_in(true, 0); }
     g_ray_hook.call<void>(r);
@@ -13994,7 +14808,8 @@ std::map<unsigned char*, PanelRoll> g_panel_roll;   // P2's +0x1FC per panel (th
 uint64_t g_panel_starts = 0, g_panel_falls = 0, g_panel_msgs = 0;
 int g_panel_logs = 0;
 bool g_panel_fell = false; uint32_t g_panel_fall_tick = 0;   // P2's last fall of this epoch (panel_cam_off)
-void panel_reset() { g_panel_roll.clear(); g_panel_logs = 0; g_panel_fell = false; g_panel_fall_tick = 0; }
+void p2fire_reset();
+void panel_reset() { p2fire_reset(); g_panel_roll.clear(); g_panel_logs = 0; g_panel_fell = false; g_panel_fall_tick = 0; }
 bool panel_p2_on(unsigned char* a) {       // the game's test for P2 alone (0x148DD0 is a leaf: it writes only +0x1FC)
     auto* st = p2_saved_global(0x1552098);
     auto** body = *reinterpret_cast<unsigned char***>(g_p2 + 0x160);   // control +0x100: its body, read (unchecked) while cartwheeling
@@ -14042,6 +14857,165 @@ Value panel_value() {
     Value v = Value::object();
     v.set("on", g_p2_panel); v.set("hooked", static_cast<bool>(g_panel_hook));
     v.set("starts", static_cast<double>(g_panel_starts)); v.set("falls", static_cast<double>(g_panel_falls)); v.set("msgs", static_cast<double>(g_panel_msgs));
+    return v;
+}
+
+// ---- Fire burns P2 (p2fire 1; host's value; SH_P2FIRE) ----
+// The fires on the ground (stage_fire.c: chara EC084B, ctor 0x1AE610, update 0x1ABFE0; Shell 1-2's bridge) ask at
+// 0x1AC76B for "the player" only: within twice their radius (+0xA94; x and z), not rolling and not burning yet
+// ([0x16CB560]) -> five body flames 0x1BAD20 on his body, and for 300 ticks (+0xE08) life -1 on every 16th. The flames'
+// name D9D9A0 takes the message that puts them out (0x53AE52: an item put on or off). And a fire rests, unseen and
+// harmless, while P1's camera is over 2 m away and looks elsewhere (0x1AC26E). Now each fire asks the same for P2 right
+// after P1's test; P2 has a burn of his own, his flames (adopted: P2's globals) the name D9D9A1, and a fire near P2 is
+// awake. The coolant puts a fire out the same way: the fire (0x1AC300) and the smoke (0x1A7770) look at the weapon at work
+// [0x17DF7CC] (14 while it sprays) and its nozzle [0x17DF688], both P1's there; when P2 sprays and P1 does not, or P2's
+// nozzle is the nearer one to that fire, they get P2's for that call. Left out: the light on a burning player and the box burning off his back. Simulation state only.
+bool g_p2_fire = true;                     // sim setting "p2fire"
+SafetyHookMid g_fire_near_mid, g_fire_mid;
+SafetyHookInline g_fire_burn_hook, g_smoke_hook;   // 0x1AC300, 0x1A7770
+uint64_t g_p2_sprays = 0;
+constexpr uint32_t kFlameName = 0xD9D9A0, kFlameNameP2 = 0xD9D9A1;
+int g_p2_burn = 0; uint64_t g_p2_burns = 0;
+void p2fire_reset();
+extern int g_switch_wait;
+bool p2fire_on() { return g_p2_fire && g_ls_active && g_p2 && !g_p2_swapped && !g_p2_updating && !g_p2h_active; }
+float p2fire_d2(const unsigned char* f) {   // P2 to a fire, as the game measures it: x and z
+    const float *q = reinterpret_cast<const float*>(f + 0xA80), *p = reinterpret_cast<const float*>(g_p2 + 0x60);
+    return (p[0] - q[0]) * (p[0] - q[0]) + (p[2] - q[2]) * (p[2] - q[2]);
+}
+constexpr float kFireNear = 12000.0f;   // 12 m, not the game's 2: P2's own view of a fire is not tested, and P2 should see it before standing in it
+void fire_near_mid(SafetyHookContext& c) {   // 0x1AC26E comiss xmm0 (P1's camera to the fire, squared) with 2 m squared: under it the fire is awake
+    if (p2fire_on() && p2fire_d2(reinterpret_cast<unsigned char*>(c.rdi)) < kFireNear * kFireNear) c.xmm0.f32[0] = 0.0f;
+}
+void p2_burn_start();
+void fire_mid(SafetyHookContext& c) {   // 0x1AC87B, after P1's test; rsi: the fire
+    if (!p2fire_on() || g_p2_burn > 0 || p2_dying() || revive_down(1) || g_switch_wait > 0) return;
+    auto* f = reinterpret_cast<unsigned char*>(c.rsi);
+    auto* st = p2_saved_global(0x1552098);
+    if (!st || (*reinterpret_cast<uint64_t*>(st) & 0x10000000000200ULL)) return;
+    const float rad = *reinterpret_cast<float*>(f + 0xA94);
+    if (!(p2fire_d2(f) < rad * rad * 4.0f)) return;
+    p2_burn_start();
+}
+void p2_burn_start() {
+    g_p2_burn = 300; ++g_p2_burns;
+    swap_in(); g_p2h_active = true;
+    unsigned char* fl[5] = {};
+    if (at<uint64_t>(0x1552090)) for (int i = 0; i < 5; ++i) {
+        fl[i] = reinterpret_cast<unsigned char* (*)(uint64_t, int)>(g_base + 0x1BAD20)(at<uint64_t>(0x1552090), i);
+        if (fl[i]) *reinterpret_cast<uint32_t*>(fl[i] + 0x58) = kFlameNameP2;
+    }
+    g_p2h_active = false; swap_out();
+    for (auto* a : fl) if (a) p2_adopt_one(a, 0x8000);
+    logf("p2fire: P2 burns (%s flames, tick %u)", fl[0] ? "with" : "no", g_ls_T);
+}
+// Solidus' trail of fire (owner, 2026-12-29: P2 did not burn in it). His dashes leave a row of flames (0x6B1710, update 0x6AF380: pieces of 0x80
+// bytes from +0x80, x +0 / z +8 / heat +0x14, their number +0x1980). Each row measures its pieces to "the player" (0x16E9AE0) and tells the nearest
+// one to their one keeper ([0x16ECB00], ctor 0x6DA500, update 0x6DA240) through 0x6DA630, called at 0x6B07D6. The keeper sets the player alight:
+// nearer than 0.5 m ([0x746B44], squared), that piece hot (over 0.5), not rolling (status bit 52), not grabbed (0x57ED90) and not burning yet: the
+// five flames 0x1BAD20, one hit of 1 at the player's place, and 300 ticks of life -1 on every 16th, as the fires above. Now each row measures P2
+// too, and after the keeper's own turn P2 is judged by the same rule. Simulation state only.
+SafetyHookMid g_solfire_mid; SafetyHookInline g_solfire_hook;   // 0x6B07D6, 0x6DA240
+float g_sf_d2 = 0; bool g_sf_any = false, g_sf_hot = false; uint64_t g_sf_burns = 0;
+bool work_grabbed(unsigned char* wk); unsigned char* p2_work();
+void solfire_mid(SafetyHookContext& c) {   // rsi: a row of flames
+    if (!p2fire_on()) return;
+    const auto* t = reinterpret_cast<const unsigned char*>(c.rsi); const auto* q = p2_saved_global(0x16E9AE0);
+    if (!q) return;
+    float at_[4]; std::memcpy(at_, q, 16);
+    const int n = std::clamp(*reinterpret_cast<const int*>(t + 0x1980), 0, 0x32);
+    for (int i = 0; i < n; ++i) {
+        const float* f = reinterpret_cast<const float*>(t + 0x80 + i * 0x80);
+        const float d = (f[0] - at_[0]) * (f[0] - at_[0]) + (f[2] - at_[2]) * (f[2] - at_[2]);
+        if (!g_sf_any || d < g_sf_d2) { g_sf_any = true; g_sf_d2 = d; g_sf_hot = f[5] > 0.5f; }
+    }
+}
+void solfire_hit() {   // the keeper's one hit (0x6DA5AA..0x6DA607, 0x6DA41C..0x6DA428), at P2's place; a volume of its own, both may catch fire in one tick
+    alignas(16) static unsigned char vol[0x100], rec[0x20];
+    const auto* q = p2_saved_global(0x16E9AE0); if (!q) return;
+    float at_[4]; std::memcpy(at_, q, 16);
+    const void* zero = g_base + 0x948170;
+    std::memset(vol, 0, sizeof vol); std::memset(rec, 0, sizeof rec);
+    reinterpret_cast<void (*)(void*, uint64_t, int, int, const void*, const void*)>(g_base + 0x7A210)(vol, 0x1000000, 0, 1, zero, zero);
+    reinterpret_cast<void (*)(void*, void*, int, int, uint16_t, uint16_t, const void*)>(g_base + 0x7A1D0)(vol, rec, 0, 0xFF, 0, 1, zero);
+    reinterpret_cast<void (*)(void*, uint64_t)>(g_base + 0x7A3C0)(vol, 0x850000004801CULL);
+    reinterpret_cast<void (*)(void*, const void*, int)>(g_base + 0x7A100)(vol, at_, at<int>(0x17B4944));
+    reinterpret_cast<void (*)(void*)>(g_base + 0x7A120)(vol);
+}
+void hooked_solfire(unsigned char* a) {
+    const bool near_ = g_sf_any && g_sf_hot && g_sf_d2 < at<float>(0x746B44);
+    g_sf_any = false;
+    g_solfire_hook.call<void>(a);
+    if (!near_ || !p2fire_on() || g_p2_burn > 0 || p2_dying() || revive_down(1) || g_switch_wait > 0) return;
+    const auto* st = p2_saved_global(0x1552098);
+    if (!st || (*reinterpret_cast<const uint64_t*>(st) & 0x10000000000000ULL) || work_grabbed(p2_work())) return;
+    ++g_sf_burns; logf("p2fire: P2 is in the trail of fire (%.0f away, tick %u)", std::sqrt(g_sf_d2), g_ls_T);
+    p2_burn_start(); solfire_hit();
+}
+uint32_t g_sf_test = 0; alignas(16) float g_sf_test_at[4]; int g_sf_test_stop = 0; int g_sf_test_who = 2;   // test builds (bridge solfire.test): a row laid across a player from this tick on, on both copies
+void solfire_test_tick() {
+    if (!g_sf_test || g_ls_T < g_sf_test) return;
+    const uint32_t k = g_ls_T - g_sf_test;
+    const float* p = g_sf_test_who == 1 ? &at<float>(0x16E9AE0) : reinterpret_cast<const float*>(p2_saved_global(0x16E9AE0));
+    if (!p || k > 90) { g_sf_test_stop = 1; g_sf_test = 0; return; }
+    if (k == 0) { g_sf_test_stop = 0; g_sf_test_at[0] = p[0] - 2000; g_sf_test_at[1] = p[1]; g_sf_test_at[2] = p[2]; g_sf_test_at[3] = 1; }
+    else g_sf_test_at[0] += 45.0f;
+    if (k == 0) reinterpret_cast<void* (*)(const void*, const int*, int)>(g_base + 0x6B1710)(g_sf_test_at, &g_sf_test_stop, 300);
+}
+float* spray_nozzle(unsigned char who, uint64_t gun) {   // the matrix the spray comes out of, or null
+    if (who != 0xE || !gun) return nullptr;
+    auto* m = *reinterpret_cast<unsigned char**>(gun);
+    return m ? *reinterpret_cast<float**>(m + 0x40) : nullptr;
+}
+struct SprayAsP2 {   // P2's spray in the place of P1's for one call (at: the fire's place, null: only when P1 does not spray; turns: both spray, every other tick)
+    bool on = false; unsigned char who = 0; uint64_t gun = 0;
+    explicit SprayAsP2(const float* at_pos, bool turns = false) {
+        if (!p2fire_on()) return;
+        auto *w2 = p2_saved_global(0x17DF7CC), *g2 = p2_saved_global(0x17DF688);
+        if (!w2 || !g2) return;
+        const float* n2 = spray_nozzle(*w2, *reinterpret_cast<uint64_t*>(g2));
+        if (!n2) return;
+        who = at<unsigned char>(0x17DF7CC); gun = at<uint64_t>(0x17DF688);
+        if (const float* n1 = spray_nozzle(who, gun)) {
+            auto d2 = [&](const float* n) { float d = 0; for (int i = 0; i < 3; ++i) d += (n[12 + i] - at_pos[i]) * (n[12 + i] - at_pos[i]); return d; };
+            if (turns ? (g_ls_T & 1) != 0 : !at_pos || d2(n1) <= d2(n2)) return;
+        }
+        on = true; at<unsigned char>(0x17DF7CC) = *w2; std::memcpy(g_base + 0x17DF688, g2, 8);
+        if (at_pos && ++g_p2_sprays == 1) logf("p2fire: P2's spray reaches the fires (tick %u)", g_ls_T);
+    }
+    ~SprayAsP2() { if (on) { at<unsigned char>(0x17DF7CC) = who; at<uint64_t>(0x17DF688) = gun; } }
+};
+uint64_t hooked_fire_burn(unsigned char* f) { SprayAsP2 s(reinterpret_cast<const float*>(f + 0xA80)); return g_fire_burn_hook.call<uint64_t>(f); }
+// The sea lice of Shell 2's B1: the swarms on the floor (chara D612A2, ctor 0x3F7800, update 0x3F4E10) and those on the walls (61514E, ctor
+// 0x3EDF00, update 0x3EC3B0) run from the spray the same way, by [0x17DF7CC] and [0x17DF688]: P2's did nothing to them (owner, 2026-12-28).
+// Emma asks the same swarms whether any are near her (0x3F68C0), so she walks where P2 has cleared the way too.
+SafetyHookInline g_lice_floor_hook, g_lice_wall_hook;
+bool g_lice_said = false;
+void lice_update(SafetyHookInline& h, unsigned char* a) {
+    SprayAsP2 s(nullptr, true);
+    if (s.on && !g_lice_said) { g_lice_said = true; logf("p2fire: P2's spray reaches the sea lice (tick %u)", g_ls_T); }
+    h.call<void>(a);
+}
+void hooked_lice_floor(unsigned char* a) { lice_update(g_lice_floor_hook, a); }
+void hooked_lice_wall(unsigned char* a) { lice_update(g_lice_wall_hook, a); }
+uint64_t hooked_smoke(unsigned char* a) { SprayAsP2 s(nullptr); return g_smoke_hook.call<uint64_t>(a); }
+void p2fire_reset() { g_p2_burn = 0; g_sf_any = false; g_sf_test = 0; }
+void p2fire_tick() {   // once a tick, before the updates
+    solfire_test_tick();
+    if (g_p2_burn <= 0) return;
+    if (!g_p2_fire || !g_p2 || p2_dying() || revive_down(1)) { g_p2_burn = 0; return; }
+    unsigned char* m = nullptr;
+    int n = reinterpret_cast<int (*)(uint32_t, unsigned char**)>(g_base + 0x0AF7E0)(kFlameNameP2, &m);
+    for (int i = 0; m && i < n; ++i, m += 0x40)
+        if (auto* w = *reinterpret_cast<int32_t**>(m + 8); w && *w == 0) { g_p2_burn = 0; logf("p2fire: P2's flames are out (tick %u)", g_ls_T); return; }
+    if (!(g_ls_T & 15)) if (auto* q = p2_saved_global(0x16E9950)) if (*reinterpret_cast<int32_t*>(q) > -1) *reinterpret_cast<int32_t*>(q) = -1;
+    --g_p2_burn;
+}
+Value p2fire_value() {
+    Value v = Value::object();
+    v.set("on", g_p2_fire); v.set("hooked", static_cast<bool>(g_fire_mid) && static_cast<bool>(g_fire_near_mid) && static_cast<bool>(g_fire_burn_hook)); v.set("burn", static_cast<double>(g_p2_burn)); v.set("burns", static_cast<double>(g_p2_burns)); v.set("sprays", static_cast<double>(g_p2_sprays));
+    v.set("trailHooked", static_cast<bool>(g_solfire_mid) && static_cast<bool>(g_solfire_hook)); v.set("trailBurns", static_cast<double>(g_sf_burns)); v.set("trailNear", std::sqrt(static_cast<double>(g_sf_d2)));
+    v.set("ledges", static_cast<double>(g_ledge_setups)); v.set("falls", static_cast<double>(g_fall_msgs));
     return v;
 }
 
@@ -14494,6 +15468,30 @@ void guard_update(int i, unsigned char* actor) {
         if (it == g_missile_owner.end() && rec && rec[0x3F] == 2) { g_missile_owner[actor] = static_cast<uint8_t>(mo); ++g_missile_watch[mo]; }
     } else if (it != g_missile_owner.end()) g_missile_owner.erase(it);
 }
+// The President (w31a, actor CDB878, update 0x3876A0) flees from a Nikita missile too: his senses 0x388FE0 copy the player's "missile flies" and
+// its position into his own fields each tick (0x3890D5, 0x3890E1) and nothing else of his reads them, so P2's missile did not scare him (owner,
+// 2026-12-27; its blast did). His senses run with P2's two exchanged in when only P2's flies or P2's is nearer him. No owner record: one tick's copy.
+bool boss_outside();
+SafetyHookInline g_president_hook;
+int president_missile(const unsigned char* a) {   // whose missile he sees, as missile_pick
+    auto* sp = p2_saved_global(0x17DF7E4); auto* pp = p2_saved_global(0x16E9990); auto* at_ = *reinterpret_cast<const float* const*>(a + 0x368);
+    if (!sp || !pp || !at_ || p_out(1) || *reinterpret_cast<const uint32_t*>(sp) != 1) return 1;
+    if (at<uint32_t>(0x17DF7E4) != 1 || p_out(0)) return 2;
+    float m1[3], m2[3]; std::memcpy(m1, g_base + 0x16E9990, 12); std::memcpy(m2, pp, 12);
+    auto d2 = [&](const float* q) { float x = q[0] - at_[0], y = q[1] - at_[1], z = q[2] - at_[2]; return x * x + y * y + z * z; };
+    return d2(m2) < d2(m1) ? 2 : 1;
+}
+void hooked_president(unsigned char* a) {
+    const bool p2s = g_guard_missile && g_guard_near && g_p2 && boss_outside() && president_missile(a) == 2;
+    if (p2s) { missile_view_xchg(); g_missile_x = true; }
+    g_president_hook.call<void>(a);
+    if (p2s) { g_missile_x = false; missile_view_xchg(); }
+    static uint32_t ep = ~0u; static int last = 0, logs = 0;   // log only
+    if (ep != g_ls_epoch) { ep = g_ls_epoch; last = logs = 0; }
+    const int now = *reinterpret_cast<int32_t*>(a + 0x1EC0) ? (p2s ? 2 : 1) : 0;
+    if (now != last && logs++ < 40) logf("president: he %s%s missile (tick %u)", now ? "sees" : "no longer sees", now == 2 ? " P2's" : now ? " P1's" : " a", g_ls_T);
+    last = now;
+}
 template <int I> void hooked_guard(unsigned char* actor) { guard_update(I, actor); }
 template <int... I> constexpr std::array<void (*)(unsigned char*), sizeof...(I)> guard_fns(std::integer_sequence<int, I...>) { return {&hooked_guard<I>...}; }
 constexpr auto kGuardFns = guard_fns(std::make_integer_sequence<int, kGuardTypeCount>{});
@@ -14574,7 +15572,11 @@ void cam_slot1_set(bool on) {
 // director for each enabled slot (slot 0 = the main screen, slot 1 = a picture-in-picture box).
 // camtwin: slot 1 only runs its camera choice (both copies, so it stays in lockstep) and draws
 // nothing; with camview 1 the main screen is set up from slot 1's choice (P2's zone camera).
-bool g_cam_view_p2 = false;
+bool g_cam_view_p2 = false;   // this screen shows P2's camera: the session's role decides (cam_role); config "camview 0|1" only counts without a session
+void cam_role(int role) {   // owner, 2026-12-29: one download for host and guest. An old host or guest settings file cannot give the wrong player's camera
+    if (g_cam_view_p2 != (role == 2)) logf("camview: this copy is the %s: its screen shows P%d's camera (the settings file said otherwise, or nothing)", role == 2 ? "guest" : "host", role);
+    g_cam_view_p2 = role == 2;
+}
 // downview (see "While down: the partner's camera"): g_dv_on is set once per frame, before the pass, so the
 // radar, the UI manager and the draw of one frame agree. This copy's display only.
 bool g_dv_on = false;     // this frame shows the partner's camera
@@ -15208,13 +16210,16 @@ uint64_t hooked_cmdexec(uint64_t a, uint64_t b) {
 // (0x11C15C), P2's included while it is linked. The other player's dot gets its own colour (cyan,
 // 0x12A4F0 after the update placed it). P2's saved list head is not used: its tail is frozen at the
 // spawn and may hold nodes of actors that died since.
+// The walls it draws (0x12CFD0) are those of the collision groups in [0x1688398], which 0x06D4B0 builds from P1's visible rooms
+// next to the draw groups (room record +0xC and +8): P1 in another room took the walls round P2 off the guest's map (w22a, chat of
+// 2026-12-27). The P2 draw puts the groups of P2's own rooms there for its length (render_inner, next to the draw mask).
 // Config "radarfollow 0|1" (default 1): display only, each copy its own; works with radarscreens.
 bool g_radar_screens = true;
 bool g_radar_follow = true;
 SafetyHookInline g_radarflags_hook, g_radarupd_hook, g_radarmark_hook, g_radarchild_hook;
 struct RadarStats {
     uint64_t p2_calls = 0, differ = 0, kept = 0, links = 0, draw_links = 0, snd_skipped = 0, rng_kept = 0, hidden = 0;
-    uint32_t p1_flags = 0, p2_flags = 0;
+    uint32_t p1_flags = 0, p2_flags = 0, p1_walls = 0, p2_walls = 0;
 } g_radar;
 alignas(16) float g_radar_p2_pos[4];
 constexpr uint32_t kMatScratch = 0x1552210, kMatScratchLen = 0x80;
@@ -15242,6 +16247,33 @@ uint32_t hooked_radarflags(unsigned char* radar) {
     if ((r1 == 0) != (r2 == 0)) { ++g_radar.kept; return r1; }
     return r2;
 }
+// The list takes every object's node, not the players' only: mines (0x4B7D3D), thrown things, missiles. One laid in P2's update went
+// into P2's own list, and its die, which runs with P1's globals, took it out of P1's: it stayed in P2's after its memory was
+// freed. The next mine at the same address was then linked in front of itself, and the walk in 0x784D0 at P2's own die never ended
+// (w31a, 2026-12-27: P2 laid claymores and crawled over them, both games froze when the scene took P2 out). Now only a player's node
+// goes by the live globals; all others are put on and taken off the world's list, P1's. A node that is on the list
+// already is taken off first. Simulation state only.
+SafetyHookInline g_dotadd_hook, g_dotdel_hook;   // 0x78510(node, vec4* pos, flags, map), 0x784D0(node)
+uint64_t g_dot_moved = 0, g_dot_twice = 0;
+const unsigned char* p1_saved_global(uint32_t rva);
+struct DotList {   // the world's list in place of P2's for one call
+    unsigned char** p1 = nullptr; unsigned char* own = nullptr;
+    explicit DotList(const unsigned char* node) {
+        if (!g_p2_swapped || (g_p2 && node == g_p2 + 0x350)) return;
+        p1 = reinterpret_cast<unsigned char**>(const_cast<unsigned char*>(p1_saved_global(0x1551960)));
+        if (!p1) return;
+        own = at<unsigned char*>(0x1551960); at<unsigned char*>(0x1551960) = *p1; ++g_dot_moved;
+    }
+    ~DotList() { if (p1) { *p1 = at<unsigned char*>(0x1551960); at<unsigned char*>(0x1551960) = own; } }
+};
+void hooked_dotadd(unsigned char* node, void* pos, int flags, int map) {
+    DotList l(node);
+    auto** prev = &at<unsigned char*>(0x1551960); int k = 0;
+    for (auto* e = *prev; e && k < 4096; prev = reinterpret_cast<unsigned char**>(e), e = *prev, ++k)
+        if (e == node) { *prev = *reinterpret_cast<unsigned char**>(e); if (g_dot_twice++ < 20) logf("radar: a map object was listed already (tick %u)", g_ls_T); break; }
+    g_dotadd_hook.call<void>(node, pos, flags, map);
+}
+void hooked_dotdel(unsigned char* node) { DotList l(node); g_dotdel_hook.call<void>(node); }
 struct RadarHold { bool tried = false, linked = false, centred = false; unsigned char* node = nullptr; uint64_t next = 0, pos = 0; unsigned char c[16]; unsigned char* foe = nullptr; uint16_t foe_fl = 0; };
 // VERSUS: the radar shows the map, never the opponent, except while g_pvp.reveal[him] runs (he fired). His node's flag word
 // (+8) is 0 for the length of a radar call: the dot placer skips a node without bit 0 after hiding its dot (0x11E2C4,
@@ -15333,6 +16365,8 @@ Value radar_value() {
     std::snprintf(b, sizeof b, "%08X", r ? *reinterpret_cast<uint32_t*>(r + 0x79C) : 0u); v.set("flags", std::string(b));
     std::snprintf(b, sizeof b, "%08X", g_radar.p1_flags); v.set("p1Flags", std::string(b));
     std::snprintf(b, sizeof b, "%08X", g_radar.p2_flags); v.set("p2Flags", std::string(b));
+    std::snprintf(b, sizeof b, "%08X", g_radar.p1_walls); v.set("p1Walls", std::string(b));   // as of the last P2 draw
+    std::snprintf(b, sizeof b, "%08X", g_radar.p2_walls); v.set("p2Walls", std::string(b));
     auto dot = [&](unsigned char* w, const char* name) {   // the 2D dot element: hidden (+0x30 & 0x8000), colour +0x70
         auto* e = w ? *reinterpret_cast<unsigned char**>(w + 0x350 + 0x30) : nullptr;
         if (!e) return;
@@ -15889,6 +16923,104 @@ Value fx_value() {
     return v;
 }
 
+// ---- lens flare per screen (display only; config "flarescreens 0|1", default 1) ----
+// The sun (plant_sun.c, chara 641A7B, update 0x3DF3C0) and the lamps (lens_flr_gm.c, chara 3EF35F, update 0x3E4290) have 16 flare
+// pictures (+0xB8 / +0xF0), placed over the screen in the tick from view block 0, P1's camera, and shown or hidden for views 0 and 1
+// together (prim +0xA8 & 0x3000). So P1's flare was on P2's screen too, and P2 never had one of his own (owner, 2026-12-28).
+// For P2's draw (block 0 holds P2's camera) the game's own routine places them again: 0x3DF550 (its message id +0x190 is one nobody
+// uses meanwhile, so it reads no message) / 0x3E45C0. How much of the light is seen (+0x180.. / +0x170.., four words, 1 / 0 / -1) comes from
+// four probe actors (0x433F10) that look at P1's eye; for P2 the same test is made here: a quarter of each line a frame, the
+// last four of four, with the mod's own query block (as qa_ray: writes no game memory). Pictures' buffers alternate (+0xB8): the
+// routine fills the one the last draw is done with. The words, the hide bits and the buffer index are put back after the draw.
+bool g_flare_screens = true;
+struct FlareEye { uint64_t seen = 0; int seg = 0; uint32_t part[4] = {}, all[4] = {}; };
+std::map<unsigned char*, FlareEye> g_flare_eye;
+std::vector<std::pair<uint32_t*, uint32_t>> g_flare_put;
+uint64_t g_flare_draws = 0, g_flare_on = 0; int g_flare_vis[2] = {-1, -1}; bool g_flare_shown[2] = {};
+bool qa_ray_ok();
+bool flare_ray(const float* from, const float* to, uint32_t rooms, int flags) {   // 0x4340AC and 0x4340E0
+    alignas(16) static unsigned char q[0x1570];
+    alignas(16) float a[4] = {from[0], from[1], from[2], 1.0f}, b[4] = {to[0], to[1], to[2], 1.0f};
+    auto ray = reinterpret_cast<int (*)(unsigned char*, uint32_t, const float*, const float*, int, int, int)>(g_base + 0xBB040);
+    std::memset(q, 0, sizeof q);
+    int hit = ray(q, 0, a, b, 0xA, 0x40, 0x40);
+    uint32_t& groups = at<uint32_t>(0x1688398); const uint32_t keep = groups;
+    groups = 0; std::memset(q, 0, sizeof q);
+    hit |= ray(q, rooms, a, b, flags, 0, 0);
+    groups = keep;
+    return (hit & 3) != 0;
+}
+void flare_put(void* p, uint32_t v) { auto* w = static_cast<uint32_t*>(p); g_flare_put.emplace_back(w, *w); *w = v; }
+void flare_put_back() {
+    for (auto it = g_flare_put.rbegin(); it != g_flare_put.rend(); ++it) *it->first = it->second;
+    g_flare_put.clear();
+}
+void flare_screen_fix() {
+    g_flare_put.clear();
+    static int ok = -1;
+    if (ok < 0) {
+        static const unsigned char sun[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00}, lamp[] = {0x40, 0x53, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00};
+        ok = std::memcmp(g_base + 0x3DF550, sun, sizeof sun) == 0 && std::memcmp(g_base + 0x3E45C0, lamp, sizeof lamp) == 0 && qa_ray_ok();
+        logf("flare: the sun's and the lamps' flare per screen %s", ok ? "ok" : "off (bytes differ)");
+    }
+    if (!ok || !g_flare_screens || !g_p2 || !at<uint64_t>(0x1688390)) return;
+    const float *right = &at<float>(0x1552320), *down = &at<float>(0x1552330), *eye = &at<float>(0x1552350);
+    for (int lvl = 0; lvl < 12; ++lvl) {
+        int c = 0;
+        for (auto* a = *reinterpret_cast<unsigned char**>(g_base + 0x1674DA0 + lvl * 0x78); a && c < 4000; ++c, a = *reinterpret_cast<unsigned char**>(a)) {
+            const bool sun = is_upd(a, 0x3DF3C0);
+            if (!sun && !is_upd(a, 0x3E4290)) continue;
+            auto** prim = reinterpret_cast<unsigned char**>(a + (sun ? 0xB8 : 0xF0));
+            bool all = true; for (int i = 0; i < 16; ++i) if (!prim[i]) all = false;
+            auto* disc = sun ? *reinterpret_cast<unsigned char**>(a + 0xB0) : nullptr;
+            if (!all || (sun && (!disc || (*reinterpret_cast<uint32_t*>(disc + 0xA8) & 0x1000u)))) continue;   // the script put the sun out
+            const float* pos = reinterpret_cast<const float*>(a + (sun ? 0xA0 : 0x60));
+            const float half = sun ? *reinterpret_cast<float*>(a + 0x198) * 240.0f : *reinterpret_cast<float*>(a + 0x190);   // 0x73D568 / 0x73F1E4
+            uint32_t rooms = 0;   // the probes' own rooms word: any child probe has it
+            for_children(a, [&](unsigned char* p) { if (is_upd(p, 0x433F10)) rooms = *reinterpret_cast<uint32_t*>(p + 0x58); });
+            FlareEye& e = g_flare_eye[a];
+            if (e.seen + 30 < g_frames) e = {};
+            if (e.seen != g_frames) {
+                e.seen = g_frames;
+                for (int k = 0; k < 4; ++k) {
+                    const float x = k & 1 ? half : -half, y = k & 2 ? half : -half;
+                    float pt[3], f[3], t[3];
+                    for (int i = 0; i < 3; ++i) {
+                        pt[i] = pos[i] + right[i] * x + down[i] * y;
+                        f[i] = pt[i] + (eye[i] - pt[i]) * static_cast<float>(e.seg) * 0.25f; t[i] = pt[i] + (eye[i] - pt[i]) * static_cast<float>(e.seg + 1) * 0.25f;
+                    }
+                    e.part[k] = e.part[k] << 1 | (flare_ray(f, t, rooms, sun ? 0x4F : 0x8F) ? 1u : 0u);
+                    e.all[k] = e.all[k] << 1 | ((e.part[k] & 0xF) ? 1u : 0u);
+                }
+                e.seg = (e.seg + 1) & 3;
+            }
+            int vis[2] = {4, 4};
+            for (int k = 0; k < 4; ++k) {
+                auto* w = a + (sun ? 0x180 : 0x170) + k * 4;
+                const uint32_t h = e.all[k] & 0xF; const int v = h == 0 ? 1 : h == 0xF ? -1 : 0;
+                vis[0] += *reinterpret_cast<int32_t*>(w); vis[1] += v;
+                flare_put(w, static_cast<uint32_t>(v));
+            }
+            for (int i = 0; i < 16; ++i) { flare_put(prim[i] + 0xA8, *reinterpret_cast<uint32_t*>(prim[i] + 0xA8)); flare_put(prim[i] + 0xB8, *reinterpret_cast<uint32_t*>(prim[i] + 0xB8)); }
+            const bool p1on = !(*reinterpret_cast<uint32_t*>(prim[0] + 0xA8) & 0x3000u);
+            if (sun) flare_put(a + 0x190, 0x00FFFFF1u);
+            auto* blk = state_block(); int16_t item = 0;   // the goggles (12, 13) have no flare: P2's own
+            if (blk) { std::memcpy(&item, blk + 0x106, 2); std::memcpy(blk + 0x106, g_p2_saved.block + 0x106, 2); }
+            unsigned char mtx[0x80]; std::memcpy(mtx, g_base + 0x1552210, sizeof mtx);   // the matrix the point routines work with
+            reinterpret_cast<void (*)(unsigned char*)>(g_base + (sun ? 0x3DF550 : 0x3E45C0))(a);
+            std::memcpy(g_base + 0x1552210, mtx, sizeof mtx);
+            if (blk) std::memcpy(blk + 0x106, &item, 2);
+            const bool p2on = !(*reinterpret_cast<uint32_t*>(prim[0] + 0xA8) & 0x3000u);
+            ++g_flare_draws; if (p2on) ++g_flare_on;
+            if (p1on != g_flare_shown[0] || p2on != g_flare_shown[1]) {
+                static int logs = 0;
+                if (logs++ < 40) logf("flare: %s: P1's camera %s, P2's screen %s (light seen %d / %d of 8, tick %u)", sun ? "sun" : "lamp", p1on ? "has it" : "none", p2on ? "has it" : "none", vis[0], vis[1], g_ls_T);
+            }
+            g_flare_shown[0] = p1on; g_flare_shown[1] = p2on; g_flare_vis[0] = vis[0]; g_flare_vis[1] = vis[1];
+        }
+    }
+    if (g_flare_eye.size() > 16) for (auto i = g_flare_eye.begin(); i != g_flare_eye.end();) i = i->second.seen + 600 < g_frames ? g_flare_eye.erase(i) : std::next(i);
+}
 // p2water (see "Fog and the underwater look per screen"): three prims follow view block 0's eye, P1's, and the
 // game shows them in views 0 AND 1 together (prim +0xA8 bits 0x3000): gas_in_water.c (0x2DADB0: the green murk,
 // camera space, eye <= water level), bubble_cm.c (0x2D8F20, eye <= level + 2000) and dust_cm.c (0x2DC6F0, the same
@@ -15998,6 +17130,8 @@ void water_prims_fix(int dv) {   // right after fx_screen_fix, which empties g_f
 // (the hands stay on the gun, the elbows and shoulders move); "fpvarmsclav 1" shows the clavicles too.
 int g_fpv_arms = 1; bool g_fpv_arms_fit = true, g_fpv_arms_clav = false;
 uint64_t g_fpv_arms_frames = 0; const char* g_fpv_arms_why = "not yet drawn";
+// P1 too since 2026-12-28 (owner): P1's look in P1's first person, in the draw of P1's camera (view 0), the same way.
+uint64_t g_fpv_arms_frames1 = 0; const char* g_fpv_arms_why1 = "not yet drawn"; bool g_fpv_arms_p1 = true;
 struct FpvArmsHold {
     unsigned char* body = nullptr; unsigned char* evm = nullptr; uint32_t bf = 0, ef = 0; int n = 0; bool posed = false;
     unsigned char m[64][0x40]; uint32_t f[64];
@@ -16037,6 +17171,10 @@ const FpvLookArms kFpvLookArms[] = {
 static const FpvLookArms* fpv_look_arms(const std::string& l) { for (const auto& e : kFpvLookArms) if (l == e.label) return &e; return nullptr; }
 bool g_fpv_arms_bulk = true;   // "fpvarmsbulk 0": every look at fpvarmsscale only (comparison)
 struct FpvArmSize { float len = 1, thick = 1, hand = 1; };
+// The D.MIC's grip is at the very bottom of the picture: only the top of Raiden's hand shows, and a smaller look's hand was below the edge
+// (Emma, 2026-12-27). With weapon 12 / 20 the right hand is moved by this (along the view's right, DOWN, forward) and drawn at this size.
+// Looks with bigger hands than Raiden's (kFpvLookArms) keep the pose. diag.fpvarms {micx, micy, micz, mics} tunes it.
+float g_fpv_mic[4] = {-20.0f, -31.0f, 0.0f, 1.0f};
 FpvArmSize g_fpv_arms_last;
 static float fpv_len3(const float* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 static unsigned char* fpv_obj(unsigned char* model, int i);
@@ -16061,13 +17199,17 @@ static void fpv_scale_bone(float* M, const float* u, float kt, float kl) {
 const char* const kFpvRaiden[] = {"dvr", "gbs", "nin", "rnk", "gbm"};
 const char* const kFpvSnake[] = {"sna", "iro", "sn1", "stx", "sdv", "spd"};
 static bool fpv_in(const char* const* set, size_t n, const std::string& l) { for (size_t i = 0; i < n; ++i) if (l == set[i]) return true; return false; }
-bool fpv_look_has_proper_arms() {   // the stock arms are this look's own family (or P2 is built as P1)
-    const std::string& l = g_p2_model_label;
+bool fpv_look_has_proper_arms(const std::string& l) {   // the stock arms are this look's own family (or the player has no look)
     if (l.empty()) return true;
     const bool snake_arms = (at<uint64_t>(0x1552098) & 0x2000000000ull) != 0;
     return snake_arms ? fpv_in(kFpvSnake, std::size(kFpvSnake), l) : fpv_in(kFpvRaiden, std::size(kFpvRaiden), l);
 }
-static void fpv_arms_note(const char* why) {
+static void fpv_arms_note(const char* why, bool p1) {
+    if (p1) {
+        if (why == g_fpv_arms_why1) return;
+        if (g_fpv_arms_frames1 || std::strcmp(why, "on")) logf("fpvarms: P1's look arms %s (after %llu frames on)", why, static_cast<unsigned long long>(g_fpv_arms_frames1));
+        g_fpv_arms_why1 = why; return;
+    }
     if (why == g_fpv_arms_why) return;
     if (g_fpv_arms_frames || std::strcmp(why, "on")) logf("fpvarms: P2's look arms %s (after %llu frames on)", why, static_cast<unsigned long long>(g_fpv_arms_frames));
     g_fpv_arms_why = why;
@@ -16075,16 +17217,19 @@ static void fpv_arms_note(const char* why) {
 // guest's P2 draw (render_inner), view v: gate, save, hide / show, pose. False: nothing changed.
 bool fpv_arms_enter(FpvArmsHold& h, unsigned char* work, int v) {
     h.body = nullptr;
-    if (!g_fpv_arms || !work) { fpv_arms_note("off"); return false; }
+    const bool p1 = work && work != g_p2;
+    static const std::string none; const std::string& look = !p1 ? g_p2_model_label : g_p1_look_on ? g_p1_look_label : none;
+    auto fpv_arms_note = [p1](const char* why) { ::fpv_arms_note(why, p1); };
+    if (!g_fpv_arms || !work || (p1 && !g_fpv_arms_p1)) { fpv_arms_note("off"); return false; }
     const uint32_t mask = 0x1000u << v, emask = 0x100u << v;
     auto* body = *reinterpret_cast<unsigned char**>(work + 0x290);
     auto* ha = *reinterpret_cast<unsigned char**>(work + 0xCF8);
     if (!body || !ha) { fpv_arms_note("off: no body or hands actor"); return false; }
-    if (!g_fpv_arms_all && fpv_look_has_proper_arms()) { fpv_arms_note("off: the look has a proper arm set (the stock arms)"); return false; }
-    const FpvLookArms* la = fpv_look_arms(g_p2_model_label);
+    if (!g_fpv_arms_all && (p1 ? look.empty() || fpv_look_has_proper_arms(look) : fpv_look_has_proper_arms(look))) { fpv_arms_note("off: the look has a proper arm set (the stock arms)"); return false; }
+    const FpvLookArms* la = fpv_look_arms(look);
     if (!g_fpv_arms_all && la && (la->flags & FPV_STOCK)) { fpv_arms_note("off: the stock arms for this look (kFpvLookArms)"); return false; }
     auto o = g_p2h_orig.find(ha);   // P2's live hands are a P2 helper with the hands update (inert old hands are not)
-    if (o == g_p2h_orig.end() || o->second != reinterpret_cast<uint64_t>(g_base + 0x57C440)) { fpv_arms_note("off: no live hands actor"); return false; }
+    if (p1 ? !is_upd(ha, 0x57C440) : o == g_p2h_orig.end() || o->second != reinterpret_cast<uint64_t>(g_base + 0x57C440)) { fpv_arms_note("off: no live hands actor"); return false; }
     auto* hk = *reinterpret_cast<unsigned char**>(ha + 0x60);
     auto* evm = *reinterpret_cast<unsigned char**>(ha + 0x90);
     if (!hk || !evm) { fpv_arms_note("off: hands not built"); return false; }
@@ -16126,6 +17271,13 @@ bool fpv_arms_enter(FpvArmsHold& h, unsigned char* work, int v) {
                 if (k != 1.0f) for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) M[r * 4 + c] *= k;
             }
         }
+        int16_t wid = 0; if (const unsigned char* blk = p1 ? state_block() : g_p2_saved.block) std::memcpy(&wid, blk + 0x104, 2);
+        if ((wid == 12 || wid == 20) && !(la && la->hand > 1.05f)) {
+            auto* M = reinterpret_cast<float*>(fpv_obj(body, 6));
+            const float* V = reinterpret_cast<const float*>(g_base + 0x15522A0 + 0x80);   // the drawn view's camera rows: right, down, forward, eye
+            for (int k = 0; k < 3; ++k) M[12 + k] += V[k] * g_fpv_mic[0] + V[4 + k] * g_fpv_mic[1] + V[8 + k] * g_fpv_mic[2];
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) M[r * 4 + c] *= g_fpv_mic[3];
+        }
         if (g_fpv_arms_fit) {   // the look's bone lengths: the hand stays, its parents move (T(parent) = T(child) - off(child) * R(parent))
             for (int s = 0; s < 2; ++s) {
                 const int hand = s ? 10 : 6;
@@ -16138,7 +17290,7 @@ bool fpv_arms_enter(FpvArmsHold& h, unsigned char* work, int v) {
             }
         }
     }
-    ++g_fpv_arms_frames;
+    ++(p1 ? g_fpv_arms_frames1 : g_fpv_arms_frames);
     fpv_arms_note("on");
     return true;
 }
@@ -16606,13 +17758,35 @@ Value bdu_value() {   // bridge diag.bdu
     }
     return v;
 }
+// The Nikita missiles on the two screens (owner, 2026-12-29: the flame for both players' missiles). The missile (0x4EA050) has an exhaust flame,
+// a prim of its own (+0x5D0, hide bits +0xA8), but the game shows it only once nobody steers it any more (+0x5AC & 1: hidden from both views,
+// 0x4EADC3); the model (+0x270, hide bits +0x58) it hides from the one who steers, as view 0 for either missile (+0x5A0 is 0 for P2's too):
+// P1 did not see P2's missile, and P1's stayed on P2's screen after it blew up (+0x5A8). For the draw only: whoever steers sees neither, the
+// partner sees both, nobody after the bang.
+struct NikDraw { uint32_t* w[4]; uint32_t old[4]; int n = 0; };
+void nik_draw_enter(NikDraw& d) {
+    if (!g_p2 || g_p2_swapped) return;
+    for (int who = 0; who < 2; ++who) {
+        auto* m = who ? p2_missile() : at<unsigned char*>(0x16E8950);
+        if (!m || !is_upd(m, 0x4EA050)) continue;
+        auto *model = *reinterpret_cast<unsigned char**>(m + 0x270), *flame = *reinterpret_cast<unsigned char**>(m + 0x5D0);
+        const bool gone = *reinterpret_cast<int32_t*>(m + 0x5A8) != 0, steered = *reinterpret_cast<uint32_t*>(m + 0x5AC) & 1u;
+        const uint32_t own = 0x1000u << who;
+        auto set = [&](unsigned char* p, uint32_t hide) { auto* f = reinterpret_cast<uint32_t*>(p); d.w[d.n] = f; d.old[d.n++] = *f; *f = (*f & ~0x3000u) | hide; };
+        if (model) set(model + 0x58, gone ? 0x3000u : *reinterpret_cast<uint32_t*>(model + 0x58) & 0x1000u ? own : 0u);
+        if (flame) set(flame + 0xA8, gone ? 0x3000u : steered ? own : 0u);
+    }
+}
+void nik_draw_leave(NikDraw& d) { while (d.n > 0) { --d.n; *d.w[d.n] = d.old[d.n]; } }
 uint64_t hooked_render(void* a) {
     uint32_t r2 = at<uint32_t>(0x98AE08);
     MPPass mp(MP_RENDER);   // modprof (log only)
     BduHeadFix bdf; bdu_head_enter(bdf);   // bduhead: the look's own head on the BDU without its mask (before P1's extras, which copy the body's bits)
     { void doug_ears_draw(); doug_ears_draw(); }
     P1DrawFix p1f = p1_draw_enter();   // P1's look extras: per-view hide bits, the Tanker visor (display only)
+    NikDraw nik; nik_draw_enter(nik);   // the Nikita missiles and their flames
     uint64_t r = render_inner(a);
+    nik_draw_leave(nik);
     p1_draw_leave(p1f);
     bdu_head_leave(bdf);
     if (at<uint32_t>(0x98AE08) != r2) ++g_render_rng2_changed;
@@ -16640,14 +17814,18 @@ uint64_t render_inner(void* a) {
     if (!live || pk.slot0) {
         uint32_t* hf = nullptr; uint32_t hold = 0;   // P2's held camera stays visible in P1's view
         if (auto* m = p2_held_item_model()) { hf = reinterpret_cast<uint32_t*>(m + 0x58); hold = *hf; *hf &= ~0x1000u; }
+        auto tools = p2_tools_show();   // ... and his Stinger, D.MIC, coolant
         auto vfh = vf_hide_other();
         auto ish = item_screen_fix(0, 1);   // this screen shows slot 0, P1's camera, on either copy
         RadarHold rh = radar_enter(true, false);   // the radar's draw (0x12D780) shows P2 too, centred on P1
         if (rh.linked) ++g_radar.draw_links;
+        static FpvArmsHold fah1; fpv_arms_enter(fah1, at<unsigned char*>(kPlayerWorkRva), 0);   // P1's look arms in P1's first person (drawing only)
         uint64_t rr = g_render_hook.call<uint64_t>(a);
+        fpv_arms_leave(fah1);
         radar_leave(rh);
         for (auto it = ish.rbegin(); it != ish.rend(); ++it) *it->first = it->second;
         for (auto& [f, old] : vfh) *f = old;
+        for (auto& [f, old] : tools) *f = old;
         if (hf) *hf = hold;
         return rr;
     }
@@ -16754,13 +17932,17 @@ uint64_t render_inner(void* a) {
             for (int i = 0; i < no && i < 64; ++i) fold(dg + 0x1D0 + i * 0x180, 0x1000, 0x2000);
         }
         if (auto* m = p2_held_item_model()) fold(m + 0x58, 0x1000, 0x2000);   // P2's held camera in P2's first person
+        p2_tools_words([&](unsigned char* w) { fold(w, 0x1000, 0x2000); });   // ... and the Stinger, D.MIC, coolant in his body's hand
+        p2_sword_words([&](unsigned char* w) { auto* f = reinterpret_cast<uint32_t*>(w); if (!(*f & 0x2000u)) { *f |= 0x2000u; folded.emplace_back(f, 0x2000u); } });   // ... and his sword and sheath
+        p2_worn_words([&](unsigned char* w, uint32_t bit) { auto* f = reinterpret_cast<uint32_t*>(w); if (!(*f & bit)) { *f |= bit; folded.emplace_back(f, bit); } });   // ... his body armor and holsters
     }
     // Rooms: the draw skips map geometry whose draw group (obj+0x5C) is not in view block 0's mask
     // +0x308 (0x15525A8), which 0x06D4B0 builds from P1's room (P1 updates last). When P2 is outside
     // P1's visible rooms, the guest's draw uses the rooms reachable from P2's room (work+0x120)
     // through open connectors (0x071C70, read-only), and the mask is put back after the draw.
     uint32_t& vmask = at<uint32_t>(0x15525A8);
-    const uint32_t vmask_old = vmask; uint32_t rmask = 0;
+    const uint32_t vmask_old = vmask; uint32_t rmask = 0, wmask = 0;   // wmask: the same rooms' collision groups, the radar's walls
+    uint32_t& walls = at<uint32_t>(0x1688398); const uint32_t walls_old = walls;
     if (g_p2_rooms && g_p2) {
         // While P2 steers a Nikita missile, the missile's rooms instead of P2's (p2_view_rooms).
         uint32_t rooms = p2_view_rooms(), vis0 = at<uint32_t>(0x17B4930);
@@ -16769,10 +17951,37 @@ uint64_t render_inner(void* a) {
             uint32_t vis = g_p2_conn ? conn_vis(rooms) : reinterpret_cast<uint32_t (*)(uint32_t)>(g_base + 0x071C70)(rooms);
             g_pa_vis = vis;   // partner arrow
             int cnt = at<int32_t>(0x1540210); if (cnt > 31) cnt = 31;
-            for (int n = 0; n < cnt; ++n) if (vis & (0x40000000u >> n)) rmask |= at<uint32_t>(0x1540220 + n * 0x18 + 8);
+            for (int n = 0; n < cnt; ++n) if (vis & (0x40000000u >> n)) { rmask |= at<uint32_t>(0x1540220 + n * 0x18 + 8); wmask |= at<uint32_t>(0x1540220 + n * 0x18 + 0xC); }
+        }
+        if (!g_radar_follow) wmask = 0;
+        if (wmask) {
+            if ((wmask != walls_old || g_radar.p1_walls != g_radar.p2_walls) && (wmask != g_radar.p2_walls || walls_old != g_radar.p1_walls)) {
+                static int logs = 0;
+                if (logs++ < 60) logf("radar: walls for P2's rooms %08X (P1's %08X, tick %u)", wmask, walls_old, g_ls_T);
+            }
+            g_radar.p1_walls = walls_old; g_radar.p2_walls = wmask;
+            walls = wmask;
         }
         if (rmask) vmask = rmask;
         if (rmask != g_p2_rooms_last) { g_p2_rooms_last = rmask; logf("camview: P2's rooms %08X (P1's view %08X): draw mask %08X", rooms, vis0, rmask ? rmask : vmask_old); }
+    }
+    // The 2D sprites have one sheet per view (xsprite_dma.c: five drawables, callback 0x1270B0, flags 0x10 << view), and the pause screen puts
+    // its green over the picture on view 0's: P2's screen, drawn as view 1, had none. While paused view 0's sheet is drawn here too (put back below).
+    uint32_t* pause_fl = nullptr;
+    // Not for the weapon / item menu (bit 4 alone): P1's PSG1 scope is on that sheet too and came up on P2's screen (owner, 2026-12-28).
+    if (view_idx == 1 && (at<uint32_t>(0x17DBC7C) & ~0x24u)) {
+        auto* sentinel = g_base + 0x16511B0;
+        auto* e = at<unsigned char*>(0x1651188);
+        for (int k = 0; e && e != sentinel && k < 4096 && !pause_fl; ++k, e = *reinterpret_cast<unsigned char**>(e + 8)) {
+            if (*reinterpret_cast<unsigned char**>(e + 0x28) != g_base + 0x095410) continue;
+            auto* grp = *reinterpret_cast<unsigned char**>(e + 0x20);
+            const int n = grp ? *reinterpret_cast<int*>(grp + 4) : 0;
+            auto** arr = grp ? *reinterpret_cast<unsigned char***>(grp + 8) : nullptr;
+            for (int i = 0; arr && i < n && i < 4096; ++i) {   // (prims_sanitize has just dropped what cannot be read)
+                auto* f = reinterpret_cast<uint32_t*>(arr[i]);
+                if (*reinterpret_cast<unsigned char**>(arr[i] + 0x20) == g_base + 0x1270B0 && (*f & 1) && (*f & 0x30) == 0x20) { pause_fl = f; *f &= ~0x20u; break; }
+            }
+        }
     }
     // p2parts: script-switched map parts as P2's own traps left them (the drawn view's bit; put back after the draw)
     std::vector<std::pair<uint32_t*, uint32_t>> pflip;
@@ -16784,6 +17993,7 @@ uint64_t render_inner(void* a) {
     auto irb = irbeam_screen_fix(g_view_fold ? 1 : 0);    // IR beams as P2's goggles / cigarette show them
     fx_screen_fix(g_view_fold ? 1 : 0);                   // view-0-only world effects on P2's screen too (never Senser.c)
     water_prims_fix(g_view_fold ? 1 : 0);                 // p2water: P1's underwater murk off P2's dry screen (put back by fx_put_back)
+    flare_screen_fix();                                   // the sun's flare from P2's own camera (flare_put_back)
     sea_screen_fix();                                     // p2parts: the heliport's sea by P2's own zones (put back by fx_put_back)
     static MirrorHold mh; mirror_enter(mh);   // mirrorscreens: the wall mirror as P2's view has it (block 1, put back after the draw)
     RadarHold rh = radar_enter(true, true);   // the radar's draw centred on P2, P1 and P2 listed
@@ -16801,11 +18011,13 @@ uint64_t render_inner(void* a) {
     fpp_models_leave();
     radar_leave(rh);
     mirror_leave(mh);
+    flare_put_back();
     fx_put_back();
     for (auto it = irb.rbegin(); it != irb.rend(); ++it) *it->first = it->second;
     for (auto it = ish.rbegin(); it != ish.rend(); ++it) *it->first = it->second;
     for (auto& [f, old] : vfh) *f = old;
     for (auto it = pflip.rbegin(); it != pflip.rend(); ++it) *it->first = (*it->first & ~pvb) | it->second;   // p2parts
+    if (wmask) walls = walls_old;
     if (rmask) vmask = vmask_old;
     if (rmask || mh.touched) {   // as the host's draw leaves it: +0x308 of the last enabled view block (0x089CD0's order; mirrorscreens changes which blocks drew)
         if (!at<uint64_t>(0x1553EF0)) {
@@ -16820,6 +18032,7 @@ uint64_t render_inner(void* a) {
         if (mh.touched) g_mir.dl_after = at<uint32_t>(0x17D4DA0);
     }
     for (auto& [f, add] : folded) *f &= ~add;
+    if (pause_fl) *pause_fl |= 0x20u;
     view_idx = view_old;
     // put back what the view setup changed (the draw's own writes elsewhere stay)
     for (auto& [off, saved] : changed) std::memcpy(data + off, saved, 64);
@@ -16948,13 +18161,52 @@ void scene_share_update() {
     }
     g_p2_in_scene = share;
 }
+// ---- the boss fight's camera (chara 84B931: w61a, Solidus) for P2 ----
+// Its actor (ctor 0x5686F0, 0x80 bytes, update 0x5684E0, level 8) frames two bodies, [a+0x40] the player's and [a+0x48] the boss's (each the
+// +0x100 of a body found by name, 0x74250), and moves the camera [a+0x38] (65ACA3, layer 5) from outside: P2's twin has no such actor, so it stood
+// still from P2's spawn to the end of the fight (owner, 2026-12-29). Now the update runs once more on P2's own copy of the actor: P2's body,
+// P2's twin, P2's buttons (a held right-stick direction turns it faster, 0x568668); the side it stands on, its centre and its angles are P2's own.
+// Simulation: the same on both copies.
+SafetyHookInline g_bosscam_hook;
+struct { unsigned char* actor = nullptr; unsigned char* twin = nullptr; unsigned char* p2 = nullptr; uint32_t epoch = 0; alignas(16) unsigned char a[0x80]; } g_bosscam;
+unsigned char* bosscam_body2(const unsigned char* a) {   // P2's [a+0x40], nullptr when P1's is not the player this camera is on
+    unsigned char* c1 = at<unsigned char*>(0x17B3D00); unsigned char* c2 = nullptr;
+    if (const auto* q = p2_saved_global(0x17B3D00)) std::memcpy(&c2, q, 8);
+    if (!c1 || !c2 || c1 == c2 || *reinterpret_cast<unsigned char**>(c1 + 0x100) != *reinterpret_cast<unsigned char* const*>(a + 0x40)) return nullptr;
+    unsigned char* b = *reinterpret_cast<unsigned char**>(c2 + 0x100);
+    return b && *reinterpret_cast<unsigned char**>(b) ? b : nullptr;
+}
+bool bosscam_own(const unsigned char* src) { return g_p2 && g_bosscam.twin && g_bosscam.p2 == g_p2 && g_bosscam.epoch == g_ls_epoch && twin_source(g_bosscam.twin) == src; }
+void hooked_bosscam(unsigned char* a) {
+    g_bosscam_hook.call<void>(a);
+    if (!g_cam_twin || !g_p2 || g_p2_swapped || g_p2_updating || g_p2h_active || g_guard_x) return;
+    unsigned char* src = *reinterpret_cast<unsigned char**>(a + 0x38); unsigned char* twin = nullptr;
+    for (auto& [t, s] : g_twin_pairs) if (s == src) twin = t;
+    unsigned char* body = twin && cam_registered(twin) && cam_registered(src) ? bosscam_body2(a) : nullptr;
+    auto& B = g_bosscam;
+    if (!body) { B.twin = nullptr; return; }
+    if (B.actor != a || B.twin != twin || B.p2 != g_p2 || B.epoch != g_ls_epoch) {   // starts from P1's view
+        std::memcpy(B.a, a, sizeof B.a);
+        const uint32_t life = *reinterpret_cast<uint32_t*>(twin + 0xA0);
+        std::memcpy(twin, src, 0x2C); std::memcpy(twin + 0x38, src + 0x38, 0xA4 - 0x38);
+        twin_keep_life(twin, life); *reinterpret_cast<uint32_t*>(twin + 0xA0) &= ~0x2000000u;
+        B.actor = a; B.twin = twin; B.p2 = g_p2; B.epoch = g_ls_epoch;
+        logf("bosscam: P2 has the boss camera %06X of his own (epoch %u tick %u)", *reinterpret_cast<uint32_t*>(src + 0x9C), g_ls_epoch, g_ls_T);
+    }
+    *reinterpret_cast<unsigned char**>(B.a + 0x38) = twin; *reinterpret_cast<unsigned char**>(B.a + 0x40) = body;
+    std::memcpy(B.a + 0x48, a + 0x48, 8);
+    uint32_t& held = at<uint32_t>(0x167D714); const uint32_t p1 = held;
+    held = at<uint32_t>(kPad1Rva + 4);
+    g_bosscam_hook.call<void>(B.a);
+    held = p1;
+}
 void scene_twins_apply(unsigned char* slot1) {   // slot1: the director's slot-1 block (director + 0x40 + 0xBD0)
     bool changed = false;
     for (auto& [t, src] : g_twin_pairs) {
         if (g_twin_retire && !cam_registered(src)) continue;   // removed this frame: cam_twin_retire at the next frame start
         if (!twin_is_scene(src)) continue;
         int want = *reinterpret_cast<int*>(src + 0x2C);
-        if (want && !g_p2_in_scene) want = 0;
+        if (want && !g_p2_in_scene && !bosscam_own(src)) want = 0;
         if (lift_p2_cam(src)) want = 1;   // p2lift: P2 is at the elevator's floor panel
         int& on = *reinterpret_cast<int*>(t + 0x2C);
         if (on == want) continue;
@@ -17010,13 +18262,14 @@ struct CamOffWalker : GclWalker {
             if (a[k].kind == GA_OPT && a[k].v == static_cast<uint32_t>('s') && a[k + 1].kind == GA_INT && static_cast<int32_t>(a[k + 1].v) == -1) { ids.push_back(a[1].v & 0xFFFFFF); return; }
     }
 };
+// The block may only call a proc that does it (w25c 6B6196: -e { call CF0264 }): those are walked too.
 std::vector<uint32_t> camrel_timer_offs(const unsigned char* args, bool* ok) {
     CamOffWalker w; *ok = false;
     if (!args) return w.ids;
     size_t n = readable_span(const_cast<unsigned char*>(args), 0x1000);
     const unsigned char* q = args; GclArg v; bool after_e = false;
     for (int k = 0; k < 12 && q && !w.stop; ++k) {
-        q = w.arg(q, args + n, 0, false, &v);
+        q = w.arg(q, args + n, after_e ? 2 : 0, false, &v);
         if (after_e) { *ok = q && !w.unparsed; break; }   // the -e block was just walked (on_cmd)
         after_e = q && v.kind == GA_OPT && v.v == static_cast<uint32_t>('e');
     }
@@ -17427,12 +18680,13 @@ void register_methods(coopbridge::Server& s) {
         if (!p.get("fit").isNull()) g_fpv_arms_fit = p.get("fit").asBool(true);
         if (!p.get("clav").isNull()) g_fpv_arms_clav = p.get("clav").asBool(false);
         if (!p.get("all").isNull()) g_fpv_arms_all = p.get("all").asBool(false);
+        for (int k = 0; k < 4; ++k) if (const char* n[] = {"micx", "micy", "micz", "mics"}; !p.get(n[k]).isNull()) g_fpv_mic[k] = static_cast<float>(p.get(n[k]).asNumber(0));
         if (!p.get("bulk").isNull()) g_fpv_arms_bulk = p.get("bulk").asBool(true);
         if (!p.get("scale").isNull()) g_fpv_arms_scale = std::clamp(static_cast<float>(p.get("scale").asNumber(0.9)), 0.2f, 2.0f);
         Value v = Value::object();
         v.set("mode", static_cast<double>(g_fpv_arms)); v.set("fit", g_fpv_arms_fit); v.set("clav", g_fpv_arms_clav); v.set("all", g_fpv_arms_all); v.set("scale", static_cast<double>(g_fpv_arms_scale));
         v.set("bulk", g_fpv_arms_bulk); v.set("len", static_cast<double>(g_fpv_arms_last.len)); v.set("thick", static_cast<double>(g_fpv_arms_last.thick)); v.set("hand", static_cast<double>(g_fpv_arms_last.hand));
-        v.set("frames", static_cast<double>(g_fpv_arms_frames)); v.set("state", std::string(g_fpv_arms_why));
+        v.set("frames", static_cast<double>(g_fpv_arms_frames)); v.set("state", std::string(g_fpv_arms_why)); v.set("frames1", static_cast<double>(g_fpv_arms_frames1)); v.set("state1", std::string(g_fpv_arms_why1));
         if (g_p2) {   // P2's body / hands flags now (game-update time, not draw time)
             char b[160]; auto* body = *reinterpret_cast<unsigned char**>(g_p2 + 0x290); auto* ha = *reinterpret_cast<unsigned char**>(g_p2 + 0xCF8);
             auto* hk = ha ? *reinterpret_cast<unsigned char**>(ha + 0x60) : nullptr; auto* evm = ha ? *reinterpret_cast<unsigned char**>(ha + 0x90) : nullptr;
@@ -17675,6 +18929,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "adaptmax %d", &v) == 1) g_dl_max = std::clamp(v, 1, 15);
         else if (std::sscanf(line, "adaptlo %d", &v) == 1) g_dl_lo_ms = std::clamp(v, 0, 200);
         else if (std::sscanf(line, "spawntick %d", &v) == 1) g_ls_spawn_tick = v;
+        else if (extern bool g_test_bridge; std::sscanf(line, "testbridge %d", &v) == 1) g_test_bridge = v != 0;
         else if (std::sscanf(line, "camtwin %d", &v) == 1) g_cam_twin = v != 0;
         else if (std::sscanf(line, "followhost %d", &v) == 1) g_follow_host = v != 0;
         else if (std::sscanf(line, "trapsandbox %d", &v) == 1) g_trap_sandbox = v != 0;
@@ -17690,6 +18945,9 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "selftrap %d", &v) == 1) g_selftrap = v != 0;
         else if (std::sscanf(line, "hangms %d", &v) == 1) { extern ULONGLONG g_hang_ms; g_hang_ms = static_cast<ULONGLONG>(std::max(500, v)); }   // this copy: the hang log's threshold (default 4000)
         else if (std::sscanf(line, "camtab %d", &v) == 1) g_camtab_cfg = v != 0;   // this copy: 0 = the game's own 32-entry camera table (see "camtab")
+        else if (std::sscanf(line, "fpvarmsp1 %d", &v) == 1) g_fpv_arms_p1 = v != 0;   // this copy (drawing only): P1's look arms in P1's first person
+        else if (std::sscanf(line, "flarescreens %d", &v) == 1) g_flare_screens = v != 0;   // display only, this copy
+        else if (std::sscanf(line, "awaymsg %d", &v) == 1) { extern bool g_away_msg; g_away_msg = v != 0; }   // display only: a player whose window is not in front
         else if (std::sscanf(line, "chatoutline %d", &v) == 1) { extern bool g_chat_outline; g_chat_outline = v != 0; }   // display only: the black outline around chat lines
         else if (std::sscanf(line, "rumble %d", &v) == 1) g_rumble_split = v != 0;   // this copy (output only): 0 = the other player's rumble too, as before (see "rumble per player")
         else if (std::sscanf(line, "fpvpredict %d", &v) == 1) { extern bool g_fpp_on; g_fpp_on = v != 0; }   // this copy (drawing only): the guest's first-person view turns with its not yet applied input (see "first-person look prediction")
@@ -17769,6 +19027,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "metacallany %d", &v) == 1) { extern bool g_cp_any_area; g_cp_any_area = v != 0; }   // test: the silent call's looks are loaded in every area
         else if (std::sscanf(line, "metatricks %d", &v) == 1) { extern bool g_meta_on; g_meta_on = v != 0; }   // shared (default 1; display only): Arsenal Gear's co-op jokes (see "Arsenal Gear plays with the players")
         else if (std::sscanf(line, "scenehold %d", &v) == 1) g_scene_hold = v != 0;
+        else if (std::sscanf(line, "sceneshot %d", &v) == 1) g_scene_shot = v != 0;   // a scene's shot with the pads locked: P2 sees it and stands still (default 1)
         else if (std::sscanf(line, "rng2probe %d", &v) == 1) g_r2_probe = v != 0;
         else if (std::sscanf(line, "rng2reseed %d", &v) == 1) { extern bool g_r2_reseed; g_r2_reseed = v != 0; }
         else if (std::sscanf(line, "rng2level %d", &v) == 1) { extern bool g_r2_level; g_r2_level = v != 0; }   // shared (sim setting): reseed the effect RNG at the start of every actor level too (see r2_mid)
@@ -17858,6 +19117,9 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "p2pole %d", &v) == 1) g_p2_pole = v != 0;               // shared (sim setting): P2 slides down the w04c Tanker hold poles (acts with p2hang; see "P2 slides down the poles")
         else if (std::sscanf(line, "p2o2 %d", &v) == 1) { extern bool g_p2_o2; g_p2_o2 = v != 0; }   // shared (sim setting): P2 has their own air and O2 bar
         else if (std::sscanf(line, "menuown %d", &v) == 1) g_menu_own = v != 0;            // shared (sim setting): each player's own menu locks (swimming, ladders, hanging)
+        else if (std::sscanf(line, "p2ledge %d", &v) == 1) g_p2_ledge = v != 0;             // shared (sim setting): P2 climbs onto waist-high surfaces (its own climb setup)
+        else if (std::sscanf(line, "p2fire %d", &v) == 1) g_p2_fire = v != 0;               // shared (sim setting): the fires on the ground burn P2 too
+        else if (std::sscanf(line, "p2fall %d", &v) == 1) g_p2_fall = v != 0;               // shared (sim setting): the falls off bridges and roofs kill P2 too
         else if (std::sscanf(line, "p2slip %d", &v) == 1) g_p2_slip = v != 0;               // shared (sim setting): P2 slips on the bird droppings of the Strut A roof (acts with selftrap; see "P2 slips on the bird droppings")
         else if (std::sscanf(line, "polebusy %d", &v) == 1) g_pole_busy = std::clamp(v, 0, 3600);   // shared (sim setting): ticks P2's pole slides are refused after P1 ran that pole (0: the same tick only)
         else if (std::sscanf(line, "p2lift %d", &v) == 1) g_p2_lift = v != 0;               // shared (sim setting): elevators and the Strut lift wait for P2 / stay open for P2
@@ -17897,6 +19159,8 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "holdbanner %d", &v) == 1) { extern bool g_banner_on; g_banner_on = v != 0; }   // notice v2 (lobby sessions; default on)
         else if (std::sscanf(line, "udpconnect %d", &v) == 1) { extern bool g_udp_connect; g_udp_connect = v != 0; }
         else if (std::sscanf(line, "jcfake %d", &v) == 1) { extern bool g_jc_fake; g_jc_fake = v != 0; }   // test: the code line as if the router had opened the port
+        else if (std::sscanf(line, "hdfixcheck %d", &v) == 1) { extern bool g_hdfix_check; g_hdfix_check = v != 0; }   // host: MGSHDFix on one PC only is refused
+        else if (std::sscanf(line, "updatecheck %d", &v) == 1) { extern bool g_update_on; g_update_on = v != 0; }   // this copy only: ask for newer releases (update.inc)
         else if (std::sscanf(line, "upnp %d", &v) == 1) { extern bool g_upnp_on; g_upnp_on = v != 0; }   // this copy only (not shared): the host opens its port on the router (see "UPnP")
         else if (std::sscanf(line, "rejoin %d", &v) == 1) { extern bool g_rejoin_on; g_rejoin_on = v != 0; }   // the guest's rejoin after a drop (lobby sessions; default on)
         else if (std::sscanf(line, "simloss %d", &v) == 1) { g_netsim.loss_pct = std::clamp(v, 0, 100); sim_init(); }
@@ -18366,6 +19630,10 @@ inline void snd_unpack(SndSample& s, const LsPacket::SndWire& w) {
 // 100.105.x.x address suggests) - 40 (IPv6) - 8 (UDP): a larger packet is sent as IP fragments, and
 // losing either fragment loses the packet (1232 bytes now, the limit: +8 clockpin's v0hash / clkpin; the fp digest uses the old pad_ / rpad_ bytes; 1224 before: +8 the host's save fields, +32 videosync's vid; 1184 before those, 1248 before voicesync).
 static_assert(sizeof(LsPacket) <= 1232, "lockstep packet must fit one datagram on a 1280-byte MTU link");
+// P1's state at the epoch's start (g_ls_p1b) rides in the test warp's fields after wp_seq, which a real session never fills: valid when
+// sv_have has bit 2 and wp_seq is 0 (the packet has no byte left).
+static_assert(offsetof(LsPacket, e) - offsetof(LsPacket, wp_epoch) >= 28, "P1's state needs the warp fields");
+unsigned char* ls_p1b(LsPacket& pk) { return reinterpret_cast<unsigned char*>(&pk) + offsetof(LsPacket, wp_epoch); }
 struct SndSlot { uint32_t epoch, tick; bool have; SndSample s; };
 SndSlot g_snd_local[kRing], g_snd_remote[kRing];
 SndSample g_snd_cur{};
@@ -18550,6 +19818,20 @@ void clk_pin_epoch_start() {
          sb ? *reinterpret_cast<uint32_t*>(sb + 0x138) : 0, g_clock_pin ? 1 : 0, g_clkrd_mid && g_clkwr_mid ? "ok" : "missing");
     g_clk_gap_reads = 0; g_clk_pin_logs = 0; g_ls_peer_ckflags = 0; g_ls_peer_v0hash = g_ls_peer_pin = 0;
 }
+// Both copies, where $V0 is hashed at an epoch's start: which of its bytes changed since the last epoch's start, and to what. While the hashes
+// were the same the lists of the two logs start from the same bytes, so a byte in one list only, or with another value, is the one that split
+// (2026-12-28: the same up to epoch 3, different from epoch 4, after Vamp's scene; nothing in play went out of step). Logging only.
+void v0_changes_log() {
+    static unsigned char last[0x1C00]; static bool have = false; static int logs = 0;
+    unsigned char* v = gcl_v0();
+    if (!v) return;
+    if (have && logs++ < 40) {
+        std::string t; int n = 0; char b[16];
+        for (int i = 0; i < 0x1C00; ++i) if (v[i] != last[i]) { if (++n <= 150) { std::snprintf(b, sizeof b, " %X=%02X", i, v[i]); t += b; } }
+        for (size_t at0 = 0, part = 1; at0 < t.size() || part == 1; at0 += 300, ++part) logf("clockpin: epoch %u $V0 changed (%d bytes since the last epoch), part %zu:%s", g_ls_epoch, n, part, t.substr(at0, 300).c_str());
+    }
+    std::memcpy(last, v, sizeof last); have = true;
+}
 // guest, ls_guest_apply: this copy's pin and $V0 against the host's at its epoch start (diagnostic)
 void clk_pin_compare() {
     unsigned char* v0 = gcl_v0();
@@ -18702,6 +19984,10 @@ uint32_t g_ls_clock0 = 0; bool g_ls_have_clock0 = false;
 // ls_guest_apply before its tick 0 and before its world id. A save inside lockstep runs on both
 // copies at the same tick (save_handler), so there they are already equal and the adoption is a no-op.
 uint16_t g_ls_svcount = 0; uint32_t g_ls_svstamp = 0; bool g_ls_sv_have = false;
+// P1's position, facing, life and O2 in the state block (+0xE8..+0x103) at the epoch's start, sent and adopted with the save count. The
+// playable rack in w41a runs outside lockstep, each player on their own copy, and its update 0x573D60 writes the turn made with the stick
+// (+0xF4) and the life left (+0xFA) there: the two copies came out of it with different world ids and co-op paused (2026-12-29).
+constexpr uint32_t kP1bOff = 0xE8; constexpr size_t kP1bLen = 28; uint8_t g_ls_p1b[kP1bLen] = {}; bool g_ls_p1b_ok = false;
 uint64_t g_ls_sv_adopted = 0;   // guest: epochs whose start took a different save count / stamp from the host (ls.state svAdopted)
 // ls.svtest (bridge, test only): host: bump its own save count by this and set its stamp at its next
 // epoch start, before the capture (an out-of-lockstep save on the host only); guest: skip the adoption
@@ -18781,8 +20067,10 @@ uint64_t g_sv_between = 0;   // guest: op 8 calls between epochs answered 1 with
 // Stable releases are built with -DMGS2COOP_STABLE=ON (CMake): no "/warp" chat command.
 #ifdef MGS2COOP_STABLE
 constexpr bool kStableBuild = true;
+bool g_test_bridge = false;   // a release opens no connection for the test tools; config "testbridge 1" (this copy) does
 #else
 constexpr bool kStableBuild = false;
+bool g_test_bridge = true;
 #endif
 // ---- Test warp: "/warp <area>" in the host's chat box, or bridge ls.warp ---------------------------
 // Does what the stage script's `load '<area>'` command (37C884, handler 0x7E730) does with no options:
@@ -18823,6 +20111,8 @@ void warp_apply(const char* area, const int32_t* pos = nullptr) {
     logf("warp: load '%s' requested at epoch %u tick %u (from %s)%s", name, g_ls_epoch, g_ls_T, from, pos ? " with a start position" : "");
 }
 void toast(const char* s);
+const char* lobby_back_request(); void lobby_back_go(const char* why); bool lobby_back_busy();   // "/LOBBY" (see there)
+uint32_t g_lobby_base = 0;   // what a lobby start counts its epochs from: 0 in a new session, above the last game's after "/LOBBY"
 // "" when scheduled, else why not
 const char* warp_request(std::string area, const int32_t* pos = nullptr) {
     for (auto& c : area) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -19478,7 +20768,8 @@ void snd_log(uint32_t t0, uint32_t t1) {
 #pragma pack(push, 1)
 struct FpIn { uint32_t tick, pad0, pad1, pause, f50; uint64_t f2098; int32_t m40[2], m44[2]; uint8_t ran, pad_[3]; };
 #pragma pack(pop)
-struct FpParts { uint32_t tick, actors, core, voice, timer, rng0, rng1, rng2, block, p1, p2, guard, boss, snd, status[2]; uint32_t pw[2][3], mode; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; std::vector<unsigned char*> node[12]; unsigned char head[0x200]; FpIn in; uint8_t sq_on; unsigned char sq[0x1C]; SquadIn sqin; };   // node: list's nodes (life ledger lookups); sq*: squaddiag (P2's squad record, the inputs of its last command update)
+struct FpParts { unsigned char pb[2][64]; uint32_t bl[20];   // logged only (ls_log_parts): the very bytes behind p1 / p2, and what a bullet at P2's sword depends on
+    uint32_t tick, actors, core, voice, timer, rng0, rng1, rng2, block, p1, p2, guard, boss, snd, status[2]; uint32_t pw[2][3], mode; uint32_t lv[12]; uint16_t cnt[12]; std::vector<uint32_t> list[12]; std::vector<unsigned char*> node[12]; unsigned char head[0x200]; FpIn in; uint8_t sq_on; unsigned char sq[0x1C]; SquadIn sqin; };   // node: list's nodes (life ledger lookups); sq*: squaddiag (P2's squad record, the inputs of its last command update)
 void inert_update(unsigned char*);
 FpParts g_fp_parts[kRing];
 struct InDiag { uint32_t ep, tick, pad0, pad1, view, mode, own, raw, fpv; };   // ls_input_diag (see analogmode)
@@ -19570,6 +20861,15 @@ void ls_log_parts(uint32_t tick) {
         const FpParts& f = g_fp_parts[t % kRing];
         if (f.tick != t) continue;
         logf("lockstep: parts tick %u: actors %08X rng %08X %08X %08X block %08X p1 %08X p2 %08X guard %08X status %08X %08X boss %08X", t, f.actors, f.rng0, f.rng1, f.rng2, f.block, f.p1, f.p2, f.guard, f.status[0], f.status[1], f.boss);
+        for (int k = 0; k < 2; ++k) {   // the exact bytes behind p1 / p2: 0 place, 12 facing, 14 look, 16 down flags, 18 life, 20 bleed, 24 pending damage, 26 hit wait .. (revive_fp)
+            char hx[129]; for (int i = 0; i < 64; ++i) std::snprintf(hx + 2 * i, 3, "%02X", f.pb[k][i]);
+            logf("lockstep:   exact P%d tick %u: %s", k + 1, t, hx);
+        }
+        {
+            const uint32_t* q = f.bl;
+            logf("lockstep:   sword tick %u: shield %08X rooms %08X at %08X %08X %08X | seen %08X %08X %08X %08X all %08X | P2 action %06X b94 %08X rooms %08X inv %08X st %08X filter %08X | stance %u hits %u blocked %u | clock %u", t,
+                 q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15], q[16], q[17], q[18], q[19]);
+        }
         if (t >= 1) {   // rng0 draws since the tick before: the game RNG's LCG x' = x * 0x0F25A00D + 0x12A9F (0x1CA15C / 0x1CA168), walked forward
             const FpParts& g = g_fp_parts[(t - 1) % kRing];
             if (g.tick == t - 1) {
@@ -20022,6 +21322,8 @@ void lat_minute() {
 bool lobby_handle(const char* data, int n, const sockaddr_in* from);
 bool idle_take(const char* data, int n);
 bool skv_take(const char* data, int n);   // skipvote (see "skipvote")
+bool gov_take(const char* data, int n);   // see "A GAME OVER WITHOUT A PLAYER"
+bool gov_menu_follows();
 // ---- need-based retransmission ---------------------------------------------------------------------
 // Every lockstep packet says what its sender still needs (need_in: its first tick without the
 // peer's input, + 1 like need_snd, as with host delay 0 the guest needs the host's tick 0; need_snd: the guest's first tick without the host's sound sample; flags: held /
@@ -20031,7 +21333,27 @@ bool skv_take(const char* data, int n);   // skipvote (see "skipvote")
 // leave a needed tick outside every packet). A held or asking peer is answered at once (at most every
 // 10 ms). The previous epoch's rings and header are kept, so a peer still finishing an epoch this copy
 // has left is answered too (its tail was never resent before).
-constexpr uint8_t kFlHeld = 1, kFlWantClock0 = 2, kFlWantRng2k = 4, kFlInEpoch = 8;
+constexpr uint8_t kFlHeld = 1, kFlWantClock0 = 2, kFlWantRng2k = 4, kFlInEpoch = 8, kFlAway = 16;
+// A player whose game window is not in front plays on with neutral input (padgate) and may not know why (2026-12-28: the guest, up to 25 s at a
+// time). That player reads what to do, the other one who is away. Display only. Setting "awaymsg" (default 1).
+bool g_away_msg = true; int g_away_test = 0;   // test: 1 = message forced, 2 = a test copy's window flag really cleared (the detection runs)
+uint64_t g_away_since = 0, g_peer_away_at = 0;
+bool away_local() {   // this copy's window out of front for half a second, in lockstep
+    extern bool g_bginput; bool window_active();
+    if (g_away_test != 1 && (!g_away_msg || (g_bginput && g_away_test != 2) || !g_ls_active || window_active())) { g_away_since = 0; return false; }
+    if (!g_away_since) g_away_since = GetTickCount64();
+    return GetTickCount64() - g_away_since > 500;
+}
+const char* rv_name(int k); int rv_local();
+const char* away_notice() {
+    static char b[64];
+    if (!g_session && !g_ls_active) return nullptr;
+    if (away_local()) return "CLICK THE GAME WINDOW TO PLAY";
+    if (!g_away_msg && !g_away_test && !g_peer_away_at) return nullptr;
+    if (!g_peer_away_at || GetTickCount64() - g_peer_away_at > 700) return nullptr;
+    std::snprintf(b, sizeof b, "%s IS IN ANOTHER WINDOW", rv_name(1 - rv_local()));
+    return b;
+}
 uint32_t g_ls_newest_in = 0;
 uint32_t g_peer_need_epoch = 0, g_peer_need_in = 0, g_peer_need_snd = 0;
 uint8_t g_ls_flags = 0;
@@ -20040,7 +21362,7 @@ ULONGLONG g_last_reply = 0;
 struct PrevEpoch {
     uint32_t epoch = 0, clock0 = 0, frame0 = 0, rng2 = 0, world = 0, rng2k = 0, newest_in = 0, newest_snd = 0;
     bool rng2k_have = false; char area[16] = {};
-    uint32_t svstamp = 0; uint16_t svcount = 0; bool sv_have = false;
+    uint32_t svstamp = 0; uint16_t svcount = 0; bool sv_have = false; uint8_t p1b[28] = {}; bool p1b_ok = false;
     uint32_t v0hash = 0, clkpin = 0; uint8_t ckflags = 0;   // host (clockpin diagnostics)
 };
 PrevEpoch g_prev[2];          // [0] the epoch just left, [1] the one before (a very short epoch must not
@@ -20081,7 +21403,7 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
         pk.p1look = g_p1_look_tag ? static_cast<uint8_t>(g_p1_look_tag | (cdc_loaded() || vs_layout_loaded() ? 0x80 : 0)) : uint8_t{0};   // bit 7: p1codec's set is loaded here
         pk.p2look = g_ls_p2tag;
         { extern uint8_t g_cqc_own, g_hs_own; pk.cqcfile = static_cast<uint8_t>(g_cqc_own | (g_cqc_own ? g_hs_own << 2 : 0)); }
-        if (g_ls_role == 1 && g_ls_sv_have) { pk.sv_count = g_ls_svcount; pk.sv_stamp = g_ls_svstamp; pk.sv_have = 1; }   // with clock0
+        if (g_ls_role == 1 && g_ls_sv_have) { pk.sv_count = g_ls_svcount; pk.sv_stamp = g_ls_svstamp; pk.sv_have = 1; if (!g_wp_tx.seq) { pk.sv_have = 3; std::memcpy(ls_p1b(pk), g_ls_p1b, 28); } }   // with clock0
         if (g_ls_role == 1 && g_ls_have_clock0) { pk.v0hash = g_ls_v0hash; pk.clkpin = g_ls_pin_tx; pk.ckflags = static_cast<uint8_t>(1 | (g_ls_pin_tx_ok ? 2 : 0)); }   // clockpin diagnostics, with clock0
         if (g_ls_role == 1 && g_wp_tx.seq) { pk.wp_seq = g_wp_tx.seq; pk.wp_epoch = g_wp_tx.epoch; pk.wp_tick = g_wp_tx.tick; std::memcpy(pk.wp_area, g_wp_tx.area, sizeof pk.wp_area); pk.wp_has_pos = g_wp_tx.has_pos; std::memcpy(pk.wp_pos, g_wp_tx.pos, sizeof pk.wp_pos); }
         if (g_ls_role == 1) {   // the guest delay this epoch started with, and the latest guest delay change
@@ -20093,7 +21415,7 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
     } else {
         pk.clock0 = pv.clock0; pk.frame0 = pv.frame0; pk.rng2 = pv.rng2; pk.world = pv.world; std::memcpy(pk.area, pv.area, 16);
         pk.rng2k = pv.rng2k; pk.rng2k_have = pv.rng2k_have && g_ls_role == 1;
-        if (g_ls_role == 1 && pv.sv_have) { pk.sv_count = pv.svcount; pk.sv_stamp = pv.svstamp; pk.sv_have = 1; }
+        if (g_ls_role == 1 && pv.sv_have) { pk.sv_count = pv.svcount; pk.sv_stamp = pv.svstamp; pk.sv_have = 1; if (pv.p1b_ok) { pk.sv_have = 3; std::memcpy(ls_p1b(pk), pv.p1b, 28); } }
         if (g_ls_role == 1) { pk.v0hash = pv.v0hash; pk.clkpin = pv.clkpin; pk.ckflags = pv.ckflags; }
     }
     uint32_t first = newest >= 7 ? newest - 7 : 0;
@@ -20127,7 +21449,7 @@ void ls_fill(LsPacket& pk, int src, uint32_t peer_in, uint32_t peer_snd, bool fi
     }
     pk.my_T = g_ls_T;
     pk.delay1 = static_cast<uint8_t>(my_delay() + 1);
-    pk.flags = g_ls_flags | (g_ls_active ? kFlInEpoch : 0);
+    pk.flags = g_ls_flags | (g_ls_active ? kFlInEpoch : 0) | (away_local() ? kFlAway : 0);
     if (g_ls_active) {
         uint32_t pd = static_cast<uint32_t>(peer_delay());   // the peer's input exists from its first slot on (0: tick 0; the window is then just T)
         uint32_t lo = std::max(g_ls_T, static_cast<uint32_t>(peer_first()));
@@ -20176,7 +21498,7 @@ void ls_keep_prev() {
     v.epoch = g_ls_epoch; v.clock0 = g_ls_clock0; v.frame0 = g_ls_frame0; v.rng2 = g_ls_rng2;
     v.world = g_ls_world; std::memcpy(v.area, g_ls_area, 16); v.rng2k = g_ls_rng2k; v.rng2k_have = g_ls_rng2k_have;
     v.newest_in = g_ls_newest_in; v.newest_snd = g_ls_T;
-    v.svcount = g_ls_svcount; v.svstamp = g_ls_svstamp; v.sv_have = g_ls_sv_have;
+    v.svcount = g_ls_svcount; v.svstamp = g_ls_svstamp; v.sv_have = g_ls_sv_have; std::memcpy(v.p1b, g_ls_p1b, sizeof v.p1b); v.p1b_ok = v.sv_have && !g_wp_tx.seq;
     v.v0hash = g_ls_v0hash; v.clkpin = g_ls_pin_tx; v.ckflags = static_cast<uint8_t>(g_ls_role == 1 && g_ls_have_clock0 ? 1 | (g_ls_pin_tx_ok ? 2 : 0) : 0);
     std::memcpy(g_prev_in[0], g_ls_local, sizeof g_prev_in[0]);
     std::memcpy(g_prev_snd[0], g_snd_local, sizeof g_prev_snd[0]);
@@ -20209,6 +21531,7 @@ void ls_receive() {
         if (lobby_handle(buf, n, &from)) continue;
         if (idle_take(buf, n)) continue;
         if (skv_take(buf, n)) continue;   // skipvote between epochs (SKV1 / SKC1)
+        if (gov_take(buf, n)) continue;   // a game over between epochs (GOV1)
         uint32_t magic = 0;
         if (n >= 4) std::memcpy(&magic, buf, 4);
         if (magic != kLsMagic && (magic & 0xFFFFFFu) == (kLsMagic & 0xFFFFFFu)) {   // 'M2L' + another version (its size differs too): say so once per epoch (config-mode lockstep has no HELLO)
@@ -20224,6 +21547,7 @@ void ls_receive() {
         if (pk.count > 8) continue;
         ++g_ls_rx;
         peer_alive();
+        g_peer_away_at = pk.flags & kFlAway ? GetTickCount64() : 0;
         if (pk.flags & kFlInEpoch) peer_ls_progress(pk.epoch, pk.my_T);
         if (pk.epoch != g_ls_epoch) {   // the peer is still in an epoch we have left
             for (int k = 0; k < 2; ++k)
@@ -20268,7 +21592,7 @@ void ls_receive() {
         }
         if (g_ls_role == 2 && !g_ls_have_clock0) {
             g_ls_clock0 = pk.clock0; g_ls_frame0 = pk.frame0; g_ls_rng2 = pk.rng2; g_ls_peer_world = pk.world; std::memcpy(g_ls_peer_area, pk.area, 16); g_ls_peer_area[15] = 0; g_ls_have_clock0 = true;
-            g_ls_sv_have = pk.sv_have != 0; g_ls_svcount = pk.sv_count; g_ls_svstamp = pk.sv_stamp;   // the host's save count / stamp (adopted in ls_guest_apply)
+            g_ls_sv_have = pk.sv_have != 0; g_ls_svcount = pk.sv_count; g_ls_svstamp = pk.sv_stamp; g_ls_p1b_ok = (pk.sv_have & 2) && !pk.wp_seq; if (g_ls_p1b_ok) std::memcpy(g_ls_p1b, ls_p1b(pk), sizeof g_ls_p1b);   // the host's save count / stamp (adopted in ls_guest_apply)
             g_ls_peer_ckflags = pk.ckflags; g_ls_peer_v0hash = pk.v0hash; g_ls_peer_pin = pk.clkpin;   // clockpin diagnostics (clk_pin_compare)
         }
         if (g_ls_role == 2 && pk.p2look && !g_ls_peer_p2tag) g_ls_peer_p2tag = pk.p2look;   // the host's P2 look for this epoch (adopted in ls_guest_apply)
@@ -20484,6 +21808,11 @@ void hangdir_mid(SafetyHookContext& c) {   // 0x52C5EC: esi the entry's directio
     const int to = hangdir_pick(d, static_cast<int>(c.r14), static_cast<int>(c.rbp));
     if (to != last && logs < 40) { ++logs; last = to; logf("p2hangdir: P2's shimmy %s at epoch %u tick %u (direction %d, facing %d, P2 %.0f %.0f %.0f)", to == 2 ? "0x52C790" : to == 4 ? "0x52C6A0" : "none", g_ls_epoch, g_ls_T, d, f & 0xFFF,
         *reinterpret_cast<float*>(g_p2 + 0x60), *reinterpret_cast<float*>(g_p2 + 0x64), *reinterpret_cast<float*>(g_p2 + 0x68)); }
+}
+bool p1_hanging() {
+    const auto* w = at<unsigned char*>(kPlayerWorkRva); if (!w) return false;
+    for (uint32_t a : kHangActs) if (*reinterpret_cast<unsigned char* const*>(w + 0xC60) == g_base + a) return true;
+    return false;
 }
 bool p2_hanging() {   // between passes: P2 hangs, or is on the way to the rail
     if (!g_p2) return false;
@@ -21933,6 +23262,38 @@ const unsigned char* pvp_pad(bool dead, const unsigned char* in, unsigned char* 
 int cqc_tick(uint32_t T, const unsigned char* host, const unsigned char* guest);      // the hold between the players, once per tick, both modes; the players whose pads are dead
 const unsigned char* cqc_pad(int k, const unsigned char* in, unsigned char* buf);     // test pvp.cqc: Square held for the holder
 uint32_t g_pads_T = 0xFFFFFFFFu, g_pads_ep = 0;   // padskip: the last (tick, epoch) whose ls_pads ran (see ls_sound_tick)
+// inputdiag (this copy's log only): "controls gone" reports. When the game's own pad has been empty for 5 s the log says what
+// else is so, once a second while that changes, and when input comes back: the window, what of the mod holds input, and
+// what the controller itself says (XInput slot 0, only if the game has loaded XInput).
+extern bool g_chat_open, g_chat_release;
+bool look_blocks_input();
+void input_diag(const unsigned char* e) {
+    static uint64_t last = 0, asked = 0; static bool dead = false; static std::string said; static int logs = 0;
+    const uint64_t now = GetTickCount64();
+    uint32_t b; std::memcpy(&b, e + 4, 4);
+    uint16_t dir; std::memcpy(&dir, e + 0x10, 2);
+    bool stick = false; for (int i = 0; i < 4; ++i) if (std::abs(static_cast<int>(e[0x14 + i]) - 0x80) > 24) stick = true;
+    if (b || stick || dir != 0xFFFF || !last) {
+        if (dead && logs < 200) { ++logs; logf("inputdiag: input again after %.1f s (tick %u)", static_cast<double>(now - last) / 1000.0, g_ls_T); }
+        last = now; dead = false; said.clear(); return;
+    }
+    if (now - last < 5000 || now - asked < 1000 || logs >= 200) return;
+    asked = now;
+    struct { DWORD packet; uint16_t btn; uint8_t lt, rt; int16_t lx, ly, rx, ry; } xs{};
+    static const auto xget = [] {
+        for (const char* n : {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"}) if (HMODULE m = GetModuleHandleA(n)) if (auto f = GetProcAddress(m, "XInputGetState")) return reinterpret_cast<DWORD(WINAPI*)(DWORD, void*)>(f);
+        return static_cast<DWORD(WINAPI*)(DWORD, void*)>(nullptr);
+    }();
+    const DWORD xr = xget ? xget(0, &xs) : 0xFFFFFFFF;
+    const bool used = !xr && (xs.btn || xs.lt > 40 || xs.rt > 40 || std::abs(static_cast<int>(xs.lx)) > 9000 || std::abs(static_cast<int>(xs.ly)) > 9000 || std::abs(static_cast<int>(xs.rx)) > 9000 || std::abs(static_cast<int>(xs.ry)) > 9000);
+    DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    char t[240];
+    std::snprintf(t, sizeof t, "window %s, in front %s, chat %s, look list %s; controller %s", window_active() ? "active" : "NOT active", pid == GetCurrentProcessId() ? "yes" : "NO",
+                  g_chat_open ? "open" : g_chat_release ? "releasing" : "no", look_blocks_input() ? "open" : "no", !xget ? "not XInput" : xr ? "not connected" : used ? "PRESSED" : "at rest");
+    if (dead && said == t) return;
+    dead = true; said = t; ++logs;
+    logf("inputdiag: this player's pad has been empty for %.0f s: %s (tick %u)", static_cast<double>(now - last) / 1000.0, t, g_ls_T);
+}
 void ls_pads() {
     uint32_t T = g_ls_T;
     unsigned char* pad0 = g_base + 0x167D710;
@@ -21944,6 +23305,7 @@ void ls_pads() {
     // The input is the unfiltered direct pad (pad 0 is already filtered by the game's pad flags,
     // e.g. zeroed during the VR briefing, which reads the direct pad).
     unsigned char cap[kIn]; std::memcpy(cap, g_base + 0x167D7B0, kIn);
+    input_diag(cap);
     ml_capture(cap);          // bytes 0xA..0xF: this player's mouse block (before the filter: its neutral input clears the motion)
     ml_blank_table();         // a copy missing the 0xAB850 / 0xAB800 hook: its own mouse slots read 0 for the rest of the tick
     pad_unfocused_capture(cap);   // window not active: neutral, not the direct pad lockstep wrote last tick (see padgate)
@@ -22016,8 +23378,20 @@ void ls_pads() {
     const unsigned char *host_raw = host, *guest_raw = guest;   // skipvote: a downed player still votes
     host = revive_pad(0, host, rv_host);
     guest = revive_pad(1, guest, rv_guest);
-    unsigned char wi_guest[kIn];
-    if (walkin_busy()) { std::memcpy(wi_guest, kNeutral, kIn); std::memcpy(wi_guest, guest, 2); guest = wi_guest; }   // p2door: as the game's pad lock does for P1's walk-in
+    unsigned char wi_guest[kIn], rp_guest[kIn], rp_host[kIn];
+    const unsigned char* guest_free = guest;   // a node's login is a scene's camera with the pads locked too: P2 stands still there, but steers the login
+    if (walkin_busy() || shot_busy()) { std::memcpy(wi_guest, kNeutral, kIn); std::memcpy(wi_guest, guest, 2); guest = wi_guest; }   // p2door: as the game's pad lock does for P1's walk-in
+    if (g_p1_push_epoch != ~0u) {   // a wet railing P1 slips off
+        const bool hangs = g_p1_push_epoch == g_ls_epoch && p1_hanging(); g_p1_push_epoch = ~0u;
+        logf("p2hang: the railing's timer is up at tick %u: %s", T, hangs ? "P1 slips off" : "P1 does not hang any more");
+        if (hangs) { std::memcpy(rp_host, host, kIn); uint32_t b; std::memcpy(&b, rp_host + 4, 4); b |= 0x40; std::memcpy(rp_host + 4, &b, 4); host = rp_host; }
+    }
+    if (g_rail_press.epoch == g_ls_epoch && T >= g_rail_press.due) {   // a railing P2 lets go of by itself
+        g_rail_press.epoch = ~0u;
+        const bool hangs = p2_hanging(), late = T > g_rail_press.due + 2;
+        logf("p2hang: the railing's timer is up at tick %u: %s", T, hangs && !late ? "P2 slips off" : "P2 does not hang any more");
+        if (hangs && !late) { std::memcpy(rp_guest, guest, kIn); uint32_t b; std::memcpy(&b, rp_guest + 4, 4); b |= g_rail_press.bits; std::memcpy(rp_guest + 4, &b, 4); guest = rp_guest; }
+    }
     unsigned char pv_host[kIn], pv_guest[kIn];
     if (pvp_on()) { host = pvp_pad((pv_mute & 1) != 0, host, pv_host); guest = pvp_pad((pv_mute & 2) != 0, guest, pv_guest); }   // versus: dead pads, no START / SELECT
     unsigned char cq_host[kIn], cq_guest[kIn];
@@ -22025,7 +23399,7 @@ void ls_pads() {
     ml_take(host, guest);   // both players' mouse blocks for this tick (served by the mouse look hooks; the Nikita throttle)
     unsigned char sv_direct[kIn], sv_pad0[kIn]; const unsigned char *host_direct = host, *host_pad0 = host;
     skv_lockstep(T, host_raw, guest_raw, host, &host_direct, &host_pad0, sv_direct, sv_pad0);   // skipvote: skip buttons are votes in a cutscene / codec (see "skipvote")
-    if (node_p2_pad(T)) host_direct = guest;   // the node P2 logged in at
+    if (node_p2_pad(T)) host_direct = guest_free;   // the node P2 logged in at
     ls_apply(g_base + 0x167D7B0, host_direct, false, 0);
     if (g_pad0_injected) std::memcpy(&g_ls_prev_buttons[1], pad0 + 4, 4);
     else ls_apply(pad0, host_pad0, true, 1);
@@ -22645,6 +24019,7 @@ void idle_follow() {
     // skipvote: in a cutscene / codec the skip buttons (the host's, latched, this copy's own) are taken
     // out, and those still held after it until released; the guest's own press is its vote / advance;
     // the host's skip comes as one injected press
+    if (gov_menu_follows()) { own = 0; g_idle_latched = 0; b = 0; }   // both on the game over screen: the host's choice comes as a word of its own (GOV1), not as buttons pressed at another moment of this copy's menu
     b |= g_idle_latched | own; g_idle_latched = 0;
     uint32_t sv_strip = 0, sv_inject = 0, sv_keep = 0;
     skv_guest_frame(own, b, &sv_strip, &sv_inject, &sv_keep);
@@ -22706,13 +24081,19 @@ enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, 
 #pragma pack(push, 1)
 struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
 #pragma pack(pop)
-constexpr const char* kBuildName = "2026-12-26e";   // shown on the MULTIPLAYER page and in the log; in the hash, so only the same build joins
+#ifdef MGS2COOP_STABLE
+constexpr const char* kBuildName = "1.0.0";
+#else
+constexpr const char* kBuildName = "2026-12-30a";
+#endif
+//   // shown on the MULTIPLAYER page and in the log; in the hash, so only the same build joins
 uint32_t lobby_build() { static uint32_t h = h24(std::string(kBuildName) + " " __DATE__ " " __TIME__); return h; }
+#include "update.inc"
 int g_lobby_state = 0;   // 0 off, 1 hosting (waiting), 2 joining, 3 connected, 4 starting (new game sent / applied)
 bool g_lobby_open = false;
 int g_lobby_row = 0, g_lobby_mode = 0;   // mode 0 host, 1 join
 enum { ROW_MODE, ROW_NAME, ROW_IP, ROW_PORT, ROW_LOOK, ROW_GO, ROW_PVARENA, ROW_PVSET, ROW_PVGOAL, ROW_PVSTART,
-       ROW_HOST, ROW_JOIN, ROW_BACK, ROW_NEW, ROW_LOAD, ROW_BOSS, ROW_PASTE, ROW_CODE, ROW_COUNT };   // the menu's lines (which page has which, and where: mp_rows). ROW_MODE: GAME (story / versus); ROW_GO: CONNECT, LEAVE
+       ROW_HOST, ROW_JOIN, ROW_BACK, ROW_NEW, ROW_LOAD, ROW_BOSS, ROW_PASTE, ROW_CODE, ROW_CTRL, ROW_INVITE, ROW_SAY, ROW_COUNT };   // the menu's lines (which page has which, and where: mp_rows). ROW_MODE: GAME (story / versus); ROW_GO: CONNECT, LEAVE
 bool main_menu_idle();
 int g_pv_arena = 0, g_pv_set = 0, g_pv_goal = 5;   // VERSUS: the host's choice on the panel (indices into kPvpArenas / kPvpSets, kills to win), kept in mgs2coop_lobby.txt
 bool g_mp_versus = false, g_mp_join = false;   // the lobby's GAME row: the host plays VERSUS (else the story; kept in mgs2coop_lobby.txt); out of a session: the JOIN GAME page is up, not the first one
@@ -23373,6 +24754,27 @@ LobbyPacket g_lobby_newgame{};
 bool g_lobby_suppress = false, g_lobby_pending_newgame = false;
 int g_lobby_prevkey[0x200];
 int lobby_region() { return at<int>(0x1659B40); }
+// MGSHDFix changes the game itself too (effects, aiming, item drops): with it on one PC only the two games went apart within seconds in one area and for
+// a tick now and then in another, with it on both or on neither never (2026-12-30, 34,000 ticks each way). So the HELLO carries its version in blk158a
+// (5.0.4 = 0x050004, 0 not loaded) and the host refuses a pair where one has it and the other has not. Config "hdfixcheck 0" (host) lets it be.
+bool g_hdfix_check = true;
+uint32_t hdfix_version() {
+    static uint32_t v = 0; static bool have = false;
+    if (have) return v;
+    have = true;
+    HMODULE m = GetModuleHandleW(L"MGSHDFix.asi");
+    if (!m) return v;
+    v = 1;   // loaded, the version not known
+    if (HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16)))   // VS_VERSION_INFO, RT_VERSION
+        if (HGLOBAL g = LoadResource(m, r)) {
+            const auto* b = static_cast<const unsigned char*>(LockResource(g)); const DWORD n = SizeofResource(m, r);
+            for (DWORD i = 0; b && i + 16 <= n; i += 4) if (*reinterpret_cast<const uint32_t*>(b + i) == 0xFEEF04BD) {   // VS_FIXEDFILEINFO
+                const uint32_t ms = *reinterpret_cast<const uint32_t*>(b + i + 8), ls = *reinterpret_cast<const uint32_t*>(b + i + 12);
+                v = (ms >> 16 & 0xFF) << 16 | (ms & 0xFF) << 8 | (ls >> 16 & 0xFF); break;
+            }
+        }
+    return v;
+}
 int lobby_swap() { auto* ctx = *reinterpret_cast<unsigned char**>(g_base + 0x722118); return ctx ? *reinterpret_cast<int*>(*reinterpret_cast<unsigned char**>(ctx) + 0x24) : 0; }
 // Feature / hook agreement: radarscreens, p2lockers, guardnear, guardsquad and doorbrake act only
 // where their hooks installed (a hook site whose bytes differ, e.g. another mod there, is left alone), but the
@@ -23438,6 +24840,9 @@ enum : int64_t { SH_RADAR = 1, SH_LOCKERS = 2, SH_GUARDNEAR = 4, SH_GUARDSQUAD =
 // sets ffknock -1 (the old launches) on both copies.
 constexpr int64_t SH_FFKNOCK = 0x400000000LL;
 constexpr int64_t SH_P2SLIP = 0x8000000000LL;   // p2slip: the four trap hooks (as p2pole)
+constexpr int64_t SH_P2LEDGE = 0x10000000000000LL;   // p2ledge: the script dispatch hook
+constexpr int64_t SH_P2FALL = 0x20000000000000LL;   // p2fall: the four trap hooks (as p2pole)
+constexpr int64_t SH_P2FIRE = 0x40000000000000LL;   // p2fire: the two mid hooks in the fire's update and the message send hook
 constexpr int64_t SH_P2WET = 0x2000000000000LL;   // p2wet: the drip ctor hook (0x3520C0), the script dispatch and message send hooks, the game code it calls
 constexpr int64_t SH_P2NAKED = 0x1000000000000LL;   // p2naked: no hook: this build has p2_make_naked and the game code it calls (0x542320)
 constexpr int64_t SH_P2HANGDIR = 0x800000000000LL;   // p2hangdir: the shimmy test's mid hook (0x52C5EC)
@@ -23518,7 +24923,9 @@ int64_t sim_hook_mask() {
     if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook && g_traprun_hook) m |= SH_P2FLOORHATCH;   // see "P2 uses the floor hatches"
     if (g_fpeye_mid[0] && g_fpeye_mid[1]) m |= SH_P2FPEYE;   // both eye-test sites or none (see "p2fpeye")
     if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook && g_traprun_hook) m |= SH_P2POLE;          // see "P2 slides down the poles"
-    if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook && g_traprun_hook) m |= SH_P2SLIP;          // see "P2 slips on the bird droppings"
+    if (g_gcldisp_hook && g_msgsend_hook && g_zonecheck_hook && g_traprun_hook) m |= SH_P2SLIP | SH_P2FALL;          // see "P2 slips on the bird droppings", p2fall
+    if (g_gcldisp_hook) m |= SH_P2LEDGE;
+    if (g_fire_mid && g_fire_near_mid && g_fire_burn_hook && g_smoke_hook && g_msgsend_hook) m |= SH_P2FIRE;
     if (g_hangdir_mid) m |= SH_P2HANGDIR;                // see "P2's left and right on a railing"
     if (g_hit_hooks[0] && g_knock_ok) m |= SH_FFKNOCK;   // see "ffknock"
     if (swim_hooked()) m |= SH_P2SWIM;                              // see "P2's own swim camera and swim state"
@@ -23553,7 +24960,7 @@ void sim_hooks_agree() {
                            {SH_BUMP, "bump", nullptr, false, &g_bump}, {SH_OLGAFC, "olgafc", &g_olga_fc, false},
                            {SH_REVIVE, "revive", &g_revive, false}, {SH_P2COLD, "p2cold", &g_p2_cold, false}, {SH_P2NAKED, "p2naked", &g_p2_naked, false}, {SH_P2WET, "p2wet", &g_p2_wet, false},
                            {SH_CAMTAB, "camtab", &g_camtab_use, false}, {SH_P2FLOORHATCH, "p2floorhatch", &g_p2_floor_hatch, false},
-                           {SH_P2FPEYE, "p2fpeye", &g_p2_fpeye, false}, {SH_P2POLE, "p2pole", &g_p2_pole, false}, {SH_P2SLIP, "p2slip", &g_p2_slip, false},
+                           {SH_P2FPEYE, "p2fpeye", &g_p2_fpeye, false}, {SH_P2POLE, "p2pole", &g_p2_pole, false}, {SH_P2SLIP, "p2slip", &g_p2_slip, false}, {SH_P2LEDGE, "p2ledge", &g_p2_ledge, false}, {SH_P2FALL, "p2fall", &g_p2_fall, false}, {SH_P2FIRE, "p2fire", &g_p2_fire, false},
                            {SH_P2HANGDIR, "p2hangdir", &g_p2_hangdir, false}, {SH_FFKNOCK, "ffknock", nullptr, false, nullptr, 0, &g_ff_knock},
                            {SH_P2SWIM, "p2swim", &g_p2_swim, false}, {SH_PIPCAM, "pipcam", &g_pip_fix, false}, {SH_PHOTOJUDGE, "photojudge", &g_photo_judge, false}, {SH_P2PANEL, "p2panel", &g_p2_panel, false}, {SH_P2DOOR, "p2door", &g_p2_walkin, false},
                            {SH_CLOCKPIN, "clockpin", &g_clock_pin, false}, {SH_P2SAVE, "p2save", &g_p2_save_on, false}, {SH_P1CODEC, "p1codec", nullptr, false, &g_p1_codec}, {SH_METACALL, "the silent call", &g_meta_call, false},
@@ -23595,7 +25002,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"revivebleed", 'i', &g_revive_bleed, false}, {"revivehold", 'i', &g_revive_hold, false}, {"revivelife", 'i', &g_revive_life, false},
         {"revivedist", 'i', &g_revive_dist, false}, {"downhits", 'i', &g_revive_downhits, false}, {"revivecrouch", 'b', &g_revive_crouch, false}, {"revivebox", 'b', &g_revive_box, false},
         {"p2naked", 'b', &g_p2_naked, false}, {"p2wet", 'b', &g_p2_wet, false}, {"p2cold", 'b', &g_p2_cold, false},   // p2cold (see "The cold")
-        {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
+        {"viewfold", 'b', &g_view_fold, false}, {"scenehold", 'b', &g_scene_hold, false}, {"sceneshot", 'b', &g_scene_shot, false}, {"menulend", 'b', &g_menu_lend, false}, {"menutap", 'b', &g_menu_tap, false}, {"menuscreens", 'b', &g_menu_screens, false},
         {"invswap", 'b', &g_inv_per_player, false}, {"p2doors", 'b', &g_p2_doors, false}, {"collide", 'b', &g_collide, false},
         {"bump", 'i', &g_bump, false}, {"bumpv", 'f', &g_bump_v, false}, {"bumpcool", 'i', &g_bump_cool, false}, {"bumpr", 'f', &g_bump_r, false},
         {"modelguard", 'b', &g_model_guard, false}, {"lookbudget", 'i', &g_look_budget, false}, {"cachereserve", 'i', &g_cache_reserve, false},
@@ -23611,7 +25018,7 @@ const std::vector<SimSetting>& sim_settings() {
         {"radarscreens", 'b', &g_radar_screens, false},
         {"nikmouse", 'b', &g_nik_mouse_on, false}, {"mouselook", 'b', &g_ml_on, false}, {"guardmissile", 'b', &g_guard_missile, false}, {"cammissile", 'b', &g_cam_missile, false},
         {"sensornear", 'b', &g_sensor_near, false}, {"claymorep2", 'b', &g_clay_p2, false}, {"itemdrop", 'b', &g_item_drop, false}, {"dougears", 'b', &g_doug_ears, false}, {"bossnear", 'b', &g_boss_near, false},
-        {"boxp2", 'b', &g_box_p2, false}, {"p2panel", 'b', &g_p2_panel, false}, {"p2unlink", 'b', &g_p2_unlink, false},
+        {"boxp2", 'b', &g_box_p2, false}, {"p2panel", 'b', &g_p2_panel, false}, {"p2ledge", 'b', &g_p2_ledge, false}, {"p2fall", 'b', &g_p2_fall, false}, {"p2fire", 'b', &g_p2_fire, false}, {"p2unlink", 'b', &g_p2_unlink, false},
         {"pickupbox", 'b', &g_pickup_box, false}, {"p2ckpt", 'b', &g_p2_ckpt_on, false}, {"p2save", 'b', &g_p2_save_on, false},
         {"p2splash", 'b', &g_p2_splash, false}, {"doorledger", 'b', &g_door_ledger, false}, {"p2hang", 'b', &g_p2_hang, false},
         {"p2hangdir", 'b', &g_p2_hangdir, false},   // left / right on a railing by P2's own camera (SH_P2HANGDIR)
@@ -24192,6 +25599,7 @@ int16_t mp_look_out();
 void lobby_send(uint8_t type, const char* text = "") {
     if (g_sock == INVALID_SOCKET) return;
     LobbyPacket p{}; p.magic = kLobbyMagic; p.type = type; p.proto = kLobbyProto; p.build = lobby_build(); p.region = lobby_region(); p.swap = lobby_swap();
+    if (type == LP_HELLO) p.blk158a = hdfix_version();
     std::snprintf(p.text, sizeof p.text, "%s", text);
     if (type == LP_NEWGAME || type == LP_LOADGO) { p = g_lobby_newgame; p.magic = kLobbyMagic; p.type = type; }
     if (type == LP_ACK) p.seq = g_lobby_newgame.seq;
@@ -24322,11 +25730,12 @@ void lobby_connected(int role) {
     g_idle_was = false;   // the first stretch of this session resets the pad follow and skip vote counts
     if (!g_sv_host.have) g_sv_host = SaveRes{};   // sent in every packet: a restarted guest would take an old one (a held one is still handed over)
     g_sv_guest = SaveRes{}; g_sv_guest_done = 0;
+    cam_role(role);
     g_lobby_state = 3; g_ls_role = role; g_fixed_time = true; g_lobby_last_rx = GetTickCount64();
     clk_pin_drop("a new session");   // clockpin: an earlier session's pin is not this one's
     g_session = true; g_peer_last_rx = g_lobby_last_rx; g_refused_since = 0;
     g_peer_progress_ms = g_self_progress_ms = g_lobby_last_rx; g_peer_status = PeerStatus{}; g_peer_ls_epoch = g_peer_ls_T = 0;
-    g_session_played = false; g_end_pending = SE_NONE; g_nosave = false; g_bye_left = 0;
+    g_session_played = false; g_end_pending = SE_NONE; g_nosave = false; g_bye_left = 0; g_lobby_base = 0;
     { extern uint8_t g_leave_need; g_leave_need = 3; }
     g_svtest_armed = g_svtest_noadopt = false;   // ls.svtest: an earlier session's test must not bump or refuse in this one
     { void chat_reset(); chat_reset(); }   // sequence numbers, the outbox and the chat log are per session
@@ -24499,6 +25908,8 @@ bool lobby_handle(const char* data, int n, const sockaddr_in* from) {
         else if (p.build != lobby_build()) std::snprintf(why, sizeof why, "DIFFERENT MOD BUILD");
         else if (p.region != lobby_region()) std::snprintf(why, sizeof why, "DIFFERENT GAME REGION");
         else if (p.swap != lobby_swap()) std::snprintf(why, sizeof why, "DIFFERENT CONFIRM BUTTON SETTING");
+        else if (g_hdfix_check && !p.blk158a != !hdfix_version()) { std::snprintf(why, sizeof why, "MGSHDFIX IS ON ONE PC ONLY"); g_lobby_msg = "REFUSED: MGSHDFIX IS ON ONE PC ONLY"; }
+        if (p.build == lobby_build()) logf("lobby: MGSHDFix %06X here, %06X on player 2's PC%s", hdfix_version(), p.blk158a, p.blk158a == hdfix_version() ? "" : " (DIFFERENT)");
         fc_session_reset();   // filecheck: a player refused for another reason leaves no fingerprint behind
         if (!why[0]) {   // the guest's fingerprint, when its HELLO has one; filecheck 2 refuses files that differ or were not checked
             fc_take_hello(extra, extra_n);
@@ -24618,7 +26029,7 @@ void hooked_ngdie(unsigned char* sm) {
         host_pick_delay(g_lobby_newgame);
         g_lobby_newgame.blk6 = blk ? *reinterpret_cast<uint16_t*>(blk + 6) & 0x0824u : 0;
         g_lobby_newgame.blk158a = blk ? *reinterpret_cast<uint16_t*>(blk + 0x158A) & 3u : 0;
-        g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev();
+        g_lobby_state = 4; g_ls_epoch = g_lobby_base; ls_forget_prev();
         g_lobby_msg = "STARTING";
         logf("lobby: NEW GAME (proc %X, %d %d %d %d) sent to the guest", proc, args[0], args[1], args[2], args[3]);
         lobby_send(LP_NEWGAME);
@@ -24662,7 +26073,7 @@ void hooked_bossdie(unsigned char* a) {
         g_lobby_newgame.arg[2] = static_cast<int16_t>(fight); g_lobby_newgame.arg[3] = fight >= 0 ? 1 : 0;
         host_pick_delay(g_lobby_newgame);   // pad_[0]
         g_lobby_newgame.blk6 = blk ? *reinterpret_cast<uint16_t*>(blk + 6) & 0x02ECu : 0;   // after the die wrote them
-        g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev();
+        g_lobby_state = 4; g_ls_epoch = g_lobby_base; ls_forget_prev();
         g_lobby_msg = "STARTING";
         char ovr[32] = "";
         if (g_boss_fight_ovr >= 0) std::snprintf(ovr, sizeof ovr, ", override %d", g_boss_fight_ovr);
@@ -24951,7 +26362,7 @@ bool pvp_start(int arena, int set, int goal, uint32_t seed, const char* why) {
     reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(g_menu_drv);   // the title menu goes, as in lobby_apply_newgame
     g_menu_drv_frame = 0;   // and main_menu_idle() says so at once: it is asked again in this very frame (pvp_frame, the session's "back on the title" checks), and the actor is gone
     g_lobby_open = false; g_lobby_suppress = true;
-    if (g_ls_role) { g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev(); g_lobby_msg = "STARTING"; }   // epoch 1 starts when P1 appears, as after NEW GAME
+    if (g_ls_role) { g_lobby_state = 4; g_ls_epoch = g_lobby_base; ls_forget_prev(); g_lobby_msg = "STARTING"; }   // epoch 1 starts when P1 appears, as after NEW GAME
     logf("pvp: start (%s): %s (%s), %s, first to %d, seed %08X, mission type %d, P1 at %.0f %.0f facing %d, P2 at %.0f %.0f", why, A.stage, A.name, kPvpSets[set].name, g_pvp.goal, seed, mode, p[0], p[2], yaw, q[0], q[2]);
     uint16_t opts; std::memcpy(&opts, blk + 6, 2);
     logf("pvp: this copy's options (+6) %04X -> %04X, language %u; put back at the title", g_pvp_kept.opts, opts, blk[0x14]);   // may differ in the two logs
@@ -25158,7 +26569,7 @@ void lobby_apply_newgame() {
         reinterpret_cast<int64_t (*)(int, void*)>(g_base + 0x0A7920)(n.proc, &argv);
     }
     reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(g_menu_drv);
-    g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev(); g_lobby_open = false; g_lobby_suppress = true;
+    g_lobby_state = 4; g_ls_epoch = g_lobby_base; ls_forget_prev(); g_lobby_open = false; g_lobby_suppress = true;
     g_lobby_msg = "STARTING";
     lobby_send(LP_ACK);
 }
@@ -25399,7 +26810,7 @@ int hooked_loadstart() {   // 0xDB1F0
         g_p2s_go = g_p2s_last; g_p2s_go.ok = p2rec; g_lobby_newgame.pad_[1] = p2rec ? kGoP2Rec : 0;   // p2save: what this copy took
         static_assert(sizeof(LoadKeep) <= sizeof(LobbyPacket::text));
         std::memcpy(g_lobby_newgame.text, &k, sizeof k);
-        g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev(); g_lobby_msg = "STARTING";
+        g_lobby_state = 4; g_ls_epoch = g_lobby_base; ls_forget_prev(); g_lobby_msg = "STARTING";
         logf("lobby: LOAD GAME start sent to the guest (checkpoint clock %u)", k.clk);
         lobby_send(LP_LOADGO);
     }
@@ -25590,7 +27001,7 @@ void lobby_apply_load() {
     reinterpret_cast<int (*)()>(g_base + 0x0DB1F0)();
     at<uint16_t>(0x17DBCF4) = 0x8000; at<uint16_t>(0x17DBCF6) = 0x8000;   // no save slot of this PC is in use
     reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x0A8B30)(g_menu_drv);
-    g_lobby_state = 4; g_ls_epoch = 0; ls_forget_prev(); g_lobby_open = false; g_lobby_suppress = true; g_lobby_msg = "STARTING";
+    g_lobby_state = 4; g_ls_epoch = g_lobby_base; ls_forget_prev(); g_lobby_open = false; g_lobby_suppress = true; g_lobby_msg = "STARTING";
     logf("lobby: started the host's save (area %s)", reinterpret_cast<const char*>(blk + 0x2C));
     lobby_send(LP_ACK);
 }
@@ -25628,7 +27039,15 @@ bool g_leave_latch = false; uint64_t g_leave_up_ms = 0;   // after a session's e
 uint64_t g_f8_test_until = 0;                          // bridge session.leavehold: F8 counts as held until then (test copies)
 bool f8_down();
 bool leave_possible();
-const char* leave_hint() { return g_session && g_leave.ms >= kLeaveShowMs ? "KEEP HOLDING TO LEAVE THE SESSION" : nullptr; }
+// The same hold once more after the session has ended: to the title (owner, 2026-12-27: there was no easy way back to it). Only on the copy
+// that plays on alone, until it reaches the title or a new session begins; a short press of the same buttons is the rejoin (rejoin_input).
+bool g_after_session = false;          // this copy plays on alone after a session
+uint64_t g_totitle_until = 0;          // the hold is done: the way out waits for a safe moment until then
+bool totitle_possible();
+const char* leave_hint() {
+    if (g_leave.ms < kLeaveShowMs) return nullptr;
+    return g_session ? "KEEP HOLDING TO LEAVE THE SESSION" : g_after_session ? "KEEP HOLDING FOR THE TITLE SCREEN" : nullptr;
+}
 uint32_t g_sync_base = 1000;     // host: the epoch base of the restart it sent (LOADGO.blk6)
 uint32_t g_sync_restarts = 0;    // successful sync_restart calls on this copy (ls.state syncRestarts)
 
@@ -26068,6 +27487,7 @@ extern const uint32_t kKbStateBits;
 bool pvp_host_start(int arena, int set, int goal);
 bool pvp_busy();
 extern bool g_pvp_linger; extern unsigned char* g_ls_work;
+#include "controls.inc"
 enum { MP_HOME, MP_JOIN, MP_LOBBY };
 int mp_page() { return g_lobby_state == 2 ? MP_JOIN : g_lobby_state ? MP_LOBBY : g_mp_join ? MP_JOIN : MP_HOME; }
 bool mp_host() { return g_lobby_mode == 0; }
@@ -26078,13 +27498,20 @@ constexpr float mp_y(float i) { return 121.0f + 41.4f * i; }
 constexpr float kMpBottom = 547.0f;
 bool mp_own_port() { std::string ip; int port = 0; return jc_target(g_lobby_ip, ip, port) == 2; }   // what was typed says the port too
 struct JcHost { const char* what; std::string ip; };
-std::vector<JcHost> jc_hosts(bool& wait);
+std::vector<JcHost> jc_hosts(bool& wait); int jc_host_at(const std::vector<JcHost>& H);
 std::string jc_host_code(); void jc_host_step(int d); void jc_host_copy(); bool jc_copied();
+bool inv_can(); void inv_open(); void inv_tick(); extern bool g_inv_told;   // invite.inc
 bool g_ip_edit = false;   // CODE OR ADDRESS is being typed
+// Text chat in the lobby (owner, 2026-12-29): the CHAT line or the chat key starts typing, Enter sends and stays, an empty Enter or Esc ends it.
+// The messages are the session's own (chat_send / chat_handle); the last ones stand under the connection's lines (lc_draw).
+bool g_lc_edit = false; std::string g_lc_draft;
+extern int g_chat_key; extern bool g_chat_key_picked; void chat_pick_key();
+bool chat_send(const std::string& text, int kind, int preset, uint32_t sound); std::string chat_clean(const std::string& in); void chat_log_add(int who, const std::string& text, int kind, int preset, uint32_t sound);
+bool lc_can() { return g_session && g_lobby_state == 3 && !g_ls_active && (g_ls_role == 1 || g_ls_role == 2); }
 std::vector<MpRow> mp_rows() {
     const bool idle = g_lobby_state == 0, host = mp_host(), can = mp_can_start(), look = g_lobby_state == 1 || mp_look_free();
     switch (mp_page()) {
-    case MP_HOME: return {{ROW_HOST, mp_y(0), true}, {ROW_JOIN, mp_y(1), true}, {ROW_NAME, mp_y(2.5f), true}, {ROW_PORT, mp_y(3.5f), true}, {ROW_BACK, kMpBottom, true}};
+    case MP_HOME: return {{ROW_HOST, mp_y(0), true}, {ROW_JOIN, mp_y(1), true}, {ROW_NAME, mp_y(2.5f), true}, {ROW_PORT, mp_y(3.5f), true}, {ROW_CTRL, mp_y(5), true}, {ROW_BACK, kMpBottom, true}};
     case MP_JOIN: return {{ROW_IP, mp_y(0), idle}, {ROW_PASTE, mp_y(1), idle}, {ROW_PORT, mp_y(2), idle && !mp_own_port()}, {ROW_LOOK, mp_y(3), idle}, {ROW_GO, mp_y(4.5f), true}, {ROW_BACK, kMpBottom, idle}};
     default: break;
     }
@@ -26094,7 +27521,9 @@ std::vector<MpRow> mp_rows() {
     else if (host) r.insert(r.end(), {{ROW_NEW, mp_y(1.5f), can}, {ROW_LOAD, mp_y(2.5f), can}, {ROW_BOSS, mp_y(3.5f), can && boss_unlocked()}});
     if (vs && host) r.push_back({ROW_PVSTART, mp_y(5), can});
     r.push_back({ROW_LOOK, mp_y(vs && host ? 6.0f : vs || host ? 5.0f : 1.5f), look});
-    if (host && g_lobby_state == 1) r.push_back({ROW_CODE, mp_y(8), true});
+    r.push_back({ROW_CTRL, mp_y(vs && host ? 7.0f : vs || host ? 6.0f : 2.5f), g_lobby_state <= 3});
+    if (g_lobby_state >= 3) r.push_back({ROW_SAY, mp_y(vs && host ? 8.0f : vs || host ? 7.0f : 3.5f), lc_can()});
+    if (host && g_lobby_state == 1) r.insert(r.end(), {{ROW_CODE, mp_y(8), true}, {ROW_INVITE, mp_y(9), inv_can()}});
     r.push_back({ROW_GO, kMpBottom, g_lobby_state <= 3});
     return r;
 }
@@ -26122,10 +27551,13 @@ std::string mp_row_text(int r) {
     case ROW_NAME: return "NAME : " + (g_my_name.empty() && !g_name_edit ? std::string("-") : g_my_name);
     case ROW_IP: return "CODE OR ADDRESS : " + (g_lobby_ip.empty() && !g_ip_edit ? std::string("-") : g_lobby_ip);
     case ROW_PASTE: return "PASTE CODE";
+    case ROW_INVITE: return "INVITE FRIEND";
     case ROW_CODE: { const std::string c = jc_host_code(); return "CODE : " + (c.empty() ? std::string("ONE MOMENT") : c); }
     case ROW_PORT: return "PORT : " + (mp_page() == MP_JOIN && mp_own_port() ? std::string("IN THE CODE") : g_lobby_port);
     case ROW_LOOK: return g_lobby_state ? "CHANGE LOOK" : std::string("LOOK : ") + (g_p2_random ? "RANDOM" : model_display_name(g_p2_model_label));
     case ROW_BACK: return "EXIT";
+    case ROW_CTRL: return "CONTROLS";
+    case ROW_SAY: return "CHAT";
     case ROW_GO: return g_lobby_state == 0 ? "CONNECT" : g_lobby_state == 2 ? "CANCEL" : g_lobby_state == 1 ? "CLOSE LOBBY" : "LEAVE";
     case ROW_MODE: return (host ? g_mp_versus : g_pv_host_vs) ? "GAME : VERSUS" : "GAME : STORY";
     case ROW_NEW: return "NEW GAME";
@@ -26141,8 +27573,10 @@ std::string mp_row_text(int r) {
 std::string mp_row_help(int r) {   // under the frame: only what a line does not say itself (owner, 2026-12-24)
     switch (r) {
     case ROW_NAME: return g_name_edit ? "Enter: done.  Esc: undo." : "Press Enter to type your name.";
+    case ROW_SAY: return g_lc_edit ? "Enter: send.  Esc: done." : g_chat_key >= 'A' && g_chat_key <= 'Z' ? std::string("Press Enter to type, or ") + static_cast<char>(g_chat_key) + " on any line." : "Press Enter to type.";
     case ROW_IP: return g_ip_edit ? "Enter: done.  Esc: undo." : "Press Enter to type it.  Ctrl + V pastes it.";
     case ROW_CODE: { bool w; return jc_copied() ? "Copied. Send it to your friend." : jc_hosts(w).size() > 1 ? "Confirm copies it for your friend.  Left / right: another connection." : "Confirm copies it for your friend."; }
+    case ROW_INVITE: { bool w; const auto H = jc_hosts(w); const int i = jc_host_at(H); return i >= 0 && !std::strcmp(H[i].what, "IN YOUR NETWORK") ? "This code only works in your own network." : ""; }
     case ROW_PORT: return "Both players need the same port.";
     case ROW_PVSET: case ROW_PVSTART: return bl_set(g_pv_set) && !bl_arena(g_pv_arena) && g_lobby_msg != "THIS ARENA HAS NO BLADE" ? "Blade: Arsenal Gear or Federal Hall only." : "";
     case ROW_PVARENA: {
@@ -26239,7 +27673,9 @@ void mp_go(int row) {   // confirm on a line
     case ROW_HOST: mp_set_mode(0); lobby_start(true); if (g_lobby_state) lobby_prefs_save(0); break;
     case ROW_JOIN: mp_set_mode(1); g_mp_join = true; g_lobby_row = ROW_IP; g_lobby_msg.clear(); break;
     case ROW_PASTE: mp_paste(); break;
+    case ROW_CTRL: ct_open(); break;
     case ROW_CODE: jc_host_copy(); break;
+    case ROW_INVITE: inv_open(); break;
     case ROW_BACK: if (mp_page() == MP_JOIN) { g_mp_join = false; g_lobby_row = ROW_JOIN; g_lobby_msg.clear(); } else g_lobby_open = false; break;
     case ROW_GO:
         if (g_lobby_state == 0) { mp_set_mode(1); lobby_start(false); }
@@ -26254,6 +27690,7 @@ void mp_go(int row) {   // confirm on a line
     default: break;
     }
 }
+constexpr size_t kLcMax = 160;   // kChatMax, below
 void lobby_input() {
     static int kv[0x200];   // the game's key array, with Backspace as the panel sees it (hooked_setkey keeps it from the game)
     std::memcpy(kv, g_base + 0x167D8D0, sizeof kv);
@@ -26277,7 +27714,7 @@ void lobby_input() {
     if (quiet) press = 0;
     if (g_lobby_open && !main_menu_idle()) g_lobby_open = false;   // the list is going (a start, or the player's own choice): the pads are the game's again
     bool toggle = (edge(0x77) && !g_ip_edit) || ((press & 0x100) && !g_lobby_open && main_menu_idle());
-    if (g_lobby_open && !g_name_edit && !g_ip_edit && ((press & 0x100) || edge(0x77))) toggle = true;
+    if (g_lobby_open && !g_name_edit && !g_ip_edit && !g_lc_edit && ((press & 0x100) || edge(0x77))) toggle = true;
     bool can_open = main_menu_idle();
     if (can_open && g_tl_ok) { auto* l = title_list(); can_open = l && tl<int>(l, 0x6C) == 0; }   // a list on its way out cannot show the page
     if (toggle && (g_lobby_open || can_open) && !g_ls_active) { g_lobby_open = !g_lobby_open; g_lobby_suppress = true; press = 0; if (g_lobby_open && g_lobby_state == 0) g_mp_join = false; }
@@ -26333,6 +27770,29 @@ void lobby_input() {
         g_name_kb &= *kb | 0x3u;
         *kb = (*kb & ~kKbStateBits) | g_name_kb;   // as for the name
         press = 0; g_lobby_suppress = true;
+    } else if (g_lobby_open && g_lc_edit && lc_can()) {
+        // typing a message: the keys are letters here too; a real pad (no key is down then) sends with confirm and ends with cancel
+        const bool shift = keys[0x10] || keys[0xA0] || keys[0xA1];
+        const uint64_t now = GetTickCount64(); typed_ms = now;
+        auto nedge = [&](int vk) { return keys[vk] && !g_name_prevkey[vk]; };
+        bool any = false; for (int vk = 0x08; vk < 0x100; ++vk) any |= keys[vk] != 0;
+        for (int vk = 0x20; vk < 0x100; ++vk) if (const char c = nedge(vk) ? chat_char(vk, shift) : 0; c && !(c == ' ' && g_lc_draft.empty()) && g_lc_draft.size() < kLcMax) g_lc_draft += c;
+        if (nedge(0x08)) { if (!g_lc_draft.empty()) g_lc_draft.pop_back(); g_name_bs_ms = now + 400; }
+        else if (keys[0x08] && now >= g_name_bs_ms) { if (!g_lc_draft.empty()) g_lc_draft.pop_back(); g_name_bs_ms = now + 60; }
+        const uint32_t ok = reinterpret_cast<uint32_t (*)()>(g_base + 0xCCB0)(), no = reinterpret_cast<uint32_t (*)()>(g_base + 0xCC90)();
+        if (nedge(0x1B) || (!any && (press & no))) { g_lc_edit = false; g_lc_draft.clear(); tl_sound(0xF7); }
+        else if (nedge(0x0D) || (!any && (press & ok))) {
+            std::string t = chat_clean(g_lc_draft);
+            while (!t.empty() && t.back() == ' ') t.pop_back();
+            g_lc_draft.clear();
+            if (t.empty()) { g_lc_edit = false; tl_sound(0xF7); }
+            else if (t[0] == '/') chat_log_add(0, "COMMANDS ONLY WORK IN THE GAME.", 0, -1, 0);
+            else { chat_send(t, 0, -1, 0xFFFFFFFFu); tl_sound(0xF9); }
+        }
+        auto* kb = reinterpret_cast<uint32_t*>(g_base + 0x167D8B0);
+        g_name_kb &= *kb | 0x3u;
+        *kb = (*kb & ~kKbStateBits) | g_name_kb;   // as for the name
+        press = 0; g_lobby_suppress = true;
     } else if (g_lobby_open && mp_ready()) {
         uint32_t confirm = reinterpret_cast<uint32_t (*)()>(g_base + 0xCCB0)(), cancel = reinterpret_cast<uint32_t (*)()>(g_base + 0xCC90)();
         if ((keys[0x01] || keys[0x02]) && now_ms - inactive_ms < 500) press &= ~(confirm | cancel);   // the mouse click that brought the window back (the buttons are mapped to these)
@@ -26340,9 +27800,14 @@ void lobby_input() {
         // the look list takes the frame's input while it is open: P1's looks for the host, P2's for the guest
         bool listed = false;
         const bool look_ok = mp_row_on(ROW_LOOK);
+        if (g_ct.open && !mp_row_on(ROW_CTRL)) g_ct.open = false;
         if (g_lp_panel.open && (!look_ok || g_lp_panel.p1 != mp_host())) g_lp_panel.open = false;
         const int hdir = quiet ? 0 : (held & 0x8000) ? -1 : (held & 0x2000) ? 1 : 0, hm = menu_rep(lr_rep, hdir, now_ms, false);   // left / right: once per press
-        if (g_lp_panel.open) {
+        if (g_ct.open) {   // the controls: nothing to pick, only to look through
+            const int up = quiet ? 0 : (held & 0x1000) ? -1 : (held & 0x4000) ? 1 : 0;
+            ct_input((press & 0x04) ? -1 : (press & 0x08) ? 1 : hm, menu_rep(rows_rep, up, now_ms), (press & (confirm | cancel)) || edge(0x0D) || edge(0x1B));
+            press = 0; listed = true;
+        } else if (g_lp_panel.open) {
             const int tab = (press & 0x04) ? -1 : (press & 0x08) ? 1 : hm;
             if (tab && !g_lp_panel.fresh) { picker_tab(g_lp_panel, tab); tl_sound(0xF8); }
             const int was = g_lp_panel.cur;
@@ -26385,6 +27850,12 @@ void lobby_input() {
                 press = 0;
             }
         }
+        if (lc_can() && !g_chat_key_picked) chat_pick_key();
+        if (lc_can() && !listed && ((g_chat_key && edge(g_chat_key)) || (g_lobby_row == ROW_SAY && ((press & confirm) || edge(0x0D))))) {
+            g_lc_edit = true; g_lobby_row = ROW_SAY; g_name_bs_ms = 0; tl_sound(0xF9);   // the key that began it is not typed: g_name_prevkey, below
+            g_name_kb = *reinterpret_cast<uint32_t*>(g_base + 0x167D8B0) & kKbStateBits;
+            press = 0;
+        }
         std::string* field = g_lobby_row == ROW_IP ? &g_lobby_ip : g_lobby_row == ROW_PORT ? &g_lobby_port : nullptr;
         if (editable && field == &g_lobby_port && !listed) {
             const size_t mx = 5;
@@ -26394,7 +27865,7 @@ void lobby_input() {
         }
         bool go = (press & confirm) || edge(0x0D);
         bool back = (press & cancel) || edge(0x1B);
-        if (g_name_edit || g_ip_edit || listed) go = back = false;   // the press that began the edit; the look list's keys
+        if (g_name_edit || g_ip_edit || g_lc_edit || listed) go = back = false;   // the press that began the edit; the look list's keys
         if (row_gone) go = false;   // the press was meant for the line that went (START MATCH as the guest leaves would close the lobby)
         const int step = listed ? 0 : hm;
         if (step && mp_row_steps(g_lobby_row) && mp_row_on(g_lobby_row)) {
@@ -26414,10 +27885,11 @@ void lobby_input() {
         }
     }
     for (int vk = 0; vk < 0x200; ++vk) g_lobby_prevkey[vk] = keys[vk];
-    if (g_name_edit || g_ip_edit) for (int vk = 0; vk < 0x100; ++vk) g_name_prevkey[vk] = keys[vk];
+    if (g_name_edit || g_ip_edit || g_lc_edit) for (int vk = 0; vk < 0x100; ++vk) g_name_prevkey[vk] = keys[vk];
+    if (g_lc_edit && (!g_lobby_open || !lc_can())) { g_lc_edit = false; g_lc_draft.clear(); }   // the game starts, the other player left, F8
     if (!g_lobby_open || mp_page() != MP_JOIN) g_ip_edit = false;
     if (!g_lobby_open && g_name_edit) { g_name_edit = false; g_my_name = name_clean(g_my_name); lobby_prefs_save(0); }   // closed while typing: keep it
-    if (!g_lobby_open) g_lp_panel.open = false;   // F8 / Select closes the list with the panel
+    if (!g_lobby_open) g_lp_panel.open = g_ct.open = false;   // F8 / Select closes the list with the panel
     if (!g_lobby_open && g_lobby_row == ROW_BACK) g_lobby_row = mp_row_default();   // the next visit does not start on EXIT
     // the menu must not see the panel's input (nor the press that closed it, until released)
     if (g_lobby_open || g_lobby_suppress)
@@ -26426,12 +27898,13 @@ void lobby_input() {
 }
 void lookpic_tick();
 void lobby_tick() {   // pad post hook, every frame
-    lookpic_tick(); { void doug_frame(); doug_frame(); }
+    lookpic_tick(); { void padpic_tick(); padpic_tick(); } { void doug_frame(); doug_frame(); }
     // Saving comes back on the title (every load and new game starts there; a game over's CONTINUE
     // does not, and stays in the host's world).
     if (g_nosave && main_menu_idle()) { g_nosave = false; logf("save: saving is on again (the title)"); }
+    inv_tick();
     menu_song_tick(g_lobby_open || g_tl.back);   // back: in NEW GAME, LOAD GAME or Boss Survival opened from the lobby
-    if (g_ls_active) { if (g_lobby_state) { g_lobby_state = 0; g_lobby_msg = ""; } g_lobby_open = false; g_lp_panel.open = false; return; }
+    if (g_ls_active) { if (g_lobby_state) { g_lobby_state = 0; g_lobby_msg = ""; } g_lobby_open = false; g_lp_panel.open = g_ct.open = false; return; }
     lobby_pump();
     lobby_apply_newgame();
     lobby_apply_load();
@@ -26448,11 +27921,25 @@ bool lobby_fits(const char* t) {
     uint64_t keep = !g_ls_work && !main_menu_idle() ? 0x2000 : 0x100;
     return at<uint64_t>(0x15410D8) + (std::strlen(t) + 4) * 0x20 + keep <= at<uint64_t>(0x1541140);
 }
-void lobby_text(int x, int y, int r, int g, int b, const char* s, int align = 0, int alpha = 0x80) {
+void lobby_text_raw(int x, int y, int r, int g, int b, const char* s, int align, int alpha) {
     if (!lobby_fits(s)) { ++g_lobby_line_skips; return; }
     reinterpret_cast<void (*)(int, int, int, int)>(g_base + 0x77970)(1, x, y, align);   // flags & 3: 0 left, 1 right, 2 centred (the game's own text is 512 wide: 0x5C7380 centres at x 0x100)
     reinterpret_cast<void (*)(int, int, int, int, int)>(g_base + 0x77940)(1, r, g, b, alpha);   // slot 1's colour bytes +0..+3 (0x77953: the 5th argument is +3)
     reinterpret_cast<void (*)(const char*, ...)>(g_base + 0x777A0)("%s", s);
+}
+// Every line the mod writes over the picture has the chat's black outline (owner, 2026-12-28): 4 black copies a unit off, or one down-right
+// (a shadow), or none, as many as leave the buffer 0x800 bytes for the lines drawn after it. Setting "chatoutline 0": plain, as for the chat.
+extern bool g_chat_outline;
+int text_ol_copies(const char* s) {
+    if (!g_chat_outline) return 0;
+    const uint64_t cur = at<uint64_t>(0x15410D8), end = at<uint64_t>(0x1541140), keep = (!g_ls_work && !main_menu_idle() ? 0x2000 : 0x100) + 0x800;
+    auto fits = [&](int draws) { return cur + (std::strlen(s) + 4) * static_cast<uint64_t>(draws) * 0x20 + keep <= end; };
+    return fits(5) ? 4 : fits(2) ? 1 : 0;
+}
+void lobby_text(int x, int y, int r, int g, int b, const char* s, int align = 0, int alpha = 0x80) {
+    static const int d[4][2] = {{1, 1}, {-1, 0}, {0, -1}, {1, 0}};   // the first one alone is the shadow
+    for (int i = 0, n = text_ol_copies(s); i < n; ++i) lobby_text_raw(x + d[i][0], y + d[i][1], 0, 0, 0, s, align, alpha);
+    lobby_text_raw(x, y, r, g, b, s, align, alpha);
 }
 // ---- the MULTIPLAYER pages: drawing --------------------------------------------------------------------
 // In the title's own letters: the thin menu font (texture 0x38F2A7) and the sans of its explanations (0xE8533F), both loaded with
@@ -26548,6 +28035,11 @@ struct MenuPen {   // begin() / rect() / text() / end(); 512 x 448 units, floats
         c = reinterpret_cast<MenuCur (*)(MenuCur, float, float, float, float, float, float, float, float, uint32_t, uint32_t)>(g_base + 0x95110)(
             c, x0, y0, 0, 0, x1, y1, 1, 1, col, 0);
     }
+    void image_part(const unsigned char* b, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint32_t col) {
+        if (!room(0x40)) return;
+        if (b != bound) { c = reinterpret_cast<MenuCur (*)(MenuCur, const void*)>(g_base + 0x951C0)(c, b); bound = b; }
+        c = reinterpret_cast<MenuCur (*)(MenuCur, float, float, float, float, float, float, float, float, uint32_t, uint32_t)>(g_base + 0x95110)(c, x0, y0, u0, v0, x1, y1, u1, v1, col, 0);
+    }
     void end() { reinterpret_cast<void (*)(MenuCur)>(g_base + 0x773B0)(c); at<float>(0x15410EC) = inset; }   // window back + end mark (0x20), the cursor stored
 };
 // Positions in 1280 x 720 pixels, as the title is laid out on a 1280 wide picture; the stream is 512 x 448.
@@ -26598,6 +28090,42 @@ void mp_info(MpPen& p, float& y, const char* a, const std::string& b, uint32_t c
 int upnp_info(std::string& ip);
 int jc_host_at(const std::vector<JcHost>& H);
 bool upnp_panel_lines(std::string& l1, std::string& l2, bool& bad);
+struct ChatLine { int who; std::string text; uint64_t at; int kind, preset; uint32_t sound; };
+extern std::vector<ChatLine> g_chat_log;
+void lc_draw(MpPen& p, float top) {   // the lobby's chat: the last lines, and what is being typed, down to the frame's foot
+    constexpr float kStep = 21, x0 = kMpX0 + 2, x1 = kMpX1 - 4;
+    auto w = [](const std::string& s) { return menu_text_w(kMenuThin, s.c_str(), kMpSmall) / 0.4f; };
+    struct Row { std::string name, text; float in; };
+    std::vector<Row> rows;
+    for (const ChatLine& l : g_chat_log) {
+        const std::string& nm = g_name[l.who == 1 ? 0 : 1];
+        const std::string name = l.who == 0 ? "" : (nm.empty() ? "P" + std::to_string(l.who) : nm) + ": ";
+        std::string rest = l.text; bool first = true;
+        while (!rest.empty()) {   // broken at a space where there is one
+            const float in = first ? w(name) : 14.0f;
+            size_t n = rest.size();
+            while (n > 1 && w(rest.substr(0, n)) > x1 - x0 - in) --n;
+            if (n < rest.size()) if (const size_t sp = rest.rfind(' ', n); sp != std::string::npos && sp > 0) n = sp;
+            rows.push_back({first ? name : "", rest.substr(0, n), in}); first = false;
+            rest.erase(0, n); while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+        }
+    }
+    if (rows.empty() && !g_lc_edit) return;
+    p.box(kMpX0, top - 12, kMpX1, top - 11, kMpLine);
+    const int fit = static_cast<int>((kMpBottom - top - 6) / kStep) + (g_lc_edit ? 0 : 1), n = static_cast<int>(rows.size());
+    float y = top + 6;
+    for (int i = std::max(0, n - fit); i < n; ++i, y += kStep) {
+        if (!rows[i].name.empty()) p.thin(x0, y, rows[i].name, kMpOk, kMpSmall);
+        p.thin(x0 + rows[i].in, y, rows[i].text, kMpHead, kMpSmall);
+    }
+    if (!g_lc_edit) return;
+    std::string t = g_lc_draft;
+    const float in = w("SAY: ");
+    while (t.size() > 1 && w(t) > x1 - x0 - in - 18) t.erase(0, 1);   // a long one: its end
+    p.thin(x0, kMpBottom, "SAY: ", kMpSel, kMpSmall);
+    const float x = p.thin(x0 + in, kMpBottom, t, kMpSel, kMpSmall);
+    if ((GetTickCount64() / 400) % 2 == 0) p.box(x + 2, kMpBottom + 5, x + 14, kMpBottom + 7, kMpMark);
+}
 void mp_lobby_draw(MpPen& p, std::string& warn) {   // the two players and the connection
     const bool host = mp_host(), here = g_lobby_state >= 3;
     const std::string n1 = !g_name[0].empty() ? g_name[0] : "PLAYER 1", n2 = !g_name[1].empty() ? g_name[1] : "PLAYER 2";
@@ -26623,6 +28151,7 @@ void mp_lobby_draw(MpPen& p, std::string& warn) {   // the two players and the c
     } else mp_info(p, y, "PING", "-", kMpHead);
     const int v = g_fcs.verdict;   // filecheck
     mp_info(p, y, "GAME FILES", v == 1 ? "SAME" : v == 2 ? "DIFFERENT" : v == 3 ? "NOT COMPARED" : "CHECKING", v == 1 ? kMpOk : v >= 2 ? kMpWarn : kMpHead);
+    lc_draw(p, y + 4);
     if (v == 2) warn = fc_diff_words(g_fcs.diff, 44) + (g_fcs.diff == g_fcs.unsure ? ".  See the log (filecheck lines)." : ".  Verify them on both PCs.");
 }
 // ---- the pictures of the look list ---------------------------------------------------------------------
@@ -26718,6 +28247,9 @@ void mp_look_draw(MpPen& p) {   // the look list, one group at a time
     }
     if (cnt > kRows) { char b[24]; std::snprintf(b, sizeof b, "%d / %d", at_ + 1, cnt); p.thin(782, 70, b, kMpDim + 0x14000000u, kMpSmall, 0, true); }
 }
+extern int g_chat_key_cfg, g_chat_key, g_qa_key_cfg, g_qa_key;
+#define CONTROLS_DRAW
+#include "controls.inc"
 extern std::string g_pvp_last;
 std::string mp_note(bool all) {   // g_lobby_msg as a sentence, for under the frame; all false: not what the page shows anyway
     std::string s = g_lobby_msg; bool first = true;
@@ -26747,6 +28279,7 @@ void mp_draw() {   // lobby_draw, while the title's list is up
         p.help(644, "L1 / R1: next group.", kMpHelp);
         p.end(); return;
     }
+    if (g_ct.open) { ct_draw(p); p.end(); return; }
     const int pg = mp_page();
     mp_head(p, pg == MP_HOME ? "MULTIPLAYER" : pg == MP_JOIN ? "JOIN GAME" : "LOBBY");
     if (pg == MP_LOBBY) mp_lobby_draw(p, warn);
@@ -26759,7 +28292,12 @@ void mp_draw() {   // lobby_draw, while the title's list is up
     }
     if (!g_tl_ok && g_lobby_state == 3 && mp_host() && !g_mp_versus) note = "Start from the title's own menu: close this with F8 / Select.";
     std::string help = mp_row_help(g_lobby_row);
-    if (help.empty() && pg == MP_HOME) help = std::string("Test build ") + kBuildName + ". Both players need this one.";
+    if (pg == MP_HOME) {   // the version, and whether there is a newer one
+        upd_ask(); bool news = false; const std::string l = upd_line(news);
+        p.thin(1168, kMpBottom - 27, upd_own(), kMpDim + 0x14000000u, 0.62f, 0, true);
+        if (!l.empty()) p.thin(1168, kMpBottom, l, news ? kMpWarn : kMpDim + 0x14000000u, 0.62f, 0, true);
+        if (help.empty()) help = news ? std::string("Get it at ") + kUpdatePage + ". You both need it." : "Both players need the same version.";
+    }
     if (pg == MP_LOBBY && !mp_host() && help.empty()) help = (g_name[0].empty() ? std::string("Player 1") : g_name[0]) + " picks the game and starts it.";
     if (help.empty() && mp_host() && g_lobby_state == 3 && !g_mp_versus && !boss_unlocked()) help = "Boss Survival is not unlocked on this PC yet.";
     const std::string second = !warn.empty() ? warn : note.empty() || note.back() == '.' ? note : note + ".";
@@ -26769,7 +28307,7 @@ void mp_draw() {   // lobby_draw, while the title's list is up
     p.end();
 }
 void mp_state(Value& v) {   // bridge lobby.state
-    v.set("page", mp_page()); v.set("titlePage", g_tl.page); v.set("titleHooks", g_tl_ok); v.set("ours", g_tl.ours); v.set("listReady", title_list_ready()); v.set("ready", g_lobby_open && mp_ready()); v.set("backSet", g_tl.back);
+    v.set("page", mp_page()); v.set("controls", g_ct.open ? g_ct.tab * 100 + g_ct.cur : -1); v.set("titlePage", g_tl.page); v.set("titleHooks", g_tl_ok); v.set("ours", g_tl.ours); v.set("listReady", title_list_ready()); v.set("ready", g_lobby_open && mp_ready()); v.set("backSet", g_tl.back);
     v.set("versus", g_mp_versus); v.set("hostVersus", g_pv_host_vs); v.set("bossUnlocked", boss_unlocked());
     v.set("menuDraws", static_cast<double>(g_mp_draws)); v.set("menuSkips", static_cast<double>(g_mp_skips));
     v.set("fontThin", menu_tex(kMenuThin) != nullptr); v.set("fontSans", menu_tex(kMenuSans) != nullptr);
@@ -26842,7 +28380,7 @@ void lobby_draw() {
     const char* leavemsg = ingame && !g_lobby_open ? leave_hint() : nullptr;   // the key to leave is held
     bool syncmsg = (g_ls_off || g_sync) && !g_sync_msg.empty() && g_ls_work;
     // (after a session ended g_ls_work is no longer kept: the player work counts then)
-    bool toastmsg = !syncmsg && (g_ls_work || sess_game || (g_session_ends && ingame)) && now < g_toast_until;
+    bool toastmsg = !syncmsg && (g_ls_work || sess_game || ((g_session_ends || g_inv_told) && ingame)) && now < g_toast_until;   // g_inv_told: an invite was accepted in the middle of a game alone
     bool endmsg = ingame && now < g_end_until && !g_end_msg.empty();   // the session-end message (session_end), 8 s
     const char* menumsg = menu_notice_text();
     const char* skipmsg = ingame && !g_lobby_open ? skv_notice() : nullptr;   // skipvote: a vote waits for the other player (display only)
@@ -26869,7 +28407,8 @@ void lobby_draw() {
     extern bool pvp_hud_frame(); extern void pvp_draw();
     const bool pvpmsg = pvp_hud_frame() && ingame && !g_lobby_open;   // VERSUS: works out this frame's lines (and puts the kills in the chat)
     const char* cqc_notice(); const char* hs_notice(); const char* cqcmsg = ingame && !g_lobby_open ? cqc_notice() : nullptr; if (!cqcmsg && ingame && !g_lobby_open) cqcmsg = hs_notice();   // held by the other player
-    if (!syncmsg && !toastmsg && !endmsg && !menumsg && !chatmsg && !rjmsg && !lookmsg && !desyncmsg && !rvmsg && !skipmsg && !pvpmsg && !cqcmsg && !leavemsg) return;
+    const char* awaymsg = ingame && !g_lobby_open && g_ls_active ? away_notice() : nullptr;
+    if (!syncmsg && !toastmsg && !endmsg && !menumsg && !chatmsg && !rjmsg && !lookmsg && !desyncmsg && !rvmsg && !skipmsg && !pvpmsg && !cqcmsg && !leavemsg && !awaymsg) return;
     ++g_lobby_wanted;
     // text buffer: 0x15411B0..0x15491B0 (0x8000 bytes), [0x1541140] is its end (set at 0x76FB0),
     // [0x15410D8] the write cursor ([0x15410C8] is the font-descriptor table, 0x77B77)
@@ -26888,6 +28427,7 @@ void lobby_draw() {
     }
     if (skipmsg) lobby_text(256, 282, 0x80, 0x80, 0x50, skipmsg, 2);   // centred, under the toast / sync lines (y 250 / 266)
     if (leavemsg) lobby_text(256, 300, 0x80, 0x60, 0x40, leavemsg, 2);
+    if (awaymsg) lobby_text(256, 318, 0x80, 0x70, 0x40, awaymsg, 2);
     if (rvmsg) {   // centred near the bottom, y 352 / 368, above the item / weapon boxes (owner: not mid-screen, 2026-12-13)
         if (rv1) lobby_text(256, 352, 0x80, rv_urgent ? 0x48 : 0x70, rv_urgent ? 0x40 : 0x40, rv1, 2);   // (lobby_text checks the buffer: lobby_fits)
         if (rv2) lobby_text(256, 368, 0x60, 0x80, 0x60, rv2, 2);
@@ -26895,7 +28435,12 @@ void lobby_draw() {
         if (const char* dl = downview_line()) lobby_text(256, 336, 0x60, 0x70, 0x80, dl, 2);   // downview: "WATCHING <partner>"
     }
     if (pvpmsg) pvp_draw();
-    if (cqcmsg) lobby_text(256, 352, 0x80, 0x70, 0x40, cqcmsg, 2);
+    if (cqcmsg) {   // a long one in two lines, at its colon: it ran under the weapon box
+        int pa_text_width(const char* s);
+        const char* cut = pa_text_width(cqcmsg) > 270 ? std::strstr(cqcmsg, ": ") : nullptr;
+        if (cut) lobby_text(256, 336, 0x80, 0x70, 0x40, std::string(cqcmsg, cut).c_str(), 2);
+        lobby_text(256, 352, 0x80, 0x70, 0x40, cut ? cut + 2 : cqcmsg, 2);
+    }
     if (endmsg || menumsg || toastmsg || syncmsg || rjmsg) {   // in game: each kind on its own line
         if (rjmsg) {   // above the end message, so both can show
             if (rj1) lobby_text(20, 170, 0x60, 0x80, 0x60, rj1);
@@ -26904,6 +28449,7 @@ void lobby_draw() {
         if (endmsg) {
             lobby_text(20, 202, 0x80, 0x60, 0x40, g_end_msg.c_str());
             if (!g_end_msg2.empty()) lobby_text(20, 218, 0x80, 0x70, 0x50, g_end_msg2.c_str());
+            if (totitle_possible() && !menumsg) lobby_text(20, g_end_msg2.empty() ? 218 : 234, 0x70, 0x80, 0x70, "TITLE SCREEN: HOLD F8 OR L1+R1+SELECT");
         }
         if (menumsg) lobby_text(256, 234, 0x70, 0x80, 0x80, menumsg, 2);   // centred (owner, 2026-12-13)
         if (toastmsg) {
@@ -26980,7 +28526,7 @@ constexpr int kChatLines = 5, kChatX = 20, kChatY = 120;   // left, between the 
 constexpr int kChatBoxLines = 4;
 constexpr uint64_t kChatShowMs = 8000, kChatFadeMs = 2000;
 constexpr uint32_t kNoSound = 0xFFFFFFFFu;
-struct ChatLine { int who; std::string text; uint64_t at; int kind, preset; uint32_t sound; };
+static_assert(kLcMax == kChatMax);
 std::vector<ChatLine> g_chat_log;     // the newest 16 (the screen shows the last kChatLines)
 struct ChatPreset { const char* dir; std::string text; uint32_t sound; };
 // default sounds (resident effects, every area): codec ring, menu confirm, codec close, the "!" stinger
@@ -27107,7 +28653,7 @@ void chat_pick_key() {
 }
 void chat_reset() {
     g_chat_out.clear(); g_chat_seen.clear(); g_chat_log.clear(); g_chat_tx_seq = 0;   // the log too: P1 / P2 name other people next session
-    g_chat_open = false; g_chat_release = false; g_chat_draft.clear(); g_chat_key = 0; g_chat_key_picked = false;
+    g_chat_open = false; g_chat_release = false; g_chat_draft.clear(); g_chat_key = 0; g_chat_key_picked = false; g_lc_edit = false; g_lc_draft.clear();
     g_qc_latch = g_qc_out = g_chat_hold = 0; comm_reset();
     qa_reset();   // quick actions
     g_lp_game.open = false; g_look_release = false; g_look_req_out = 0;   // the look list too (same input filter)
@@ -27170,6 +28716,7 @@ bool chat_handle(const LobbyPacket& p, const char* extra, size_t extra_n, bool f
     chat_log_add(static_cast<int>(p.blk6), t, p.arg[0], p.arg[1], p.blk158a);
     if (p.arg[0] == 2) g_qa_need_rx = p.arg[1];   // NEED: this screen says what it can drop (qa_filter_input, P1's globals live there)
     ++g_chat_rx;
+    if (g_lobby_open && !g_ls_active) tl_sound(0xF8);   // in the lobby: heard, for one who reads elsewhere on the page
     logf("chat: P%u said \"%s\" (%s, message %d)", p.blk6, t.c_str(), p.arg[0] ? "quick chat" : "typed", p.seq);
     return true;
 }
@@ -27568,6 +29115,9 @@ void chat_type(uint64_t now) {
                 const char* why = warp_request(a, got == 4 ? xyz : nullptr);
                 if (*why) toast(why); else { static char b[40]; std::snprintf(b, sizeof b, "WARPING TO %s", a.c_str()); toast(b); }
                 chat_close(false, "warp command");
+            } else if (t == "/LOBBY" || t == "/LOAD") {   // both back to the lobby, to pick another save
+                chat_close(false, "lobby command");
+                if (const char* why = lobby_back_request(); *why) toast(why);
             } else if (t == "/STATS" || t == "/STATS ALL") {   // the session's counts, on this screen or on both
                 st_command(t.size() > 6);
                 chat_close(false, "stats command");
@@ -27587,7 +29137,7 @@ void chat_type(uint64_t now) {
                 if (t != "/HELP" && t != "/?") chat_log_add(0, "NO COMMAND " + t.substr(0, 16) + ". COMMANDS:", 0, -1, 0);
                 chat_log_add(0, g_ls_role == 1 ? "/LOOK  LIST OF P1 LOOKS (NEXT AREA/RELOAD)" : "/LOOK  LIST OF LOOKS (OR SELECT + R1)", 0, -1, 0);
                 chat_log_add(0, g_ls_role == 1 ? "/LOOK SOL  BY NAME, /LOOK AREA  GAME'S OWN" : "/LOOK SOL  PICK A LOOK BY NAME", 0, -1, 0);
-                chat_log_add(0, "/PING /NEED /COUNT /STATS (ALL) /SOUND 53", 0, -1, 0);
+                chat_log_add(0, g_ls_role == 1 ? "/LOBBY /PING /NEED /COUNT /STATS (ALL)" : "/PING /NEED /COUNT /STATS (ALL) /SOUND 53", 0, -1, 0);
                 if (!kStableBuild && g_ls_role == 1) chat_log_add(0, "/WARP W12B  TEST: BOTH TO AN AREA", 0, -1, 0);
                 else chat_log_add(0, "R3  COMMS MENU (D-PAD)", 0, -1, 0);
             } else if (t == "/LOOK" || t.rfind("/LOOK ", 0) == 0) {   // the guest's look list; "/LOOK SEL": pick at once
@@ -27909,7 +29459,6 @@ void comm_draw() {   // left, between the chat lines and the item box: a d-pad w
     quad(-3, -7, 0, -12, 0, -12, 3, -7, ink); quad(-3, 7, 0, 12, 0, 12, 3, 7, ink); quad(-7, -3, -12, 0, -12, 0, -7, 3, ink); quad(7, -3, 12, 0, 12, 0, 7, 3, ink);
     reinterpret_cast<void (*)(B)>(g_base + 0x773B0)(c);
     auto text = [](int x, int y, int r, int g, int b, const char* s, int al) {
-        for (auto& o : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) lobby_text(x + o.first, y + o.second, 0, 0, 0, s, al);
         lobby_text(x, y, r, g, b, s, al);
     };
     static const int at_[4][3] = {{0, -34, 2}, {21, -7, 0}, {0, 19, 2}, {-21, -7, 1}};   // up, right, down, left: place, alignment
@@ -28124,7 +29673,6 @@ void qa_draw() {
     }
     reinterpret_cast<void (*)(B)>(g_base + 0x773B0)(c);
     for (int i = 0; i < n; ++i) {
-        lobby_text(lab[i].x + 1, lab[i].y + 1, 0, 0, 0, lab[i].t, 2);
         lobby_text(lab[i].x, lab[i].y, lab[i].p1 ? 0x60 : 0x80, 0x80, lab[i].p1 ? 0x80 : 0x50, lab[i].t, 2);
     }
 }
@@ -28185,14 +29733,7 @@ bool chat_draw_wanted(uint64_t now) {
     for (auto& l : g_chat_log) if (now - l.at < kChatShowMs) return true;
     return false;
 }
-void chat_text(int x, int y, int r, int g, int b, int a, const char* s) {
-    // 0x20 bytes a glyph (0x95020), no bounds check in 0x77AF0: skip a line that would leave the
-    // game's own text drawn after ours too little of the buffer (end [0x1541140]; lobby_fits)
-    if (!lobby_fits(s)) { ++g_lobby_line_skips; return; }
-    reinterpret_cast<void (*)(int, int, int, int)>(g_base + 0x77970)(1, x, y, 0);
-    reinterpret_cast<void (*)(int, int, int, int, int)>(g_base + 0x77940)(1, r, g, b, a);
-    reinterpret_cast<void (*)(const char*, ...)>(g_base + 0x777A0)("%s", s);
-}
+void chat_text(int x, int y, int r, int g, int b, int a, const char* s) { lobby_text(x, y, r, g, b, s, 0, a); }
 // Chat lines and the SAY box get a black outline (owner, 2026-12-20: hard to read on bright scenes): the
 // line drawn 4 times in black one text unit (about 2-4 screen pixels) up, down, left and right, then in
 // its colour on top. The game's text buffer (0x20 bytes a glyph, end [0x1541140]) has room for about
@@ -28206,14 +29747,14 @@ uint64_t g_chat_ol_frames[3] = {};   // frames drawn plain / shadow / outline (c
 void chat_text_ol(int x, int y, int r, int g, int b, int a, const char* s) {
     if (g_chat_ol_mode == 2) {
         static const int d[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
-        for (auto& o : d) chat_text(x + o[0], y + o[1], 0, 0, 0, a, s);
-    } else if (g_chat_ol_mode == 1) chat_text(x + 1, y + 1, 0, 0, 0, a, s);
-    chat_text(x, y, r, g, b, a, s);
+        for (auto& o : d) lobby_text_raw(x + o[0], y + o[1], 0, 0, 0, s, 0, a);
+    } else if (g_chat_ol_mode == 1) lobby_text_raw(x + 1, y + 1, 0, 0, 0, s, 0, a);
+    lobby_text_raw(x, y, r, g, b, s, 0, a);
 }
 // the style that lets all of this frame's chat lines fit: n characters in all
 int chat_ol_mode(size_t n) {
     if (!g_chat_outline) return 0;
-    const uint64_t cur = at<uint64_t>(0x15410D8), end = at<uint64_t>(0x1541140), keep = !g_ls_work && !main_menu_idle() ? 0x2000 : 0x100;
+    const uint64_t cur = at<uint64_t>(0x15410D8), end = at<uint64_t>(0x1541140), keep = (!g_ls_work && !main_menu_idle() ? 0x2000 : 0x100) + 0x1000;   // 0x1000: the other lines of the frame
     auto fits = [&](int draws) { return cur + (n + 8) * static_cast<uint64_t>(draws) * 0x20 + keep <= end; };   // + 8: the per-line slack lobby_fits counts
     return fits(5) ? 2 : fits(2) ? 1 : 0;
 }
@@ -28383,6 +29924,7 @@ void lockstep_spawn_p2(const char* why, const float* at_spot = nullptr) {
         }
         float q[3]; std::memcpy(q, use_at ? at_spot : p1q, 12);
         if (have_q) { args.set("x", q[0]); args.set("y", q[1]); args.set("z", q[2]); }
+        swim_start_arm(at_spot != nullptr);
         p2_spawn(args);
         g_p2_updates_at_spawn = g_p2_updates;
         logf("lockstep: P2 spawned at tick %u (%s, model %s)", g_ls_T, why, g_p2_model_label.empty() ? "P1's" : g_p2_model_label.c_str());
@@ -28883,14 +30425,53 @@ int g_p1_free_ticks = 0; uint32_t g_p1_free_T = 0xFFFFFFFF, g_p1_free_epoch = 0;
 uint64_t g_scene_count = 0;
 const int kSceneQuiet = 40;    // > the 32-tick wait a removed P2 needs before it is built again
 bool scene_active() { return g_scene_hold && g_scene_quiet < kSceneQuiet; }
+void shot_tick() {   // every lockstep tick, both copies
+    Shot& S = g_shot;
+    if (S.epoch != g_ls_epoch) { S = Shot{}; S.epoch = g_ls_epoch; }
+    const bool locked = (at<uint32_t>(0x167D734) & 2) != 0;
+    if (locked && !S.locked) S.lock = g_ls_T;
+    S.locked = locked;
+    if (S.on && node_up()) S.since = g_ls_T;   // a login lasts as long as the player reads
+    S.cams.erase(std::remove_if(S.cams.begin(), S.cams.end(), [](const ShotCam& c) { return !cam_registered(const_cast<unsigned char*>(c.cam)); }), S.cams.end());
+    auto* dir = at<unsigned char*>(0x1540C40);
+    const unsigned char* c0 = dir ? *reinterpret_cast<unsigned char**>(dir + 0x40 + 0xBB0) : nullptr;
+    const ShotCam* hit = nullptr;
+    for (const auto& c : S.cams) if (c.cam == c0 && *reinterpret_cast<const int*>(c.cam + 0x2C) && c.tick + 2 >= S.lock) hit = &c;
+    const bool on = g_scene_shot && locked && hit && g_p2 && at<unsigned char*>(kPlayerWorkRva) && !g_pvp.on && !walkin_busy() && !p1_at_exit() && !lift_leaving() && !scene_active()
+        && !gameover_running() && !p_out(0) && !p_out(1) && g_switch_wait == 0 && (S.on ? g_ls_T - S.since < kShotMost : p2_age() >= 30);
+    if (on == S.on) return;
+    S.on = on;
+    if (on) {
+        S.since = g_ls_T; S.id = hit->id; ++g_shot_count;
+        logf("shot: a scene's camera %06X with the pads locked: P2 sees P1's view and stands still (tick %u)", S.id, g_ls_T);
+    } else {
+        for (auto& h : g_cam_holds) if ((h.id & 0xFFFFFF) == S.id && !h.zonec) { h.rel = true; h.rel_tick = g_ls_T; h.rel_delay = 0; }   // P2's own pass had it on too
+        logf("shot: over after %u ticks (camera %06X, pads %s, tick %u)", g_ls_T - S.since, S.id, locked ? "locked" : "free", g_ls_T);
+    }
+}
+// The listening scenes (w31a 1A5D27: Olga through the directional microphone; w24c 4B83F3) inject nothing: P1 looks around in
+// first person, a skip watcher (0x5C4A10) is live and the script takes the skip buttons from pad 0 (6A725A -m: flag 8,
+// the buttons left in [0x17DBB24]). Pad 1 kept all of them, and P2 ran about. Now scenes as the others: P2 is out,
+// its player sees P1's view, and P2 is built again after it.
+bool listen_scene() { return (at<uint32_t>(0x167D734) & 8) && !(at<uint32_t>(0x17DBB24) & 0x840) && boss_live(0x5C4A10, 3); }
+// Status bit 48 (a scene's 8B19F0: hits do nothing) is copied from P1 when P2 is built during a scene; the script's 2981FA
+// then clears P1's only, and P2 could not be hurt for the rest of the area.
+void scene_unhurt_tick() {
+    constexpr uint64_t bit = 1ULL << 48;
+    auto* q = g_p2 ? reinterpret_cast<uint64_t*>(p2_saved_global(0x1552098)) : nullptr;
+    if (!q || !(*q & bit) || (at<uint64_t>(0x1552098) & bit)) return;
+    *q &= ~bit;
+    logf("scene: P2 can be hurt again, as P1 (status bit 48, tick %u)", g_ls_T);
+}
 void scene_tick() {
-    g_scene_quiet = g_pad0_injected ? 0 : std::min(g_scene_quiet + 1, 1 << 20);
+    if (g_ls_active) scene_unhurt_tick();
+    g_scene_quiet = g_pad0_injected || (g_scene_hold && g_ls_active && listen_scene()) ? 0 : std::min(g_scene_quiet + 1, 1 << 20);
     if (!g_scene_hold || !g_ls_active) return;
     if (scene_active()) {
         if (g_p2 && !g_scene_held && g_switch_wait == 0 && p2_age() >= 30 && !gameover_running() && !p2_dying()) {
             int nh = p2_remove();
             g_scene_held = true; ++g_scene_count;
-            logf("scene: scripted input on pad 0: P2 and %d helpers removed at tick %u", nh, g_ls_T);
+            logf("scene: %s: P2 and %d helpers removed at tick %u", g_pad0_injected ? "scripted input on pad 0" : "a listening scene", nh, g_ls_T);
         }
         return;
     }
@@ -29128,6 +30709,7 @@ bool cs_p1_key(uint32_t evm, uint32_t kms) {
     for (uint32_t h : k) if (evm == h) return true;
     return !evm && kms == 0x3F6623;
 }
+bool cs_bare(uint32_t k) { return k == 0xDC8D3A || k == 0xE555E6; }    // Raiden without his suit, and with hands
 bool cs_diver(uint32_t k) { return k == 0xE79093 || k == 0xE9397C; }   // Raiden in the diving suit, and with hands: only while he wears the mask (it is part of the body)
 // ---- player 1's look in the real-time cutscenes ("p1scenes") --------------------------------------------
 // Shared (the host's value, sim setting): 0 off, 1 the looks that have a cutscene model (moving face),
@@ -29199,7 +30781,9 @@ const CsDef* cs_def(const std::string& lab) {
 // function (0x1D94C0, joint 12). Hair type = the cutscene hair type (0xC9A40) + 5: both index the same tables
 // (0xC46A0 reads 0x94A478 / 0x94A3A8 / 0x73159B, 0xC9A40 the same rows 5 further on). w = the scripts' -W.
 // Left out: what sits below the picture (belts, pouches, coat tails) or needs another builder (bandana ends, Ocelot's
-// ponytail, Johnson's tie). Meryl is not here: her hair has its own builder (0xC9E00) and she would be bald.
+// ponytail, Johnson's tie). Meryl's hair has its own builder in the scenes (0xC9E00, with its values as arguments) and no row in
+// the codec's tables: type CDC_MERYL gives them to the set-up both builders end in (hook 0xC41E0).
+constexpr int CDC_MERYL = 100;
 struct CdcHair { uint32_t key; int type; uint32_t col; int w; };
 struct CdcDef { const char* label; std::vector<CdcHair> hair; std::vector<uint32_t> rigid; };
 const std::vector<CdcDef>& cdc_defs() {
@@ -29211,7 +30795,7 @@ const std::vector<CdcDef>& cdc_defs() {
         {"olp", {{0x87470D, 20, 0x0B7148, 1}}, {}}, {"ptr", {{0x1F9663, 12, 0xEFFF5D, 1}}, {}},
         {"otc", {{0xB09E9B, 28, 0xEEFB9D, 1}}, {0xBFA2CA}}, {"ema", {{0xCE9E72, 17, 0x961318, 0}}, {0xAB31CA}},
         {"for", {{0x7683DD, 8, 0x3AB180, 0}}, {}}, {"vmp", {{0x6F7FB3, 29, 0xA75691, 0}}, {}},   // cutscene types 3 and 24
-        {"sol", {}, {0xF2FDFC}},
+        {"sol", {}, {0xF2FDFC}}, {"mer", {{0xFE8E09, CDC_MERYL, 0xECEDDD, 0}}, {}},
     };
     return v;
 }
@@ -29239,6 +30823,7 @@ struct CsScene {   // this scene's decision (cs_scene_begin)
     uint32_t hero_n = 0, hero_h = 0, to_n = 0, to_h = 0;   // the hero's keys (24 bit); what they become (cache keys)
     bool on = false, rigid = false, raiden_face = false;
     bool diver = false;   // the diver's actors get the look too, with the mask (loaded)
+    bool bare = false;    // Raiden without his suit (the rack in d070px9, p073_02 in w43a): the look in his place, as it is
     std::vector<uint32_t> heroes; int logs = 0;
 };
 CsScene g_csp, g_csp2;   // player 1's character, player 2 beside it (no hero keys: it goes wherever P1's character does)
@@ -29489,12 +31074,75 @@ bool mask_area() {   // Raiden dives here: r_plt1 is the resident of this one pa
 }
 void mask_at_p1() {   // P1's constructor, on both copies
     extern int g_ls_role;
-    const bool live = at<void*>(0x16CB588) != nullptr;   // a scene is live: loading is safe, unloading is not
+    const bool live = at<void*>(0x16CB588) || at<void*>(0x16CB990) || at<void*>(0x16CB998);   // a scene or a call is live: loading is safe, unloading is not
     if (!g_dive_mask || !mask_area() || (!g_ls_role && g_p1_model_label.empty())) { if (!live) cs_unload(g_mask_set, "no diving here"); return; }
     const std::string r = mask_load();
     logf("divemask: %s for this area", r == "READY" ? "ready" : ("not loaded (" + r + "), the looks go without").c_str());
 }
 bool mask_in_play(const std::string& lab) { return g_dive_mask && !lab.empty() && lab != "dvr" && mask_area() && mask_loaded(); }
+// ---- the body armor on the looks ------------------------------------------------------------------------
+// Item 7's vest (rba_def_mh_mt, made by the owner object's ctor 0x579120, at +0x98) is skinned on 21 joints and made for Raiden. Its follower
+// 0x579A40(owner, item) gives it the wearer's joints (body +0x110 + n * 0x180), each less the vest's own rest place: on a bigger or a smaller
+// body it sank in or stood off. For a look the matrices are made again: the vest at the look's size (g_vest_fit), then less the LOOK's
+// rest place (its kms: joint +0x20 from its parent +0x2C), so it bends with that body. A picture only: nothing reads these matrices.
+struct VestFit { const char* label; float x, y, z, fwd; };   // wide, high, deep, forward (game units), measured on the models: just outside the clothes
+const VestFit g_vest_fit[] = {
+    {"gbs", 1.14f, 1.00f, 1.03f, 0}, {"nin", 1.01f, 1.00f, 0.97f, 2}, {"rnk", 1.00f, 1.00f, 1.00f, 0}, {"sna", 1.10f, 1.13f, 1.10f, 10}, {"iro", 1.26f, 1.13f, 1.37f, 16},
+    {"sn1", 1.03f, 1.13f, 0.97f, -6}, {"stx", 1.23f, 1.13f, 1.14f, 7}, {"sdv", 1.11f, 1.13f, 1.14f, 7}, {"spd", 1.06f, 1.13f, 1.15f, 6}, {"gbm", 1.14f, 1.00f, 1.10f, -5},
+    {"tng", 1.16f, 1.01f, 1.38f, 16}, {"gtk", 1.31f, 1.01f, 1.09f, 16}, {"gbc", 1.31f, 1.01f, 1.40f, -15}, {"gta", 1.55f, 1.01f, 1.40f, 19}, {"hts", 1.58f, 1.01f, 1.40f, 9},
+    {"gpm", 1.29f, 1.01f, 1.17f, 12}, {"gpr", 1.43f, 1.01f, 1.40f, 9}, {"sel", 1.38f, 1.01f, 1.40f, 25}, {"mar", 1.23f, 1.01f, 1.10f, 7}, {"mr2", 1.23f, 1.01f, 1.10f, 7},
+    {"mrp", 1.23f, 1.01f, 1.10f, 7}, {"nyp", 1.33f, 1.01f, 1.18f, 18}, {"ny2", 1.33f, 1.01f, 1.18f, 18}, {"ny3", 1.33f, 1.01f, 1.18f, 18}, {"ny4", 1.33f, 1.01f, 1.18f, 18},
+    {"nya", 1.46f, 1.01f, 1.37f, 21}, {"vr1", 1.29f, 1.01f, 1.17f, 12}, {"vr2", 1.43f, 1.01f, 1.40f, 9}, {"olg", 0.86f, 1.08f, 0.91f, 28}, {"olp", 1.06f, 0.97f, 1.06f, 19},
+    {"olr", 0.91f, 1.08f, 1.03f, 19}, {"mrx", 1.19f, 1.00f, 1.26f, 18}, {"for", 0.86f, 0.98f, 0.99f, 23}, {"mer", 0.82f, 1.08f, 1.03f, 23}, {"otc", 1.27f, 0.99f, 1.25f, 13},
+    {"oc1", 1.08f, 1.13f, 1.22f, 5}, {"ocp", 1.40f, 1.06f, 1.40f, 19}, {"vmp", 1.02f, 1.09f, 1.14f, 7}, {"fat", 2.20f, 1.22f, 2.93f, 53}, {"ema", 0.88f, 0.82f, 0.87f, 12},
+    {"sol", 1.17f, 1.13f, 1.40f, 25}, {"ptr", 1.47f, 1.03f, 1.40f, -6}, {"jam", 1.24f, 1.33f, 1.08f, 13}, {"ric", 1.27f, 0.90f, 1.11f, 18}, {"sco", 1.47f, 1.16f, 1.17f, 0},
+    {"hos", 1.27f, 0.90f, 1.11f, 18}, {"hoc", 1.27f, 0.90f, 1.11f, 18}, {"hfa", 1.04f, 1.01f, 0.91f, 36}, {"hfb", 1.41f, 1.01f, 1.37f, 25}, {"cit", 1.35f, 1.01f, 1.08f, 10},
+    {"cmy", 1.35f, 1.01f, 1.08f, 10}, {"cmz", 1.35f, 1.01f, 1.08f, 10}, {"cmb", 1.35f, 1.01f, 1.08f, 10}, {"cmd", 1.43f, 1.01f, 1.30f, 24}, {"cma", 1.35f, 1.01f, 1.08f, 10},
+    {"cmg", 1.35f, 1.01f, 1.08f, 10}, {"cfa", 1.01f, 1.01f, 0.88f, 18}, {"cfb", 1.02f, 1.01f, 0.88f, 18}, {"cfc", 1.40f, 1.01f, 1.31f, 23}, {"cfd", 1.01f, 1.01f, 0.88f, 18},
+    {"tnc", 1.27f, 1.03f, 1.14f, 6}};
+SafetyHookInline g_vest_hook;
+int g_vest_logs = 0;
+void vest_fit(unsigned char* o, int item) {   // the follower's own conditions first: it wrote the matrices just now
+    auto* e = *reinterpret_cast<unsigned char**>(o + 0x98);
+    if (!e || item != 7 || (at<uint64_t>(0x15520A0) & 0x8000000000000002ull)) return;
+    auto** holder = *reinterpret_cast<unsigned char***>(o + 0x58);
+    if (!holder || !*holder || holder[6]) return;   // +0x30: the area's own Raiden, in one skin
+    unsigned char* p1w = p1_work();
+    std::string lab;
+    if (g_p2 && holder == reinterpret_cast<unsigned char**>(g_p2 + 0x290)) lab = g_p2_model_label;
+    else if (p1w && holder == reinterpret_cast<unsigned char**>(p1w + 0x290) && g_p1_look_on && g_p1_look_actor == p1w) lab = g_p1_look_label;
+    if (lab.empty()) return;
+    const VestFit* f = nullptr;
+    for (auto& v : g_vest_fit) if (lab == v.label) f = &v;
+    if (!f) return;
+    auto* body = *holder; auto* k = *reinterpret_cast<unsigned char**>(body + 0x48);
+    auto it = g_models.find(lab);   // the body is this look's, not one from before a change
+    if (!k || it == g_models.end() || !it->second.ok || cache_find(0x0A000000u | it->second.S) != static_cast<void*>(k)) return;
+    const int n = std::min(*reinterpret_cast<int32_t*>(e + 0x78), 21);
+    const int which = *reinterpret_cast<int32_t*>(e + 0x80);
+    auto* out = which == 0 || which == 1 ? *reinterpret_cast<float**>(e + 0x88 + 8 * which) : nullptr;
+    if (!out || *reinterpret_cast<int32_t*>(k + 8) < n) return;
+    float rest[21][3];
+    for (int j = 0; j < n; ++j) {
+        const auto* q = k + 0x40 + j * 0x50; const int par = *reinterpret_cast<const int32_t*>(q + 0x2C);
+        if (par >= j) return;
+        for (int i = 0; i < 3; ++i) rest[j][i] = reinterpret_cast<const float*>(q + 0x20)[i] + (par >= 0 ? rest[par][i] : 0.0f);
+    }
+    const float size[3] = {f->x, f->y, f->z}, off[3] = {0, 0, f->fwd};
+    for (int j = 0; j < n; ++j) {
+        const float* B = reinterpret_cast<const float*>(body + 0x110 + j * 0x180); float* M = out + j * 16;
+        for (int r = 0; r < 3; ++r) for (int i = 0; i < 3; ++i) M[r * 4 + i] = B[r * 4 + i] * size[r];
+        for (int i = 0; i < 3; ++i) {
+            M[12 + i] = B[12 + i];
+            for (int r = 0; r < 3; ++r) M[12 + i] += (off[r] - rest[j][r]) * B[r * 4 + i];
+        }
+    }
+    if (g_vest_logs < 12) { static std::string last; if (last != lab) { last = lab; ++g_vest_logs; logf("vest: the body armor at %s's size (%.2f %.2f %.2f, %.0f)", lab.c_str(), f->x, f->y, f->z, f->fwd); } }
+}
+void hooked_vest_follow(unsigned char* o, int item, int a3) {
+    g_vest_hook.call<void>(o, item, a3);
+    vest_fit(o, item);
+}
 // ---- P2's goggle frame (part of divemask) ----
 // While Raiden dives (w11a) his first person looks through the mask: chara E00FD1 (ctor 0x573C80, L8, update
 // 0x5738A0) has 0x70F470(0) make a small actor ([0x16ED108], L10, update 0x413590, die 0x70F0D0; prim +0x80, flags
@@ -29625,14 +31273,20 @@ bool cs_story_swaps(uint32_t k24) {
 //   mask (2988C5, rai_radio_gbshead: no face to see) it stays the story's, as does Emma speaking on the player's side.
 // - A cutscene's own area has no player 1 (d001p02, d005p01, d036p03 ..), and its calls come between two scenes: there the set is
 //   loaded when a scene starts (cdc_at_scene), as the scene's own models are.
-// - Looks without an entry in cdc_defs (34 with only a gameplay model, and Meryl, whose gameplay model has its hair):
+// - Looks without an entry in cdc_defs (34 with only a gameplay model):
 //   p1codec 2, see cdc_rig_pose. Nothing is loaded for them: P1 wears that model, so it is in the area already.
-SafetyHookInline g_cdcface_hook, g_cdchead_hook, g_cdchair_hook;
+SafetyHookInline g_cdcface_hook, g_cdchead_hook, g_cdchair_hook, g_hairset_hook;
+bool g_cdc_meryl = false;   // the hair being built right now is Meryl's
+// 0xC41E0, the strands' set-up (every hair in the game comes through here): kind of strand, joints it collides with, how many, wind, joints.
+void hooked_hair_setup(void* hair, int kind, void* skel, const void* list, int n, void* a, void* b, float s, int m, const void* list2, int c, int w, int d) {
+    if (g_cdc_meryl) { kind = 28; list = list2 = g_base + 0x9548B0; n = 2; m = 1; }   // as her row in the scenes' table (0x21B0A1); both lists there are joints 11, 12
+    g_hairset_hook.call<void>(hair, kind, skel, list, n, a, b, s, m, list2, c, w, d);
+}
 bool cdc_hooked() { return g_cdcface_hook && g_cdchead_hook && g_cdchair_hook; }
 // Sides: 1 the player's (right), always. 0 the caller's (left) only in the silent call (metatricks), P1's look there and P2's on side 1.
 bool cp_live();                                // that call is up
 std::string cp_label(int side);                // whose look it shows there
-struct CdcSide { bool want = false, made = false, on = false; std::string rig; float nod = 0; alignas(16) float light[32]; } g_cdcs[2];   // want, made: while the face is being made; on: it is the look; rig: the gameplay look it shows ("": none)
+struct CdcSide { bool want = false, made = false, on = false, mask = false; std::string rig; float nod = 0; alignas(16) float light[32]; } g_cdcs[2];   // want, made: while the face is being made; on: it is the look; mask: with the diving mask; rig: the gameplay look it shows ("": none)
 int g_cdc_logs = 0;
 bool cdc_story_head(uint32_t k) { return k == 0xD5B00A || k == 0xA84CEA || k == 0x9D4991 || k == 0x2F300B || k == 0xAE3C17; }   // Raiden, as diver, naked; Snake on the Tanker; the guard uniform, unmasked
 uint32_t cdc_body_key(const std::string& lab) { return 0x04000000u | h24("coop_cdc_" + lab); }
@@ -29667,6 +31321,7 @@ bool cdc_agreed() { return !g_ls_active || (g_ls_T >= 32 && g_cdc_peer_when == c
 // camera frames). The mouth cannot move: the head dips up to 3 degrees while the story's hidden lips are open.
 // A picture only: no actor is added, and nothing reads these matrices but the draw.
 SafetyHookInline g_cdcupd_hook;
+bool doug_calls(); void doug_face_pose(unsigned char* f, float* light);   // extras.inc
 const PreparedModel* cdc_rig(const std::string& lab) {   // P1's gameplay model and its pieces (hair of the bald civilians) in this area's cache
     auto it = g_models.find(lab);
     if (!g_cdcupd_hook || it == g_models.end() || !look_live(it->second)) return nullptr;
@@ -29674,7 +31329,7 @@ const PreparedModel* cdc_rig(const std::string& lab) {   // P1's gameplay model 
     return &it->second;
 }
 float cdc_rig_lift(const std::string& lab) {   // game units up: faces that sit higher or lower over the head joint than Raiden's and Snake's (the nose tip in the models)
-    static const struct { const char* label; float up; } v[] = {{"mer", -41}, {"hfa", 30}, {"cit", 14}, {"cmy", 22}, {"cmg", 22}, {"cmz", 13}, {"cmb", 23}, {"cmd", 23}, {"cma", 19}};
+    static const struct { const char* label; float up; } v[] = {{"hfa", 30}, {"cit", 14}, {"cmy", 22}, {"cmg", 22}, {"cmz", 13}, {"cmb", 23}, {"cmd", 23}, {"cma", 19}};
     for (auto& l : v) if (lab == l.label) return l.up;
     return 0;
 }
@@ -29682,6 +31337,29 @@ template <class F> void cdc_pieces(unsigned char* f, F fn) {   // the face's rig
     int k = 0;
     for (auto* n = cs_w<unsigned char*>(f, 0x5F0); n && k < 16; n = cs_w<unsigned char*>(n, 8), ++k)
         if (auto* d = cs_w<unsigned char*>(n, 0x20)) fn(n, d, cs_w<unsigned char*>(d, 0x48));
+}
+// The diving mask in the calls ("divemask"): Raiden's codec head as the diver (A84CEA) has it modelled in, so a look there wears the piece the
+// scenes and play use, on the head joint, at the look's size and place (g_mask_fit). As there, the look's own hair and glasses are left out under it.
+bool cdc_mask_wanted(uint32_t head, const std::string& lab) { return (head & 0xFFFFFF) == 0xA84CEA && g_dive_mask && lab != "dvr" && mask_loaded(); }
+bool cdc_mask_add(unsigned char* f, int side) {
+    if (reinterpret_cast<int (*)(int, uint32_t, uint32_t, int)>(g_base + 0x1D94C0)(side, mask_key(), 0x7FFFFFFFu, 12) != 0) return false;
+    cs_w<uint32_t>(cs_w<unsigned char*>(cs_w<unsigned char*>(f, 0x5F8), 0x20), 0x58) |= 0xF000u;   // not drawn before its first pose
+    return true;
+}
+void cdc_mask_pose(unsigned char* f, int side, const float* head, const std::string& lab, float grow = 1) {   // after the face's update; head: that head joint's matrix
+    if (!mask_loaded()) return;
+    static const MaskFit mer{"mer", 1.28f, 8, -17, false};   // her cutscene head, without the hair of the gameplay model
+    const MaskFit& t = lab == "mer" ? mer : mask_fit(lab);
+    cdc_pieces(f, [&](unsigned char*, unsigned char* d, unsigned char* m) {
+        if (m != g_mask_set.parts[0].buf) return;
+        float M[16]; std::memcpy(M, head, 64);
+        for (int i = 0; i < 3; ++i) M[12 + i] += t.y * M[4 + i] + t.z * M[8 + i];
+        for (int r = 0; r < 3; ++r) for (int i = 0; i < 3; ++i) M[r * 4 + i] *= t.s * grow;
+        M[3] = M[7] = M[11] = 0; M[15] = 1;
+        std::memcpy(d, M, 64); std::memcpy(&cs_w<float>(d, 0x110), M, 64);
+        cs_w<unsigned char*>(d, 0x70) = cs_w<unsigned char*>(d, 0x110 + 0xD8) = f + 0x120;   // the call's own light, not the brighter copy of the gameplay models
+        auto& w = cs_w<uint32_t>(d, 0x58); w = (w & ~(0x4000u << side)) | 0x3000u | (0x8000u >> side);   // in view 2 + side only
+    });
 }
 bool cdc_rig_pose(unsigned char* f, int side) {   // the face actor, right after its update
     CdcSide& Z = g_cdcs[side];
@@ -29744,6 +31422,7 @@ bool cdc_rig_pose(unsigned char* f, int side) {   // the face actor, right after
     cdc_pieces(f, [&](unsigned char*, unsigned char* d, unsigned char* m) {
         for (auto& A : P->acc) if (m == A.kb && A.joint < n) { std::memcpy(d, J(b, A.joint), 64); std::memcpy(J(d, 0), J(b, A.joint), 64); show(d); }
     });
+    if (Z.mask) cdc_mask_pose(f, side, J(b, 12), Z.rig, 1.07f);   // seen this close, cheeks and earrings came through at the size play uses
     return true;
 }
 void hooked_codec_update(unsigned char* f) {   // 0x1D71D0
@@ -29759,20 +31438,25 @@ void hooked_codec_update(unsigned char* f) {   // 0x1D71D0
         cs_w<uint32_t>(d, 0x58) &= ~0x200u;
         for (int j = 0; j < cs_w<int16_t>(d, 0x64); ++j) cs_w<uint32_t>(d, 0x1D0 + 0x180 * static_cast<size_t>(j)) &= ~0x200u;
     });
-    if (Z.rig.empty()) return;
+    if (side == 0 && Z.on && doug_calls()) { doug_face_pose(f, Z.light); return; }
+    if (Z.rig.empty()) {
+        if (Z.on && Z.mask) if (auto* s = cs_w<unsigned char*>(f, 0x5B0); s && cs_w<int16_t>(s, 0x64) > 12) cdc_mask_pose(f, side, &cs_w<float>(s, 0x110 + 0x180 * 12), g_cdc_set.label);
+        return;
+    }
     const bool ok = cdc_rig_pose(f, side);
     const uint32_t hide = 0x400u << side;
     if (auto* e = cs_w<unsigned char*>(f, 0x5E0)) { auto& w = cs_w<uint32_t>(e, 0x58); w = ok ? w | hide : w & ~hide; }   // not posed: the story's head is there
     if (!ok) cdc_pieces(f, [side](unsigned char* n, unsigned char* d, unsigned char*) { if (cs_w<uint32_t>(n, 0x10) == 0x7FFFFFFFu) cs_w<uint32_t>(d, 0x58) |= 0x4000u << side; });   // and the look's pieces are not (its model may be gone from memory: the draw skips a hidden one before it reads the model)
 }
-bool cdc_rig_add(unsigned char* f, const PreparedModel& P, int side) {   // this side's face was just made with the story's head
+bool cdc_rig_add(unsigned char* f, const PreparedModel& P, int side, bool mask) {   // this side's face was just made with the story's head
     auto add = [&](uint32_t key, int joint) {
         if (reinterpret_cast<int (*)(int, uint32_t, uint32_t, int)>(g_base + 0x1D94C0)(side, key, 0x7FFFFFFFu, joint) != 0) return false;   // an id no voice track has
         cs_w<uint32_t>(cs_w<unsigned char*>(cs_w<unsigned char*>(f, 0x5F8), 0x20), 0x58) |= 0xF000u;   // the newest piece, not drawn before its first pose
         return true;
     };
     if (!add(P.S, 12)) return false;
-    for (auto& A : P.acc) add(A.priv, A.joint);
+    if (mask && cdc_mask_add(f, side)) g_cdcs[side].mask = true;
+    else for (auto& A : P.acc) add(A.priv, A.joint);
     if (auto* e = cs_w<unsigned char*>(f, 0x5E0)) cs_w<uint32_t>(e, 0x58) |= 0x400u << side;
     return true;
 }
@@ -29843,9 +31527,24 @@ void cdc_at_scene() {   // a scene's constructor, after its own models: no P1 he
         } else r = C.error;
         g_cdc_loaded = r == "READY" && cdc_ready(C);
     }
+    if (g_cdc_loaded && g_dive_mask && mask_area() && !mask_loaded()) mask_load();   // the diver's calls in an area with no player 1
     static std::string last; char area[16]; current_area(area);
     const std::string line = std::string(area) + ": " + lab + ": " + (g_cdc_loaded ? "ready" : "not loaded (" + r + "), the story's face is kept");
     if (line != last) { last = line; logf("p1codec: for the calls between scenes in %s", line.c_str()); }
+}
+// wmovie, the area of the story's video clips, has neither a player 1 nor a scene: its script plays a clip, a call, a clip (owner, 2026-12-28,
+// before Vamp: the story's face there). Looked at once a frame: the set is loaded as soon as the area's own load is over, never under a call.
+void cdc_at_movies() {
+    static int tries = 0;
+    char area[16]; current_area(area);
+    if (std::strcmp(area, "wmovie") != 0) { tries = 0; return; }
+    const std::string& lab = g_p1_model_label;
+    if (tries >= 60 || (tries >= 10 && g_frames % 60 != 0) || lab.empty() || p1_work() || g_ls_active || !g_p1_codec || !cdc_hooked()) return;
+    if (at<void*>(0x16CB990) || at<void*>(0x16CB998) || !cs_story_stage() || cs_same_as_story(lab)) return;
+    if (g_cdc_loaded && (cdc_def(lab) ? g_cdc_set.label == lab && cdc_ready(g_cdc_set) : cdc_rig(lab) != nullptr)) return;   // there already
+    if (!stage_loader_idle(true)) return;
+    ++tries;
+    cdc_at_scene();
 }
 void* hooked_codec_head(unsigned char* ctx, uint32_t evm, uint32_t flags, int view) {   // 0x1E9410
     if (const int side = view - 2; (side == 0 || side == 1) && g_cdcs[side].want) {
@@ -29863,9 +31562,15 @@ void hooked_codec_hair(int side, void* evm, int type, void* col, int o, int q, i
     if ((side == 0 || side == 1) && g_cdcs[side].on) return;   // the story head's hair or dog tag
     g_cdchair_hook.call<void>(side, evm, type, col, o, q, w);
 }
+bool doug_calls(); bool doug_face_add(unsigned char* f); void doug_face_pose(unsigned char* f, float* light);   // extras.inc
 void* hooked_codec_face(uint32_t a, uint32_t skel, int side, uint32_t evm, uint32_t track) {   // 0x1D8B10
     const bool pair = cp_live();
     if (side == 0) g_cdcs[0] = CdcSide{};
+    if (side == 0 && doug_calls()) {
+        void* r = g_cdcface_hook.call<void*>(a, skel, side, evm, track);
+        g_cdcs[0].on = r && doug_face_add(static_cast<unsigned char*>(r));
+        return r;
+    }
     if (side != 1 && !(pair && side == 0)) return g_cdcface_hook.call<void*>(a, skel, side, evm, track);
     CdcSide& Z = g_cdcs[side];
     Z = CdcSide{};
@@ -29878,12 +31583,17 @@ void* hooked_codec_face(uint32_t a, uint32_t skel, int side, uint32_t evm, uint3
     Z.want = false;
     if (r && Z.made) {
         const CdcDef* d = cdc_def(C.label);
-        for (auto& h : d->hair) g_cdchair_hook.call<void>(side, cache_find(0x04000000u | h.key), h.type, cache_find(0x0A000000u | h.col), -1, 0, h.w);   // -1, 0: the script command's defaults
-        for (uint32_t k : d->rigid) reinterpret_cast<int (*)(int, uint32_t, uint32_t, int)>(g_base + 0x1D94C0)(side, k, 0x7FFFFFFFu, 12);   // an id no voice track has: it follows the head
+        Z.mask = cdc_mask_wanted(evm, C.label) && cdc_mask_add(static_cast<unsigned char*>(r), side);
+        if (!Z.mask) for (auto& h : d->hair) {
+            g_cdc_meryl = h.type == CDC_MERYL;
+            g_cdchair_hook.call<void>(side, cache_find(0x04000000u | h.key), g_cdc_meryl ? 28 : h.type, cache_find(0x0A000000u | h.col), -1, 0, h.w);   // -1, 0: the script command's defaults
+            g_cdc_meryl = false;
+        }
+        if (!Z.mask) for (uint32_t k : d->rigid) reinterpret_cast<int (*)(int, uint32_t, uint32_t, int)>(g_base + 0x1D94C0)(side, k, 0x7FFFFFFFu, 12);   // an id no voice track has: it follows the head
         Z.on = true;
     }
-    if (r && rig && cdc_rig_add(static_cast<unsigned char*>(r), *rig, side)) { Z.rig = lab; Z.on = true; }
-    if (g_cdc_logs < 20) { ++g_cdc_logs; logf("p1codec: %s face %06X is %s%s (epoch %u tick %u)", side ? "the player's" : "the left", evm & 0xFFFFFF, Z.on ? lab.c_str() : "the story's", Z.rig.empty() ? "" : " (gameplay model)", g_ls_epoch, g_ls_T); }
+    if (r && rig && cdc_rig_add(static_cast<unsigned char*>(r), *rig, side, cdc_mask_wanted(evm, lab))) { Z.rig = lab; Z.on = true; }
+    if (g_cdc_logs < 20) { ++g_cdc_logs; logf("p1codec: %s face %06X is %s%s%s (epoch %u tick %u)", side ? "the player's" : "the left", evm & 0xFFFFFF, Z.on ? lab.c_str() : "the story's", Z.rig.empty() ? "" : " (gameplay model)", Z.mask ? " with the diving mask" : "", g_ls_epoch, g_ls_T); }
     return r;
 }
 void cs_scene_begin(unsigned char* scene, uint32_t name);
@@ -29891,9 +31601,12 @@ unsigned char* g_cs_retry = nullptr;   // the loader was busy at this scene's co
 bool g_cs_retried = false;
 void cs_scene_p1(unsigned char* scene, uint32_t name) {
     g_csp = CsScene{};
-    const std::string lab = g_p1_model_label;
-    if (g_p1_scenes <= 0 || lab.empty() || !g_cs_actor_orig) return;
     char area[16]; current_area(area);
+    // The torture: there is one rack, so nobody is beside the hero. Each player sees their own look on it (owner, 2026-12-29). A scene
+    // runs outside lockstep and is only shown, so the two copies may differ here.
+    const bool own = g_ls_role == 2 && cs_p2_wanted() && std::strcmp(area, "d070px9") == 0;
+    const std::string lab = own ? cs_p2_label() : g_p1_model_label;
+    if (g_p1_scenes <= 0 || lab.empty() || !g_cs_actor_orig) return;
     auto keep = [&](const std::string& why) { logf("p1scenes: scene in %s keeps the story model (look %s): %s", area, lab.c_str(), why.c_str()); };
     if (name != 0x858BD0) { keep("a camera-only scene"); return; }            // the name every scene with a cast is made with
     if (g_ls_active) { keep("players are live"); return; }                   // no load inside lockstep play
@@ -29904,7 +31617,8 @@ void cs_scene_p1(unsigned char* scene, uint32_t name) {
     const uint32_t hn = tk ? 0x55AAA5 : 0x541E89, hh = tk ? 0x3EA621 : 0xDEA60A;   // sna_def_mh / rai_def_mh_mt and their hands versions
     const bool sn = cache_find(0x04000000u | hn) != nullptr, sh = cache_find(0x04000000u | hh) != nullptr;
     bool dive = cs_diver_scene(lab);
-    if (!sn && !sh && !dive) { keep("no swappable hero model in this stage"); return; }
+    const bool bn = !tk && lab != "rnk" && cache_find(0x04DC8D3Au), bh = !tk && lab != "rnk" && cache_find(0x04E555E6u);
+    if (!sn && !sh && !dive && !bn && !bh) { keep("no swappable hero model in this stage"); return; }
     if ((cs_w<uint32_t>(scene, 0x4A38) && !theater) || cs_story_swaps(hn) || cs_story_swaps(hh)) { keep("the story's own disguise or recast"); return; }
     if (auto* blk = state_block()) if (const int16_t it = cs_w<int16_t>(blk, 0x106); it >= 36 && it <= 38) { keep("a wig is worn"); return; }
     CsScene S; S.scene = scene; S.label = lab; S.hero_n = hn; S.hero_h = hh; S.def = cs_def(lab); S.rigid = !S.def;
@@ -29912,21 +31626,21 @@ void cs_scene_p1(unsigned char* scene, uint32_t name) {
     if (dive && (!S.rigid || g_p1_scenes >= 2)) if (r = mask_load(); r != "READY") {
         logf("divemask: scene in %s: the mask is not loaded (%s): the diver stays the story's", area, r.c_str());
         if (!g_cs_retried && r.rfind("stage loader busy", 0) == 0) { g_cs_retried = true; g_cs_retry = scene; }
-        if (!sn && !sh) { keep(r); return; }
+        if (!sn && !sh && !bn && !bh) { keep(r); return; }
         dive = false;
     }
     const bool dn = dive && cache_find(0x04E79093u), dh = dive && cache_find(0x04E9397Cu);
-    S.diver = dive;
+    S.diver = dive; S.bare = bn || bh;
     if (S.rigid) {
         if (g_p1_scenes < 2) { keep("it has no cutscene face (p1scenes 1; 2 shows it anyway)"); return; }
         r = model_load(lab, true);
         if (r == "READY") S.to_n = S.to_h = 0x0A000000u | g_models[lab].S;
     } else {
-        CsSet& C = cs_set_for(lab, cs_p2_label());
+        CsSet& C = cs_set_for(lab, own ? g_p1_model_label : cs_p2_label());
         if (!cs_prepare(C, lab)) { keep(C.error); return; }
         if (!cs_live(C)) cs_forget(C);   // an earlier area's
         const bool hands = S.def->h.key != 0;
-        r = cs_load(C, sn || dn || !hands, (sh || dh) && hands);
+        r = cs_load(C, sn || dn || bn || !hands, (sh || dh || bh) && hands);
         S.to_n = 0x04000000u | h24("coop_cs_" + lab); S.to_h = hands ? 0x04000000u | h24("coop_csh_" + lab) : S.to_n;
     }
     if (r != "READY") {
@@ -29937,7 +31651,8 @@ void cs_scene_p1(unsigned char* scene, uint32_t name) {
     S.raiden_face = lab == "dvr" || lab == "gbs" || lab == "rnk";
     S.on = true;
     g_csp = S;
-    logf("p1scenes: scene in %s: player 1 is %s (%s%s%s)", area, lab.c_str(), S.rigid ? "gameplay model" : "cutscene model", sn ? ", normal hero" : "", sh ? ", hands hero" : "");
+    logf("p1scenes: scene in %s: player 1 is %s (%s%s%s%s)", area, lab.c_str(), S.rigid ? "gameplay model" : "cutscene model", sn ? ", normal hero" : "", sh ? ", hands hero" : "", S.bare ? ", without the suit" : "");
+    if (own) logf("p1scenes: scene in %s: P2's screen shows P2's own look there", area);
 }
 // Player 2's look for this scene. Without one of their own (or when it cannot be had) P2 is a copy of the scene's
 // own hero: the copy needs nothing loaded.
@@ -30033,8 +31748,8 @@ bool cs_p1_actor(unsigned char* ctx, unsigned char* rec) {
         return true;
     }
     const bool dive = S.diver && cs_diver(k);
-    if (k != S.hero_n && k != S.hero_h && !dive) return false;
-    const uint32_t to = k == S.hero_h || k == 0xE9397C ? S.to_h : S.to_n;
+    if (k != S.hero_n && k != S.hero_h && !dive && !(S.bare && cs_bare(k))) return false;
+    const uint32_t to = k == S.hero_h || k == 0xE9397C || k == 0xE555E6 ? S.to_h : S.to_n;
     if (cs_story_swaps(k) || !cache_find(to)) { logf("p1scenes: hero actor %X keeps the story model (%s)", id, cs_story_swaps(k) ? "the story swaps it" : "the look is not in the cache"); return false; }
     alignas(16) unsigned char r[0x20]; std::memcpy(r, rec, sizeof r);   // the record's 0x20 bytes with the look's key
     if (S.rigid) { cs_w<uint32_t>(r, 0x10) = 0; cs_w<uint32_t>(r, 0x1C) = to; } else cs_w<uint32_t>(r, 0x10) = to;   // rigid: as the scenes' own .kms people
@@ -30701,6 +32416,7 @@ void hooked_snapshot() {   // 0xA61C0: live -> checkpoint copy
 void hooked_goexit(int choice) {
     logf("gameover: %s chosen (0x6A7F0(%d)) at epoch %u tick %u", choice == 0 ? "CONTINUE" : "EXIT", choice, g_ls_epoch, g_ls_T);
     if (choice == 0) { if (g_p2) g_p2_ckpt_pending = true; else p2_ckpt_restore(); }
+    void gov_chosen(int choice); gov_chosen(choice);
     g_goexit_hook.call<void>(choice);
 }
 // game over running (0x6A5A0): bit 31 of [0x154004C]|[0x1540048], state [0x154008C], timer [0x1540088]
@@ -31066,7 +32782,11 @@ const char* rv_death_kind(unsigned char* w, int k) {
     for (auto* n = at<unsigned char*>(0x17DF720); n; n = *reinterpret_cast<unsigned char**>(n)) {   // the death list walk of 0x5413F0..0x541413
         auto pred = *reinterpret_cast<int (**)(unsigned char*)>(n + 0x10);
         if (pred && !pred(w)) continue;   // a null predicate matches (0x5413F7)
-        if (rv_rva(*reinterpret_cast<void**>(n + 8)) != 0x520970) return "special death";
+        if (const uint32_t da = static_cast<uint32_t>(rv_rva(*reinterpret_cast<void**>(n + 8))); da != 0x520970) {
+            if (da == 0x57DF40 && rv_action(w) != 0x57E320) continue;   // the choke's (0x57EEF4: while the tentacle holds a player): the other player's it is not
+            static char sd[64]; std::snprintf(sd, sizeof sd, "special death %06X, test %06X", da, static_cast<uint32_t>(rv_rva(reinterpret_cast<void*>(pred))));
+            return sd;
+        }
         break;   // the first match decides (0x54140C)
     }
     return nullptr;
@@ -31426,7 +33146,6 @@ void pa_draw() {
     }
     reinterpret_cast<void (*)(PaStream)>(g_base + 0x773B0)(c);
     reinterpret_cast<void (*)(uint64_t)>(g_base + 0x779C0)(0x44);
-    chat_text(static_cast<int>(lx) + 1, static_cast<int>(ty) + 1, 0, 0, 0, 0x80, g_pa.text);
     chat_text(static_cast<int>(lx), static_cast<int>(ty), r, g, b, 0x80, g_pa.text);
     at<float>(0x15410EC) = inset; std::memcpy(g_base + 0x15410F0, slots, sizeof slots);
     ++g_pa.draws;
@@ -31446,7 +33165,8 @@ void pa_draw() {
 // 0x96697, 0x9CD8A), so each strip gets a list of its own with only its player's models in it: no arena, no effects, not
 // the other player, and nothing to hide. (The study's room mask bit 31 let objects with mask 0 or -1 through, and the hide
 // bits had to be lifted from every joint.) The strips use hide-bit index 0: a model shows if the host's normal view would.
-// Pass list: views 0..3's own (0x9481C0) less the effect layers 0x99640, the two shadow passes and the prims.
+// Pass list: views 0..3's own (0x9481C0) less the effect layers 0x99640 and the prims. The shadow passes stay: without 0x91BB0 Olga's hair
+// (OLGA (PLANT), part of her body's mesh) was drawn on every other frame only (owner, 2026-12-30; tried pass by pass).
 // The background needs no clear: the loop itself starts with one of the whole picture in black (0x89D28..0x89D3C, the
 // frame's first clear is always the whole target, 0x42B62 / 0x428FD), and with views 0 and 1 off nothing else draws there.
 // Which models are a player's: every actor that points into his work or at his body (hair, accessories, weapon, item,
@@ -31816,7 +33536,7 @@ uint64_t vs_render(void* a) {   // render_inner on both copies while the VS scre
         auto** p = reinterpret_cast<void**>(g_base + 0x9481C0); int n = 0;
         for (int i = 0; i < 19; ++i) {
             bool skip = false;
-            for (uint32_t r : {0x99640u, 0x91BB0u, 0x928F0u, 0x96690u}) skip |= p[i] == g_base + r;
+            for (uint32_t r : {0x99640u, 0x96690u}) skip |= p[i] == g_base + r;
             if (!skip) g_vs_pass[n++] = p[i];
         }
         const bool ok = p[1] == g_base + 0x85480 && p[6] == g_base + 0x9C4A0 && p[17] == g_base + 0x996E0;
@@ -31962,7 +33682,6 @@ void vs_draw(bool under) {   // render_inner, before the draw. under: before the
         for (int k = 0; k < 2; ++k) {   // at the strips' lower edge, over the line: P1 from the left, P2 to the right, in the chat's colours
             const std::string n = vs_name(k);
             const int x = k ? static_cast<int>(xr) + kVsW - 3 - pa_text_width(n.c_str()) : static_cast<int>(xl) + 3, y = 383;
-            for (auto& o : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) chat_text(x + o.first, y + o.second, 0, 0, 0, al, n.c_str());
             chat_text(x, y, k ? 0x80 : 0x60, 0x80, k ? 0x50 : 0x80, al, n.c_str());
         }
     at<float>(0x15410EC) = inset; std::memcpy(g_base + 0x15410F0, slots, sizeof slots);
@@ -32035,7 +33754,8 @@ void downview_tick() {   // every frame that runs a pass, right before it
     g_dv.why = why ? why : g_dv.own ? "own view (R1)" : "";
     bool meta_watch(int me);
     const bool shake = me == 0 && hs_shot() && !dv_no_camera();   // the handshake's picture is made from P2's view on either copy (hs_camera)
-    const bool on = shake || (why ? meta_watch(me) : !g_dv.own);   // metatricks: the fake game over's small window
+    const bool shot = me == 1 && g_ls_active && g_p2 && shot_busy();   // a scene's shot: P1's view
+    const bool on = shake || shot || (why ? meta_watch(me) : !g_dv.own);   // metatricks: the fake game over's small window
     if (on != g_dv_on) {
         if (on) ++g_dv.starts;
         // leftovers of an earlier watch (display state only): the fog blend would run on from the fog drawn then, and
@@ -32043,7 +33763,7 @@ void downview_tick() {   // every frame that runs a pass, right before it
         g_fog_shown = FogShown{};
         if (on && me == 0) g_cvn.good_cam = nullptr;
         static int logs = 0;
-        if (logs++ < 200) logf("downview: P%d's screen shows %s (%s, tick %u)", me + 1, on ? "the partner's camera" : "its own camera", on ? shake ? "the handshake" : why ? "metatricks: the small window" : "down" : g_dv.why, g_ls_T);
+        if (logs++ < 200) logf("downview: P%d's screen shows %s (%s, tick %u)", me + 1, on ? "the partner's camera" : "its own camera", on ? shake ? "the handshake" : shot ? "a scene's shot" : why ? "metatricks: the small window" : "down" : g_dv.why, g_ls_T);
     }
     g_dv_on = on;
     if (on) ++g_dv.frames;
@@ -32090,11 +33810,14 @@ Value downview_value() {
 // schedule: it mutes the running trick here for the rest of its time. A menu or a pause hides it and stops its clock.
 // The fake game over's own clock: +0x64, 300 a second (0x143D0: 5 a tick), its phase +0x68 (3 from 1400 on, the window in place),
 // its end +0x308: 6000 after 20 Tengu, 3000 after 40 (w45a proc CA9F8A); the clock stands while [0x17DBC7C] is set.
-enum : int { MT_NONE, MT_LEFT, MT_THIRD, MT_NAME, MT_CALL, MT_CHAT, MT_SYNC, MT_WINDOW, kMetaN };
-constexpr const char* kMetaName[kMetaN] = {"none", "left", "third", "name", "call", "chat", "sync", "window"};
-constexpr uint32_t kMetaLen[kMetaN] = {0, 480, 600, 720, 600, 60, 420, 600};   // ticks
+enum : int { MT_NONE, MT_LEFT, MT_THIRD, MT_NAME, MT_CALL, MT_CHAT, MT_SYNC, MT_WINDOW, MT_CALLER, kMetaN };
+constexpr const char* kMetaName[kMetaN] = {"none", "left", "third", "name", "call", "chat", "sync", "window", "caller"};
+constexpr uint32_t kMetaLen[kMetaN] = {0, 480, 600, 720, 600, 60, 420, 600, 600};   // ticks
 struct MetaPlan { int trick, area; uint32_t after; };   // area: from this one on (1 w41a .. 5 w45a); after: ticks of free play since the last one
-constexpr MetaPlan kMetaPlan[] = {{MT_CHAT, 1, 2700}, {MT_CALL, 2, 3600}, {MT_THIRD, 2, 4200}, {MT_SYNC, 3, 3600}, {MT_LEFT, 3, 4200}, {MT_NAME, 4, 2700}};
+bool doug_known();         // one of them was found, in either chapter, by either player (extras.inc)
+bool doug_call_start();    // his call rings
+bool meta_is_call(int k) { return k == MT_CALL || k == MT_CALLER; }
+constexpr MetaPlan kMetaPlan[] = {{MT_CHAT, 1, 2700}, {MT_CALL, 2, 3600}, {MT_THIRD, 2, 4200}, {MT_CALLER, 2, 3000}, {MT_SYNC, 3, 3600}, {MT_LEFT, 3, 4200}, {MT_NAME, 4, 2700}};
 bool g_meta_on = true;
 struct MetaState {
     uint32_t nonce = 0, play = 0, t = 0, len = 0, done = 0;   // play: ticks of free play since the last trick; t: the running one's clock; done: bits 1 << trick
@@ -32311,7 +34034,7 @@ void meta_tick() {   // once per lockstep tick, P1's globals live
     m.last_ms = now; m.last_ep = g_ls_epoch;
     const char *no = meta_refuse(), *busy = no ? nullptr : meta_busy();
     m.why = no ? no : busy ? busy : "";
-    if (m.trick == MT_CALL) {   // its length is the call's own, and no pause or trouble stops it (the call itself is the pause)
+    if (meta_is_call(m.trick)) {   // its length is the call's own, and no pause or trouble stops it (the call itself is the pause)
         if (!g_cp.on) meta_stop("over");
         return;
     }
@@ -32324,7 +34047,7 @@ void meta_tick() {   // once per lockstep tick, P1's globals live
     }
     if (m.ask && g_ls_T >= m.ask_tick) {   // the test command waits up to 10 s for a moment
         const int k = m.ask;
-        if (!no && !busy && (k != MT_CALL || cp_start())) { m.ask = MT_NONE; meta_start(k, m.ask_len); return; }
+        if (!no && !busy && (k == MT_CALL ? cp_start() : k != MT_CALLER || doug_call_start())) { m.ask = MT_NONE; meta_start(k, m.ask_len); return; }
         if (++m.ask_wait > 600) { m.ask = MT_NONE; logf("meta: %s not played: %s", kMetaName[k], m.why); }
     }
     if (!g_meta_on) return;
@@ -32334,8 +34057,8 @@ void meta_tick() {   // once per lockstep tick, P1's globals live
     ++m.play;
     for (auto& p : kMetaPlan) if (!(m.done & (1u << p.trick))) {
         if (ar < p.area || m.play < p.after) return;
-        if (p.trick == MT_CALL && (!g_meta_call || ar > 3 || m.play > p.after + 3600)) { m.done |= 1u << MT_CALL; return; }   // no good moment for a minute, or he has his suit back: not this time
-        if (p.trick != MT_CALL || cp_start()) meta_start(p.trick, 0);
+        if (meta_is_call(p.trick) && (!g_meta_call || ar > 3 || m.play > p.after + 3600 || (p.trick == MT_CALLER && !doug_known()))) { m.done |= 1u << p.trick; return; }   // no good moment for a minute, or he has his suit back: not this time
+        if (p.trick == MT_CALL ? cp_start() : p.trick != MT_CALLER || doug_call_start()) meta_start(p.trick, 0);
         return;
     }
 }
@@ -32411,7 +34134,7 @@ void meta_draw() {   // render_inner, after the mod's other lines
         const float p[3] = {o[0] + far_ * std::cos(an), o[1], o[2] + far_ * std::sin(an)};
         if (float rx, ry; own && qa_radar(p, rx, ry)) { box(rx - 4, ry - 4, rx + 4, ry + 4, 0x80010101u, 0x80010101u); box(rx - 2, ry - 2, rx + 2, ry + 2, 0x80FFFFFFu, 0x80FFFFFFu); }
         end();
-        if (bar) lobby_text(static_cast<int>(x) + 2, static_cast<int>(y + h * 0.5f) - (at<int>(0x1659B40) == 2 ? 1 : 2), 0xC4, 0xC4, 0xC4, "PLAYER 3");   // place and colour as 0x57780F..0x577872 (h 8: bar + 3 or + 2)
+        if (bar) lobby_text_raw(static_cast<int>(x) + 2, static_cast<int>(y + h * 0.5f) - (at<int>(0x1659B40) == 2 ? 1 : 2), 0xC4, 0xC4, 0xC4, "PLAYER 3", 0, 0x80);   // place and colour as 0x57780F..0x577872 (h 8: bar + 3 or + 2)
     } else {   // desync_banner_text's gameplay line, and a round trip that runs away
         lobby_text(256, 10, 0x80, 0x60, 0x30, "OUT OF SYNC: REALITY DIFFERS", 2);
         std::snprintf(b, sizeof b, "PING %d MS", std::min(48 + std::max(0, t - 90) * 13, 1998));
@@ -32462,7 +34185,63 @@ bool pvp_label(int k, std::string& out) {
 // (the HUD update only copies them into the item menu's bar 0x16E9B30, and the menus are locked).
 SafetyHookInline g_gaugedraw_hook;
 uint64_t g_pvp_bar_fakes = 0;
+// The menus' life bar. While the weapon or item menu is open the game slides the bars off ([0x16E9B10] 3 opening, 1 away, 2 coming back; 20
+// ticks, count +0x18) and the HUD update 0x576730 draws one bar of its own, 0x16E9B30: the label kept from when P1 was made ("RAIDEN"),
+// filled from every player's bar in turn, so with two players it had the last one's (P2's) life, on both screens (owner, 2026-12-28).
+// Now: on the screen of the player whose menu it is, that bar has this player's own name and life; the other screen
+// keeps the usual bars. Display only: the slide's words go on as the game counts them, so both copies hold the same.
+SafetyHookInline g_hudbars_hook;
+bool g_menubar_other = false; uint64_t g_menubar_own_n = 0, g_menubar_other_n = 0;
+bool menubar_live() { return g_ls_active && g_ls_role && g_p2 && !g_pvp.on; }
+void hooked_hudbars(unsigned char* a) {
+    auto& st = at<int32_t>(0x16E9B10); auto& cnt = at<int32_t>(0x16E9B28); auto& last = at<int32_t>(0x16E9B2C);
+    if (!menubar_live() || st == 0) g_menubar_other = false;
+    else for (int k = 0; k < 2; ++k)
+        if (g_frames - g_menu_seen_frame[k] <= 2 && g_menu_open_n[k] > 0) g_menubar_other = g_menu_open_owner[k] != rv_local();
+    if (!g_menubar_other) { g_hudbars_hook.call<void>(a); return; }
+    int32_t s = st, n = cnt; const int32_t l = last;   // 0x57675E..0x5767FA
+    if (s == 2) { if (l == 1) n = 0x13; else if (n > 0) --n; else s = 0; }
+    else if (s == 3) { if (l == 0) n = 1; else if (n < 0x14) ++n; else s = 1; }
+    auto& fl = at<uint16_t>(0x16E9B56); const uint16_t hid = fl & 1;
+    st = 0; last = 0; fl |= 1;
+    g_hudbars_hook.call<void>(a);
+    st = s; cnt = n; last = s;
+    fl = static_cast<uint16_t>((fl & ~1u) | hid);
+    if (s == 1) at<uint32_t>(0x1540050) &= ~0x1000u;   // "a usual bar was drawn": not while they are away
+    ++g_menubar_other_n;
+}
+// The rack in w41a: between the torture scenes there is no player. Chara C1BC23 (0x574700, update 0x573D60) stands for him, with a life bar
+// of its own at +0x260 whose label is a fixed "LIFE" (0x5745E2). It gets the name of the player whose screen it is (or the look's, as in
+// play). Display only: the life it counts is not touched.
+SafetyHookInline g_rack_hook;
+void gov_rack(unsigned char* a);
+void hooked_rack(unsigned char* a) {
+    gov_rack(a);
+    g_rack_hook.call<void>(a);
+    static NameSlot slot;
+    static const std::string none;
+    const int me = rv_local();
+    const std::string& want = !g_session ? none : !g_name[me].empty() ? g_name[me] : look_bar_name(me && !g_p2_model_label.empty() ? g_p2_model_label : g_p1_model_label);
+    const uint64_t n = g_name_writes;
+    name_apply(slot, a + 0x260, want);
+    if (n != g_name_writes) logf("rack: the life bar reads '%.15s'", reinterpret_cast<const char*>(a + 0x260));
+}
+void menubar_fill(unsigned char* bar) {   // 0x57684C..0x5768D2 for this screen's player
+    const int me = rv_local();
+    unsigned char* w = me ? g_p2 : p1_work();
+    if (!w || *reinterpret_cast<uint16_t*>(w + 0x390 + 0x24) != 0 || !std::memchr(w + 0x390, 0, 16)) return;
+    const unsigned char* g = w + 0x390;
+    std::memcpy(bar, g, 16); std::memcpy(bar + 0x5C, g + 0x5C, 4);
+    std::memcpy(bar + 0x14, g + 0x14, 12); std::memcpy(bar + 0x48, g + 0x48, 4);
+    auto word = [&](uint32_t rva, void* out, size_t n) { const void* q = g_base + rva; if (me) if (auto* p = p2_saved_global(rva)) q = p; std::memcpy(out, q, n); };
+    if (at<uint32_t>(0x17DBC7C)) { int16_t life, add; std::memcpy(&life, g + 0x18, 2); word(0x16E9950, &add, 2); life = static_cast<int16_t>(life + add); std::memcpy(bar + 0x18, &life, 2); }
+    uint64_t status; word(0x1552098, &status, 8);
+    auto& f = *reinterpret_cast<uint16_t*>(bar + 0x26);
+    f = static_cast<uint16_t>(status & 0x1000000u ? f | 0x10u : f & ~0x10u);
+    ++g_menubar_own_n;
+}
 void hooked_gaugedraw(unsigned char* gauge, int buf) {
+    if (gauge == g_base + 0x16E9B30) { if (menubar_live()) menubar_fill(gauge); g_gaugedraw_hook.call<void>(gauge, buf); return; }
     const int foe = rv_local() ^ 1;
     unsigned char* w = !g_pvp.on || !g_ls_role || !gauge ? nullptr : foe ? g_p2 : p1_work();
     if (!w || gauge != w + 0x390 || *reinterpret_cast<uint16_t*>(gauge + 0x24) != 0) { g_gaugedraw_hook.call<void>(gauge, buf); return; }
@@ -32574,8 +34353,8 @@ void pvp_line(int y, int r, int g, int b, const char* s) {
     static const int d[4][2] = {{1, 1}, {-1, 0}, {0, -1}, {1, 0}};   // the first one alone is the drop shadow
     for (auto& u : runs) {
         if (u.sign) continue;
-        for (int i = 0; i < (mode == 2 ? 4 : mode); ++i) chat_text(x0 + u.x + d[i][0], y + d[i][1], 0, 0, 0, 0x80, u.t.c_str());
-        chat_text(x0 + u.x, y, r, g, b, 0x80, u.t.c_str());
+        for (int i = 0; i < (mode == 2 ? 4 : mode); ++i) lobby_text_raw(x0 + u.x + d[i][0], y + d[i][1], 0, 0, 0, u.t.c_str(), 0, 0x80);
+        lobby_text_raw(x0 + u.x, y, r, g, b, u.t.c_str(), 0, 0x80);
     }
     bool any = false; for (auto& u : runs) any |= u.sign != 0;
     if (!any || at<uint64_t>(0x15410D8) + 0x800 > at<uint64_t>(0x1541140)) return;
@@ -33532,6 +35311,7 @@ Value cqc_value() {            // bridge pvp.cqc {}: read only
 }
 #include "handshake.inc"
 #include "extras.inc"
+#include "title.inc"
 float hs_push() { return g_hs.on ? 0.0f : static_cast<float>(20 - g_hs.push) / 20.0f; }
 // Versus, gun sets: R2 tapped in third person puts the gun away or back, as in the game itself, whose menu cannot do it here (it reads a
 // dead pad, PvpMenuPad). A tap is R2 down for 10 updates at most (0x1F0C30 opens the menu at 12). The player's own code does nothing
@@ -33568,15 +35348,31 @@ int bl_attack(const unsigned char* t, const unsigned char* w, int who) {
 }
 void hooked_bl_send(uint32_t ch, uint32_t* v, uint32_t n) {   // 0x535B50(channel, words, count): copies the words into the next frame's messages
     uint32_t x;
-    if (g_bl_on && ch == 0x18E442 && n == 1 && (g_p2_updating || g_p2h_active)) { x = *v | 0x100u; v = &x; }
+    if ((g_bl_on || g_bl_story) && ch == 0x18E442 && n == 1 && (g_p2_updating || g_p2h_active)) { x = *v | 0x100u; v = &x; }
     g_bl_send_hook.call<void>(ch, v, n);
 }
 void bl_recv_mid(SafetyHookContext& c) {   // 0x4C2B56, a blade actor's update: rcx = the message's word, rdi = the actor
-    if (!g_bl_on) return;
+    if (!g_bl_on && !g_bl_story) return;
     static uint32_t mine;
     const uint32_t v = *reinterpret_cast<const uint32_t*>(c.rcx);
     mine = ((v & 0x100u) != 0) == g_p2h_active ? v & 0xFFu : 0u;
     c.rcx = reinterpret_cast<uint64_t>(&mine);
+}
+// The story's bullet shield (0x16E8D60, one for the game) is moved by whoever blocks, and its hit callback 0x519B60 (level 10, outside both
+// updates) counts the bullets it turned away in [0x16E8D10], which the blocking player's update answers with the recoil and its sound. With a
+// sword state per player that count went to P1's: it goes to P2 when it is he who blocks (his damage filter is the sword's; he moves the shield last).
+SafetyHookInline g_bl_shield_hook;
+uint64_t hooked_bl_shield(uint64_t a, uint64_t b, uint64_t ctx) {
+    const int32_t was = at<int32_t>(0x16E8D10);
+    const uint64_t r = g_bl_shield_hook.call<uint64_t>(a, b, ctx);
+    if (!g_bl_story || !g_p2 || g_p2_swapped || at<int32_t>(0x16E8D10) == was) return r;
+    uint64_t f = 0; if (const unsigned char* q = p2_saved_global(0x17DF6E8)) std::memcpy(&f, q, 8);
+    if (f != reinterpret_cast<uint64_t>(g_base + 0x5198F0)) return r;
+    const int32_t n = at<int32_t>(0x16E8D10) - was;
+    at<int32_t>(0x16E8D10) = was;
+    *reinterpret_cast<int32_t*>(bl_at(1, 0x16E8D10)) += n;
+    static int logs = 0; if (logs++ < 20) logf("sword: P2 turns a bullet away (epoch %u tick %u)", g_ls_epoch, g_ls_T);
+    return r;
 }
 void bl_block_bits() {   // +0x114: 2 drawn, 4 blunt side up, 8: what the plugin leaves for the next area
     for (unsigned char* b : {state_block(), static_cast<unsigned char*>(g_p2_saved.block)}) if (b) *reinterpret_cast<uint16_t*>(b + 0x114) &= static_cast<uint16_t>(~0xEu);
@@ -34342,6 +36138,11 @@ void revive_act_mid(SafetyHookContext& c) {
                 call_w0(0x57BA40);
                 set_action(w, g_base + to);
             }
+            if (g_bl_story && *reinterpret_cast<uint64_t*>(w + 0x1450) == reinterpret_cast<uint64_t>(g_base + 0x519890)) {   // out of the sword's stance: his own motions back (work+0x1458, at his next step), or he lies, gets up and runs with the blade's
+                const bool blade = *reinterpret_cast<uint32_t*>(w + 0x1458) == at<uint32_t>(0x16E8CFC);
+                reinterpret_cast<void (*)(unsigned char*)>(g_base + 0x519890)(w);
+                if (blade) logf("revive: P%d goes down from the sword's motions: his own again", k + 1);
+            }
             g_rv.forced_from[k] = cur; g_rv.forced_to[k] = rv_action(w);   // read back: 0x57BBE0 may store an override
             char kbs[96] = "";
             if (!keep && g_rv.forced_to[k] == 0x524150 && g_ff_knock >= 0 && g_knock_ok) {   // the knock-back (see "revive: the knock-back")
@@ -34747,6 +36548,37 @@ void fh_rescue_tick() {
              p[0], p[1], p[2], n, lid, flagc, box.name, box.x0, box.x1, box.z0, box.z1, kSide[best], t[0], t[1], t[2], g_ls_T, static_cast<unsigned long long>(g_fh_rescues));
     }
 }
+// P2 out of the map (owner, 2026-12-27, w25c: over a railing, then down for 40 s to -125000: that area's fall trap was not run for P2). A fall
+// the script ends is over long before this; what is left (a trap P2 does not run, a gap in the collision) puts P2 back where P2 last stood,
+// the second time within a minute where P1 stands. Simulation state only, once per tick on both copies.
+struct VoidFall { uint32_t epoch = ~0u, T = ~0u, last = 0, ok[2] = {}; const unsigned char* w[2] = {}; float y[2] = {}, safe[2][3] = {}; bool have[2] = {}; int still[2] = {}, down = 0; } g_vf;
+constexpr float kVoidDrop = 30000.0f; constexpr int kVoidStill = 30, kVoidTicks = 60;
+void void_fall_tick() {
+    VoidFall& V = g_vf;
+    if (V.epoch != g_ls_epoch) { V = VoidFall{}; V.epoch = g_ls_epoch; }
+    if (V.T == g_ls_T) return;
+    V.T = g_ls_T;
+    if (g_p2_swapped || pvp_on()) return;
+    const unsigned char* w[2] = {at<unsigned char*>(kPlayerWorkRva), g_p2};
+    for (int k = 0; k < 2; ++k) {
+        if (w[k] != V.w[k]) { V.w[k] = w[k]; V.have[k] = false; V.still[k] = 0; if (k) V.down = 0; if (w[k]) std::memcpy(&V.y[k], w[k] + 0x64, 4); }
+        if (!w[k]) continue;
+        float q[3]; std::memcpy(q, w[k] + 0x60, 12);
+        const float dy = q[1] - V.y[k]; V.y[k] = q[1];
+        if (k) V.down = dy < -20.0f ? V.down + 1 : 0;
+        const int16_t stance = *reinterpret_cast<const int16_t*>(w[k] + 0x13D0);
+        if (std::fabs(dy) > 20.0f || stance == 4 || stance == 5 || (k ? p2_hanging() : p1_hanging()) || p_out(k)) { V.still[k] = 0; continue; }
+        if (++V.still[k] >= kVoidStill) { std::memcpy(V.safe[k], q, 12); V.have[k] = true; V.ok[k] = g_ls_T; }
+    }
+    if (!w[1] || !V.have[1] || V.down < kVoidTicks || V.y[1] > V.safe[1][1] - kVoidDrop || p_out(1) || gameover_running() || walkin_busy() || scene_active()) return;
+    const bool again = V.last && g_ls_T - V.last < 3600 && V.have[0] && g_ls_T - V.ok[0] < 120;
+    const float* t = V.safe[again ? 0 : 1];
+    PlaceReq r{2, t[0], t[1], t[2], g_ls_epoch, g_ls_T}; r.rescue = true;
+    g_places.push_back(r);
+    logf("voidfall: P2 fell out of the map (%.0f %.0f %.0f): put back at %.0f %.0f %.0f, where %s stood (tick %u)", *reinterpret_cast<const float*>(w[1] + 0x60), V.y[1], *reinterpret_cast<const float*>(w[1] + 0x68), t[0], t[1], t[2], again ? "P1" : "P2", g_ls_T);
+    toast("PLAYER 2 FELL OUT OF THE MAP: PUT BACK");
+    V.last = g_ls_T; V.down = 0; V.y[1] = t[1];
+}
 void ls_apply_places() {
     for (size_t i = 0; i < g_places.size();) {
         PlaceReq r = g_places[i];
@@ -34824,7 +36656,7 @@ void ls_apply_equips() {
         if (q.id != 0 && !q.force) {
             const InvSet& s = kInvGear[(q.kind == 0 ? 0 : 1) + (snake ? 0 : 2)];
             int16_t c; std::memcpy(&c, blk + s.off + q.id * 2, 2);
-            if (!inv_owned(s, c)) { logf("equip: refused (who %d, %s %d): not owned (count %d)", q.who, kn, q.id, c); continue; }
+            if (!inv_owned(s, q.id, c)) { logf("equip: refused (who %d, %s %d): not owned (count %d)", q.who, kn, q.id, c); continue; }
             if (std::string miss = gear_missing_model(q.kind, q.id); !miss.empty()) { logf("equip: refused (who %d, %s %d): %s", q.who, kn, q.id, miss.c_str()); continue; }
         }
         uint32_t cur = q.kind == 0 ? 0x104 : 0x106, prev = q.kind == 0 ? 0x116 : 0x118, flag = q.kind == 0 ? 0x16E9940 : 0x16E9944;
@@ -35141,10 +36973,12 @@ void ls_epoch_begin() {
                         logf("save: test: host save count +0x136 %u -> %u, save stamp +0x13C %X -> %X (this copy only, before epoch %u's capture)", c, static_cast<uint16_t>(c + g_svtest_bump), st, g_svtest_stamp, g_ls_epoch);
                     }
                     g_ls_svcount = *reinterpret_cast<uint16_t*>(sb + 0x136); g_ls_svstamp = *reinterpret_cast<uint32_t*>(sb + 0x13C); g_ls_sv_have = true;
+                    std::memcpy(g_ls_p1b, sb + kP1bOff, kP1bLen);
                 }
                 g_ls_world = ls_world(g_ls_area);
                 g_ls_have_clock0 = true;
                 { unsigned char* v0 = gcl_v0(); g_ls_v0hash = v0 ? fnv(v0, 0x1C00) : 0; logf("lockstep: epoch %u save count %u, save stamp %X, $V0 hash %08X (sent to the guest)", g_ls_epoch, g_ls_svcount, g_ls_svstamp, g_ls_v0hash); }
+                v0_changes_log();
                 g_ls_pin_tx = g_clk_pin; g_ls_pin_tx_ok = g_clk_pin_ok;   // clockpin: the guest compares its own pin and $V0 hash with these (clk_pin_compare)
                 g_ls_p2tag = p2_look_tag();   // before the first packet: the guest adopts it before its tick 0
                 logf("look: epoch %u starts with P2 as %s (this copy's, sent to the guest)", g_ls_epoch, p2_tag_label(g_ls_p2tag));
@@ -35185,6 +37019,14 @@ void ls_guest_apply() {
         logf("lockstep: guest clock set to the host's %u", g_ls_clock0);
         // The host's save count / stamp (see g_ls_svcount): a save the host made between epochs, before the world id below
         if (auto* sb = state_block(); sb && g_ls_sv_have) {
+            if (!g_ls_p1b_ok) logf("lockstep: no P1 state from the host this epoch");
+            else if (std::memcmp(sb + kP1bOff, g_ls_p1b, kP1bLen) != 0) {   // P1's part of the block, before the world id below (see g_ls_p1b)
+                auto w = [](const uint8_t* p, uint32_t o) { int16_t v; std::memcpy(&v, p + (o - kP1bOff), 2); return static_cast<int>(v); };
+                const uint8_t* m = sb + kP1bOff;
+                logf("lockstep: guest's P1 state -> the host's (a part played outside lockstep): life %d -> %d (max %d -> %d), facing %d -> %d, O2 %d -> %d", w(m, 0xFA), w(g_ls_p1b, 0xFA),
+                     w(m, 0xFC), w(g_ls_p1b, 0xFC), w(m, 0xF4), w(g_ls_p1b, 0xF4), w(m, 0xFE), w(g_ls_p1b, 0xFE));
+                std::memcpy(sb + kP1bOff, g_ls_p1b, kP1bLen);
+            }
             uint16_t c0 = *reinterpret_cast<uint16_t*>(sb + 0x136); uint32_t s0 = *reinterpret_cast<uint32_t*>(sb + 0x13C);
             if (g_svtest_noadopt) logf("save: test: guest keeps its save count %u / stamp %X (the host's %u / %X)", c0, s0, g_ls_svcount, g_ls_svstamp);
             else {
@@ -35196,7 +37038,7 @@ void ls_guest_apply() {
             }
         } else if (!g_ls_sv_have) logf("save: no save count / stamp from the host this epoch (its state block was not there)");
         { unsigned char* v0 = gcl_v0(); logf("lockstep: epoch %u save count %u, save stamp %X, $V0 hash %08X (after the host's)", g_ls_epoch,
-                 state_block() ? *reinterpret_cast<uint16_t*>(state_block() + 0x136) : 0, state_block() ? *reinterpret_cast<uint32_t*>(state_block() + 0x13C) : 0, v0 ? fnv(v0, 0x1C00) : 0); }
+                 state_block() ? *reinterpret_cast<uint16_t*>(state_block() + 0x136) : 0, state_block() ? *reinterpret_cast<uint32_t*>(state_block() + 0x13C) : 0, v0 ? fnv(v0, 0x1C00) : 0); } v0_changes_log();
         clk_pin_compare();   // clockpin: SAME / DIFFERS against the host's pin and $V0 hash
     } else logf("lockstep: no clock from the host; this epoch runs on the guest's own clock");
     // P2's look: the host's for this epoch (see g_ls_p2tag), before the model tick (g_p2cv2_tick)
@@ -35425,11 +37267,13 @@ void ls_pre_tick() {
     if (g_ls_active && !g_drops.empty()) drop_apply_tick();   // itemdrop: drops asked for in a menu that is idle again
     if (g_ls_active && !g_cold_reqs.empty()) ls_apply_colds();   // test: ls.cold
     if (g_ls_active) fh_rescue_tick();   // p2floorhatch: queues P2's rescue placement (g_places), applied by ls_apply_places in this same tick
+    if (g_ls_active) void_fall_tick();   // P2 out of the map: likewise
     if (g_ls_active && !g_places.empty()) ls_apply_places();
     if (g_ls_active && g_wp.have && (g_wp.epoch != g_ls_epoch || g_ls_T >= g_wp.tick)) {
         if (g_wp.epoch != g_ls_epoch) logf("warp: '%s' for epoch %u dropped (now epoch %u)", g_wp.area, g_wp.epoch, g_ls_epoch);
         else {
             if (g_ls_T != g_wp.tick) logf("warp: late (tick %u, wanted %u)", g_ls_T, g_wp.tick);
+            if (!std::strcmp(g_wp.area, "n_title")) lobby_back_go("the host's /LOBBY"); else
             warp_apply(g_wp.area, g_wp.has_pos ? g_wp.pos : nullptr);
         }
         g_wp_done = g_wp.seq; g_wp.have = false;
@@ -35518,7 +37362,7 @@ void ls_pre_tick() {
             if (g_p1_free_ticks >= 20) walkin_spawn("after P1's walk-in"); else lockstep_spawn_p2("walk-in timeout");
         }
     }
-    if (g_ls_active) { p2_model_switch_tick(); scene_tick(); walkin_tick(); p2_guard_tick(); }
+    if (g_ls_active) { p2_model_switch_tick(); scene_tick(); shot_tick(); walkin_tick(); p2_guard_tick(); swim_start_tick(); p2fire_tick(); }
 }
 
 // Can tick g_ls_T run now? (pure: no side effects)
@@ -35803,13 +37647,14 @@ bool f8_down() {   // F8 now, with this game's window in front
     return pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
 }
 bool leave_possible() { return g_session && !pvp_busy() && !main_menu_idle() && (g_lobby_state == 0 || g_lobby_state == 4); }
-// session_tick, every frame of a session (held ones too): true when the key was held long enough
+bool totitle_possible() { return g_after_session && !g_session && !g_ls_role && !pvp_busy() && !main_menu_idle() && g_lobby_state == 0; }
+// session_tick, every frame of a session (held ones too) and of the solo play after one: true when the key was held long enough
 bool leave_tick(uint64_t now) {
     LeaveHold& h = g_leave;
     const bool f8 = f8_down(), pad = g_leave_pad_ms && now - g_leave_pad_ms < 300;   // the pad: not seen for 300 ms (held frames) does not count on
     if (!f8) g_leave_need &= ~1;
     if (!pad && g_leave_pad_up) g_leave_need &= ~2;
-    if (!leave_possible()) g_leave_need |= (f8 ? 1 : 0) | (pad ? 2 : 0);
+    if (!leave_possible() && !totitle_possible()) g_leave_need |= (f8 ? 1 : 0) | (pad ? 2 : 0);
     const bool by_f8 = f8 && !(g_leave_need & 1), held = by_f8 || (pad && !(g_leave_need & 2));
     const uint64_t dt = h.was && h.last && now > h.last ? std::min<uint64_t>(now - h.last, 250) : 0;   // a long frame does not count as a long hold
     h.last = now; h.was = held; h.f8 = by_f8;
@@ -36299,6 +38144,7 @@ void rejoin_begin_session(int role, uint32_t nonce, uint64_t now) {
     g_session = true; g_session_played = true;   // back on the title ends it (no LOADGO may run there)
     g_rj.flight = true; g_rj.flight_ms = now; g_rj.defer_ms = 0; g_rj.asking = false;
     clk_pin_drop("a rejoin session");   // clockpin: the resync's restart sets a new one
+    cam_role(role);
     g_ls_role = role;   // last
     logf("rejoin: session %08X begins as %s (delay %d, host delay %d); co-op paused until the host's save is loaded", nonce, role == 1 ? "host" : "guest", g_ls_delay, host_delay());
 }
@@ -36534,6 +38380,7 @@ void rejoin_tick(uint64_t now) {
 // codec) just before the restart. In lockstep the direct pad is stripped before ls_pads captures it,
 // so both copies see the same input.
 bool g_rj_select_held = false;
+uint64_t g_rj_press_ms = 0;   // the rejoin buttons went down then
 void rejoin_input() {
     auto* keys = reinterpret_cast<int*>(g_base + 0x167D8D0);
     uint32_t held = at<uint32_t>(0x167D7B0 + 4);
@@ -36550,12 +38397,18 @@ void rejoin_input() {
         uint64_t now = GetTickCount64();
         bool offer = (g_rj.role == 2 && (rj_seen(now) || g_rj.asking)) || (g_rj.role == 1 && g_rj.req_state == 1);
         if (offer && (held & 0x10C) == 0x10C) g_rj_select_held = true;   // L1+R1 held: Select is ours, not the game's (as lobby_input clears the pads for the panel)
-        // F8 always (a toast says why it cannot work); the pad combination only while it is offered
-        if (((k & ~g_rj.prevkey) & (offer ? 3 : 1)) && !main_menu_idle()) {
+        // F8 always (a toast says why it cannot work); the pad combination only while it is offered. A short press, taken when it is let go:
+        // the long one goes to the title
+        if (((k & ~g_rj.prevkey) & (offer ? 3 : 1)) && !main_menu_idle()) g_rj_press_ms = now;
+        const bool shortp = !k && g_rj_press_ms && now - g_rj_press_ms < kLeaveShowMs;
+        if (!k) g_rj_press_ms = 0;
+        if (shortp && !main_menu_idle()) {
             g_rj.want = true;
             logf("rejoin: key (pad 0 flags %08X, pause level %X)", at<uint32_t>(0x167D734), at<uint32_t>(0x17DBC7C));   // for the codec / pause guard
         }
     }
+    else g_rj_press_ms = 0;
+    if (totitle_possible() && (held & 0x10C) == 0x10C) g_rj_select_held = true;   // the hold to the title: no codec
     if (g_rj_select_held)
         for (unsigned char* pd : {g_base + 0x167D7B0, g_base + 0x167D710})
             for (int o : {4, 8, 12}) *reinterpret_cast<uint32_t*>(pd + o) &= ~0x100u;
@@ -36645,6 +38498,10 @@ Value rejoin_state() {
 // The copies no longer agree from here, by design; nothing here runs inside a tick.
 void session_end(int why, bool send_bye) {
     if (!g_session) return;
+    if (why == SE_LEFT && g_session_played && (g_lobby_state == 0 || g_lobby_state == 4) && !at<uint32_t>(0x1540058) && !at<unsigned char*>(kPlayerWorkRva)) {   // both went back to the title: the partner's copy was only first to say so
+        char area[16]; current_area(area);
+        if (!std::strcmp(area, "n_title")) why = SE_TITLE;
+    }
     uint64_t now = GetTickCount64();
     bool was_guest = g_ls_role == 2, was_host = g_ls_role == 1;
     uint32_t old_nonce = g_session_nonce;
@@ -36654,9 +38511,10 @@ void session_end(int why, bool send_bye) {
     logf("session: ended (%s) at epoch %u tick %u, lobby state %d%s; this copy continues solo%s", kEndName[why], g_ls_epoch, g_ls_T, g_lobby_state,
          send_bye ? ", sending BYE" : "", was_guest ? " in the host's world, saving off" : "");
     if (send_bye) { session_send_bye(); g_bye_left = 9; g_bye_last = now; }
-    g_leave = LeaveHold{}; g_leave_need = 0; g_sync_press_ms = 0;
+    g_leave = LeaveHold{}; g_leave_need = 3; g_sync_press_ms = 0;   // 3: the hold that ended it does not go on to the title
     g_leave_latch = true; g_leave_up_ms = 0;   // a key still held must not ask for a rejoin at once
     const bool plays_on = why != SE_TITLE && why != SE_QUIT && why != SE_CRASH && !pvp_busy();
+    g_after_session = plays_on; g_totitle_until = 0;
     skv_solo_take(plays_on);
     exit_solo_take(plays_on);   // before g_ls_work and g_exit_pend go
     if (g_ls_active) ls_keep_prev();
@@ -37597,6 +39455,7 @@ void jc_host_copy() {
     logf("lobby: the code %s", ok ? "was copied" : "could not be copied");
 }
 bool jc_copied() { return g_jc_copied && GetTickCount64() - g_jc_copied < 5000; }
+#include "invite.inc"
 void upnp_register(coopbridge::Server& s) {
     // upnp.state: the worker's view (the external address masked: first two octets).
     s.Register("upnp.state", [](const Value&) {
@@ -37921,6 +39780,9 @@ void st_end(const char* why) {   // session_end: the log, then the table for a w
     if (const std::string r = st_rest(); !r.empty()) logf("stats:   %s", r.c_str());
     st_show(main_menu_idle() ? 30000 : 23000);   // in play the end message (8 s, up to 45 characters from x 20) comes first: st_draw
 }
+void st_text(int x, int y, int r, int g, int b, const char* s, int align = 0) {   // plain on the title and the MISSION FAILED page, among the game's own plain text
+    if (main_menu_idle() || (at<uint32_t>(0x154008C) & 2)) lobby_text_raw(x, y, r, g, b, s, align, 0x80); else lobby_text(x, y, r, g, b, s, align);
+}
 // The table (render pass, before lobby_draw so its lines stay on top), on the right half: under the radar in play, where the
 // co-op panel opens on the title, and in the empty part of the MISSION FAILED screen (4 s after the game over begins:
 // [0x154008C] bit 1, set by GM_GameOver 0x6A750).
@@ -37952,15 +39814,15 @@ void st_draw() {
         reinterpret_cast<void (*)(B)>(g_base + 0x773B0)(c);
     }
     int y = top;
-    lobby_text(x, y, 0x80, 0x80, 0x80, "SESSION"); lobby_text(c2, y, 0x80, 0x80, 0x80, st_time().c_str(), 1); y += step;
-    lobby_text(c1, y, 0x60, 0x80, 0x80, st_name(0).c_str(), 1); lobby_text(c2, y, 0x80, 0x80, 0x50, st_name(1).c_str(), 1); y += step;   // the chat's colours
+    st_text(x, y, 0x80, 0x80, 0x80, "SESSION"); st_text(c2, y, 0x80, 0x80, 0x80, st_time().c_str(), 1); y += step;
+    st_text(c1, y, 0x60, 0x80, 0x80, st_name(0).c_str(), 1); st_text(c2, y, 0x80, 0x80, 0x50, st_name(1).c_str(), 1); y += step;   // the chat's colours
     for (int i = 0; i < ST_N; ++i) {
         if (!st_shown(i)) continue;
-        lobby_text(x, y, 0x60, 0x70, 0x70, kStName[i]);
-        for (int k = 0; k < 2; ++k) lobby_text(k ? c2 : c1, y, 0x80, 0x80, 0x80, st_cell(i, g_st.cur.n[k][i]).c_str(), 1);
+        st_text(x, y, 0x60, 0x70, 0x70, kStName[i]);
+        for (int k = 0; k < 2; ++k) st_text(k ? c2 : c1, y, 0x80, 0x80, 0x80, st_cell(i, g_st.cur.n[k][i]).c_str(), 1);
         y += step;
     }
-    if (!rest.empty()) lobby_text(x, y, 0x50, 0x50, 0x50, rest.c_str());
+    if (!rest.empty()) st_text(x, y, 0x50, 0x50, 0x50, rest.c_str());
     at<float>(0x15410EC) = inset; std::memcpy(g_base + 0x15410F0, slots, sizeof slots);
     ++g_st_draws;
 }
@@ -38077,7 +39939,7 @@ std::vector<PvpForce>& pvp_force_list() {
         {"collide", 'b', &g_collide, 1, 0},
         {"bump", 'i', &g_bump, 0, 0},                    // solid bodies: the stumble puts the runner's weapon away (0x534490)
         {"spawnwait", 'b', &g_spawn_wait, 0, 0},         // P2 at the spawn tick: the room keeps P1's pad locked until the start proc, spawnwait would wait 900 ticks
-        {"p2door", 'b', &g_p2_walkin, 0, 0}, {"scenehold", 'b', &g_scene_hold, 0, 0}, {"exitgate", 'b', &g_exit_gate, 0, 0},   // no doors, scenes or exits
+        {"p2door", 'b', &g_p2_walkin, 0, 0}, {"scenehold", 'b', &g_scene_hold, 0, 0}, {"sceneshot", 'b', &g_scene_shot, 0, 0}, {"exitgate", 'b', &g_exit_gate, 0, 0},   // no doors, scenes or exits
         {"modelswitch", 'i', &g_model_switch, 0, 0},     // a look picked in a match would build P2 again in the middle of it
         {"partnerarrow (own)", 'i', &g_pa_mode, 0, 0}, {"downview (own)", 'b', &g_downview, 0, 0},   // both show the opponent
     };
@@ -38260,6 +40122,21 @@ void pvp_compare() {   // frame start: phase and score of both copies at the sam
                                pvp_phase_name(static_cast<int>(q.state >> 24)), (q.state >> 8) & 0xFF, q.state & 0xFF, (q.state >> 16) & 0xFF);
     if (g_pvpx.differ >= 4) pvp_void(PVW_SCORE);
 }
+// From a game back to the connected lobby (state 3): this copy's lockstep is over; the last epoch's inputs are still served (g_pvp_linger).
+void lobby_state_back(const char* over) {
+    if (g_ls_epoch) { ls_keep_prev(); g_pvp_linger = true; g_pvp_linger_ms = GetTickCount64(); }
+    g_ls_active = false; g_snd_active = false; g_ls_dead = false; g_idle_was = false; g_ls_flags = 0;
+    g_hold_since = 0; g_reason_since = 0; g_holdtest_left = 0;
+    notice_off(GetTickCount64());
+    revive_reset(over);
+    sync_reset(over);
+    clk_pin_drop(over);
+    g_ls_work = nullptr; g_ls_epoch = 0; g_ls_T = 0;
+    g_peer_ls_epoch = g_peer_ls_T = 0;   // peer_ls_progress: the next numbering starts below this one's
+    g_session_played = false;            // or the next start's first frame on the main menu ends the session (SE_TITLE)
+    g_lobby_pending_newgame = g_lobby_pending_load = g_lobby_blob_sending = false;
+    g_lobby_state = 3; g_lobby_last_rx = GetTickCount64();
+}
 // The title is back, first step: the lobby. Without a session (a drop) session_end has done it.
 void pvp_lobby_back(const char* how) {
     char s[96];
@@ -38268,18 +40145,7 @@ void pvp_lobby_back(const char* how) {
     g_pvpx.lobby_back = true; g_pvpx.result = s; g_pvp_last = s;
     logf("pvp: %s after epoch %u tick %u: %s; the lobby %s", how, g_ls_epoch, g_ls_T, s, g_session ? "is still connected" : "is gone");
     if (!g_session) return;
-    if (g_ls_epoch) { ls_keep_prev(); g_pvp_linger = true; g_pvp_linger_ms = GetTickCount64(); }
-    g_ls_active = false; g_snd_active = false; g_ls_dead = false; g_idle_was = false; g_ls_flags = 0;
-    g_hold_since = 0; g_reason_since = 0; g_holdtest_left = 0;
-    notice_off(GetTickCount64());
-    revive_reset("the match is over");
-    sync_reset("the match is over");
-    clk_pin_drop("the match is over");
-    g_ls_work = nullptr; g_ls_epoch = 0; g_ls_T = 0;
-    g_peer_ls_epoch = g_peer_ls_T = 0;   // peer_ls_progress: the next numbering starts below this one's
-    g_session_played = false;            // or the next start's first frame on the main menu ends the session (SE_TITLE)
-    g_lobby_pending_newgame = g_lobby_pending_load = g_lobby_blob_sending = false;
-    g_lobby_state = 3; g_lobby_last_rx = GetTickCount64();
+    lobby_state_back("the match is over");
     g_lobby_msg = (g_pvp_void_why ? "MATCH ENDED: " : "") + g_pvpx.result;
 }
 // Second step, on the idle main menu: nothing of the match is left on this copy.
@@ -38410,7 +40276,192 @@ Value pvp_state_value() {   // bridge pvp.state
     return v;
 }
 
+// ---- "/LOBBY" (or "/LOAD") in the host's chat box: both back to the connected lobby, as after a versus match (owner, 2026-12-29: to change
+// between saves quickly). It goes to the guest as a warp to n_title, so both leave at the start of the same tick, by the game's own EXIT; the
+// session stays, the lobby opens on LOAD GAME and any start from there is a usual one. The next game counts its epochs from a base of its own
+// (g_lobby_base, the same on both: they leave in the same epoch), as a resync does. Nothing is saved.
+struct LobbyBack { bool on = false, back = false; int frames = 0, calls = 0; uint64_t ms = 0; } g_lb;
+bool lobby_back_busy() { return g_lb.on; }
+const char* lobby_back_request() {   // "" when scheduled, else why not
+    if (g_ls_role != 1) return "ONLY PLAYER 1 CAN GO BACK TO THE LOBBY";
+    if (pvp_busy()) return "NOT IN A MATCH (HOLD START TO LEAVE IT)";
+    if (!g_session || !g_ls_active || g_ls_off || g_lb.on || g_wp.have || !rj_in_play() || at<uint32_t>(0x1540058)) return "TO THE LOBBY: NOT NOW";
+    if (g_frames - g_rj_inject_frame < 40) return "TO THE LOBBY: NOT IN A CUTSCENE";
+    if (g_frames - g_sv_poll_frame < 30 || g_sv_host.have) return "TO THE LOBBY: NOT WHILE SAVING";
+    WarpReq w; w.seq = ++g_wp_seq; w.epoch = g_ls_epoch; w.tick = g_ls_T + static_cast<uint32_t>(std::max(guest_delay(), host_delay())) + 3; std::snprintf(w.area, sizeof w.area, "n_title"); w.have = true;
+    g_wp_tx = w; g_wp = w;
+    logf("lobbyback: the host asks for the lobby at epoch %u tick %u", w.epoch, w.tick);
+    return "";
+}
+void lobby_back_exit() {
+    if (unsigned char* v0 = gcl_v0()) { v0[0x1694] &= 0x3F; v0[0x1DD] &= 0xFE; v0[0x9B3] = static_cast<unsigned char>((v0[0x9B3] & ~0x28) | 0x10); }   // the main menu at once, not the intro (pvp_exit_now)
+    at<uint32_t>(0x17B49C4) |= 0x800;
+    reinterpret_cast<void (*)(int)>(g_base + 0x06A7F0)(1);
+}
+void lobby_back_go(const char* why) {   // the tick, on both copies
+    if (g_lb.on || !g_session) return;
+    char ar[16]; current_area(ar);
+    logf("lobbyback: from %s at epoch %u tick %u to the lobby (%s)", ar, g_ls_epoch, g_ls_T, why);
+    g_lb = LobbyBack{}; g_lb.on = true; g_lb.ms = GetTickCount64();
+    lobby_back_exit();
+}
+void lobby_back_tick(uint64_t now) {   // every frame (session_tick)
+    if (!g_lb.on) {   // a guest that missed the host's word: the host is in the lobby and sends no more inputs of this epoch
+        if (g_session && g_ls_role == 2 && g_ls_active && !pvp_busy() && g_hold_since && now - g_hold_since > 1000 && g_peer_status.have && now - g_peer_status.ms < 1000 && g_peer_status.lobby == 3) {
+            g_ls_active = false; g_snd_active = false; lobby_back_go("the host is there already");
+        }
+        return;
+    }
+    if (!g_session) { logf("lobbyback: the session ended on the way"); g_lb.on = false; return; }
+    char area[16]; current_area(area);
+    const bool load = at<uint32_t>(0x1540058) != 0, title = !std::strcmp(area, "n_title") && !load && !at<unsigned char*>(kPlayerWorkRva);
+    g_lb.frames = title ? g_lb.frames + 1 : 0;
+    if (!g_lb.back && (g_lb.frames >= 10 || (title && main_menu_idle()))) {
+        g_lb.back = true;
+        g_lobby_base = (std::max(g_lobby_base, g_ls_epoch) / 1000 + 1) * 1000;
+        logf("lobbyback: on the title after epoch %u tick %u; the lobby is still connected, the next game's epochs count from %u", g_ls_epoch, g_ls_T, g_lobby_base);
+        g_pvp_void_why = 0; g_pvpx.result.clear();   // the last match's line is old
+        lobby_state_back("back to the lobby");
+        g_wp_tx = WarpReq{}; g_wp.have = false;
+        g_lobby_msg.clear();
+    }
+    if (g_lb.back && main_menu_idle()) {
+        p2_state_reset();
+        g_st.ep_ok = false;
+        g_lobby_row = g_ls_role == 1 ? ROW_LOAD : ROW_LOOK; g_lp_panel.open = false;
+        g_lobby_open = g_lobby_suppress = true;
+        logf("lobbyback: the lobby is open after %llu ms%s", static_cast<unsigned long long>(now - g_lb.ms), g_p2 ? " (P2 is still built)" : "");
+        g_lb.on = false; return;
+    }
+    if (!title && !load && at<unsigned char*>(kPlayerWorkRva) && now - g_lb.ms > 5000u * static_cast<unsigned>(g_lb.calls + 1) && g_lb.calls < 5) {   // the EXIT did not take
+        ++g_lb.calls; logf("lobbyback: still in %s: once more (%d)", area, g_lb.calls);
+        g_ls_active = false; g_snd_active = false; lobby_back_exit();
+    }
+}
+// ---- CHAT OVER THE STAFF ROLL ----
+// The game's 2D pictures (chara E0DBBA and the like, 0x12Axxx) are drawn by one layer with the text's own priority, right after the text. The staff
+// roll (area wmovie) fades such a picture over the whole screen a minute in, and the chat was gone under it for the rest of the roll (owner,
+// 2026-12-29). In that area the text layer goes to the end of the list. The game sorts a layer in once, when it is added (0x946D0), so the mod moves it.
+constexpr uint32_t kTextLayer = 0x1541150, kFlatList = 0x17B4CE8;   // list: {int room, count; layer** first}
+constexpr int16_t kTextPri = 0xFA, kTextPriRoll = 0x7F0;
+void text_over_roll() {   // every frame start
+    int16_t& pri = at<int16_t>(kTextLayer + 6);
+    if (pri != kTextPri && pri != kTextPriRoll) return;
+    char area[16]; current_area(area);
+    const int16_t want = g_session && !std::strcmp(area, "wmovie") ? kTextPriRoll : kTextPri;
+    if (pri == want) return;
+    const int n = at<int>(kFlatList + 4); auto** l = at<unsigned char**>(kFlatList + 8); auto* t = g_base + kTextLayer;
+    if (!l || n <= 0 || n > at<int>(kFlatList)) return;
+    int i = 0; while (i < n && l[i] != t) ++i;
+    if (i == n) return;
+    for (; i + 1 < n; ++i) l[i] = l[i + 1];
+    auto before = [&](unsigned char* o) { const int16_t p = *reinterpret_cast<int16_t*>(o + 6); return want == kTextPri ? p < want : p <= want; };   // back: in front of its equals, as it was
+    int k = 0; while (k < n - 1 && before(l[k])) ++k;
+    for (i = n - 1; i > k; --i) l[i] = l[i - 1];
+    l[k] = t; pri = want;
+    logf("chat: the text layer is number %d of %d in %s", k + 1, n, area);
+}
+// ---- A GAME OVER WITHOUT A PLAYER ----
+// Solidus' choke (w51a, after the RAYs) and the rack (w41a) have no player: chara C1BC23 stands for him, no lockstep runs, and each copy plays
+// the scene by itself with its own grip and life. The choke's script (proc 88DABB) takes the grip (block +0xFE), then the life (+0xFA), and at 0
+// starts the game over on that copy alone: P1 died, P2 played on (owner, 2026-12-29). Now each copy tells the other while its game over runs
+// there. The other one's grip and life go to 0, so its own script does the rest; if that does not come in kGovWait frames (its choke was just
+// over), the game's own functions start it. The choice on the screen is sent as well: P1 picks for both (gov_menu_follows).
+constexpr uint32_t kGovMagic = 0x31564F47;   // 'GOV1': both ways, between epochs
+constexpr uint32_t kGovWait = 120;
+struct GovPacket { uint32_t magic, seq; uint8_t over, choice, pad_[2]; char area[16]; };   // choice: 0 none, 1 CONTINUE, 2 EXIT
+struct Gov {
+    uint32_t seq = 0, rx_seq = 0; uint64_t rx_ms = 0, over_ms = 0, choice_ms = 0, own_ms = 0; uint8_t choice = 0, own = 0; char area[16] = {};
+    unsigned char* rack = nullptr; uint64_t rack_frame = 0; bool kill = false; uint32_t waited = 0;
+} g_gov;
+bool gov_on() { return g_session && g_ls_role && !g_ls_active && !g_pvp.on && !at<unsigned char*>(kPlayerWorkRva); }
+void gov_rack(unsigned char* a) {   // before the stand-in's update, which writes its life to the block
+    g_gov.rack = a; g_gov.rack_frame = g_frames;
+    if (!g_gov.kill || !gov_on()) return;
+    *reinterpret_cast<int16_t*>(a + 0x278) = 0;
+    at<int32_t>(0x16E9950) = 0; at<int32_t>(0x16E9954) = 0;   // life still to be added or taken
+    if (auto* blk = state_block()) *reinterpret_cast<int16_t*>(blk + 0xFE) = 0;
+}
+bool gov_take(const char* data, int n) {
+    if (n != static_cast<int>(sizeof(GovPacket))) return false;
+    GovPacket p; std::memcpy(&p, data, sizeof p);
+    if (p.magic != kGovMagic) return false;
+    peer_alive();
+    if (!g_session || g_ls_active) return true;
+    const uint64_t now = GetTickCount64();
+    if (p.seq <= g_gov.rx_seq && now - g_gov.rx_ms < 3000) return true;   // late (after a pause the other game may count from 1 again)
+    g_gov.rx_seq = p.seq; g_gov.rx_ms = now; p.area[15] = 0;
+    if (p.over) { g_gov.over_ms = now; std::memcpy(g_gov.area, p.area, 16); }
+    if (p.choice == 1 || p.choice == 2) { g_gov.choice = p.choice; g_gov.choice_ms = now; }
+    return true;
+}
+bool gov_menu_follows() {   // guest, between epochs
+    return g_ls_role == 2 && gov_on() && gameover_running() && g_gov.over_ms && GetTickCount64() - g_gov.over_ms < 500;
+}
+void gov_chosen(int choice) {   // hooked_goexit, before the game's own
+    if (!g_session || pvp_busy() || g_lb.on || !gameover_running()) return;
+    if (choice) g_session_played = true;   // the title ends the session, also when no epoch ran in it (a save right before the choke)
+    if (g_ls_active) return;   // in lockstep both copies choose in the same tick
+    g_gov.own = choice ? 2 : 1; g_gov.own_ms = GetTickCount64(); g_gov.over_ms = g_gov.choice_ms = 0; g_gov.kill = false;
+}
+void gov_tick(uint64_t now) {   // every frame start
+    Gov& g = g_gov;
+    if (!g_session) { if (g.seq || g.rx_seq) g = Gov{}; return; }
+    if (!gov_on()) { g.kill = false; g.over_ms = g.choice_ms = 0; return; }
+    const bool over = gameover_running(), load = at<uint32_t>(0x1540058) != 0, told = g.own && now - g.own_ms < 1500;
+    char area[16]; current_area(area); area[15] = 0;
+    if ((over && !load) || told) {
+        GovPacket p{kGovMagic, ++g.seq, static_cast<uint8_t>(over && !load && !told), static_cast<uint8_t>(told ? g.own : 0), {}, {}};
+        std::memcpy(p.area, area, 16); net_tx(reinterpret_cast<const char*>(&p), sizeof p);
+    }
+    const bool rack = g.rack && g_frames - g.rack_frame < 30;
+    if (!over && !load && !told && !g.kill && rack && g.over_ms && now - g.over_ms < 500 && !std::strcmp(area, g.area)) {
+        g.kill = true; g.waited = 0;
+        logf("gameover: the other player died in %s: this copy's life goes to 0 too", area);
+    }
+    if (g.kill) {
+        if (over || load || std::strcmp(area, g.area)) { if (over) logf("gameover: runs here as well after %u frames", g.waited); g.kill = false; }
+        else if (++g.waited == kGovWait) {
+            logf("gameover: the scene's script did not start it: started directly");
+            g_gameover_hook.call<void>(nullptr);
+            reinterpret_cast<void (*)()>(g_base + 0x06A720)();
+        } else if (g.waited > kGovWait + 60) g.kill = false;
+    }
+    if (g.choice_ms && now - g.choice_ms < 5000 && over && !load && !told) {
+        const int c = g.choice == 2;
+        logf("gameover: the other player chose %s", c ? "EXIT" : "CONTINUE");
+        g.choice_ms = 0;
+        reinterpret_cast<void (*)(int)>(g_base + 0x06A7F0)(c);
+    }
+}
+bool gov_test_die() {   // bridge gov.die
+    if (!gov_on() || gameover_running() || !g_gov.rack || g_frames - g_gov.rack_frame > 30) return false;
+    current_area(g_gov.area); g_gov.kill = true; g_gov.waited = 0; logf("test: gov.die"); return true;
+}
 // Start of every frame (hooked_frame, before the hold point; held frames too).
+// Out of a session, every frame: the hold to the title. The way out is the game's own EXIT (0x6A7F0(1), as from the game over screen), taken
+// when a rejoin could be (no load, cutscene, codec, menu or save, P2 gone); a moment that does not come within 3 s is told instead.
+void totitle_tick(uint64_t now) {
+    if (g_session || main_menu_idle()) { g_after_session = false; g_totitle_until = 0; if (g_session) return; }
+    if (leave_tick(now)) {
+        g_leave = LeaveHold{}; g_leave_need = 3;
+        g_totitle_until = now + 3000;
+        logf("session: to the title asked for (after a session)");
+    }
+    if (!g_totitle_until) return;
+    const char* why = "";
+    if (rejoin_safe(false, &why) && !at<uint32_t>(0x1540058)) {
+        g_totitle_until = 0; g_after_session = false;
+        char ar[16]; current_area(ar);
+        logf("session: this copy goes to the title from %s", ar);
+        if (unsigned char* v0 = gcl_v0()) { v0[0x1694] &= 0x3F; v0[0x1DD] &= 0xFE; v0[0x9B3] = static_cast<unsigned char>((v0[0x9B3] & ~0x28) | 0x10); }   // the main menu at once, not the intro (pvp_exit_now)
+        reinterpret_cast<void (*)(int)>(g_base + 0x06A7F0)(1);
+    } else if (now >= g_totitle_until) {
+        g_totitle_until = 0;
+        static char b[80]; std::snprintf(b, sizeof b, "TITLE SCREEN: NOT NOW (%s)", why && *why ? why : "LOADING");
+        toast(b); logf("session: not to the title now: %s", why ? why : "");
+    }
+}
 void session_tick() {
     uint64_t now = GetTickCount64();
     upnp_tick();   // the host's router port (UPnP worker), the exit, its log lines
@@ -38425,12 +40476,16 @@ void session_tick() {
         if (w == SE_CRASH && g_sock != INVALID_SOCKET) { closesocket(g_sock); g_sock = INVALID_SOCKET; logf("test: socket closed (as if this game had crashed)"); }
     }
     session_quit_check();
+    lobby_back_tick(now);    // "/LOBBY"
+    gov_tick(now);           // a game over in a scene without a player
+    text_over_roll();        // chat in the credits
     pvp_session_tick(now);   // versus: leaving the arena, back to the connected lobby, the settings
     opt_agree_tick();   // optagree (guest): the host's state block +8 bit 0x8000, at frame start
     rejoin_tick(now);   // after the pending end (a just-ended session is armed already), in and out of a session
     now = GetTickCount64();   // a session the rejoin began just now set g_peer_last_rx from a later clock read: the checks below must not see it in the future
     notice_update(now);
     exit_solo_frame();   // after rejoin_tick, which may begin a session
+    totitle_tick(now);
     if (!g_session) return;
     if (skip_wait_pressed(now)) {
         logf("session: F8 on the wait notice (%s, held %llu ms, epoch %u tick %u): ending the session now", g_notice_reason ? g_notice_reason : "-",
@@ -38454,7 +40509,13 @@ void session_tick() {
         if ((g_lobby_state == 0 || g_lobby_state == 4) && now - ping_last >= 1000) { ping_last = now; lobby_send(LP_PING); }   // the round trip keeps updating in game (PONG: lobby_handle); lobby_pump pings on the title
     }
     if (!(g_lobby_state == 0 || g_lobby_state == 4)) { g_peer_progress_ms = now; return; }   // the title has its own rules; progress counts from the start
-    if (g_session_played && !pvp_busy() && main_menu_idle()) { session_end(SE_TITLE, true); return; }
+    // back on the title: the menu, or two seconds of the screens before it (EXIT ends at PRESS BUTTON, and the session went on until someone pressed
+    // it: owner, 2026-12-29). Two seconds, for the other copy to be there as well before the BYE.
+    static uint64_t title_ms = 0;
+    char title_area[16]; current_area(title_area);
+    if (!g_session_played || pvp_busy() || g_lb.on || std::strcmp(title_area, "n_title") || at<uint32_t>(0x1540058) || at<unsigned char*>(kPlayerWorkRva)) title_ms = 0;
+    else if (!title_ms) title_ms = now;
+    if ((title_ms && now - title_ms >= 2000) || (g_session_played && !pvp_busy() && !g_lb.on && main_menu_idle())) { title_ms = 0; session_end(SE_TITLE, true); return; }
     if (g_ls_dead && !g_ls_off) { session_end(SE_NOSIGNAL, true); return; }   // "hold 0": an in-pass wait gave up (ls_pads) on this copy only; the copies no longer agree, so end the session (its BYE ends the peer). ls_refuse's co-op pause (g_ls_off) is not an end
     if (now > g_peer_last_rx && now - g_peer_last_rx >= static_cast<uint64_t>(g_to_silence)) { session_end(SE_NOSIGNAL, true); return; }   // unsigned: a stamp later than now is no silence
     if (session_stuck_ms(now) >= static_cast<uint64_t>(g_to_stuck)) { session_end(SE_NOPROGRESS, true); return; }
@@ -38484,7 +40545,7 @@ void session_state(Value& v) {
     v.set("byeTx", static_cast<double>(g_bye_tx)); v.set("byeRx", static_cast<double>(g_bye_rx)); v.set("staleRx", static_cast<double>(g_session_stale_rx));
     { const char* mn = menu_notice_text(); v.set("menuNotice", std::string(mn ? mn : "")); }
     v.set("endMsg", now < g_end_until ? g_end_msg : std::string());
-    v.set("leaveHoldMs", static_cast<double>(g_leave.ms)); v.set("leaveLatch", g_leave_latch); v.set("openVote", static_cast<double>(g_skv_solo.btn)); v.set("exitAlone", g_exit_solo.on);
+    v.set("leaveHoldMs", static_cast<double>(g_leave.ms)); v.set("titleHold", totitle_possible()); { const char* lh = leave_hint(); v.set("leaveHint", std::string(lh ? lh : "")); } v.set("leaveLatch", g_leave_latch); v.set("openVote", static_cast<double>(g_skv_solo.btn)); v.set("exitAlone", g_exit_solo.on);
     v.set("noSave", g_nosave); v.set("p2RemovePending", g_p2_remove_pending); v.set("sockConnected", g_sock_connected); v.set("sockOpen", g_sock != INVALID_SOCKET);
     v.set("stallLeftMs", static_cast<double>(g_stall_until > now ? g_stall_until - now : 0)); v.set("stallFrames", static_cast<double>(g_stall_frames));
     Value to = Value::object();
@@ -38616,6 +40677,16 @@ void haze_keep(uint32_t rva) {
     }
     if (g_ls_active && rva == 0x5A2D40) { h.on = true; h.v = at<uint32_t>(0x85278C); h.ep = g_ls_epoch; h.T = g_ls_T; }
 }
+// Rings on the water: 0x300A50 (the ripple texture; made at 0x3015D0 when a bubble 0x2D7CD0 or a splash meets the surface) and 0x3299B0
+// (the spray 0x32A060). Drawing only, and each PC gets them from its own bubbles, some ticks apart: "OUT OF SYNC" stood over the game in
+// Emma's room though every other part agreed (owner, 2026-12-28). Neither is compared or counted. A node on its last tick (0x0A8800) is
+// known by its die +0x20: 0x301050 the texture's, 0x2DBF30 the spray's (three more effects share it: for all of them only that tick).
+bool ripple_node(const unsigned char* a, uint32_t rva) {
+    if (rva == 0x300A50 || rva == 0x3299B0) return true;
+    if (rva != 0x0A8800) return false;
+    auto* die = *reinterpret_cast<unsigned char* const*>(a + 0x20);
+    return die == g_base + 0x301050 || die == g_base + 0x2DBF30;
+}
 void r2_mid(SafetyHookContext& ctx) {
     auto* a = reinterpret_cast<unsigned char*>(ctx.rcx);
     uint64_t raw = 0, nxt = 0;
@@ -38642,7 +40713,7 @@ void r2_mid(SafetyHookContext& ctx) {
     }
     g_r2_run_end = nxt == 0;   // rbx = [rcx]: the loop leaves L after this node
     uint32_t k = g_r2_run_n;
-    bool clock = (L == 0 && rva == 0x084C30) || (L == 11 && rva == 0x084C90);   // left out of the fingerprint: not counted
+    bool clock = (L == 0 && rva == 0x084C30) || (L == 11 && rva == 0x084C90) || (raw && ripple_node(a, rva));   // left out of the fingerprint: not counted
     if (raw && !clock) ++g_r2_run_n;
     // after the probe's charge to the previous actor, before this node's update (call rax, 0xA8E45)
     uint32_t base = 0;   // the shared value the reseeds derive from (rng2early: the host's tick-0 value in ticks 0..kRng2Tick)
@@ -38725,6 +40796,24 @@ uint32_t olga_seed_in(unsigned char* w, bool* seeded) {
     at<uint32_t>(0x98AE08) = x;
     *seeded = true;
     return saved;
+}
+// P1 before tick 0 (see P1PreSeed)
+uint32_t g_p1_seed_n = 0;   // P1's updates outside lockstep since its constructor
+uint32_t p1_seed_in(bool ctor, bool* seeded) {
+    const uint32_t saved = at<uint32_t>(0x98AE08);
+    if (g_ls_active) return saved;
+    if (ctor) g_p1_seed_n = 0; else ++g_p1_seed_n;
+    if (!g_olga_seed || !g_session || !g_ls_role) return saved;
+    at<uint32_t>(0x98AE08) = r2_mix(g_session_nonce ^ ((g_ls_epoch + 1) * 0x85EBCA6Bu) ^ ((g_p1_seed_n + 1) * 0x27D4EB2Fu) ^ 0x51EB80A5u);
+    *seeded = true;
+    return saved;
+}
+void p1_pose_log(unsigned char* w) {   // both logs show the same line when P1 starts an area alike
+    static uint32_t ep = ~0u;
+    if (!g_ls_active || g_ls_T < 10 || ep == g_ls_epoch) return;
+    ep = g_ls_epoch;
+    auto* m = *reinterpret_cast<unsigned char**>(w + 0x290);
+    logf("p1seed: epoch %u tick %u: %u updates before tick 0, the right hand's matrix %08X", g_ls_epoch, g_ls_T, g_p1_seed_n, m ? fnv(m + 0xA10, 0x40) : 0u);
 }
 // Olga's work size: her ctor 0x1FAD80 asks the allocator 0xA89E0 for 0x1560 bytes (0x1FAD9B, VERIFIED);
 // nothing past it is hers, so the diagnostics never read beyond it
@@ -39023,7 +41112,7 @@ void ls_post_tick() {
             Life& le = life_seen(p, lvl, u);   // every node, so one whose update is 0 for a while keeps its record
             if (!olga && upd == reinterpret_cast<uint64_t>(g_base + 0x1FAC70)) olga = p;
             if (u == 0x081CB0) { if (!le.vlog) { le.vlog = true; void voice_child_seen(unsigned char*); voice_child_seen(p); } }   // voicefmt: each voice child once
-            bool clock = (lvl == 0 && u == 0x084C30) || (lvl == 11 && u == 0x084C90);
+            bool clock = (lvl == 0 && u == 0x084C30) || (lvl == 11 && u == 0x084C90) || (upd && ripple_node(p, u));
             fam = upd && !clock ? fp_family(u, p) : FAM_NONE;   // the side hash this node's bytes also go to (after life_seen: rva0 is set)
             if (upd && !clock) {
                 mix(&lvl, 4); mix(&u, 4);
@@ -39056,7 +41145,7 @@ void ls_post_tick() {
                     if (bt == BN_HARRIER) g_hr_seen = p;   // hrdiag
                     if (const unsigned char* q = boss_pos(bt, p)) mixb(q, 12);
                     auto it = g_boss_tgt.find(p);
-                    uint8_t o = it == g_boss_tgt.end() ? 0 : it->second.who;
+                    uint8_t o = it == g_boss_tgt.end() ? 0 : static_cast<uint8_t>(it->second.who | it->second.far_ << 2 | it->second.atk << 3 | it->second.due << 4);   // (the last two: the RAYs' turns)
                     mixb(&o, 1);
                 } else if (g_boss_near && boss_sub_type(u)) {
                     auto it = g_boss_sub.find(p);
@@ -39113,6 +41202,20 @@ void ls_post_tick() {
     if (g_p2) { player_fp(g_p2, *reinterpret_cast<unsigned char(*)[16]>(p2b)); if (g_revive) revive_fp(1, g_p2, p2b + 16); }
     parts.p1 = at<unsigned char*>(kPlayerWorkRva) ? fnv(p1b, pbn) : 0;
     parts.p2 = g_p2 ? fnv(p2b, pbn) : 0;
+    static_assert(sizeof p1b <= sizeof parts.pb[0]);
+    std::memset(parts.pb, 0, sizeof parts.pb); std::memcpy(parts.pb[0], p1b, sizeof p1b); std::memcpy(parts.pb[1], p2b, sizeof p2b);
+    {
+        uint32_t* q = parts.bl; std::memset(q, 0, sizeof parts.bl);
+        auto rd = [](const unsigned char* p) { uint32_t v = 0; if (p) std::memcpy(&v, p, 4); return v; };
+        const unsigned char* sh = g_base + 0x16E8D60;   // the sword's bullet shield: flags, rooms, place
+        q[0] = rd(sh + 8); q[1] = rd(sh + 0xC); q[2] = rd(sh + 0x60); q[3] = rd(sh + 0x64); q[4] = rd(sh + 0x68);
+        for (int k = 0; k < 4; ++k) q[5 + k] = at<uint32_t>(0x17B4930 + 4 * k);
+        q[9] = at<uint32_t>(0x17B4940);
+        if (g_p2) { q[10] = rd(g_p2 + 0xC60) - static_cast<uint32_t>(reinterpret_cast<uint64_t>(g_base)); q[11] = rd(g_p2 + 0xB94); q[12] = rd(g_p2 + 0x120); q[13] = rd(g_p2 + 0x13DC); }
+        q[14] = rd(p2_saved_global(0x1552098)); q[15] = rd(p2_saved_global(0x17DF6E8)) - static_cast<uint32_t>(reinterpret_cast<uint64_t>(g_base));
+        if (g_bl_story) { q[16] = rd(g_bl_p2 + 0x0C + 0x0C); q[17] = rd(g_bl_p2 + 0x0C + 0x10); q[18] = rd(g_bl_p2 + 0x0C + 0x18); }
+        q[19] = at<uint32_t>(0x17DBC78);
+    }
     for (int k = 0; k < 2; ++k) {   // diagnostic (not hashed): the stick magnitude +0x514 and the motion words +0x648 / +0x64C (walk / run, see analogmode)
         const unsigned char* w = k == 0 ? at<unsigned char*>(kPlayerWorkRva) : g_p2;
         for (int j = 0; j < 3; ++j) parts.pw[k][j] = w ? *reinterpret_cast<const uint32_t*>(w + (j == 0 ? 0x514 : j == 1 ? 0x648 : 0x64C)) : 0;
@@ -39268,7 +41371,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("idle", main_menu_idle()); v.set("open", g_lobby_open); v.set("suppress", g_lobby_suppress);
         v.set("state", static_cast<double>(g_lobby_state)); v.set("row", static_cast<double>(g_lobby_row)); v.set("mode", static_cast<double>(g_lobby_mode));
         mp_state(v);
-        v.set("name", g_my_name); v.set("nameEdit", g_name_edit); v.set("ipEdit", g_ip_edit); v.set("p1name", g_name[0]); v.set("p2name", g_name[1]);
+        v.set("name", g_my_name); v.set("nameEdit", g_name_edit); v.set("sayEdit", g_lc_edit); v.set("sayDraft", g_lc_draft); v.set("ipEdit", g_ip_edit); v.set("p1name", g_name[0]); v.set("p2name", g_name[1]);
         v.set("ip", g_lobby_ip); v.set("port", g_lobby_port); v.set("msg", g_lobby_msg); v.set("p2look", g_p2_random && g_lobby_state != 3 && g_lobby_state != 4 ? std::string("random") : g_p2_model_label); v.set("p2lookNow", g_p2_model_label);
         v.set("p2lookPending", g_look_pending >= 0 ? std::string(kLooks[g_look_pending].label) : std::string()); v.set("p2lookPendingSet", g_look_pending >= 0);
         v.set("p2lookEpoch", std::string(p2_tag_label(g_ls_p2tag))); v.set("p2lookEpochTag", static_cast<double>(g_ls_p2tag)); v.set("pingMs", static_cast<double>(rtt_pct(50))); v.set("ping90", static_cast<double>(rtt_pct(90))); v.set("delay", static_cast<double>(g_ls_delay)); v.set("hostDelay", static_cast<double>(host_delay())); v.set("session", g_session);
@@ -40137,6 +42240,7 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("bossnear", bossnear_value());   // bossnear: per boss counters, both lives, Olga's target record while she lives
         v.set("claymore", claymore_value());
         v.set("itemdrop", itemdrop_value());   // itemdrop: drops queued / made / refused, pickups marked with their dropper   // claymorep2: the other player's claymore contacts
+        v.set("p2fire", p2fire_value());       // p2fire: P2's burn; also P2's ledge setups and fatal falls
         v.set("panel", panel_value());         // p2panel: floor panels started by P2, P2's falls
         v.set("irbeam", irbeam_value());       // irbeamp2: P2's IR beam trips; screens: irbeamscreens (this copy)
         v.set("fx", fx_value());               // fxscreens: view-0-only effects folded into the guest's P2 draw (this copy)
@@ -40258,7 +42362,10 @@ void register_ls_methods(coopbridge::Server& s) {
     // takes him (the same call on both copies). file 0: the players' own poses. {}: only says how it stands. Every rule but the button's counts.
     s.Register("handshake.state", [](const Value&) { return hs_value(); });
     s.Register("doug.state", [](const Value&) { return doug_value(); });
+    s.Register("update.state", [](const Value& p) { return upd_value(p); });
+    s.Register("doug.face", [](const Value& p) { return doug_face_set(p); });   // test
     s.Register("doug.place", [](const Value& p) { return doug_place(p); });   // test
+    s.Register("doug.trace", [](const Value& p) { extern bool g_ears_trace; g_ears_trace = !g_ears_trace; return Value(g_ears_trace); });   // test: the sounds of the wearer's motions
     s.Register("pvp.cqc", [](const Value& p) {
         const std::string what = p.get("what").asString("");
         if (what.empty()) return cqc_value();
@@ -40347,6 +42454,9 @@ void register_ls_methods(coopbridge::Server& s) {
         if (auto* sb = state_block()) { v.set("svCount", static_cast<double>(*reinterpret_cast<uint16_t*>(sb + 0x136))); char b[16]; std::snprintf(b, sizeof b, "%X", *reinterpret_cast<uint32_t*>(sb + 0x13C)); v.set("svStamp", b); }
         return v;
     });
+    s.Register("gov.die", [](const Value&) {   // test: this copy's stand-in in the choke / rack loses his life (as if his player had given up)
+        Value v = Value::object(); v.set("ok", gov_test_die()); return v;
+    });
     s.Register("ls.block", [](const Value& p) {   // {ms}: the game thread sleeps once for ms inside the next pass, sending nothing (a local stall; 0..10000)
         g_block_ms = static_cast<int>(std::clamp(p.get("ms").asNumber(0), 0.0, 10000.0));
         logf("test: ls.block %d ms armed (the next pass)", g_block_ms);
@@ -40377,6 +42487,15 @@ void register_ls_methods(coopbridge::Server& s) {
     });
     // Chat (see "chat"). chat.send {text} or {preset 0..3}: this player sends as if typed / quick
     // chat (sessions only). chat.state: read-only.
+    s.Register("diag.flare", [](const Value&) {   // the sun's flare and the menus' bar on this copy (reads only)
+        Value v = Value::object();
+        v.set("draws", static_cast<double>(g_flare_draws)); v.set("on", static_cast<double>(g_flare_on)); v.set("p1", g_flare_shown[0]); v.set("p2", g_flare_shown[1]);
+        v.set("p1Light", static_cast<double>(g_flare_vis[0])); v.set("p2Light", static_cast<double>(g_flare_vis[1]));
+        v.set("barOwn", static_cast<double>(g_menubar_own_n)); v.set("barOther", static_cast<double>(g_menubar_other_n)); v.set("barState", static_cast<double>(at<int32_t>(0x16E9B10)));
+        v.set("pause", static_cast<double>(at<uint32_t>(0x17DBC7C)));
+        return v;
+    });
+    s.Register("ls.awaytest", [](const Value& p) { g_away_test = int(p.get("on").asNumber(0)); return Value::object(); });   // test: as if this copy's window were not in front
     s.Register("chat.send", [](const Value& p) {
         int preset = p.get("preset").isNull() ? -1 : static_cast<int>(p.get("preset").asNumber(-1));
         Value v = Value::object();
@@ -40388,6 +42507,13 @@ void register_ls_methods(coopbridge::Server& s) {
         v.set("sent", ok); v.set("text", t); v.set("seq", static_cast<double>(g_chat_tx_seq));
         if (!ok) v.set("why", std::string(!g_session ? "no session" : t.empty() ? "empty text" : "no socket / role"));
         return v;
+    });
+    if (!kStableBuild) s.Register("solfire.test", [](const Value& p) {   // {tick, who}: the same call to both copies, for a tick to come
+        g_sf_test_who = static_cast<int>(p.get("who").asNumber(2)); g_sf_test = static_cast<uint32_t>(p.get("tick").asNumber(0));
+        Value v = Value::object(); v.set("tick", static_cast<double>(g_ls_T)); return v;
+    });
+    s.Register("session.lobby", [](const Value&) {   // the host's "/LOBBY"
+        const char* why = lobby_back_request(); Value v = Value::object(); v.set("ok", !*why); v.set("why", std::string(why)); v.set("tick", static_cast<double>(g_wp.tick)); return v;
     });
     qa_register(s);
 #ifdef MGS2COOP_STUDIO
@@ -40861,7 +42987,8 @@ void hooked_frame() {
     pvp_frame();   // VERSUS: after session_tick, which takes the title's return in a session
     last_slot_guard();   // a copy that did not write the save the game thinks it made (guest, savedry)
     if (g_bginput) {   // same-PC testing: menus and movies also check [[0x13D5280]+0x94C] (window active)
-        if (auto* app = at<unsigned char*>(0x13D5280)) app[0x94C] = 1;
+        extern int g_away_test;
+        if (auto* app = at<unsigned char*>(0x13D5280)) app[0x94C] = g_away_test == 2 ? 0 : 1;
     }
     if (!g_ls_role) pad_gate_sync();   // no session: the game's own window gate (see padgate)
     if (g_ls_role) {
@@ -40967,6 +43094,7 @@ void hooked_frame() {
     bool second = now - g_last_ms >= 1000;
     if (second) { g_last_ms = now; lat_minute(); hitch_minute(now); proton_watch(now); }
     sample(second);
+    cdc_at_movies();
 }
 
 bool code_matches(uint32_t rva, const unsigned char* bytes, size_t n) {
@@ -41219,6 +43347,10 @@ DWORD WINAPI worker(LPVOID) {
     g_prev_crash_filter = SetUnhandledExceptionFilter(&crash_filter);
     logf("build: %s (id %06X)", kBuildName, lobby_build());
     { void hs_start(); hs_start(); }   // the handshake's motion, read by a thread
+    {
+        static const unsigned char hdb[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x70};
+        logf("title: picture hook (0x017F90) %s", hook(g_hdreg_hook, 0x017F90, hdb, sizeof hdb, &hooked_hdreg));
+    }
     { void doug_install(); doug_install(); }
     logf("fault log: on (faults are written here with their module+offset and the stack)");
     if (HANDLE hw = CreateThread(nullptr, 0, hang_watch, nullptr, 0, nullptr)) { CloseHandle(hw); logf("hang log: on (a frame that takes over %llu ms writes where the game thread is)", static_cast<unsigned long long>(g_hang_ms)); }
@@ -41243,7 +43375,7 @@ DWORD WINAPI worker(LPVOID) {
     register_methods(server);
     register_net_methods(server);
     register_ls_methods(server);
-    upnp_register(server);
+    upnp_register(server); inv_register(server);
     net_load_config(dir);
     { void lobby_prefs_load(const std::wstring&); lobby_prefs_load(dir); }
     proton_init();   // diagnostic: Wine / Proton and the media converter's placeholder-audio marker (see "proton")
@@ -41395,6 +43527,9 @@ DWORD WINAPI worker(LPVOID) {
         }
         static const unsigned char stgcam[] = {0x48, 0x8B, 0x04, 0xC1, 0x8B, 0x8B, 0x04, 0x01, 0x00, 0x00};   // mov rax,[rcx+rax*8]; mov ecx,[rbx+0x104]
         bool okc = std::memcmp(g_base + 0x71597C, stgcam, sizeof stgcam) == 0 && (g_stgcam_mid = safetyhook::create_mid(g_base + 0x71597C, stgcam_mid));
+        static const unsigned char kick[] = {0xF3, 0x0F, 0x10, 0x05, 0xD0, 0xF0, 0x16, 0x01, 0x48, 0x8B, 0xBC, 0x24, 0xB0, 0x00, 0x00, 0x00};
+        if (std::memcmp(g_base + 0x57AAC8, kick, sizeof kick) == 0) g_kick_mid = safetyhook::create_mid(g_base + 0x57AAD0, kick_mid);
+        if (!g_kick_mid) logf("camera: the PSG1 kick's hook is not installed (bytes differ)");
         static const unsigned char stgp1[] = {0x4D, 0x8B, 0x86, 0xA0, 0x00, 0x00, 0x00}, stgp2[] = {0x41, 0x0F, 0xB6, 0x86, 0x40, 0x01, 0x00, 0x00};
         bool okp = std::memcmp(g_base + 0x715394, stgp1, sizeof stgp1) == 0 && std::memcmp(g_base + 0x715569, stgp2, sizeof stgp2) == 0;
         if (okp) { g_stgpad_mid[0] = safetyhook::create_mid(g_base + 0x715394, stgpad_mid); g_stgpad_mid[1] = safetyhook::create_mid(g_base + 0x715569, stgpad_mid); }
@@ -41443,6 +43578,7 @@ DWORD WINAPI worker(LPVOID) {
         need(call_ok(0x4EBD75, 0xE8, 0x80E60) && call_ok(0x4EBDBD, 0xE8, 0x80E90), "80E60/80E90 calls");
         need(bytes_ok(0x4EBE89, idx_load) && call_ok(0x4EBE99, 0xE9, 0x80BB0), "4EBE99");
         need(bytes_ok(0x4EAD30, idx_load) && bytes_ok(0x4EBD96, idx_load) && bytes_ok(0x4EBDD6, idx_load), "shl index loads");
+        need(bytes_ok(0x4EB36E, {0x81, 0x48, 0x58, 0x00, 0x10, 0x00, 0x00, 0xBA, 0x01, 0x50, 0x00, 0x01}) && bytes_ok(0x4EAD45, {0xD3, 0xE0, 0x09, 0x42, 0x58}), "model hide bits");
         need(bytes_ok(0x4EAD9E, {0x48, 0x63, 0x8F, 0xA0, 0x05, 0x00, 0x00}), "4EAD9E");
         for (uint32_t rva : kNikRoomCalls)
             need(call_ok(rva, 0xE8, 0x71B50) || call_ok(rva, 0xE8, 0x71BD0) || call_ok(rva, 0xE8, 0x71C40) || call_ok(rva, 0xE8, 0x71C10), "room set call");
@@ -41468,6 +43604,8 @@ DWORD WINAPI worker(LPVOID) {
             static constexpr auto skips = nik_skip_fns(std::make_index_sequence<sizeof kNikRoomCalls / sizeof kNikRoomCalls[0]>{});
             for (size_t i = 0; i < skips.size(); ++i) mk(g_nik_skip_mid[i], kNikRoomCalls[i], skips[i]);
             mk(g_nik_tail_mid, 0x4EBC17, nik_tail_mid);
+            mk(g_nik_born_mid, 0x4EB375, nik_born_mid);
+            mk(g_nik_end_mid, 0x4EAD47, nik_end_mid);
             mk(g_nik_input_mid[0], 0x4EBEB2, nik_action_mid);
             mk(g_nik_input_mid[1], 0x4EBEC8, nik_action_mid);
             mk(g_nik_input_mid[2], 0x4EBF84, nik_wheel_mid);
@@ -41564,6 +43702,12 @@ DWORD WINAPI worker(LPVOID) {
     {   // VERSUS: the opponent's life bar (see "VERSUS: the HUD"); without it his bar shows his life. Display only: no sim hook bit
         static const unsigned char gd_bytes[] = {0x89, 0x54, 0x24, 0x10, 0x55, 0x56, 0x41, 0x54, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x58};   // 0x577790: mov [rsp+10h],edx; push rbp/rsi/r12/r14; sub rsp,58h
         logf("pvp: life bar draw hook (0x577790) %s", hook(g_gaugedraw_hook, 0x577790, gd_bytes, sizeof gd_bytes, &hooked_gaugedraw));
+    }
+    {   // the menus' life bar (display only)
+        static const unsigned char hb_bytes[] = {0x40, 0x53, 0x55, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x15};   // 0x576730: push rbx/rbp/rdi/r14; sub rsp,28h; mov edx,[0x1540050]
+        logf("menubar: life bars' update hook (0x576730) %s", hook(g_hudbars_hook, 0x576730, hb_bytes, sizeof hb_bytes, &hooked_hudbars));
+        static const unsigned char rk_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9};
+        logf("rack: life bar's name (update hook 0x573D60) %s", hook(g_rack_hook, 0x573D60, rk_bytes, sizeof rk_bytes, &hooked_rack));
     }
     logf("camera: UI manager hook (0x126E00) %s", hook(g_uimgr_hook, 0x126E00, ui_bytes, sizeof ui_bytes, &hooked_uimgr));
     {
@@ -41735,6 +43879,10 @@ DWORD WINAPI worker(LPVOID) {
             if (std::memcmp(g_base + 0x4AFE47, aim_bytes, sizeof aim_bytes) == 0) g_pvp_aim_hook = safetyhook::create_mid(g_base + 0x4AFE47, pvp_aim_mid);
             logf("pvp: aim mid hook (0x4AFE47) %s", g_pvp_aim_hook ? "ok" : "failed");
             static const unsigned char bl_send[] = {0x48, 0x83, 0xEC, 0x78, 0x48, 0x8B, 0x05}, bl_recv[] = {0x44, 0x8B, 0x01, 0x41, 0x83, 0xF8, 0x01, 0x75, 0x09};
+            static const unsigned char bl_sh[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81, 0xEC, 0xB0, 0x00, 0x00, 0x00};
+            static const unsigned char bcam[] = {0x48, 0x89, 0x6C, 0x24, 0x20, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0x05};
+            logf("bosscam: boss camera hook (0x5684E0) %s", hook(g_bosscam_hook, 0x5684E0, bcam, sizeof bcam, &hooked_bosscam));
+            logf("sword: bullet shield hook (0x519B60) %s", hook(g_bl_shield_hook, 0x519B60, bl_sh, sizeof bl_sh, &hooked_bl_shield));
             logf("pvp: blade message hook (0x535B50) %s", hook(g_bl_send_hook, 0x535B50, bl_send, sizeof bl_send, &hooked_bl_send));
             if (std::memcmp(g_base + 0x4C2B56, bl_recv, sizeof bl_recv) == 0) g_bl_recv_mid = safetyhook::create_mid(g_base + 0x4C2B56, bl_recv_mid);
             logf("pvp: blade owner mid hook (0x4C2B56) %s", g_bl_recv_mid ? "ok" : "failed");
@@ -41877,6 +44025,8 @@ DWORD WINAPI worker(LPVOID) {
         const char* a = okc ? hook(g_cdcface_hook, 0x1D8B10, cf_b, sizeof cf_b, &hooked_codec_face) : no;
         const char* b = okc ? hook(g_cdchead_hook, 0x1E9410, ch_b, sizeof ch_b, &hooked_codec_head) : no;
         const char* c = okc ? hook(g_cdchair_hook, 0x1D9A70, cr_b, sizeof cr_b, &hooked_codec_hair) : no;
+        static const unsigned char hs_b[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50};
+        logf("p1codec: hair set-up (0xC41E0) %s", okc ? hook(g_hairset_hook, 0x0C41E0, hs_b, sizeof hs_b, &hooked_hair_setup) : no);
         logf("p1codec: face (0x1D8B10) %s, head (0x1E9410) %s, hair (0x1D9A70) %s; p1codec %d%s", a, b, c, g_p1_codec, cdc_hooked() ? "" : " (needs all three: off)");
         static const unsigned char cu_b[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA1, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00};
         const char* u = okc ? hook(g_cdcupd_hook, 0x1D71D0, cu_b, sizeof cu_b, &hooked_codec_update) : no;
@@ -41904,6 +44054,22 @@ DWORD WINAPI worker(LPVOID) {
     {   // divemask: the attach actor's update, for the mask's size and place on each look (a picture only: without the hook it sits as on Raiden)
         static const unsigned char au_b[] = {0x4C, 0x8B, 0xC9, 0x48, 0x8B, 0x49, 0x70, 0x48, 0x85, 0xC9, 0x74, 0x38};
         logf("divemask: attach update hook (0x276530) %s; divemask %d", hook_leaf(g_attach_upd_hook, 0x276530, au_b, sizeof au_b, 0x167, &hooked_attach_update), g_dive_mask ? 1 : 0);
+    }
+    {   // the sea lice run from P2's spray too
+        static const unsigned char lf_b[] = {0x40, 0x55, 0x57, 0x41, 0x54, 0x48, 0x8D, 0xAC, 0x24, 0xA0, 0xFD, 0xFF, 0xFF}, lw_b[] = {0x40, 0x55, 0x56, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x30, 0xFE, 0xFF, 0xFF};
+        const char* lf = hook(g_lice_floor_hook, 0x3F4E10, lf_b, sizeof lf_b, &hooked_lice_floor);
+        const char* lw = hook(g_lice_wall_hook, 0x3EC3B0, lw_b, sizeof lw_b, &hooked_lice_wall);
+        logf("p2fire: sea lice hooks: floor (0x3F4E10) %s, walls (0x3EC3B0) %s", lf, lw);
+    }
+    {   // the body armor at each look's size (a picture only)
+        static const unsigned char vf_b[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x4C, 0x8B, 0x89, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xF9};
+        logf("vest: follower hook (0x579A40) %s", hook(g_vest_hook, 0x579A40, vf_b, sizeof vf_b, &hooked_vest_follow));
+    }
+    {   // Emma by the hand: her update follows the player who holds her
+        static const unsigned char eu_b[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0xE8}, eo_b[] = {0x33, 0xC9, 0x48, 0x8D, 0x05};
+        const char* r = hook(g_ema_hook, 0x203700, eu_b, sizeof eu_b, &hooked_ema_update);
+        if (std::memcmp(g_base + 0x5515E8, eo_b, sizeof eo_b) == 0) g_ema_offer_mid = safetyhook::create_mid(g_base + 0x5515E8, &ema_offer_mid);
+        logf("emma: her walk (0x203700) %s, the offer of her hand (0x5515E8) %s", r, g_ema_offer_mid ? "ok" : "not hooked");
     }
     {   // photos: the judge (0x4AC110) with the view / projection / script variable functions it is given, the capture (0x0F1B0) with the JPEG writer and reader
         static const unsigned char pj_bytes[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x56, 0x57};
@@ -41964,6 +44130,17 @@ DWORD WINAPI worker(LPVOID) {
         logf("guards: update hooks %d/%d, nearer player %s", ok, kGuardTypeCount, g_guard_near ? "on" : "off");
         static const unsigned char squad_bytes[] = {0x41, 0x56, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00};
         logf("guards: squad command hook (0x1338E0) %s, P2 squad record %s", hook(g_squad_hook, 0x1338E0, squad_bytes, sizeof squad_bytes, &hooked_squad), g_guard_squad ? "on" : "off");
+        static const unsigned char hm_bytes[] = {0x41, 0x55, 0x48, 0x83, 0xEC, 0x50}, ho_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x40};
+        static const unsigned char gn_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x50}, pee_bytes[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10};
+        const char* hm = hook(g_hostmgr_hook, 0x1480B0, hm_bytes, sizeof hm_bytes, &hooked_hostmgr); const char* ho = hook(g_hostage_hook, 0x144F50, ho_bytes, sizeof ho_bytes, &hooked_hostage);
+        const char* gn = hook(g_gclnoise_hook, 0x0701B0, gn_bytes, sizeof gn_bytes, &hooked_gclnoise); const char* pe = hook(g_pee_hook, 0x1C1440, pee_bytes, sizeof pee_bytes, &hooked_pee);
+        static const unsigned char push_bytes[] = {0x4C, 0x63, 0xC9, 0x4C, 0x8D, 0x15};
+        logf("p2hang: the button push's hook (0xABDE0) %s", hook_leaf(g_padpush_hook, 0xABDE0, push_bytes, sizeof push_bytes, 0x5A, &hooked_padpush));
+        static const unsigned char lean_bytes[] = {0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xB9};
+        logf("lean: the body's hook (0x5377B0) %s", hook(g_lean_hook, 0x5377B0, lean_bytes, sizeof lean_bytes, &hooked_lean));
+        logf("hostages: P2's question: manager %s, hostage %s, noise %s; pee %s", hm, ho, gn, pe);
+        static const unsigned char pr_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x50};
+        logf("guards: the President's senses (0x388FE0) %s", hook(g_president_hook, 0x388FE0, pr_bytes, sizeof pr_bytes, &hooked_president));
         logf("guards: P2's Nikita missile seen by types 456FC0 / 45A700 %s (acts with the update hooks and guardnear)", g_guard_missile ? "on" : "off");
     }
     {
@@ -42189,6 +44366,34 @@ DWORD WINAPI worker(LPVOID) {
         bool pok = std::memcmp(g_base + 0x4B760A, pk, sizeof pk) == 0 && std::memcmp(g_base + 0x4B7658, pk2, sizeof pk2) == 0;
         if (pok) { g_claypick_mid = safetyhook::create_mid(g_base + 0x4B760A, claypick_mid); g_claypick_done_mid = safetyhook::create_mid(g_base + 0x4B7665, claypick_done_mid); }
         logf("claymore: P2 pickup hooks (0x4B760A, 0x4B7665) %s", g_claypick_mid && g_claypick_done_mid ? "ok" : pok ? "failed" : "not installed (bytes differ)");
+    }
+    {   // the radar's object list (see "The list takes every object's node")
+        static const unsigned char add_b[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57};   // 0x78510
+        static const unsigned char del_b[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9};                                           // 0x784D0 push rbx; sub rsp,0x20; mov rbx,rcx
+        const bool ok = std::memcmp(g_base + 0x78510, add_b, sizeof add_b) == 0 && std::memcmp(g_base + 0x784D0, del_b, sizeof del_b) == 0;
+        const char* a = ok ? hook(g_dotadd_hook, 0x78510, add_b, sizeof add_b, &hooked_dotadd) : "not installed (bytes differ)";
+        const char* b = ok ? hook(g_dotdel_hook, 0x784D0, del_b, sizeof del_b, &hooked_dotdel) : "not installed";
+        logf("radar: object list hooks (0x78510 %s, 0x784D0 %s)", a, b);
+    }
+    {   // fire: P2 (see "Fire burns P2"); the sites and the flames' ctor are checked, so another build fails safe
+        static const unsigned char near_b[] = {0x0F, 0x2F, 0x05, 0x07, 0x97, 0x58, 0x00, 0x72, 0x22};                       // 0x1AC26E comiss xmm0,[0x73597C]; jb 0x1AC299
+        static const unsigned char test_b[] = {0xE8, 0xE0, 0x4D, 0x06, 0x00, 0x48, 0x85, 0xC0};                             // 0x1AC87B call 0x211660; test rax,rax
+        static const unsigned char ask_b[] = {0x48, 0xB8, 0x00, 0x02, 0x00, 0x00, 0x00};                                    // 0x1AC76B movabs rax,0x10000000000200
+        static const unsigned char ctor_b[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10};                 // 0x1BAD20
+        const bool ok = std::memcmp(g_base + 0x1AC26E, near_b, sizeof near_b) == 0 && std::memcmp(g_base + 0x1AC87B, test_b, sizeof test_b) == 0 &&
+                        std::memcmp(g_base + 0x1AC76B, ask_b, sizeof ask_b) == 0 && std::memcmp(g_base + 0x1BAD20, ctor_b, sizeof ctor_b) == 0;
+        static const unsigned char burn_b[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10};                                    // 0x1AC300 mov rax,rsp; mov [rax+0x10],rbx
+        static const unsigned char smoke_b[] = {0x4C, 0x8B, 0xDC, 0x56, 0x48, 0x81, 0xEC, 0x40, 0x01, 0x00, 0x00};           // 0x1A7770 mov r11,rsp; push rsi; sub rsp,0x140
+        if (ok) { hook(g_fire_burn_hook, 0x1AC300, burn_b, sizeof burn_b, &hooked_fire_burn); hook(g_smoke_hook, 0x1A7770, smoke_b, sizeof smoke_b, &hooked_smoke); }
+        if (ok) { g_fire_near_mid = safetyhook::create_mid(g_base + 0x1AC26E, fire_near_mid); g_fire_mid = safetyhook::create_mid(g_base + 0x1AC87B, fire_mid); }
+        logf("p2fire: the fires' hooks (0x1AC26E, 0x1AC87B, 0x1AC300, 0x1A7770) %s, fires burn P2: %s", !ok ? "not installed (bytes differ)" : g_fire_mid && g_fire_near_mid && g_fire_burn_hook && g_smoke_hook ? "ok" : "FAILED", g_p2_fire ? "on" : "off");
+    }
+    {   // Solidus' trail of fire: P2
+        static const unsigned char call_b[] = {0xE8, 0x55, 0x9E, 0x02, 0x00, 0x8B, 0x86, 0x3C, 0x62, 0x00, 0x00};            // 0x6B07D6 call 0x6DA630; mov eax,[rsi+0x623C]
+        static const unsigned char keep_b[] = {0x48, 0x8B, 0xC4, 0x57, 0x48, 0x83, 0xEC, 0x60};                             // 0x6DA240 mov rax,rsp; push rdi; sub rsp,0x60
+        const bool ok = std::memcmp(g_base + 0x6B07D6, call_b, sizeof call_b) == 0 && std::memcmp(g_base + 0x6DA240, keep_b, sizeof keep_b) == 0;
+        if (ok) { hook(g_solfire_hook, 0x6DA240, keep_b, sizeof keep_b, &hooked_solfire); g_solfire_mid = safetyhook::create_mid(g_base + 0x6B07D6, solfire_mid); }
+        logf("p2fire: the trail of fire's hooks (0x6B07D6, 0x6DA240) %s", !ok ? "not installed (bytes differ)" : g_solfire_hook && g_solfire_mid ? "ok" : "FAILED");
     }
     {
         // floor panels: P2 (see "Floor panels that give way"). 0x148DD0's prologue is hooked (the 5-byte jump takes
@@ -42433,12 +44638,12 @@ DWORD WINAPI worker(LPVOID) {
     }
     logf("camera: GCL camera hook (0x06C4F0) %s", hook(g_gclcam_hook, 0x06C4F0, gclcam_bytes, sizeof gclcam_bytes, &hooked_gclcam));
     logf("sim hooks: mask %llX (1 radar, 2 lockers, 4 guards, 8 squad, 0x10 door brake, 0x20 camera missile, 0x40 sensors, 0x80 claymore, 0x100 box lift, 0x200 P2 checkpoint commits, 0x400 water splash, 0x800 door ledger, 0x1000 lifts, 0x2000 IR beams, 0x4000 read poll, 0x8000 mouse look, 0x10000 / 0x20000 rng2 level / actor, 0x40000 bosses target either player (Olga, Fatman, Vamp, Solidus, RAY, the Harrier: all their hooks), 0x80000 flashalign (no hook), 0x100000 P2 opens the hatches (script dispatch, message send and zone check hooks), 0x200000 voice positions (voicesync), 0x400000 rng2early (the rng2 hook), 0x800000 olgaseed (Olga's update hook), 0x1000000 fcstamp (no hook), 0x2000000 fatsoft (Fatman's update hook), 0x4000000 bump (the collide mid hook), 0x8000000 olgafc (no hook; with Olga's update hook), 0x10000000 revive (the life-decision and action mid hooks), 0x20000000 p2cold (the catch-cold and cure hooks), 0x40000000 camtab (the camera table moved), 0x80000000 videosync (the video status mid hook), 0x100000000 p2floorhatch (the script dispatch, message send, zone check and trap run hooks), 0x400000000 ffknock (the hit callback hook and the knock-back code check); a lobby host turns off a feature missing on either copy)", static_cast<unsigned long long>(sim_hook_mask()));
-    bool started = server.Start(opt, g_adapter);
+    const bool started = g_test_bridge && server.Start(opt, g_adapter);
     if (started) g_server = &server;
 
     const char* r0 = hook(g_frame_hook, kFrameRva, frame_bytes, sizeof frame_bytes, &hooked_frame);
     logf("mgs2coop: frame hook %s, player update hook %s, player die hook %s, player ctor hook %s, bridge %s", r0, r1, r2, r3,
-         started ? "listening" : server.lastError().c_str());
+         started ? "listening" : !g_test_bridge ? "off" : server.lastError().c_str());
     return 0;
 }
 

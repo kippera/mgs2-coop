@@ -296,9 +296,9 @@ Value hs_value() {
 // The picture: both screens show the two from the side, close (display only; no wall in between: hs_pick). The guest's drawn view, and
 // the host's as while down (downview: P2's view), get this eye and target for the draw.
 bool hs_shot() { return g_hs.on && g_hs.dist && g_hs.n > 0 && g_ls_active; }
-void hs_eye(int a, int dist, float* e) { e[0] = g_hs.mid[0] + sin4096(g_hs.yaw + a) * static_cast<float>(dist); e[1] = g_hs.floor + 1450.0f; e[2] = g_hs.mid[1] + sin4096(g_hs.yaw + a + 1024) * static_cast<float>(dist); }
+void hs_eye(int a, int dist, float* e) { e[0] = g_hs.mid[0] + sin4096(g_hs.yaw + a) * static_cast<float>(dist); e[1] = g_hs.floor + 1600.0f; e[2] = g_hs.mid[1] + sin4096(g_hs.yaw + a + 1024) * static_cast<float>(dist); }
 void hs_camera(float* v) {
     if (!hs_shot()) return;
     hs_eye(g_hs.cam, g_hs.dist - g_hs.dist * std::min(g_hs.n, kHsLen) / (8 * kHsLen), v);   // slowly nearer
-    v[4] = g_hs.mid[0]; v[5] = g_hs.floor + 1050.0f; v[6] = g_hs.mid[1];
+    v[4] = g_hs.mid[0]; v[5] = g_hs.floor + 1300.0f; v[6] = g_hs.mid[1];
 }

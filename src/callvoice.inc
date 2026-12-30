@@ -6,7 +6,8 @@
 // When a line starts, ends or is passed over is simulation (ticks). The sound and the face are only shown: each copy makes them itself, and a copy
 // that cannot read or decode the recordings shows the words alone.
 #include "extras_calls.h"
-struct CvPart { const char* file; float from, to; int bark; };   // from a recording, from .. to in seconds; no file: the bark in this pitch (0..3), or nothing for "to" seconds
+#include "extras_sound.h"
+struct CvPart { const char* file; float from, to; int bark; };   // from a recording, from .. to in seconds; no file: the bark in this pitch (0..3, 4: as it is), or nothing for "to" seconds
 struct CvLine { int side; const char* text; float gap; int n; CvPart part[3]; };   // side 0: left (the caller), 1: right (the player)
 constexpr CvLine kCvTanker[] = {
     {0, "Snake, wait! Don't move!", 0.30f, 1, {{"vc003201", 0.06f, 2.20f, -1}}},
@@ -29,9 +30,18 @@ constexpr CvLine kCvPlant[] = {
     {0, "There's more -- Sweep the area.", 0.40f, 3, {{"vc115101", 86.86f, 87.90f, -1}, {nullptr, 0, 0.10f, -1}, {"vc263161", 3.52f, 4.72f, -1}}},
     {1, "...Understood.", 0.60f, 1, {{"vc113631", 51.88f, 52.88f, -1}}},
 };
+constexpr CvLine kCvOwn[] = {   // the third: only the bark, and nothing to say to it (the text is UTF-8; the game's font has the kana in every language)
+    {0, "Woof! Woof!", 1.10f, 1, {{nullptr, 0, 0, 4}}},
+    {1, "...?", 1.30f, 0, {}},
+    {0, "Woof! Woof!", 0.25f, 1, {{nullptr, 0, 0, 4}}},
+    {0, "Woof! Woof! シミュレーション", 0.90f, 3, {{nullptr, 0, 0, 4}, {nullptr, 0, 0.10f, -1}, {nullptr, 0, 0, 4}}},
+    {1, "......", 1.80f, 0, {}},
+    {0, "Woof! Woof!", 0.80f, 1, {{nullptr, 0, 0, 4}}},
+};
 struct CvCall { const char* name; uint32_t freq, id; uint32_t who[2]; const CvLine* line; int n; };
-constexpr CvCall kCvCall[2] = {{"the Tanker's", 14112, 17433158, {0x4AB569, 0x28DCE6}, kCvTanker, static_cast<int>(std::size(kCvTanker))},
-                               {"the Plant's", 14085, 17847105, {0x64B3F4, 0x9B1527}, kCvPlant, static_cast<int>(std::size(kCvPlant))}};
+constexpr CvCall kCvCall[3] = {{"the Tanker's", 14112, 17433158, {0x4AB569, 0x28DCE6}, kCvTanker, static_cast<int>(std::size(kCvTanker))},
+                               {"the Plant's", 14085, 17847105, {0x64B3F4, 0x9B1527}, kCvPlant, static_cast<int>(std::size(kCvPlant))},
+                               {"his own", 14009, kCpCall, {1, 0x9B1527}, kCvOwn, static_cast<int>(std::size(kCvOwn))}};
 constexpr int kCvLead = 16;   // ticks from a line's start (the words) to its first sound: a recording starts a packet or two early, unheard
 constexpr float kCvBark = static_cast<float>(dougdata::kPitched) / 22050.0f;
 float cv_len(const CvPart& p) { return p.file ? p.to - p.from : p.bark >= 0 ? kCvBark : p.to; }
@@ -121,7 +131,7 @@ void cv_thread(std::shared_ptr<CvSound> S) {
           auto [it, fresh] = files.try_emplace(p.file); if (fresh) it->second = cv_read(p.file);
           ++need; if (cv_clip(clip[l][i], it->second, C.who[C.line[l].side], p.from, p.to)) ++got; else { clip[l][i] = CvClip{}; S->bad = l * 4 + i + 1; }
       } }
-    S->clip = std::move(clip); S->state = got ? 1 : -1;
+    S->clip = std::move(clip); S->state = got || !need ? 1 : -1;
     logf("extras: the call's recordings: %d of %d read", got, need);
     const HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     using Create = HRESULT(WINAPI*)(IXAudio2**, UINT32, XAUDIO2_PROCESSOR);
@@ -138,13 +148,13 @@ void cv_thread(std::shared_ptr<CvSound> S) {
                 if (SUCCEEDED(hr = x->CreateSourceVoice(&v.v, &c.fmt))) { v.v->SetVolume(0.0f); hr = v.v->SubmitSourceBuffer(&b, &w); }
                 v.skip = c.skip; v.len = c.len; v.rate = c.fmt.nSamplesPerSec;
             } else if (p.bark >= 0) {
-                WAVEFORMATEX f{WAVE_FORMAT_PCM, 1, 22050, 44100, 2, 16, 0}; b.AudioBytes = sizeof dougdata::kBarkPitched[0]; b.pAudioData = reinterpret_cast<const BYTE*>(dougdata::kBarkPitched[p.bark]);
+                WAVEFORMATEX f{WAVE_FORMAT_PCM, 1, 22050, 44100, 2, 16, 0}; b.AudioBytes = sizeof dougdata::kBarkPitched[0]; b.pAudioData = p.bark < 4 ? reinterpret_cast<const BYTE*>(dougdata::kBarkPitched[p.bark]) : reinterpret_cast<const BYTE*>(dougdata::kBark) + 44;
                 if (SUCCEEDED(hr = x->CreateSourceVoice(&v.v, &f))) hr = v.v->SubmitSourceBuffer(&b);
                 v.len = kCvBark + 1.0f; v.rate = 22050; if (v.v) v.v->SetVolume(0.55f * g_cv_volume);
             } else continue;
             if (FAILED(hr)) { logf("extras: no voice for line %d part %d (%08lX)", l, i, static_cast<unsigned long>(hr)); if (v.v) v.v->DestroyVoice(); v = Voice{}; }
         }
-        if (got) S->state = 2;
+        if (got || !need) S->state = 2;
         int have = -1;
         while (!S->quit) {
             const int w = S->want.load();
