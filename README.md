@@ -88,6 +88,11 @@ The host's game listens on **UDP port 47011**.
 - **If UPnP fails** (the panel says so, or warns about CGNAT): forward UDP 47011 to the host's PC in
   the router and give your friend your public IP, **or** both players use a VPN such as **Tailscale**
   or ZeroTier and the guest joins with the code or address for that (no port forwarding needed).
+- **If the port is open but your friend gets no answer:** Windows Firewall on the host's PC is probably blocking
+  the game. In the Start menu, search for **Allow an app through Windows Firewall** and tick Private and Public for
+  METAL GEAR SOLID 2. The lobby says so when Windows blocks it. Other antivirus programs can do the same. Or let
+  the other player host.
+- A code marked **ONLY IN YOUR HOME** does not work over the internet: the router did not open the port.
 - Both players need the same game language/region and the same confirm-button setting.
 
 ## Playing

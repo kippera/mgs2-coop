@@ -68,7 +68,7 @@ void inv_open() {   // INVITE FRIEND
     ++g_inv.opened;
     if (g_bginput) { logf("invite: a test copy opens no window"); return; }
     g_inv.dialog(g_inv.friends, (std::string(kInvTag) + " " + c).c_str());
-    logf("invite: Steam's invite window asked for");
+    logf("invite: Steam's invite window asked for%s", jc_home_only() ? " (its code works at home only: no address for the internet)" : "");
 }
 void inv_tick() {   // every frame (lobby_tick)
     const bool title = main_menu_idle();

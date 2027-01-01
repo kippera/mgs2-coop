@@ -4,7 +4,7 @@
 // A stable build looks at stable releases only, a test build at all of them. The releases are named "v0.21-test" / "Test build 2026-12-21": the same
 // number with a later build name counts as newer too (a build handed round before its release).
 #include <winhttp.h>
-constexpr int kVersion[3] = {1, 0, 0};   // the release this build is, or is going to be: raise it after each release
+constexpr int kVersion[3] = {1, 0, 1};   // the release this build is, or is going to be: raise it after each release
 constexpr const char* kUpdatePage = "github.com/kippera/mgs2-coop/releases";
 #ifdef MGS2COOP_STABLE
 constexpr bool kUpdateStable = true;

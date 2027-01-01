@@ -20,6 +20,7 @@
 #include <windows.h>
 
 #include <ws2tcpip.h>
+#include <netfw.h>      // firewall.inc: may the game receive?
 #include <iphlpapi.h>   // UPnP: the adapter list (GetAdaptersAddresses, loaded at run time)
 #include <d3d11.h>   // the hold banner (notice v2): COM calls only, no import from d3d11.dll
 #include <dxgi.h>
@@ -1036,6 +1037,12 @@ Value cold_value() {   // ls.state "cold"
 // copied into heap 2 (0x0AAEA0) and registered with the resource cache (0x0AEB40, key 'c'<<24|hash),
 // only while no stage load is running (game control state 1, no pending HD/stage work).
 extern std::wstring g_plugin_dir;
+// The game's own folder, from its exe. Not "one above the mod's file": that is only right in <game>/plugins, and the loader also takes an .asi
+// from other places; no look could be read then, on that PC only, and the two games went apart (GitHub issue 1, 2027-01-01).
+const std::wstring& game_dir() {
+    static const std::wstring d = [] { wchar_t exe[1024] = L""; GetModuleFileNameW(nullptr, exe, 1024); std::wstring e(exe); return e.substr(0, e.find_last_of(L"\\/")); }();
+    return d;
+}
 std::string g_p2cv2_path; uint32_t g_p2cv2_hash = 0; int g_p2cv2_tick = 30;
 unsigned char* g_p2cv2_buf = nullptr; size_t g_p2cv2_n = 0;   // the last p2_cv2_load's heap 2 block (look heap budget)
 // look heap (defined after the gear loader): the budget check, heap 2 logging, freeing what a failed load took.
@@ -1057,7 +1064,7 @@ std::string p2_cv2_load() {
     if (!(at<uint32_t>(0x15400F8) == 1 && static_cast<int32_t>(at<uint32_t>(0x15400FC)) <= 0 && at<uint32_t>(0x1659BB0) == 0 &&
           static_cast<int32_t>(at<uint32_t>(0x17B49F8)) == -1 && at<int64_t>(0x853038) == -1))
         return "stage loader busy";
-    std::wstring path = g_plugin_dir + L"\\..\\";
+    std::wstring path = game_dir() + L"\\";
     for (char c : g_p2cv2_path) path += static_cast<wchar_t>(c == '/' ? '\\' : c);
     std::vector<unsigned char> data;
     if (FILE* f = _wfopen(path.c_str(), L"rb")) {
@@ -1483,7 +1490,7 @@ std::map<std::string, PreparedModel> g_models;
 uint32_t h24(const std::string& str) { uint32_t h = 0; for (unsigned char c : str) h = (((h >> 19) | (h << 5)) + c) & 0xFFFFFF; return h; }
 const char* region_dir() { return reinterpret_cast<const char**>(g_base + 0x949310)[at<int>(0x1659B40)]; }
 std::wstring game_path(const std::string& rel) {
-    std::wstring w = g_plugin_dir + L"\\..\\";
+    std::wstring w = game_dir() + L"\\";
     for (char c : rel) w += static_cast<wchar_t>(c == '/' ? '\\' : c);
     return w;
 }
@@ -19158,6 +19165,7 @@ void net_load_config(const std::wstring& dir) {
         else if (std::sscanf(line, "holdspin %d", &v) == 1) g_holdspin_ms = std::clamp(v, 0, 15);
         else if (std::sscanf(line, "holdbanner %d", &v) == 1) { extern bool g_banner_on; g_banner_on = v != 0; }   // notice v2 (lobby sessions; default on)
         else if (std::sscanf(line, "udpconnect %d", &v) == 1) { extern bool g_udp_connect; g_udp_connect = v != 0; }
+        else if (std::sscanf(line, "fwfake %d", &v) == 1) { extern int g_fw_fake; g_fw_fake = v; }   // test: as if Windows had said 1 lets in, 2 blocks
         else if (std::sscanf(line, "jcfake %d", &v) == 1) { extern bool g_jc_fake; g_jc_fake = v != 0; }   // test: the code line as if the router had opened the port
         else if (std::sscanf(line, "hdfixcheck %d", &v) == 1) { extern bool g_hdfix_check; g_hdfix_check = v != 0; }   // host: MGSHDFix on one PC only is refused
         else if (std::sscanf(line, "updatecheck %d", &v) == 1) { extern bool g_update_on; g_update_on = v != 0; }   // this copy only: ask for newer releases (update.inc)
@@ -24082,9 +24090,9 @@ enum : uint8_t { LP_HELLO = 1, LP_WELCOME, LP_REJECT, LP_PING, LP_PONG, LP_BYE, 
 struct LobbyPacket { uint32_t magic; uint8_t type, pad_[3]; uint32_t proto, build; int32_t region, swap, seq, proc; int16_t arg[4]; uint32_t blk6, blk158a; char text[48]; };
 #pragma pack(pop)
 #ifdef MGS2COOP_STABLE
-constexpr const char* kBuildName = "1.0.0";
+constexpr const char* kBuildName = "1.0.1";
 #else
-constexpr const char* kBuildName = "2026-12-30a";
+constexpr const char* kBuildName = "2026-12-31a";
 #endif
 //   // shown on the MULTIPLAYER page and in the log; in the hash, so only the same build joins
 uint32_t lobby_build() { static uint32_t h = h24(std::string(kBuildName) + " " __DATE__ " " __TIME__); return h; }
@@ -26002,7 +26010,11 @@ void lobby_pump() {
     // (the peer's port is closed: no game there, or it was closed; reported on the connected socket).
     bool refused = g_refused_since && now - g_refused_since >= static_cast<uint64_t>(g_to_refused);
     if (g_lobby_state == 2 && refused) { g_lobby_state = 0; g_lobby_msg = "NO HOST AT THAT ADDRESS"; logf("lobby: connection refused while joining"); }
-    if (g_lobby_state == 2 && now - g_lobby_last_rx > static_cast<uint64_t>(g_to_lobby)) { g_lobby_state = 0; g_lobby_msg = "NO ANSWER FROM THE HOST"; }
+    if (g_lobby_state == 2 && now - g_lobby_last_rx > static_cast<uint64_t>(g_to_lobby)) {
+        const uint32_t h = ntohl(g_peer.sin_addr.s_addr); const bool home = h >> 24 == 10 || h >> 20 == 0xAC1 || h >> 16 == 0xC0A8;
+        g_lobby_state = 0; g_lobby_msg = home ? "NO ANSWER, THAT CODE ONLY WORKS IN THE HOST'S HOME" : "NO ANSWER, THE HOST'S FIREWALL MAY BE BLOCKING YOU";
+        logf("lobby: no answer from the host (%s address, port %d)", home ? "a home network's" : "a public or VPN", ntohs(g_peer.sin_port));
+    }
     if (g_lobby_state == 3 && now - g_lobby_last_tx > 250) lobby_send(LP_PING);
     if (g_lobby_state == 3 && refused) lobby_leave(g_ls_role == 1 ? "PLAYER 2 CLOSED THE GAME" : "THE HOST CLOSED THE GAME");
     else if (g_lobby_state == 3 && now - g_lobby_last_rx > static_cast<uint64_t>(g_to_lobby)) lobby_leave("CONNECTION LOST");
@@ -27500,7 +27512,7 @@ bool mp_own_port() { std::string ip; int port = 0; return jc_target(g_lobby_ip, 
 struct JcHost { const char* what; std::string ip; };
 std::vector<JcHost> jc_hosts(bool& wait); int jc_host_at(const std::vector<JcHost>& H);
 std::string jc_host_code(); void jc_host_step(int d); void jc_host_copy(); bool jc_copied();
-bool inv_can(); void inv_open(); void inv_tick(); extern bool g_inv_told;   // invite.inc
+bool jc_home_only(); bool inv_can(); void inv_open(); void inv_tick(); extern bool g_inv_told;   // invite.inc
 bool g_ip_edit = false;   // CODE OR ADDRESS is being typed
 // Text chat in the lobby (owner, 2026-12-29): the CHAT line or the chat key starts typing, Enter sends and stays, an empty Enter or Esc ends it.
 // The messages are the session's own (chat_send / chat_handle); the last ones stand under the connection's lines (lc_draw).
@@ -27575,8 +27587,10 @@ std::string mp_row_help(int r) {   // under the frame: only what a line does not
     case ROW_NAME: return g_name_edit ? "Enter: done.  Esc: undo." : "Press Enter to type your name.";
     case ROW_SAY: return g_lc_edit ? "Enter: send.  Esc: done." : g_chat_key >= 'A' && g_chat_key <= 'Z' ? std::string("Press Enter to type, or ") + static_cast<char>(g_chat_key) + " on any line." : "Press Enter to type.";
     case ROW_IP: return g_ip_edit ? "Enter: done.  Esc: undo." : "Press Enter to type it.  Ctrl + V pastes it.";
-    case ROW_CODE: { bool w; return jc_copied() ? "Copied. Send it to your friend." : jc_hosts(w).size() > 1 ? "Confirm copies it for your friend.  Left / right: another connection." : "Confirm copies it for your friend."; }
-    case ROW_INVITE: { bool w; const auto H = jc_hosts(w); const int i = jc_host_at(H); return i >= 0 && !std::strcmp(H[i].what, "IN YOUR NETWORK") ? "This code only works in your own network." : ""; }
+    case ROW_CODE: if (jc_home_only()) return jc_copied() ? "Copied, but it does not work over the internet, only in your home." : "This code does not work over the internet, only in your home.";
+        { bool w; return jc_copied() ? "Copied. Send it to your friend." : jc_hosts(w).size() > 1 ? "Confirm copies it for your friend.  Left / right: another connection." : "Confirm copies it for your friend."; }
+    case ROW_INVITE: if (jc_home_only()) return "An invite will not work over the internet now, only in your home.";
+        { bool w; const auto H = jc_hosts(w); const int i = jc_host_at(H); return i >= 0 && !std::strcmp(H[i].what, "IN YOUR NETWORK") ? "This code only works in your own network." : ""; }
     case ROW_PORT: return "Both players need the same port.";
     case ROW_PVSET: case ROW_PVSTART: return bl_set(g_pv_set) && !bl_arena(g_pv_arena) && g_lobby_msg != "THIS ARENA HAS NO BLADE" ? "Blade: Arsenal Gear or Federal Hall only." : "";
     case ROW_PVARENA: {
@@ -28090,6 +28104,7 @@ void mp_info(MpPen& p, float& y, const char* a, const std::string& b, uint32_t c
 int upnp_info(std::string& ip);
 int jc_host_at(const std::vector<JcHost>& H);
 bool upnp_panel_lines(std::string& l1, std::string& l2, bool& bad);
+bool fw_blocks();   // firewall.inc
 struct ChatLine { int who; std::string text; uint64_t at; int kind, preset; uint32_t sound; };
 extern std::vector<ChatLine> g_chat_log;
 void lc_draw(MpPen& p, float top) {   // the lobby's chat: the last lines, and what is being typed, down to the frame's foot
@@ -28136,12 +28151,16 @@ void mp_lobby_draw(MpPen& p, std::string& warn) {   // the two players and the c
         std::string ip, l1, l2; bool bad = false; const int up = host ? upnp_info(ip) : 0;
         if (host) {   // the same as the code, to be typed
             bool wait = false; const auto H = jc_hosts(wait); const int at_ = jc_host_at(H);
-            if (!wait && at_ >= 0) { mp_info(p, y, "CODE WORKS", H[at_].what, kMpHead); mp_info(p, y, "ADDRESS", H[at_].ip, kMpHead); }
+            if (!wait && at_ >= 0) { mp_info(p, y, "CODE WORKS", jc_home_only() ? "ONLY IN YOUR HOME" : H[at_].what, jc_home_only() ? kMpWarn : kMpHead); mp_info(p, y, "ADDRESS", H[at_].ip, kMpHead); }
         }
         mp_info(p, y, "PORT", !host && mp_own_port() ? "IN THE CODE" : g_lobby_port, kMpHead);
         if (up == 1) mp_info(p, y, "ROUTER", "OPENING THE PORT", kMpHead);
         if (up == 2) mp_info(p, y, "ROUTER", "PORT OPEN", kMpOk);
         if (up == 3) { mp_info(p, y, "ROUTER", "PORT NOT OPEN", kMpWarn); if (upnp_panel_lines(l1, l2, bad)) warn = l1 + ".  " + l2; }
+        if (host && fw_blocks()) {
+            mp_info(p, y, "FIREWALL", "BLOCKS PLAYER 2", kMpWarn);
+            if (up != 3) warn = "Windows Firewall blocks player 2.  Allow METAL GEAR SOLID 2 in its settings.";   // else the router's trouble comes first
+        }
         return;
     }
     if (!g_rtt.empty()) {
@@ -39352,8 +39371,10 @@ void upnp_exit_check() {
     up_flush_log();
     logf("upnp: game exit: %s (%llu ms)", held ? "the mapping may stay until its lease ends" : "no mapping left", static_cast<unsigned long long>(GetTickCount64() - t0));
 }
+#include "firewall.inc"
 // Game thread, every frame start (session_tick): the wanted port, the exit, the worker's log lines.
 void upnp_tick() {
+    fw_tick();
     up_flush_log();
     if (!g_upnp_on || g_up_exited) return;
     if (quit_requested()) { upnp_exit_check(); return; }
@@ -39438,6 +39459,12 @@ int jc_host_at(const std::vector<JcHost>& H) {
     for (size_t i = 0; i < H.size(); ++i) if (H[i].ip == g_jc_pick) return static_cast<int>(i);
     return H.empty() ? -1 : 0;
 }
+bool jc_home_only() {   // the host's code holds an address of the network at home, and there is none for the internet: a friend elsewhere cannot use it (2026-12-31: one was sent off all the same)
+    bool wait; const auto H = jc_hosts(wait); const int i = jc_host_at(H);
+    if (wait || i < 0 || std::strcmp(H[i].what, "IN YOUR NETWORK")) return false;
+    for (auto& h : H) if (!std::strcmp(h.what, "OVER THE INTERNET")) return false;
+    return true;
+}
 std::string jc_host_code() {   // "": not yet
     bool wait; const auto H = jc_hosts(wait); const int i = jc_host_at(H);
     return wait || i < 0 ? "" : jc_make(H[i].ip, std::atoi(g_lobby_port.c_str()));
@@ -39452,7 +39479,7 @@ void jc_host_copy() {
     if (c.empty()) return;
     const bool ok = jc_copy(c); g_jc_copied = ok ? GetTickCount64() : 0;
     if (!ok) g_lobby_msg = "COULD NOT COPY IT";
-    logf("lobby: the code %s", ok ? "was copied" : "could not be copied");
+    logf("lobby: the code %s%s", ok ? "was copied" : "could not be copied", jc_home_only() ? " (it works at home only: no address for the internet)" : "");
 }
 bool jc_copied() { return g_jc_copied && GetTickCount64() - g_jc_copied < 5000; }
 #include "invite.inc"
@@ -43346,6 +43373,11 @@ DWORD WINAPI worker(LPVOID) {
     AddVectoredExceptionHandler(1, &crash_vectored);
     g_prev_crash_filter = SetUnhandledExceptionFilter(&crash_filter);
     logf("build: %s (id %06X)", kBuildName, lobby_build());
+    {   // where the mod's file is (the folders under the game's only: no user name in the log)
+        const std::wstring& g = game_dir(); const bool in = dir.size() >= g.size() && !_wcsnicmp(dir.c_str(), g.c_str(), g.size());
+        std::string t; if (in) for (wchar_t c : dir.substr(g.size())) t += c < 128 ? static_cast<char>(c) : '?';
+        logf("install: the mod's file is in %s", !in ? "a folder outside the game's" : t.empty() ? "the game's folder itself, not in plugins" : ("<game>" + t).c_str());
+    }
     { void hs_start(); hs_start(); }   // the handshake's motion, read by a thread
     {
         static const unsigned char hdb[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x70};
